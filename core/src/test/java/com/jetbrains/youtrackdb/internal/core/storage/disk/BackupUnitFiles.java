@@ -22,8 +22,8 @@ import net.jpountz.xxhash.XXHashFactory;
  * writes a header without creation completion evidence, authentic version 1 and 2 headers,
  * and output without any readable header.
  *
- * <p>The written content is arbitrary. Every case of this helper serves an admission decision,
- * which runs before any replay of the content.
+ * <p>Synthetic units serve admission tests only. The archive mutation methods start from real
+ * writer output and preserve unit metadata for tests that replay the content.
  */
 public final class BackupUnitFiles {
 
@@ -253,6 +253,108 @@ public final class BackupUnitFiles {
       buffer.putLong(unit.length - 8, DiskStorage.XX_HASH_64.hash(unit, 0, unit.length - 8,
           DiskStorage.XX_HASH_SEED));
     }
+  }
+
+  /** Reads ZIP entries in writer order, including configuration, IV and WAL entries unchanged. */
+  public static java.util.Map<String, byte[]> archiveEntries(Path unit) throws IOException {
+    var entries = new java.util.LinkedHashMap<String, byte[]>();
+    try (var zip = new java.util.zip.ZipInputStream(
+        new java.io.ByteArrayInputStream(zipPayload(Files.readAllBytes(unit))))) {
+      java.util.zip.ZipEntry entry;
+      while ((entry = zip.getNextEntry()) != null) {
+        if (entries.put(entry.getName(), zip.readAllBytes()) != null) {
+          throw new IOException("Duplicate backup entry " + entry.getName());
+        }
+      }
+    }
+    return entries;
+  }
+
+  /**
+   * Drops selected page records from one unencrypted v6 file entry. The literal file id and
+   * native-order page indexes follow DiskStorage's writer layout. An always-true predicate
+   * leaves an empty inventory entry, not an absent entry.
+   */
+  public static void dropPageRecords(Path unit, String name, int pageSize,
+      java.util.function.LongPredicate drop) throws IOException {
+    rewriteArchive(unit, entries -> {
+      var source = requiredEntry(entries, name);
+      int recordSize = Long.BYTES + pageSize;
+      if (pageSize <= 0 || source.length < Long.BYTES
+          || (source.length - Long.BYTES) % recordSize != 0) {
+        throw new IllegalArgumentException("Invalid page records for " + name);
+      }
+      var kept = new ByteArrayOutputStream();
+      kept.write(source, 0, Long.BYTES);
+      for (int offset = Long.BYTES; offset < source.length; offset += recordSize) {
+        long page =
+            com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer.INSTANCE
+                .deserializeNative(source, offset);
+        if (!drop.test(page)) {
+          kept.write(source, offset, recordSize);
+        }
+      }
+      entries.put(name, kept.toByteArray());
+    });
+  }
+
+  /** Changes a file entry's logical name and literal id while keeping every page record. */
+  public static void changeFileIdentity(Path unit, String name, String replacementName,
+      long replacementId) throws IOException {
+    rewriteArchive(unit, entries -> {
+      var source = requiredEntry(entries, name).clone();
+      com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer.serializeLiteral(
+          replacementId, source, 0);
+      if (!name.equals(replacementName) && entries.containsKey(replacementName)) {
+        throw new IllegalArgumentException("Duplicate backup entry " + replacementName);
+      }
+      var replaced = new java.util.LinkedHashMap<String, byte[]>();
+      entries.forEach((key, value) -> replaced.put(key.equals(name) ? replacementName : key,
+          key.equals(name) ? source : value));
+      entries.clear();
+      entries.putAll(replaced);
+    });
+  }
+
+  private static byte[] requiredEntry(java.util.Map<String, byte[]> entries, String name) {
+    var source = entries.get(name);
+    if (source == null || source.length < Long.BYTES) {
+      throw new IllegalArgumentException("Missing file entry " + name);
+    }
+    return source;
+  }
+
+  /**
+   * Rebuilds real v6 writer output after a controlled entry mutation. Callers must supply a real,
+   * unencrypted backup. Non-file entries stay byte-identical. The full 122-byte metadata tail
+   * stays intact apart from its hashes. Padding keeps that tail within one writer sector.
+   */
+  public static void rewriteArchive(Path unit,
+      java.util.function.Consumer<java.util.Map<String, byte[]>> mutation) throws IOException {
+    var original = Files.readAllBytes(unit);
+    if (ByteBuffer.wrap(original).getShort(original.length - 74) != VERSION_6) {
+      throw new IllegalArgumentException("Expected version 6 writer output");
+    }
+    var entries = archiveEntries(unit);
+    mutation.accept(entries);
+    var output = new ByteArrayOutputStream();
+    try (var zip = new java.util.zip.ZipOutputStream(output)) {
+      for (var entry : entries.entrySet()) {
+        zip.putNextEntry(new java.util.zip.ZipEntry(entry.getKey()));
+        zip.write(entry.getValue());
+        zip.closeEntry();
+      }
+    }
+    var payload = output.toByteArray();
+    int tailSize = DiskStorage.IBU_V6_METADATA_SIZE;
+    int offset = payload.length % DiskStorage.IBU_SECTOR_SIZE;
+    int padding = offset + tailSize <= DiskStorage.IBU_SECTOR_SIZE
+        ? 0 : DiskStorage.IBU_SECTOR_SIZE - offset;
+    var result = java.util.Arrays.copyOf(payload, payload.length + padding + tailSize);
+    System.arraycopy(original, original.length - tailSize, result, result.length - tailSize,
+        tailSize);
+    repairVersion6Hashes(result, true, true);
+    Files.write(unit, result);
   }
 
   /** Converts real supported ZIP output without changing payload or shared metadata fields. */

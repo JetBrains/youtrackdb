@@ -19,8 +19,12 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.BackupTailReadCapability;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerCheckpointTest;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBootstrapMetadata;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -3204,6 +3208,101 @@ public class IncrementalBackupExtensionTest {
         } finally {
           entry.releaseSharedLock(stamp);
           restored.getReadCache().releaseFromRead(entry);
+        }
+      }
+    }
+  }
+
+  /** Missing leading and interior records become blank pages, not shifted or copied neighbors. */
+  @Test
+  public void layout28SparseArchiveRestoresExactPagesAndBlankGaps() throws Exception {
+    assertLayout28ArchivePages("sparseRestore", page -> page == 0 || page == 2, false);
+  }
+
+  /** An id-only inventory entry restores an existing, zero-page file. */
+  @Test
+  public void layout28EmptyArchiveEntryRestoresAnEmptyFile() throws Exception {
+    assertLayout28ArchivePages("emptyRestore", page -> true, true);
+  }
+
+  /** Removing the source leaves no target file, and restore recreates its exact page payloads. */
+  @Test
+  public void layout28AbsentTargetFileRestoresExactPages() throws Exception {
+    assertLayout28ArchivePages(SOURCE, page -> false, false);
+  }
+
+  private void assertLayout28ArchivePages(String target,
+      java.util.function.LongPredicate drop, boolean empty) throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      var storage = createSourceDatabase(manager);
+      var cache = storage.getWriteCache();
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12010);
+      var name = PageFileNames.layout28(identity);
+      var diskName = PageFileNames.layout28DiskName(identity);
+      long id = cache.addFile(name, cache.externalFileId(identity.internalId()));
+      int pageSize = cache.pageSize();
+      int payloadOffset = DurablePage.NEXT_FREE_POSITION;
+      // Distinct nonzero bytes across the whole payload catch shifts and partial copies.
+      for (int page = 0; page < 4; page++) {
+        writeEvidencePage(storage, id, page, 100 + page);
+        var entry = storage.getReadCache().loadOrAddForWrite(id, page, cache, false, null);
+        try {
+          var buffer = entry.getCachePointer().getBuffer();
+          for (int offset = payloadOffset; offset < pageSize; offset++) {
+            buffer.put(offset, (byte) (31 + page));
+          }
+        } finally {
+          storage.getReadCache().releaseFromWrite(entry, cache, true);
+        }
+      }
+      var unit = backupPath.resolve(storage.fullBackup(backupPath));
+      var original = BackupUnitFiles.archiveEntries(unit);
+      BackupUnitFiles.dropPageRecords(unit, name, pageSize, drop);
+      var rebuilt = BackupUnitFiles.archiveEntries(unit);
+      for (var entry : original.entrySet()) {
+        if (!entry.getKey().equals(name)) {
+          org.junit.Assert.assertArrayEquals(entry.getKey(), entry.getValue(),
+              rebuilt.get(entry.getKey()));
+        }
+      }
+      long keptPages = java.util.stream.LongStream.range(0, 4)
+          .filter(page -> !drop.test(page)).count();
+      assertEquals(8 + keptPages * (8 + pageSize), rebuilt.get(name).length);
+      // The public drop closes all source handles and removes the physical target before restore.
+      // No assertion constrains when restore creates the replacement.
+      if (target.equals(SOURCE)) {
+        manager.drop(SOURCE);
+      }
+      var targetFile = databasesPath.resolve(target).resolve(diskName);
+      assertFalse(Files.exists(targetFile));
+      manager.internal.restore(target, backupPath.toString(), null, null);
+      try (var session = manager.open(target, ADMIN, PASSWORD)) {
+        assertEquals(1, session.query("select from " + RECORD_CLASS).stream().count());
+        var restored = ((YouTrackDBInternalEmbedded) manager.internal).getStorage(target);
+        var restoredCache = restored.getWriteCache();
+        assertTrue(Files.exists(targetFile));
+        assertTrue(restoredCache.admitExpectedFile(identity));
+        long restoredId = restoredCache.loadFile(name);
+        assertEquals(empty ? 0 : 4, restoredCache.getFilledUpTo(restoredId));
+        for (int page = 0; page < (empty ? 0 : 4); page++) {
+          var entry = restored.getReadCache().loadForRead(restoredId, page, restoredCache, false);
+          assertNotNull(entry);
+          long stamp = entry.acquireSharedLock();
+          try {
+            // Cache-owned magic, checksum and LSN fields are not user page content.
+            var actual = new byte[pageSize - payloadOffset];
+            entry.getCachePointer().getBuffer().get(payloadOffset, actual);
+            var expected = new byte[actual.length];
+            if (!drop.test(page)) {
+              java.util.Arrays.fill(expected, (byte) (31 + page));
+            }
+            org.junit.Assert.assertArrayEquals("page " + page, expected, actual);
+          } finally {
+            entry.releaseSharedLock(stamp);
+            restored.getReadCache().releaseFromRead(entry);
+          }
         }
       }
     }

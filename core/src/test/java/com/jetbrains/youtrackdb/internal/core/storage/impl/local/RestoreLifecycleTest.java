@@ -25,6 +25,7 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
 import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
+import com.jetbrains.youtrackdb.internal.core.storage.disk.BackupUnitFiles;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.BootstrapMetadataTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity;
@@ -1918,7 +1919,7 @@ public class RestoreLifecycleTest {
     }
   }
 
-  /** The archive reader rejects a wrong canonical name or id and admits unchanged identity pairs. */
+  /** Real archives reject wrong names and ids before activation and accept unchanged pairs. */
   @Test
   public void identityRestoreArchiveValidatesNameAndExpectedId() throws Exception {
     try (var manager = openManager();
@@ -1926,43 +1927,54 @@ public class RestoreLifecycleTest {
             StorageFormat.LAYOUT_28)) {
       createSourceDatabase(manager);
       var storage = (DiskStorage) storageOf(manager, SOURCE);
-      var cache = (com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache) storage
-          .getWriteCache();
+      var cache = storage.getWriteCache();
       var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12009);
       var name = PageFileNames.layout28(identity);
       long id = cache.addFile(name, cache.externalFileId(identity.internalId()));
-      var entries = new java.util.LinkedHashMap<>(cache.files());
-      StorageBirthTestSupport.detachRecoveryIdentity(cache, id);
-      var first = entries.entrySet().iterator().next();
+      var unit = backupPath.resolve(storage.fullBackup(backupPath));
+      var original = Files.readAllBytes(unit);
       var restore = DiskStorage.class.getDeclaredMethod("restoreFromIncrementalBackup",
           String.class, java.util.Locale.class,
           com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration.class,
           byte[].class, InputStream.class, boolean.class);
       restore.setAccessible(true);
+      // Exercise rejection at the reader boundary, with a pending lifecycle and live resources.
+      // Put the selected entry first so an invalid identity cannot replay unrelated content.
+      var beginRestore = DiskStorage.class.getDeclaredMethod("beginLineageReplacement");
+      beginRestore.setAccessible(true);
+      beginRestore.invoke(storage);
       for (int variant = 0; variant < 3; variant++) {
-        var bytes = new java.io.ByteArrayOutputStream();
-        try (var zip = new java.util.zip.ZipOutputStream(bytes)) {
-          for (var entry : entries.entrySet()) {
-            boolean corrupt = entry.getKey().equals(first.getKey());
-            zip.putNextEntry(new java.util.zip.ZipEntry(
-                corrupt && variant == 0 ? "wrong.pcl" : entry.getKey()));
-            var idBytes = new byte[Long.BYTES];
-            com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer
-                .serializeLiteral(entry.getValue() + (corrupt && variant == 1 ? 1 : 0), idBytes, 0);
-            zip.write(idBytes);
-            zip.closeEntry();
-          }
-        }
-        var input = new ByteArrayInputStream(bytes.toByteArray());
+        Files.write(unit, original);
+        BackupUnitFiles.changeFileIdentity(
+            unit, name, variant == 0 ? "wrong.pcl" : name, variant == 1 ? id + 1 : id);
+        var restoredName = target + "-" + variant;
         if (variant < 2) {
-          var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
-              () -> restore.invoke(storage, "UTF-8", java.util.Locale.US,
-                  storage.getContextConfiguration(), null, input, false));
-          assertTrue(failure.getCause().toString(),
-              failure.getCause() instanceof IllegalArgumentException);
+          var changedName = variant == 0 ? "wrong.pcl" : name;
+          BackupUnitFiles.rewriteArchive(unit, entries -> {
+            var ordered = new java.util.LinkedHashMap<String, byte[]>();
+            ordered.put(changedName, entries.remove(changedName));
+            ordered.putAll(entries);
+            entries.clear();
+            entries.putAll(ordered);
+          });
+          try (var input = Files.newInputStream(unit)) {
+            var invocation = assertThrows(java.lang.reflect.InvocationTargetException.class,
+                () -> restore.invoke(storage, "UTF-8", java.util.Locale.US,
+                    storage.getContextConfiguration(), null, input, false));
+            var failure = invocation.getCause();
+            assertEquals(IllegalArgumentException.class, failure.getClass());
+            assertTrue(failure.getMessage(), failure.getMessage().contains(variant == 0
+                ? "Not a canonical layout 28 logical name: wrong.pcl"
+                : "Page-file name and id disagree: " + name));
+          }
+          assertEquals("invalid identities must not activate the reader target",
+              StorageAdmissionException.Reason.INTERRUPTED_RESTORE,
+              admissionReasonOf(SOURCE));
         } else {
-          restore.invoke(storage, "UTF-8", java.util.Locale.US,
-              storage.getContextConfiguration(), null, input, false);
+          internalOf(manager).restore(restoredName, backupPath.toString(), null, null);
+          assertRestoredLayoutAndData(manager, restoredName, StorageFormat.LAYOUT_28);
+          assertTrue(Files.exists(databasesPath.resolve(restoredName)
+              .resolve(PageFileNames.layout28DiskName(identity))));
         }
       }
     }
