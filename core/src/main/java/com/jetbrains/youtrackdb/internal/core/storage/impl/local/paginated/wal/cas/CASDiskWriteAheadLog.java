@@ -633,6 +633,7 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
     private boolean readablePageFollows;
     private boolean brokenPage;
     private boolean decoding;
+    private Throwable decodeFailure;
     private IOException error;
 
     private DiskProofReader(LogSequenceNumber coverage, int maxRecordBytes) {
@@ -690,6 +691,11 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
     }
 
     @Override
+    public Throwable failureCause() {
+      return decodeFailure != null ? decodeFailure : error;
+    }
+
+    @Override
     public ProofBatch next(int maxRecords) {
       if (maxRecords <= 0) {
         throw new IllegalArgumentException("Batch record bound must be positive");
@@ -697,6 +703,7 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
       try {
         return readBatch(maxRecords);
       } catch (RuntimeException | Error failure) {
+        decodeFailure = failure;
         // A failed batch may already have advanced its cursor. Latch before propagating so no
         // later call can turn that failure into an end proof, including encryption admission.
         status = decoding ? ProofStatus.INVALID_RECORD : ProofStatus.IO_ERROR;
@@ -762,6 +769,7 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
             result.add(record);
             seenRecord = true;
           } catch (RuntimeException malformedRecord) {
+            decodeFailure = malformedRecord;
             status = ProofStatus.INVALID_RECORD;
           }
           decoding = false;

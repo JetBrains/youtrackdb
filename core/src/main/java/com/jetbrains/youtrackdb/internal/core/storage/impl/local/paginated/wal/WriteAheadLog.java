@@ -91,6 +91,11 @@ public interface WriteAheadLog extends AutoCloseable {
 
   interface ProofReader {
     ProofBatch next(int maxRecords);
+
+    /** Original terminal failure, when available, without changing the reader status. */
+    default Throwable failureCause() {
+      return null;
+    }
   }
 
   /**
