@@ -759,6 +759,11 @@ public final class LockFreeReadCache implements ReadCache {
     writeCache.delete();
   }
 
+  /** Drops only this storage's read references without overflow-triggered page writes. */
+  public void discardAfterFailedRestore(final WriteCache writeCache) {
+    drainAllEntries(writeCache);
+  }
+
   @Override
   public void closeStorage(final WriteCache writeCache) throws IOException {
     drainAllEntries(writeCache);

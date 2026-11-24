@@ -7698,6 +7698,7 @@ public abstract class AbstractStorage
   @Override
   @SuppressWarnings("FutureReturnValueIgnored")
   public final void requestCheckpoint() {
+    observeCheckpointEntryForTesting("requestCheckpoint");
     try {
       if (!walVacuumInProgress.get() && walVacuumInProgress.compareAndSet(false, true)) {
         YouTrackDBEnginesManager.instance().getFuzzyCheckpointExecutor()
@@ -7954,6 +7955,7 @@ public abstract class AbstractStorage
   }
 
   public final void makeFuzzyCheckpoint() {
+    observeCheckpointEntryForTesting("makeFuzzyCheckpoint");
     // check every 1 ms.
     while (true) {
       try {
@@ -8219,6 +8221,7 @@ public abstract class AbstractStorage
    * {@link #flushDirtyHistograms()} Javadoc for details).
    */
   protected void flushAllData() {
+    observeCheckpointEntryForTesting("flushAllData");
     try {
       writeAheadLog.flush();
 
@@ -9294,6 +9297,89 @@ public abstract class AbstractStorage
     }
   }
 
+  private Consumer<AbstractStorage> failedRestoreObserverForTesting;
+  private Consumer<String> checkpointEntryObserverForTesting;
+
+  /** Observes checkpoint entry before status checks, including calls that do no work. */
+  public void observeCheckpointEntriesForTesting(Consumer<String> observer) {
+    checkpointEntryObserverForTesting = observer;
+  }
+
+  protected final void observeCheckpointEntryForTesting(String entry) {
+    if (checkpointEntryObserverForTesting != null) {
+      checkpointEntryObserverForTesting.accept(entry);
+    }
+  }
+
+  /** Installs a storage-scoped observer before the failed-restore resource release. */
+  public void observeFailedRestoreForTesting(Consumer<AbstractStorage> observer) {
+    failedRestoreObserverForTesting = observer;
+  }
+
+  /**
+   * Releases an unpublished restore target without saving its partial state. Configuration can
+   * already be absent, and creation can fail before the storage reaches OPEN.
+   */
+  public final void closeAfterFailedRestore(Throwable failure) {
+    stateLock.writeLock().lock();
+    try {
+      if (failedRestoreObserverForTesting != null) {
+        var observer = failedRestoreObserverForTesting;
+        failedRestoreObserverForTesting = null;
+        releaseAfterFailedRestore(failure, () -> observer.accept(this));
+      }
+      releaseAfterFailedRestore(failure, this::stopStaleTransactionMonitor);
+      releaseAfterFailedRestore(failure, () -> stopFailedRestoreTasks(failure));
+      for (var engine : indexEngines) {
+        if (engine instanceof BTreeIndexEngine btree) {
+          var histogram = btree.getHistogramManager();
+          if (histogram != null) {
+            // Histogram close writes dirty statistics. Abort only blocks its background readers.
+            // The cache discard below releases its file and pages without saving the snapshot.
+            releaseAfterFailedRestore(failure, histogram::blockRebalancesForStorageShutdown);
+          }
+        }
+      }
+      releaseAfterFailedRestore(failure, linkCollectionsBTreeManager::close);
+      if (writeCache != null) {
+        releaseAfterFailedRestore(failure, () -> {
+          writeCache.removeBackgroundExceptionListener(this);
+          writeCache.removePageIsBrokenListener(this);
+        });
+        // The disk restore path owns a WOWCache. Its abort never calls closeStorage, which flushes.
+        releaseAfterFailedRestore(failure,
+            () -> ((com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache) writeCache)
+                .closeAfterFailedRestore(readCache, failure));
+      }
+      if (writeAheadLog != null) {
+        releaseAfterFailedRestore(failure,
+            () -> ((com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog) writeAheadLog)
+                .closeAfterFailedRestore(failure));
+      }
+      // internalError preserves dirty metadata and does not publish a floor or clear indication.
+      releaseAfterFailedRestore(failure, () -> postCloseSteps(false, true, idGen.getLastId()));
+    } finally {
+      status = STATUS.CLOSED;
+      stateLock.writeLock().unlock();
+    }
+  }
+
+  protected void stopFailedRestoreTasks(Throwable failure) {
+  }
+
+  @FunctionalInterface
+  protected interface FailedRestoreRelease {
+    void run() throws Exception;
+  }
+
+  protected static void releaseAfterFailedRestore(Throwable failure, FailedRestoreRelease release) {
+    try {
+      release.run();
+    } catch (Throwable secondary) {
+      suppressOpenFailure(failure, secondary);
+    }
+  }
+
   protected void doShutdown() throws IOException {
     shutdownDuration.timed(() -> {
       if (status == STATUS.CLOSED) {
@@ -9780,6 +9866,17 @@ public abstract class AbstractStorage
 
   private LogSequenceNumber restoreFrom(WriteAheadLog writeAheadLog, LogSequenceNumber lsn,
       RecoveryPageContext recoveryContext) throws IOException {
+    return restoreFrom(writeAheadLog, lsn, recoveryContext, false);
+  }
+
+  /** Backup restore must not activate a target after a partially replayed unit. */
+  protected LogSequenceNumber restoreFromBackup(WriteAheadLog wal, LogSequenceNumber lsn)
+      throws IOException {
+    return restoreFrom(wal, lsn, null, true);
+  }
+
+  private LogSequenceNumber restoreFrom(WriteAheadLog writeAheadLog, LogSequenceNumber lsn,
+      RecoveryPageContext recoveryContext, boolean failOnReplayError) throws IOException {
     final var atLeastOnePageUpdate = new ModifiableBoolean();
     final var replayDeletions = new ReplayDeletions(writeAheadLog);
     final var cursor = new RecoveryWALCursor(writeAheadLog);
@@ -9871,6 +9968,10 @@ public abstract class AbstractStorage
       }
       throw e;
     } catch (final WALPageBrokenException e) {
+      if (failOnReplayError) {
+        cursor.attachFailure(e);
+        throw e;
+      }
       try {
         try {
           cursor.attachFailure(e);
@@ -9887,6 +9988,10 @@ public abstract class AbstractStorage
         throw e;
       }
     } catch (final RuntimeException e) {
+      if (failOnReplayError) {
+        cursor.attachFailure(e);
+        throw e;
+      }
       try {
         try {
           cursor.attachFailure(e);
@@ -10936,6 +11041,7 @@ public abstract class AbstractStorage
   }
 
   void runWALVacuum() {
+    observeCheckpointEntryForTesting("runWALVacuum");
     var coordinatorStarted = false;
     stateLock.readLock().lock();
     try {

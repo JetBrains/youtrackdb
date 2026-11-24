@@ -927,7 +927,7 @@ public class DiskStorage extends AbstractStorage {
             .map(keyEncoded -> Base64.getDecoder().decode(keyEncoded))
             .orElse(null);
 
-    return new CASDiskWriteAheadLog(
+    var restoreLog = new CASDiskWriteAheadLog(
         name,
         storagePath,
         directory.toPath(),
@@ -954,6 +954,8 @@ public class DiskStorage extends AbstractStorage {
             GlobalConfiguration.STORAGE_PRINT_WAL_PERFORMANCE_STATISTICS),
         contextConfiguration.getValueAsInteger(
             GlobalConfiguration.STORAGE_PRINT_WAL_PERFORMANCE_INTERVAL));
+    restoreLog.requireUnbrokenPages();
+    return restoreLog;
   }
 
   @Override
@@ -977,16 +979,36 @@ public class DiskStorage extends AbstractStorage {
   }
 
   @Override
+  protected void stopFailedRestoreTasks(Throwable failure) {
+    stopStorageTasks(release -> releaseAfterFailedRestore(failure, release));
+  }
+
+  private void stopStorageTasks(java.util.function.Consumer<FailedRestoreRelease> runner) {
+    runner.accept(() -> {
+      if (fuzzyCheckpointTask != null) {
+        fuzzyCheckpointTask.cancel(false);
+      }
+    });
+    runner.accept(() -> {
+      if (recordsGcTask != null) {
+        recordsGcTask.cancel(false);
+      }
+    });
+  }
+
+  @Override
   protected Map<String, Object> preCloseSteps() {
     final var params = super.preCloseSteps();
 
-    if (fuzzyCheckpointTask != null) {
-      fuzzyCheckpointTask.cancel(false);
-    }
-    if (recordsGcTask != null) {
-      recordsGcTask.cancel(false);
-    }
-
+    stopStorageTasks(release -> {
+      try {
+        release.run();
+      } catch (RuntimeException | Error e) {
+        throw e;
+      } catch (Exception e) {
+        throw new IllegalStateException(e);
+      }
+    });
     return params;
   }
 
@@ -1139,6 +1161,7 @@ public class DiskStorage extends AbstractStorage {
 
   @Override
   protected void saveCheckpointFloor(long lastIssued) throws IOException {
+    observeCheckpointEntryForTesting("saveCheckpointFloor");
     final var failure = checkpointFloorFailureForTesting.getAndSet(null);
     if (failure != null) {
       throw failure;
@@ -1261,6 +1284,7 @@ public class DiskStorage extends AbstractStorage {
   @Override
   protected ChangedPageTracker.CheckpointResult checkpointChangedPages(long fixedBoundary)
       throws IOException {
+    observeCheckpointEntryForTesting("checkpointChangedPages");
     startupHistoryBarrier();
     return changedPageTracker.checkpoint(
         storagePath.resolve(ChangedPageTrackerFile.FILE_NAME), writeAheadLog, fixedBoundary);
@@ -3127,6 +3151,7 @@ public class DiskStorage extends AbstractStorage {
   @Override
   public void restoreFromPreparedBackupChain(PreparedBackupChain chain) {
     chain.requireComplete();
+    var contentStarted = false;
     stateLock.writeLock().lock();
     try {
       final var aesKeyEncoded =
@@ -3155,6 +3180,7 @@ public class DiskStorage extends AbstractStorage {
       // carries the restore-in-progress lifecycle state. The call serves an in-place restore
       // into an already active storage, which only a test performs today.
       beginLineageReplacement();
+      contentStarted = true;
       var result = preprocessingIncrementalRestore();
       for (var ibuFilePair : chain.units()) {
         var ibuPath = ibuFilePair.left();
@@ -3189,9 +3215,20 @@ public class DiskStorage extends AbstractStorage {
       // Capture after the barrier because histogram and index flushing can issue operations.
       activateRestoredBootstrapSnapshot();
       dropStaleIndexLifecycles();
-    } catch (IOException e) {
-      throw BaseException.wrapException(
-          new StorageException(name, "Error during restore from backup"), e, name);
+    } catch (IOException | RuntimeException | Error e) {
+      // Waiting background tasks must see a non-operational target before the lock is released.
+      if (contentStarted) {
+        status = STATUS.CLOSING;
+        stopFailedRestoreTasks(e);
+      }
+      if (e instanceof IOException) {
+        throw BaseException.wrapException(
+            new StorageException(name, "Error during restore from backup"), e, name);
+      }
+      if (e instanceof RuntimeException runtime) {
+        throw runtime;
+      }
+      throw (Error) e;
     } finally {
       stateLock.writeLock().unlock();
     }
@@ -3543,7 +3580,7 @@ public class DiskStorage extends AbstractStorage {
         createWalFromIBUFiles(walTempDir, contextConfiguration, locale, walIv)) {
       if (restoreLog != null) {
         final var beginLsn = restoreLog.begin();
-        restoreFrom(restoreLog, beginLsn);
+        restoreFromBackup(restoreLog, beginLsn);
       }
     }
 

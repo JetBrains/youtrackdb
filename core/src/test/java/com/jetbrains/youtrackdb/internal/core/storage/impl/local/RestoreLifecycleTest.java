@@ -1933,16 +1933,6 @@ public class RestoreLifecycleTest {
       long id = cache.addFile(name, cache.externalFileId(identity.internalId()));
       var unit = backupPath.resolve(storage.fullBackup(backupPath));
       var original = Files.readAllBytes(unit);
-      var restore = DiskStorage.class.getDeclaredMethod("restoreFromIncrementalBackup",
-          String.class, java.util.Locale.class,
-          com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration.class,
-          byte[].class, InputStream.class, boolean.class);
-      restore.setAccessible(true);
-      // Exercise rejection at the reader boundary, with a pending lifecycle and live resources.
-      // Put the selected entry first so an invalid identity cannot replay unrelated content.
-      var beginRestore = DiskStorage.class.getDeclaredMethod("beginLineageReplacement");
-      beginRestore.setAccessible(true);
-      beginRestore.invoke(storage);
       for (int variant = 0; variant < 3; variant++) {
         Files.write(unit, original);
         BackupUnitFiles.changeFileIdentity(
@@ -1957,19 +1947,14 @@ public class RestoreLifecycleTest {
             entries.clear();
             entries.putAll(ordered);
           });
-          try (var input = Files.newInputStream(unit)) {
-            var invocation = assertThrows(java.lang.reflect.InvocationTargetException.class,
-                () -> restore.invoke(storage, "UTF-8", java.util.Locale.US,
-                    storage.getContextConfiguration(), null, input, false));
-            var failure = invocation.getCause();
-            assertEquals(IllegalArgumentException.class, failure.getClass());
-            assertTrue(failure.getMessage(), failure.getMessage().contains(variant == 0
-                ? "Not a canonical layout 28 logical name: wrong.pcl"
-                : "Page-file name and id disagree: " + name));
-          }
-          assertEquals("invalid identities must not activate the reader target",
-              StorageAdmissionException.Reason.INTERRUPTED_RESTORE,
-              admissionReasonOf(SOURCE));
+          var failure = assertThrows(IllegalArgumentException.class,
+              () -> internalOf(manager).restore(target, backupPath.toString(), null, null));
+          assertTrue(failure.getMessage(), failure.getMessage().contains(variant == 0
+              ? "Not a canonical layout 28 logical name: wrong.pcl"
+              : "Page-file name and id disagree: " + name));
+          Files.write(unit, original);
+          assertInterruptedRestoreAndRetry(manager, backupPath);
+          manager.drop(target);
         } else {
           internalOf(manager).restore(restoredName, backupPath.toString(), null, null);
           assertRestoredLayoutAndData(manager, restoredName, StorageFormat.LAYOUT_28);
@@ -1977,6 +1962,306 @@ public class RestoreLifecycleTest {
               .resolve(PageFileNames.layout28DiskName(identity))));
         }
       }
+    }
+  }
+
+  /** Abort handles CLOSED, absent configuration and failed releases without skipping later owners. */
+  @Test
+  public void failedRestoreReleaseDoesNotDependOnConfigurationOrOpenStatus() throws Exception {
+    var cache = mock(com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache.class);
+    var wal = mock(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog.class);
+    var storage = mock(DiskStorage.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+    var trees = mock(
+        com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkCollectionsBTreeManagerShared.class);
+    for (var entry : java.util.Map.<String, Object>of(
+        "stateLock", new com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock(),
+        "indexEngines", new ArrayList<>(), "idGen", new AtomicOperationIdGen(),
+        "linkCollectionsBTreeManager", trees, "writeCache", cache, "writeAheadLog", wal,
+        "status", AbstractStorage.STATUS.CLOSED).entrySet()) {
+      var field = AbstractStorage.class.getDeclaredField(entry.getKey());
+      field.setAccessible(true);
+      field.set(storage, entry.getValue());
+    }
+    var primary = new IllegalArgumentException("restore failed");
+    var cacheFailure = new IllegalStateException("cache close failed");
+    var walFailure = new IllegalStateException("WAL close failed");
+    org.mockito.Mockito.doThrow(cacheFailure).when(cache).closeAfterFailedRestore(null, primary);
+    org.mockito.Mockito.doThrow(walFailure).when(wal).closeAfterFailedRestore(primary);
+    storage.closeAfterFailedRestore(primary);
+    assertTrue(Arrays.asList(primary.getSuppressed()).contains(cacheFailure));
+    assertTrue(Arrays.asList(primary.getSuppressed()).contains(walFailure));
+    org.mockito.Mockito.verify(trees).close();
+    org.mockito.Mockito.verify(wal).closeAfterFailedRestore(primary);
+    org.mockito.Mockito.verify(cache, org.mockito.Mockito.never()).flush();
+    org.mockito.Mockito.verify(cache, org.mockito.Mockito.never()).syncDataFiles();
+    org.mockito.Mockito.verify((AbstractStorage) storage, org.mockito.Mockito.never())
+        .checkpointChangedPages(org.mockito.ArgumentMatchers.anyLong());
+    org.mockito.Mockito.verify((AbstractStorage) storage).postCloseSteps(false, true, 0);
+    // With no resources acquired yet, abort still attempts the metadata release.
+    storage.writeCache = null;
+    storage.writeAheadLog = null;
+    storage.closeAfterFailedRestore(primary);
+    assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+  }
+
+  /** Failed creation keeps birth authority, releases resources, and permits drop then restore. */
+  @Test
+  public void creationFailureReleasesRestoreTargetWithoutChangingBirthAuthority() throws Exception {
+    try (var manager = openManager()) {
+      createSourceDatabase(manager);
+      storageOf(manager, SOURCE).fullBackup(backupPath);
+      var config = com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig.builder()
+          .addGlobalConfigurationParameter(
+              com.jetbrains.youtrackdb.api.config.GlobalConfiguration.STORAGE_BLOB_COLLECTIONS_COUNT,
+              -1)
+          .build();
+      var failure =
+          assertThrows(com.jetbrains.youtrackdb.internal.core.exception.StorageException.class,
+              () -> internalOf(manager).restore(target, backupPath.toString(), null, config));
+      assertTrue(failure.getCause().getMessage(),
+          failure.getCause().getMessage().contains("blob-collections count"));
+      assertNull(internalOf(manager).getStorage(target));
+      assertEquals(StorageAdmissionException.Reason.INTERRUPTED_BIRTH, admissionReasonOf(target));
+      var openFailure = assertThrows(
+          com.jetbrains.youtrackdb.internal.core.exception.DatabaseException.class,
+          () -> manager.open(target, ADMIN, PASSWORD));
+      assertEquals(StorageAdmissionException.Reason.INTERRUPTED_BIRTH,
+          admissionReason(openFailure));
+      manager.drop(target);
+      internalOf(manager).restore(target, backupPath.toString(), null, null);
+      assertRestoredLayoutAndData(manager, target, StorageFormat.LAYOUT_27);
+    }
+  }
+
+  /** Partial page data fails publicly and leaves no resources blocking a same-process restart. */
+  @Test
+  public void incompletePageRecordReleasesRestoreTarget() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var storage = storageOf(manager, SOURCE);
+      var unit = backupPath.resolve(storage.fullBackup(backupPath));
+      var original = Files.readAllBytes(unit);
+      var name = storage.getWriteCache().files().keySet().iterator().next();
+      BackupUnitFiles.rewriteArchive(unit, entries -> {
+        var bytes = entries.get(name);
+        entries.put(name, Arrays.copyOf(bytes, bytes.length + 1));
+      });
+      var failure =
+          assertThrows(com.jetbrains.youtrackdb.internal.core.exception.StorageException.class,
+              () -> internalOf(manager).restore(target, backupPath.toString(), null, null));
+      assertTrue(failure.getMessage(), failure.getMessage().contains("Can not read data from file "
+          + name));
+      Files.write(unit, original);
+      assertInterruptedRestoreAndRetry(manager, backupPath);
+    }
+  }
+
+  /** A replay exception stops backup restore, while the same-process clean retry succeeds. */
+  @Test
+  public void walReplayErrorReleasesRestoreTarget() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var storage = storageOf(manager, SOURCE);
+      var goodBackup = Files.createDirectory(root.resolve("good"));
+      storage.fullBackup(goodBackup);
+      var unit = backupPath.resolve(storage.fullBackup(backupPath));
+      var walPath = Files.createDirectory(root.resolve("bad-wal"));
+      try (var wal =
+          new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog(
+              "fixture", walPath, walPath, "fixture", 100, 64, null, null,
+              Integer.MAX_VALUE, Integer.MAX_VALUE, 20, true, java.util.Locale.US, -1, 1000,
+              false, false, false, 10)) {
+        wal.log(new AtomicUnitStartRecord(false, 1));
+        wal.log(new FileCreatedWALRecord(1, "wrong.pcl", 12030));
+        wal.log(new AtomicUnitEndRecord(1, false, null));
+      }
+      var walBytes = Files.readAllBytes(walPath.resolve("fixture.1.wal"));
+      BackupUnitFiles.rewriteArchive(unit, entries -> {
+        entries.keySet().removeIf(name -> name.endsWith(".wal"));
+        entries.put("fixture.1.wal", walBytes);
+      });
+      var failure = assertThrows(IllegalArgumentException.class,
+          () -> internalOf(manager).restore(target, backupPath.toString(), null, null));
+      assertTrue(failure.getMessage(),
+          failure.getMessage().contains("Not a canonical layout 28 logical name: wrong.pcl"));
+      assertInterruptedRestoreAndRetry(manager, goodBackup);
+    }
+  }
+
+  /** Every checkpoint observer fires before status checks or resource access can skip its body. */
+  @Test
+  public void checkpointEntryObserverCoversEveryCheckpointRoute() throws Exception {
+    AbstractStorage storage = mock(DiskStorage.class, org.mockito.Mockito.CALLS_REAL_METHODS);
+    var entries = new java.util.ArrayList<String>();
+    var stop = new AssertionError("stop at checkpoint entry");
+    storage.observeCheckpointEntriesForTesting(entry -> {
+      entries.add(entry);
+      throw stop;
+    });
+    for (org.junit.function.ThrowingRunnable checkpoint : List.<
+        org.junit.function.ThrowingRunnable>of(
+            storage::requestCheckpoint, storage::makeFuzzyCheckpoint, storage::flushAllData,
+            storage::runWALVacuum, () -> storage.checkpointChangedPages(0),
+            () -> storage.saveCheckpointFloor(0))) {
+      org.junit.Assert.assertSame(stop, assertThrows(AssertionError.class, checkpoint));
+    }
+    assertEquals(List.of("requestCheckpoint", "makeFuzzyCheckpoint", "flushAllData",
+        "runWALVacuum", "checkpointChangedPages", "saveCheckpointFloor"), entries);
+  }
+
+  /**
+   * A real damaged WAL page fails public restore. Dirty target pages are discarded before retry,
+   * and the abort never enters a cache flush or any storage checkpoint entry point.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void brokenWalPageDiscardsTargetPagesWithoutPersistence() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var source = storageOf(manager, SOURCE);
+      var unit = backupPath.resolve(source.fullBackup(backupPath));
+      var original = Files.readAllBytes(unit);
+      BackupUnitFiles.rewriteArchive(unit, entries -> {
+        var damaged = entries.entrySet().stream()
+            .filter(entry -> entry.getKey().endsWith(".wal") && entry.getValue().length > 0)
+            .findFirst().orElseThrow();
+        // Corrupt the magic number. The archive helper repairs the outer hashes.
+        damaged.getValue()[0] ^= 1;
+      });
+      var internal = internalOf(manager);
+      var engineField = YouTrackDBInternalEmbedded.class.getDeclaredField("disk");
+      engineField.setAccessible(true);
+      var engine = (com.jetbrains.youtrackdb.internal.core.engine.Engine) engineField.get(internal);
+      var wrapper = org.mockito.Mockito.spy(engine);
+      var captured = new java.util.concurrent.atomic.AtomicReference<DiskStorage>();
+      var checkpointEntries = new java.util.concurrent.ConcurrentLinkedQueue<String>();
+      org.mockito.Mockito.doAnswer(invocation -> {
+        var storage = (DiskStorage) invocation.callRealMethod();
+        captured.set(storage);
+        storage.observeFailedRestoreForTesting(observed -> {
+          try {
+            var cache =
+                (com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache) observed
+                    .getWriteCache();
+            cache.pauseBackgroundFlush();
+            assertEquals(AbstractStorage.STATUS.CLOSING, storage.getStatus());
+            for (var taskName : List.of("fuzzyCheckpointTask", "recordsGcTask")) {
+              var task = (java.util.concurrent.Future<?>) fieldValue(storage, taskName);
+              if (task != null) {
+                assertTrue(taskName, task.isCancelled());
+              }
+            }
+            assertFalse("target must contain dirty pages",
+                ((java.util.Map<?, ?>) fieldValue(cache, "writeCachePages")).isEmpty());
+            assertTrue("target must hold read-cache frames", readPagesFor(storage) > 0);
+            var observedCache = org.mockito.Mockito.spy(cache);
+            var cacheField = AbstractStorage.class.getDeclaredField("writeCache");
+            cacheField.setAccessible(true);
+            cacheField.set(storage, observedCache);
+            // Observe calls at entry, even when CLOSING makes a checkpoint return immediately.
+            storage.observeCheckpointEntriesForTesting(checkpointEntries::add);
+          } catch (Exception e) {
+            throw new IllegalStateException(e);
+          }
+        });
+        return storage;
+      }).when(wrapper).createStorage(org.mockito.ArgumentMatchers.anyString(),
+          org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
+          org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.same(internal));
+      engineField.set(internal, wrapper);
+      try {
+        var failure = assertThrows(
+            com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageBrokenException.class,
+            () -> internal.restore(target, backupPath.toString(), null, null));
+        assertTrue(failure.getMessage().contains("Broken backup WAL page"));
+        assertEquals(Arrays.toString(failure.getSuppressed()), 0, failure.getSuppressed().length);
+        var failed = captured.get();
+        assertNotNull(failed);
+        assertTrue("abort must not enter checkpoints: " + checkpointEntries,
+            checkpointEntries.isEmpty());
+        org.mockito.Mockito.verify(failed.getWriteCache(), org.mockito.Mockito.never()).flush();
+        org.mockito.Mockito.verify(failed.getWriteCache(), org.mockito.Mockito.never())
+            .syncDataFiles();
+        assertEquals(0, readPagesFor(failed));
+        assertTrue(((java.util.Map<?, ?>) fieldValue(failed.getWriteCache(),
+            "writeCachePages")).isEmpty());
+        assertTrue(((java.util.Map<?, ?>) fieldValue(failed.getWriteCache(),
+            "dirtyPages")).isEmpty());
+        assertEquals(0, failed.getWriteCache().getExclusiveWriteCachePagesSize());
+      } finally {
+        engineField.set(internal, engine);
+      }
+      Files.write(unit, original);
+      assertInterruptedRestoreAndRetry(manager, backupPath);
+    }
+  }
+
+  private static Object fieldValue(Object object, String name) throws Exception {
+    var field = object.getClass();
+    while (field != null) {
+      try {
+        var member = field.getDeclaredField(name);
+        member.setAccessible(true);
+        return member.get(object);
+      } catch (NoSuchFieldException ignored) {
+        field = field.getSuperclass();
+      }
+    }
+    throw new NoSuchFieldException(name);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static long readPagesFor(AbstractStorage storage) throws Exception {
+    var data = (com.jetbrains.youtrackdb.internal.common.collection.ConcurrentLongIntHashMap<
+        com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry>) fieldValue(
+            storage.getReadCache(), "data");
+    var count = new java.util.concurrent.atomic.AtomicLong();
+    data.forEach((fileId, pageIndex, entry) -> {
+      if (com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache
+          .extractStorageId(fileId) == storage.getWriteCache().getId()) {
+        count.incrementAndGet();
+      }
+    });
+    return count.get();
+  }
+
+  /** A post-loop configuration rejection also releases the cache, WAL and directory lock. */
+  @Test
+  public void invalidRestoredConfigurationReleasesTarget() throws Exception {
+    try (var manager = openManager()) {
+      createSourceDatabase(manager);
+      storageOf(manager, SOURCE).fullBackup(backupPath);
+      createUnusableBackup(manager);
+      var failure =
+          assertThrows(
+              com.jetbrains.youtrackdb.internal.core.exception.InconsistentStorageMetadataException.class,
+              () -> internalOf(manager).restore(target, unusableBackupPath.toString(), null, null));
+      assertTrue(failure.getMessage(), failure.getMessage().contains("23"));
+      assertInterruptedRestoreAndRetry(manager, backupPath);
+    }
+  }
+
+  /** Verifies inactive admission and exercises lock and resource reuse in the same process. */
+  private void assertInterruptedRestoreAndRetry(YouTrackDBImpl manager, Path backup)
+      throws Exception {
+    assertNull("failed restore must unregister its target", internalOf(manager).getStorage(target));
+    assertEquals(StorageAdmissionException.Reason.INTERRUPTED_RESTORE, admissionReasonOf(target));
+    var failure =
+        assertThrows(com.jetbrains.youtrackdb.internal.core.exception.DatabaseException.class,
+            () -> manager.open(target, ADMIN, PASSWORD));
+    assertEquals(StorageAdmissionException.Reason.INTERRUPTED_RESTORE, admissionReason(failure));
+    internalOf(manager).restartInterruptedRestore(target, backup.toString(), null, null);
+    try (var session = manager.open(target, ADMIN, PASSWORD);
+        var rows = session.query("select from " + RECORD_CLASS)) {
+      assertEquals("restored", rows.next().getProperty("value"));
+      assertFalse(rows.hasNext());
     }
   }
 

@@ -35,6 +35,7 @@ import org.junit.Test;
  * records writer cancellation, pending record drain, WAL file close queue processing,
  * and buffer deallocation in the finally block.
  */
+@org.junit.experimental.categories.Category(com.jetbrains.youtrackdb.internal.SequentialTest.class)
 public class CASDiskWriteAheadLogCloseTest {
 
   private static final int TEST_RECORD_ID = 500;
@@ -52,12 +53,100 @@ public class CASDiskWriteAheadLogCloseTest {
 
   @Before
   public void before() {
+    com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager.instance().startup();
     FileUtils.deleteRecursively(testDirectory.toFile());
   }
 
   @After
   public void after() {
     FileUtils.deleteRecursively(testDirectory.toFile());
+  }
+
+  /** Abort joins failed writes, skips fsync and closes every segment despite close failures. */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void failedRestoreAbortReleasesEverySegmentWithoutSync() throws Exception {
+    var wal = createWAL(true, true);
+    wal.log(new SmallTestRecord(new Random(33)));
+    wal.flush();
+    cancelRealRecordsWriter(wal);
+    var first = mock(WALFile.class);
+    var second = mock(WALFile.class);
+    var primary = new IllegalArgumentException("restore failed");
+    var closeFailure = new java.io.IOException("segment close failed");
+    org.mockito.Mockito.doThrow(closeFailure).when(first).close();
+    // Any accidental fsync is also a test failure.
+    org.mockito.Mockito.doThrow(new AssertionError("abort must not fsync"))
+        .when(first).force(true);
+    var queue = (ConcurrentLinkedQueue<RawPairLongObject<WALFile>>) getField(wal, "fileCloseQueue");
+    queue.offer(new RawPairLongObject<>(100L, first));
+    queue.offer(new RawPairLongObject<>(101L, second));
+    var current = org.mockito.Mockito.spy((WALFile) getField(wal, "walFile"));
+    setField(wal, "walFile", current);
+    Future<?> failedWrite = mock(Future.class);
+    var writeFailure = new ExecutionException(new java.io.IOException("write failed"));
+    when(failedWrite.get()).thenThrow(writeFailure);
+    setField(wal, "writeFuture", failedWrite);
+    wal.closeAfterFailedRestore(primary);
+    org.mockito.Mockito.verify(first).close();
+    org.mockito.Mockito.verify(second).close();
+    org.mockito.Mockito.verify(current).close();
+    for (var file : java.util.List.of(first, second, current)) {
+      org.mockito.Mockito.verify(file, org.mockito.Mockito.never()).force(true);
+    }
+    org.junit.Assert.assertTrue(java.util.Arrays.asList(primary.getSuppressed())
+        .contains(closeFailure));
+    org.junit.Assert.assertTrue(java.util.Arrays.asList(primary.getSuppressed())
+        .contains(writeFailure));
+    org.junit.Assert.assertTrue(queue.isEmpty());
+  }
+
+  /**
+   * A real background queue drain loses neither the polled handle nor its sync error.
+   * Abort retries the segment close without fsync and suppresses both failures on the restore error.
+   */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void failedRestoreAbortClosesSegmentTakenByFailedBackgroundSync() throws Exception {
+    var wal = createWAL(true, true);
+    wal.log(new SmallTestRecord(new Random(34)));
+    wal.flush();
+    cancelRealRecordsWriter(wal);
+    var file = mock(WALFile.class);
+    var syncFailure = new java.io.IOException("background sync failed");
+    var closeFailure = new java.io.IOException("abort close failed");
+    org.mockito.Mockito.doThrow(syncFailure).when(file).force(true);
+    org.mockito.Mockito.doThrow(closeFailure).when(file).close();
+    var queue = (ConcurrentLinkedQueue<RawPairLongObject<WALFile>>) getField(wal, "fileCloseQueue");
+    queue.offer(new RawPairLongObject<>(100L, file));
+    ((java.util.concurrent.atomic.AtomicInteger) getField(wal, "fileCloseQueueSize")).set(1);
+    var sync = CASDiskWriteAheadLog.class.getDeclaredMethod("executeSyncAndCloseFile");
+    sync.setAccessible(true);
+    var executorMethod = CASDiskWriteAheadLog.class.getDeclaredMethod("writeExecutor");
+    executorMethod.setAccessible(true);
+    var executor = (java.util.concurrent.ExecutorService) executorMethod.invoke(wal);
+    var future = executor.submit((java.util.concurrent.Callable<Void>) () -> {
+      try {
+        sync.invoke(wal);
+        return null;
+      } catch (java.lang.reflect.InvocationTargetException e) {
+        throw (Exception) e.getCause();
+      }
+    });
+    setField(wal, "writeFuture", future);
+    var backgroundFailure = assertThrows(ExecutionException.class, future::get);
+    var primary = new IllegalArgumentException("restore failed");
+    wal.closeAfterFailedRestore(primary);
+
+    org.junit.Assert.assertSame(syncFailure, backgroundFailure.getCause());
+    org.junit.Assert.assertTrue(queue.isEmpty());
+    org.mockito.Mockito.verify(file).close();
+    // Only the background task syncs. Abort must not retry force.
+    org.mockito.Mockito.verify(file).force(true);
+    org.junit.Assert.assertTrue(java.util.Arrays.asList(primary.getSuppressed())
+        .contains(closeFailure));
+    org.junit.Assert.assertTrue(java.util.Arrays.stream(primary.getSuppressed())
+        .anyMatch(error -> error.getCause() == syncFailure));
   }
 
   /**

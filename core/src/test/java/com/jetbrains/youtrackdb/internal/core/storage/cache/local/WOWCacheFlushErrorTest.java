@@ -42,6 +42,7 @@ import java.nio.ByteOrder;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.TreeMap;
@@ -74,6 +75,74 @@ import org.mockito.Mockito;
 public class WOWCacheFlushErrorTest {
 
   private static final int PAGE_SIZE = 8192;
+
+  /** Abort attempts every release even when flushing, draining, file close and DWL close fail. */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void failedRestoreReleaseKeepsPrimaryAndAttemptsEveryResource() throws Exception {
+    var cache = buildCacheForFlushTest();
+    setField(cache, "nameIdMap", new ConcurrentHashMap<>(
+        java.util.Map.of("first", 1, "second", 2, "absent", 3, "deleted", -4)));
+    // A failed scheduled flush must not prevent read-cache drain or any later release.
+    var flushFailure = new IllegalStateException("flush task failed");
+    Future<?> future = mock(Future.class);
+    when(future.get(anyLong(), Mockito.any())).thenThrow(
+        new java.util.concurrent.ExecutionException(flushFailure));
+    setField(cache, "flushFuture", future);
+    setField(cache, "triggeredTasks", new ConcurrentHashMap<>());
+    var readCache = mock(
+        com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache.class);
+    var drainFailure = new IllegalStateException("read drain failed");
+    Mockito.doThrow(drainFailure).when(readCache).discardAfterFailedRestore(cache);
+    var files = (ClosableLinkedContainer<Long, File>) readField(cache, "files");
+    var first = mock(AsyncFile.class);
+    var second = mock(File.class);
+    when(files.get(1L)).thenReturn(first);
+    when(files.get(2L)).thenReturn(second);
+    var closeFailure = new java.io.IOException("file close failed");
+    Mockito.doThrow(closeFailure).when(first).closeAfterFailedCreate();
+    var removalFailure = new IllegalStateException("container removal failed");
+    when(files.remove(1L)).thenThrow(removalFailure);
+    var dwl = mock(DoubleWriteLog.class);
+    setField(cache, "doubleWriteLog", dwl);
+    setField(cache, "doubleWriteLogOpenAttempted", true);
+    var dwlFailure = new java.io.IOException("DWL close failed");
+    Mockito.doThrow(dwlFailure).when(dwl).closeAfterFailedOpen();
+    // Purge itself is a release step. A failure there must not skip the file handle.
+    var purgeFailure = new IllegalStateException("page purge failed");
+    Mockito.doThrow(purgeFailure)
+        .when(cache).doRemoveCachePages(Mockito.anyInt(), Mockito.anyInt());
+    var primary = new IllegalArgumentException("restore failed");
+    cache.closeAfterFailedRestore(readCache, primary);
+    assertTrue(containsFailure(primary, flushFailure));
+    assertTrue(containsFailure(primary, purgeFailure));
+    verify(first).closeAfterFailedCreate();
+    verify(second).close();
+    verify(files).remove(2L);
+    verify(dwl).closeAfterFailedOpen();
+    assertTrue(Arrays.asList(primary.getSuppressed()).contains(drainFailure));
+    assertTrue(Arrays.asList(primary.getSuppressed()).contains(closeFailure));
+    assertTrue(Arrays.asList(primary.getSuppressed()).contains(removalFailure));
+    assertTrue(Arrays.asList(primary.getSuppressed()).contains(dwlFailure));
+    Mockito.verify(cache, Mockito.never()).flush();
+    Mockito.verify(readCache, Mockito.never()).closeStorage(cache);
+  }
+
+  private static boolean containsFailure(Throwable root, Throwable expected) {
+    if (root == expected) {
+      return true;
+    }
+    if (root.getCause() != null && containsFailure(root.getCause(), expected)) {
+      return true;
+    }
+    return Arrays.stream(root.getSuppressed()).anyMatch(error -> containsFailure(error, expected));
+  }
+
+  private static Object readField(Object target, String name) throws Exception {
+    var field = findField(target.getClass(), name);
+    field.setAccessible(true);
+    return field.get(target);
+  }
 
   /** A failing result cannot release either file until every submitted write completes. */
   @SuppressWarnings("unchecked")

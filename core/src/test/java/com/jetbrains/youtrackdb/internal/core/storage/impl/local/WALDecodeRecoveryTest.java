@@ -56,6 +56,28 @@ public class WALDecodeRecoveryTest {
   @Rule
   public TemporaryFolder folder = new TemporaryFolder();
 
+  /** Crash recovery retains its logged prefix result, while backup restore reports the same error. */
+  @Test
+  public void backupReplayIsStrictWithoutChangingCrashRecoveryFailurePolicy() throws Exception {
+    for (var failure : List.of(
+        new IllegalArgumentException("replay failed"),
+        new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageBrokenException(
+            "broken tail"))) {
+      var storage = storage(mock(WriteCache.class), mock(ReadCache.class));
+      var wal = mock(
+          com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog.class);
+      var start = new LogSequenceNumber(1, 1);
+      when(wal.read(start, 1000)).thenThrow(failure);
+      try (var capture = new Capture(storage)) {
+        assertNull(storage.restoreFrom(wal, start));
+        assertEquals(1, capture.records.size());
+        assertSame(failure, capture.records.getFirst().getThrown());
+      }
+      assertSame(failure, assertThrows(failure.getClass(),
+          () -> storage.restoreFromBackup(wal, start)));
+    }
+  }
+
   private CASDiskWriteAheadLog open() throws Exception {
     Path path = folder.getRoot().toPath();
     return new CASDiskWriteAheadLog("decodeRecovery", path, path,

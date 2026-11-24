@@ -2927,6 +2927,73 @@ public final class WOWCache extends AbstractWriteCache
             + storageName;
   }
 
+  private static void suppressRestoreReleaseFailure(Throwable primary, Throwable secondary) {
+    if (primary != secondary) {
+      primary.addSuppressed(secondary);
+    }
+  }
+
+  /**
+   * Discards a failed restore's pages and closes every owned handle without a checkpoint or
+   * registry rewrite. Release errors stay secondary to the restore error.
+   */
+  public void closeAfterFailedRestore(
+      com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache readCache, Throwable failure) {
+    try {
+      stopFlush();
+    } catch (Throwable secondary) {
+      suppressRestoreReleaseFailure(failure, secondary);
+    }
+    try {
+      ((com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache) readCache)
+          .discardAfterFailedRestore(this);
+    } catch (Throwable secondary) {
+      suppressRestoreReleaseFailure(failure, secondary);
+    }
+    filesLock.acquireWriteLock();
+    try {
+      for (var intId : liveFileIds()) {
+        if (intId < 0) {
+          continue;
+        }
+        final var externalId = composeFileId(id, intId);
+        try {
+          removeCachedPages(intId);
+        } catch (Throwable secondary) {
+          suppressRestoreReleaseFailure(failure, secondary);
+        }
+        try {
+          var file = files.get(externalId);
+          if (file instanceof AsyncFile asyncFile) {
+            asyncFile.closeAfterFailedCreate();
+          } else if (file != null) {
+            file.close();
+          }
+        } catch (Throwable secondary) {
+          suppressRestoreReleaseFailure(failure, secondary);
+        }
+        try {
+          // A handle-free logical member has no container entry to remove.
+          if (files.get(externalId) != null) {
+            files.remove(externalId);
+          }
+        } catch (Throwable secondary) {
+          suppressRestoreReleaseFailure(failure, secondary);
+        }
+      }
+      try {
+        if (doubleWriteLogOpenAttempted) {
+          doubleWriteLog.closeAfterFailedOpen();
+        }
+      } catch (Throwable secondary) {
+        suppressRestoreReleaseFailure(failure, secondary);
+      }
+      closed = true;
+    } finally {
+      filesLock.releaseWriteLock();
+    }
+  }
+
   @Override
   public long[] close() throws IOException {
     flush();

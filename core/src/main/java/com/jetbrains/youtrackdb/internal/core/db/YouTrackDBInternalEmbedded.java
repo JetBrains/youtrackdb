@@ -1117,9 +1117,9 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
         storage.beginRestoreLifecycle();
         restoreContent.accept(storage);
       } catch (RuntimeException | Error restoreFailure) {
-        // The on-disk target survives on purpose. The target carries the restore-in-progress
-        // lifecycle state, so the destructive restart entry accepts the target, and a drop
-        // discards the target. Only the in-memory registration leaves here.
+        // Preserve the durable lifecycle state. A creation failure retains birth authority.
+        // After beginRestoreLifecycle, destructive restart accepts the interrupted restore.
+        // Only the in-memory registration leaves here.
         closeFailedRestoreTarget(name, storage, restoreFailure);
         throw restoreFailure;
       }
@@ -1135,15 +1135,19 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
     if (sharedContext != null) {
       try {
         sharedContext.close();
-      } catch (RuntimeException cleanupFailure) {
-        restoreFailure.addSuppressed(cleanupFailure);
+      } catch (RuntimeException | Error cleanupFailure) {
+        if (restoreFailure != cleanupFailure) {
+          restoreFailure.addSuppressed(cleanupFailure);
+        }
       }
     }
     try {
-      storage.shutdown();
+      storage.closeAfterFailedRestore(restoreFailure);
     } catch (RuntimeException | Error cleanupFailure) {
-      // A half-restored storage can refuse a clean shutdown. The restore failure stays primary.
-      restoreFailure.addSuppressed(cleanupFailure);
+      // The restore failure stays primary even if resource release fails unexpectedly.
+      if (restoreFailure != cleanupFailure) {
+        restoreFailure.addSuppressed(cleanupFailure);
+      }
     }
   }
 

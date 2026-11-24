@@ -154,6 +154,12 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
   private final ScheduledFuture<?> recordsWriterFuture;
   private final ReentrantLock recordsWriterLock = new ReentrantLock();
   private volatile boolean cancelRecordsWriting = false;
+  private boolean failOnBrokenPage;
+
+  /** Backup units contain only finalized segments, so a broken page is not a valid tail. */
+  public void requireUnbrokenPages() {
+    failOnBrokenPage = true;
+  }
 
   private final ConcurrentNavigableMap<LogSequenceNumber, EventWrapper> events =
       new ConcurrentSkipListMap<>();
@@ -167,6 +173,9 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
   private final ConcurrentLinkedQueue<RawPairLongObject<WALFile>> fileCloseQueue =
       new ConcurrentLinkedQueue<>();
   private final AtomicInteger fileCloseQueueSize = new AtomicInteger();
+  // Retain ownership if the background closer fails after removing a segment from the queue.
+  // Failed-restore abort reads this only after joining the write future.
+  private volatile WALFile fileBeingClosed;
 
   private final AtomicReference<CountDownLatch> flushLatch =
       new AtomicReference<>(new CountDownLatch(0));
@@ -999,6 +1008,10 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
               pagesRead++;
 
               if (checkPageIsBrokenAndDecrypt(buffer, segment, pageIndex, pageSize)) {
+                if (failOnBrokenPage) {
+                  throw new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageBrokenException(
+                      "Broken backup WAL page " + pageIndex + " in " + segmentName);
+                }
                 LogManager.instance()
                     .error(
                         this,
@@ -1723,6 +1736,88 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
     close(true);
   }
 
+  /**
+   * Aborts an unpublished restore WAL without writing or syncing it. Each release is independent
+   * so a failed asynchronous write or segment close cannot strand the remaining owned resources.
+   */
+  public void closeAfterFailedRestore(Throwable failure) {
+    var interrupted = Thread.interrupted();
+    try {
+      abortRelease(failure, () -> recordsWriterFuture.cancel(false));
+      recordsWriterLock.lock();
+      try {
+        cancelRecordsWriting = true;
+        // The lock joins any running producer. No new write can be submitted after this point.
+        if (writeFuture != null) {
+          boolean joined = false;
+          while (!joined) {
+            try {
+              writeFuture.get();
+              joined = true;
+            } catch (InterruptedException e) {
+              interrupted = true;
+              abortRelease(failure, () -> {
+                throw e;
+              });
+            } catch (ExecutionException | CancellationException e) {
+              abortRelease(failure, () -> {
+                throw e;
+              });
+              joined = true;
+            }
+          }
+        }
+        var record = records.poll();
+        while (record != null) {
+          if (record instanceof WriteableWALRecord writeable) {
+            abortRelease(failure, writeable::freeBinaryContent);
+          }
+          record = records.poll();
+        }
+        if (fileBeingClosed != null) {
+          abortRelease(failure, fileBeingClosed::close);
+          fileBeingClosed = null;
+        }
+        for (var pair : fileCloseQueue) {
+          abortRelease(failure, pair.second::close);
+        }
+        fileCloseQueue.clear();
+        fileCloseQueueSize.set(0);
+        if (walFile != null) {
+          abortRelease(failure, walFile::close);
+          walFile = null;
+        }
+        segments.clear();
+        writeBufferPointer = null;
+        writeBuffer = null;
+        writeBufferPageIndex = -1;
+        abortRelease(failure, () -> allocator.deallocate(writeBufferPointerOne));
+        abortRelease(failure, () -> allocator.deallocate(writeBufferPointerTwo));
+      } finally {
+        recordsWriterLock.unlock();
+      }
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
+    }
+  }
+
+  @FunctionalInterface
+  private interface AbortRelease {
+    void run() throws Exception;
+  }
+
+  private static void abortRelease(Throwable failure, AbortRelease release) {
+    try {
+      release.run();
+    } catch (Throwable secondary) {
+      if (failure != secondary) {
+        failure.addSuppressed(secondary);
+      }
+    }
+  }
+
   @Override
   public void close(final boolean flush) throws IOException {
     try {
@@ -2419,6 +2514,7 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
           final var pair = fileCloseQueue.poll();
           if (pair != null) {
             final var file = pair.second;
+            fileBeingClosed = file;
 
             assert file.position() % pageSize == 0;
 
@@ -2427,6 +2523,7 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
             }
 
             file.close();
+            fileBeingClosed = null;
 
             fileCloseQueueSize.decrementAndGet();
           } else {
