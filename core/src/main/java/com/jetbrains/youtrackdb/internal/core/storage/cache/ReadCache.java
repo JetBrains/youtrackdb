@@ -191,6 +191,16 @@ public interface ReadCache {
 
   void deleteFile(long fileId, WriteCache writeCache) throws IOException;
 
+  /**
+   * Applies a drop during commit. The position is the log sequence number of the end record
+   * of the dropping atomic unit. A null position requests immediate deletion. A non-null
+   * position hides the file in the layout 28 disk cache. Other caches delete immediately.
+   */
+  default void deleteFile(long fileId, WriteCache writeCache, LogSequenceNumber dropEndLsn)
+      throws IOException {
+    deleteFile(fileId, writeCache);
+  }
+
   void deleteStorage(WriteCache writeCache) throws IOException;
 
   /**

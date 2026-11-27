@@ -1689,12 +1689,13 @@ public class ComponentIdAllocationTest {
     assertSurvivingRecord(session, rid);
   }
 
-  // Cold rebuild must retain computed ids, find the first reusable data page in the rebuilt FSM,
-  // preserve updated record contents, and allow further writes and reads.
+  // Remove both auxiliary files after a clean close. Cold rebuild must retain computed IDs,
+  // find the first reusable data page, preserve updated records, and allow further writes.
   @Test
   public void ordinaryColdReopenRebuildsMissingAuxiliariesAtComputedIds() throws Exception {
     create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
     int id;
+    int owner;
     java.util.Map<String, Long> files;
     var expected =
         new HashMap<com.jetbrains.youtrackdb.internal.core.db.record.record.RID, String>();
@@ -1729,20 +1730,14 @@ public class ComponentIdAllocationTest {
         assertTrue("Updates must leave stale start chunks", dirty.nextSetBit(0, op) >= 0);
       });
       files = assertOrdinaryFamily(storage, id);
-      int owner = operationEntry(storage, id).getComponentId();
-      storage.stateLock.writeLock().lock();
-      try {
-        storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
-          for (var role : new PageFileRole[] {PageFileRole.FREE_SPACE_MAP,
-              PageFileRole.DIRTY_PAGE_BIT_SET}) {
-            op.deleteFile(files.get(PageFileNames.layout28(new PageFileIdentity(role, owner))));
-          }
-        });
-      } finally {
-        storage.stateLock.writeLock().unlock();
-      }
+      owner = operationEntry(storage, id).getComponentId();
     }
     ytdb.close();
+    for (var role : new PageFileRole[] {PageFileRole.FREE_SPACE_MAP,
+        PageFileRole.DIRTY_PAGE_BIT_SET}) {
+      var identity = new PageFileIdentity(role, owner);
+      Files.delete(Path.of(directory, "counters", PageFileNames.layout28DiskName(identity)));
+    }
     ytdb = (YouTrackDBImpl) YourTracks.instance(directory);
     try (var session = open()) {
       var storage = session.getStorage();
