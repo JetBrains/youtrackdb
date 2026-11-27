@@ -1538,6 +1538,133 @@ public class RestoreLifecycleTest {
     }
   }
 
+  @Test(timeout = 120_000)
+  public void inPlaceRestoreUnlinksCoveredDropBeforeRestoringContents() throws Exception {
+    assertInPlaceRestoreDeferredDrop(true);
+  }
+
+  @Test(timeout = 120_000)
+  public void inPlaceRestoreRefusesUncoveredDropWithoutChangingPageOrBootstrapBytes()
+      throws Exception {
+    assertInPlaceRestoreDeferredDrop(false);
+  }
+
+  private void assertInPlaceRestoreDeferredDrop(boolean covered) throws Exception {
+    // Keep periodic maintenance outside the test timeout. Backup can rotate the WAL, so also
+    // disable checkpoint requests from segment rotation and the WAL size limit.
+    final var config = YouTrackDBConfig.builder()
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL, 3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_COLLECTION_GC_PAUSE_INTERVAL,
+            3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT, false)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_MAX_SIZE, -1)
+        .build();
+    try (var manager = openManager()) {
+      try (var scope = StorageBirthTestSupport.selectBirthFormat(
+          manager, SOURCE, StorageFormat.LAYOUT_28)) {
+        createSourceDatabase(manager, "restored", config);
+      }
+      final var storage = (DiskStorage) storageOf(manager, SOURCE);
+      assertNotNull(storage.fullBackup(backupPath));
+      final var cache = storage.getWriteCache();
+      cache.pauseBackgroundFlush();
+      final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9459);
+      // Materialize a page created after the backup so the drop has a raw path and image.
+      final var id = writeBackupPages(manager, storage, identity, true, 42);
+      cache.flush(id);
+      final var rootPath = databasesPath.resolve(SOURCE);
+      final var path = rootPath.resolve(PageFileNames.layout28DiskName(identity));
+      final var original = Files.readAllBytes(path);
+      final var dropEnd = new LogSequenceNumber(Long.MAX_VALUE - 1, 10);
+      cache.deleteFile(id, dropEnd);
+      assertFalse(cache.exists(id));
+      final var lineage = storage.getStorageLineageIdentity();
+
+      // Drain pending WAL writes before any inventory read. The synthetic drop remains uncovered.
+      final var realWal = storage.writeAheadLog;
+      realWal.flush();
+      // Control the position reported to the cache when restore explicitly forces the WAL.
+      final var wal = mock(WriteAheadLog.class, org.mockito.AdditionalAnswers.delegatesTo(realWal));
+      final var flushed = new java.util.concurrent.atomic.AtomicReference<LogSequenceNumber>();
+      final var firstForce = new java.util.concurrent.atomic.AtomicBoolean(true);
+      org.mockito.Mockito.doAnswer(call -> flushed.get()).when(wal).getFlushedLsn();
+      org.mockito.Mockito.doAnswer(call -> {
+        if (firstForce.getAndSet(false)) {
+          assertEquals("The preflight force must precede lineage replacement", lineage,
+              storage.getStorageLineageIdentity());
+          assertTrue(Files.exists(path));
+        }
+        realWal.flush();
+        if (covered) {
+          flushed.set(dropEnd);
+        }
+        return null;
+      }).when(wal).flush();
+      final var walField = cache.getClass().getDeclaredField("writeAheadLog");
+      walField.setAccessible(true);
+      walField.set(cache, wal);
+      WriteCache restoreCache = cache;
+      try {
+        if (covered) {
+          // The original cache is paused. Observe the first inventory read on the restore cache.
+          final var observedCache = org.mockito.Mockito.spy(cache);
+          final var inventoryRead = new java.util.concurrent.atomic.AtomicBoolean();
+          org.mockito.Mockito.doAnswer(call -> {
+            if (!inventoryRead.getAndSet(true)) {
+              assertFalse("Unlink must precede the restore inventory read", Files.exists(path));
+            }
+            return call.callRealMethod();
+          }).when(observedCache).files();
+          restoreCache = observedCache;
+          storage.writeCache = observedCache;
+          storage.restoreFromBackup(backupPath, null);
+          assertTrue(inventoryRead.get());
+          assertFalse(Files.exists(path));
+          assertNotEquals(lineage, storage.getStorageLineageIdentity());
+        } else {
+          final var inventory = restoreTargetInventory(rootPath);
+          final var before = new java.util.HashMap<Path, byte[]>();
+          for (var entry : inventory) {
+            final var name = entry.getFileName().toString();
+            if (PageFileNames.parseLayout28DiskName(name).isPresent()
+                || name.matches("storage-bootstrap-[0-2]\\.bsm")
+                || name.equals("storage-bootstrap.bsml")) {
+              before.put(entry, Files.readAllBytes(rootPath.resolve(entry)));
+            }
+          }
+          final var walDirectory = Path.of("walIncrementalBackupRestoreDirectory");
+          assertFalse(inventory.contains(walDirectory));
+          assertTrue(before.containsKey(Path.of("storage-bootstrap-0.bsm")));
+          assertTrue(before.containsKey(Path.of("storage-bootstrap-1.bsm")));
+          assertTrue(before.keySet().stream()
+              .filter(entry -> PageFileNames.parseLayout28DiskName(entry.toString()).isPresent())
+              .count() > 1);
+          final var failure = assertThrows(
+              com.jetbrains.youtrackdb.internal.core.exception.StorageException.class,
+              () -> storage.restoreFromBackup(backupPath, null));
+          assertTrue(failure.getCause().getMessage().contains("drop is still hidden"));
+          assertEquals(inventory, restoreTargetInventory(rootPath));
+          for (var entry : before.entrySet()) {
+            assertArrayEquals(entry.getKey().toString(), entry.getValue(),
+                Files.readAllBytes(rootPath.resolve(entry.getKey())));
+          }
+          assertArrayEquals(original, Files.readAllBytes(path));
+          assertEquals(lineage, storage.getStorageLineageIdentity());
+        }
+        org.mockito.Mockito.verify(wal, org.mockito.Mockito.atLeastOnce()).flush();
+      } finally {
+        walField.set(cache, realWal);
+        walField.set(restoreCache, realWal);
+      }
+    }
+  }
+
+  private static List<Path> restoreTargetInventory(Path rootPath) throws IOException {
+    try (var entries = Files.walk(rootPath)) {
+      return entries.map(rootPath::relativize).sorted().toList();
+    }
+  }
+
   /**
    * In-place cross-layout restore refuses after admission without changing authority bytes,
    * lineage, or content. The original target stays usable and accepts another transaction.
@@ -2253,7 +2380,12 @@ public class RestoreLifecycleTest {
 
   /** Creates a source whose single record identifies the backup used by a restore. */
   private void createSourceDatabase(YouTrackDBImpl youTrackDB, String value) {
-    youTrackDB.create(SOURCE, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
+    createSourceDatabase(youTrackDB, value, YouTrackDBConfig.defaultConfig());
+  }
+
+  private void createSourceDatabase(YouTrackDBImpl youTrackDB, String value,
+      YouTrackDBConfig config) {
+    youTrackDB.create(SOURCE, DatabaseType.DISK, config, ADMIN, PASSWORD, ADMIN);
     try (var session = youTrackDB.open(SOURCE, ADMIN, PASSWORD)) {
       session.getMetadata().getSchema().createClass(RECORD_CLASS);
       session.begin();

@@ -134,6 +134,14 @@ final class LogicalPageFileTable {
     put(name, expectedId, Kind.DELETED, dropEndLsn);
   }
 
+  void finalizeHiddenDrop(int internalId, State hidden) {
+    // Hiding already removed the name. Publish DELETED only after all hidden membership
+    // cleanup so an admissible registration cannot race a later name or membership removal.
+    hiddenIds.remove(internalId);
+    states.put(internalId, new State(hidden.identity(), null, false, false, Kind.DELETED,
+        null, hidden.dropEndLsn()));
+  }
+
   void hide(String name, int expectedId, LogSequenceNumber dropEndLsn) {
     put(name, expectedId, Kind.HIDDEN, dropEndLsn);
   }

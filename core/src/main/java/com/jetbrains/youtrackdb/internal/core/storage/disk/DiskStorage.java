@@ -3167,6 +3167,10 @@ public class DiskStorage extends AbstractStorage {
       // therefore a no-operation for the production restore path, because the target already
       // carries the restore-in-progress lifecycle state. The call serves an in-place restore
       // into an already active storage, which only a test performs today.
+      if (bootstrapSnapshot.state() == StorageBootstrapMetadata.State.ACTIVE
+          && writeCache instanceof WOWCache cache) {
+        cache.prepareForInPlaceRestore();
+      }
       beginLineageReplacement();
       var result = preprocessingIncrementalRestore();
       for (var ibuFilePair : chain.units()) {
