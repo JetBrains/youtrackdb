@@ -10,7 +10,10 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.O
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog.ProofStatus;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.CASWALPage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.EmptyWALRecord;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
@@ -31,74 +34,113 @@ record RecoveryWALEvidence(LogSequenceNumber start, LogSequenceNumber readableEn
   }
 
   /**
-   * Reads the immutable pre-open extent from start. A non-null end limits the range inclusively.
-   * A broken suffix is a normal end only after unclean shutdown and completed negative lookahead.
+   * Reads the immutable pre-open extent from start. After an unclean shutdown a stop point
+   * ends the range only if later segments contain no readable records with content.
    * maxRecordBytes has the same encoded and expanded size contract as the WAL proof reader.
    */
   static RecoveryWALEvidence collect(WriteAheadLog wal, LogSequenceNumber start,
-      LogSequenceNumber end, boolean uncleanShutdown, int maxRecordBytes) throws ReadFailure {
+      boolean uncleanShutdown, int maxRecordBytes) throws ReadFailure {
     var pending = new HashMap<Long, Unit>();
     var allocations = new HashSet<Integer>();
     var deletions = new HashMap<Integer, LogSequenceNumber>();
     var partial = new HashSet<Long>();
+    var seenUnits = new HashSet<Long>();
+    var beforeGap = new HashSet<Long>();
     LogSequenceNumber last = null;
+    LogSequenceNumber stop = null;
+    Long previousSegment = null;
     try {
-      var reader = wal.openProofReader(start, maxRecordBytes);
-      while (true) {
-        // One record preserves the exact consumed prefix even if a decoder throws from next().
-        var batch = reader.next(1);
-        for (var record : batch.records()) {
-          var position = record.getLsn();
-          if (end != null && position.compareTo(end) > 0) {
-            return new RecoveryWALEvidence(start, last, allocations, deletions, partial);
-          }
-          last = position;
-          if (record instanceof AtomicUnitStartRecord begin) {
-            var unit = new Unit();
-            unit.started = true;
-            pending.put(begin.getOperationUnitId(), unit);
-          } else if (record instanceof AtomicUnitEndRecord finish) {
-            var unit = pending.remove(finish.getOperationUnitId());
-            if (unit != null) {
-              if (unit.started) {
-                allocations.addAll(unit.allocations);
-              } else {
-                partial.add(finish.getOperationUnitId());
-              }
-              unit.deletions.forEach((id, lsn) -> deletions.merge(id, lsn,
-                  (left, right) -> left.compareTo(right) >= 0 ? left : right));
-            }
-          } else if (record instanceof OperationUnitRecord operation) {
-            var unit =
-                pending.computeIfAbsent(operation.getOperationUnitId(), ignored -> new Unit());
-            if (record instanceof PageAllocatedWALRecord allocation
-                && allocation.getPageIndex() == 0) {
-              unit.allocations.add(extractFileId(allocation.getFileId()));
-            } else if (record instanceof FileDeletedWALRecord deletion) {
-              unit.deletions.put(extractFileId(deletion.getFileId()), position);
-            }
-          }
-          if (end != null && position.compareTo(end) == 0) {
-            return new RecoveryWALEvidence(start, last, allocations, deletions, partial);
-          }
-        }
-        if (batch.status() == ProofStatus.REACHED_END
-            || (batch.status() == ProofStatus.BROKEN_PAGE
-                && uncleanShutdown && !batch.readablePageFollows())) {
-          return new RecoveryWALEvidence(start, last, allocations, deletions, partial);
-        }
-        if (batch.status() != ProofStatus.MORE) {
-          var cause = reader.failureCause();
-          if (cause == null) {
-            cause = batch.error();
-          }
-          if (cause == null) {
-            cause = new IOException("WAL evidence stopped with " + batch.status()
-                + " at " + batch.position());
-          }
-          throw new ReadFailure(batch.position(), last, cause);
+      // Even unavailable coverage must go through the reader so capture errors retain their cause.
+      var positions = new ArrayList<LogSequenceNumber>();
+      positions.add(start);
+      for (var segment : wal.preOpenExtent().segments()) {
+        if (segment.segment() > start.getSegment()) {
+          positions.add(new LogSequenceNumber(segment.segment(), CASWALPage.RECORDS_OFFSET));
         }
       }
+      for (var coverage : positions) {
+        if (previousSegment != null && coverage.getSegment() != previousSegment + 1) {
+          beforeGap.addAll(seenUnits);
+        }
+        previousSegment = coverage.getSegment();
+        var reader = wal.openSegmentProofReader(coverage, maxRecordBytes);
+        while (true) {
+          // One record preserves the exact consumed prefix even if a decoder throws from next().
+          var batch = reader.next(1);
+          for (var record : batch.records()) {
+            var position = record.getLsn();
+            if (stop != null) {
+              if (!(record instanceof EmptyWALRecord)) {
+                throw new ReadFailure(position, last,
+                    new IOException("WAL record with content after stop point " + stop));
+              }
+              continue;
+            }
+            if (record instanceof OperationUnitRecord operation) {
+              long id = operation.getOperationUnitId();
+              if (beforeGap.contains(id)) {
+                throw new ReadFailure(position, last,
+                    new IOException("Atomic unit " + id + " crosses a WAL segment gap"));
+              }
+              seenUnits.add(id);
+            }
+            last = position;
+            if (record instanceof AtomicUnitStartRecord begin) {
+              var unit = new Unit();
+              unit.started = true;
+              pending.put(begin.getOperationUnitId(), unit);
+            } else if (record instanceof AtomicUnitEndRecord finish) {
+              var unit = pending.remove(finish.getOperationUnitId());
+              if (unit == null || !unit.started) {
+                partial.add(finish.getOperationUnitId());
+              }
+              if (unit != null) {
+                if (unit.started) {
+                  allocations.addAll(unit.allocations);
+                }
+                for (var deletion : unit.deletions.entrySet()) {
+                  var existing = deletions.get(deletion.getKey());
+                  if (existing == null || existing.compareTo(deletion.getValue()) < 0) {
+                    deletions.put(deletion.getKey(), deletion.getValue());
+                  }
+                }
+              }
+            } else if (record instanceof OperationUnitRecord operation) {
+              var unit =
+                  pending.computeIfAbsent(operation.getOperationUnitId(), ignored -> new Unit());
+              if (record instanceof PageAllocatedWALRecord allocation
+                  && allocation.getPageIndex() == 0) {
+                unit.allocations.add(extractFileId(allocation.getFileId()));
+              } else if (record instanceof FileDeletedWALRecord deletion) {
+                unit.deletions.put(extractFileId(deletion.getFileId()), position);
+              }
+            }
+          }
+          // Always inspect the terminal status, including batches that also returned records.
+          if (batch.status() == ProofStatus.REACHED_END) {
+            break;
+          }
+          if (uncleanShutdown && (batch.status() == ProofStatus.INCOMPLETE_RECORD
+              || (batch.status() == ProofStatus.BROKEN_PAGE && !batch.readablePageFollows()))) {
+            if (stop == null) {
+              stop = batch.position();
+            }
+            break;
+          }
+          if (batch.status() != ProofStatus.MORE) {
+            var cause = reader.failureCause();
+            if (cause == null) {
+              cause = batch.error();
+            }
+            if (cause == null) {
+              cause = new IOException("WAL evidence stopped with " + batch.status()
+                  + " at " + batch.position());
+            }
+            throw new ReadFailure(batch.position(), last, cause);
+          }
+        }
+      }
+      return new RecoveryWALEvidence(start, last, allocations, deletions, partial);
     } catch (ReadFailure failure) {
       throw failure;
     } catch (RuntimeException failure) {

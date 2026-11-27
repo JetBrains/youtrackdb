@@ -125,9 +125,13 @@ public interface WriteCache {
   }
 
   /**
-   * Opens a computed disk identity before inventory hydration without using the name-id map.
-   * REPLAY_CREATE authorizes creation from a complete creating WAL unit. RESTORE authorizes
-   * creation after archive admission. Both open present files without truncating them.
+   * Resolves a computed disk identity before inventory hydration without using the name-id map.
+   * Layout 28 orders resolution with first page writes. OPEN_ONLY returns false for an absent
+   * file. REPLAY_CREATE authorizes creation from a complete creating WAL unit. RESTORE authorizes
+   * creation after archive admission. In layout 28, the creating forms reuse registered
+   * published handles and throw IOException if the path is not visible. Resolution refuses an
+   * unowned pending path. Creation of a pending file publishes its disk presence without
+   * publishing any written pages.
    */
   default boolean resolveRecoveryFile(
       @Nullable String fileName, long fileId, RecoveryFilePermission permission)
@@ -481,6 +485,13 @@ public interface WriteCache {
 
   long[] close() throws IOException;
 
+  /**
+   * Closes the handle without unregistering the file. The layout 28 disk cache flushes or
+   * discards cached pages and closes the handle in one step on the commitExecutor() thread.
+   * A flushing close runs the file flush. It can leave a changed page that a writer holds or
+   * whose write failed and can be retried. A later flush can write that page.
+   * A caller interrupted while waiting for that step reports the interruption after it ends.
+   */
   void close(long fileId, boolean flush);
 
   PageDataVerificationError[] checkStoredPages(CommandOutputListener commandOutputListener);
