@@ -214,16 +214,15 @@ public enum GlobalConfiguration {
 
   STORAGE_CHECKSUM_MODE(
       "youtrackdb.storage.diskCache.checksumMode",
-      "Controls the per-page checksum storage and verification done by the file cache. Possible"
-          + " modes: 'off' – checksums are completely off; 'store' – checksums are calculated and"
-          + " stored on page flushes, no verification is done on page loads, stored checksums are"
-          + " verified only during user-initiated health checks; 'StoreAndVerify' – checksums are"
-          + " calculated and stored on page flushes, verification is performed on each page load,"
-          + " errors are reported in the log; 'StoreAndThrow' – same as `storeAndVerify` with"
-          + " addition of exceptions thrown on errors, this mode is useful for debugging and"
-          + " testing, but should be avoided in a production environment;"
-          + " 'StoreAndSwitchReadOnlyMode' (default) - Same as 'StoreAndVerify' with addition that"
-          + " storage will be switched in read only mode till it will not be repaired.",
+      "This option controls how the disk cache stores and verifies page checksums, which"
+          + " detect damage to stored pages. Production uses only the default mode"
+          + " StoreAndSwitchReadOnlyMode. The modes Off, Store, StoreAndVerify, and StoreAndThrow"
+          + " are deprecated and must not be used. In the default mode during normal operation, if"
+          + " a disk page fails verification on load, the cache logs the failure and returns the"
+          + " damaged page. Open storage enters an error state where some operations, such as"
+          + " saving records, can fail while some reads still succeed. Close the owning YouTrackDB"
+          + " instance and reopen the embedded database, or restart the server, but neither action"
+          + " guarantees repair.",
       String.class,
       "StoreAndSwitchReadOnlyMode",
       false),
