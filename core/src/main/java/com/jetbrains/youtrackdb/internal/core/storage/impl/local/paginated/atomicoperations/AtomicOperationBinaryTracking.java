@@ -20,6 +20,7 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations;
 
 import com.jetbrains.youtrackdb.internal.common.directmemory.Pointer;
+import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.index.engine.HistogramDeltaHolder;
@@ -71,6 +72,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -141,6 +143,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   private final Map<String, AtomicOperationMetadata<?>> metadata = new LinkedHashMap<>();
 
   private boolean active;
+  @Nullable private Map<Long, CommitResultCallback> commitResultCallbacks;
 
   private final Map<IntIntImmutablePair, IntSet> deletedRecordPositions = new HashMap<>();
   private final @Nonnull AtomicOperationsSnapshot snapshot;
@@ -1794,6 +1797,56 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   @Override
   public void deactivate() {
     active = false;
+  }
+
+  @Override
+  public void registerCommitResult(long fileId, @Nonnull CommitResultCallback callback) {
+    if (!active || operationCommitTs == -1) {
+      throw new IllegalStateException("Commit result requires an active admitted write operation");
+    }
+    fileId = checkFileIdCompatibility(fileId, storageId);
+    Objects.requireNonNull(callback);
+    if (commitResultCallbacks == null) {
+      commitResultCallbacks = new LinkedHashMap<>();
+    }
+    if (commitResultCallbacks.putIfAbsent(fileId, callback) != null) {
+      throw new IllegalStateException("Commit result already registered for file " + fileId);
+    }
+  }
+
+  @Override
+  public void publishCommitResult(CommitResult result) {
+    var callbacks = commitResultCallbacks;
+    if (callbacks == null) {
+      return;
+    }
+
+    // Detach before invoking any callback. Rollback skips commitChanges and needs deactivation.
+    commitResultCallbacks = null;
+    deactivate();
+    for (var entry : callbacks.entrySet()) {
+      long fileId = entry.getKey();
+      try {
+        entry.getValue().accept(fileId, result);
+      } catch (Throwable failure) {
+        reportCallbackFailure(fileId, result, failure);
+      }
+    }
+  }
+
+  @SuppressWarnings("SystemOut") // Report even if the logging backend fails.
+  private void reportCallbackFailure(long fileId, CommitResult result, Throwable failure) {
+    try {
+      LogManager.instance().error(AtomicOperationBinaryTracking.class,
+          "Commit result callback failed for file %d (%s)", failure, fileId, result);
+    } catch (Throwable loggingFailure) {
+      try {
+        System.err.println("Commit result callback failed for file " + fileId + " (" + result
+            + "): " + failure.getClass().getName());
+      } catch (Throwable fallbackFailure) {
+        // Reporting must not interrupt delivery or replace the commit failure.
+      }
+    }
   }
 
   @Override

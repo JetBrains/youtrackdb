@@ -293,6 +293,29 @@ public interface AtomicOperation {
   @Nonnull
   IndexCountDeltaHolder getOrCreateIndexCountDeltas();
 
+  /** The outcome of applying an atomic operation, independent of later table publication. */
+  enum CommitResult {
+    APPLIED,
+    /** The operation ended without a commit step or page apply. Table rollback may fail. */
+    ROLLED_BACK, IN_DOUBT
+  }
+
+  @FunctionalInterface
+  interface CommitResultCallback {
+    /** Receives one result before component unlock. Do not use the ended operation or throw. */
+    void accept(long fileId, CommitResult result);
+  }
+
+  /**
+   * Registers one callback for a file after admission as a writer and before the operation ends.
+   * Rejects a second registration for the same normalized file ID. The callback receives the
+   * storage-qualified ID if the storage has its own ID, as for page access.
+   */
+  void registerCommitResult(long fileId, @Nonnull CommitResultCallback callback);
+
+  /** Ends callback registration and delivers the result. For use by the operation manager only. */
+  void publishCommitResult(CommitResult result);
+
   // --- Edge snapshot methods (parallel to collection snapshot methods above) ---
 
   /**

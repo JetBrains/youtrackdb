@@ -179,6 +179,28 @@ Future reusable callers must grant `contents: read`, `actions: read`, `id-token:
 workflow.
 Automatic core Java enforcement and `[no-benchmarks]` support require a later change.
 
+## Focused index operations
+
+Use the [two-step JMH launcher](#two-steps-package--dskiptests-then-java--jar) to build the jar
+and set `LDBC_JAVA_OPTS` and `LDBC_JAR`. Then select only the focused index cases:
+
+```bash
+mkdir -p "$PWD/jmh-ldbc/target/index-tmp"
+java "${LDBC_JAVA_OPTS[@]}" "-Djava.io.tmpdir=$PWD/jmh-ldbc/target/index-tmp" \
+    -jar "$LDBC_JAR" '.*\.index\.IndexOperationsBenchmark\..*'
+```
+
+These cases need no LDBC data. Put the temporary directory on the disk you want to measure.
+Each database contains an 8,192-entry multi-value index.
+The null-key lookup searches the empty second tree.
+The range visits 128 entries across several cursor fetches.
+The populated point lookup rotates through the seeded keys.
+The no-index case times an entire empty atomic operation.
+The write case rebuilds the same fixture before each iteration and times a fixed burst of
+128 commits with 32 rewrites each. History grows only within that burst, not across iterations.
+The write score reports time per burst, not per commit. Keep single-shot mode and the default
+batch size to preserve the history bound.
+
 ## Manual page-lock runs
 
 Page-lock benchmarks measure storage locking in `com.jetbrains.youtrackdb.benchmarks.pagelock` and its subpackages.
