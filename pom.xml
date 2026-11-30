@@ -65,6 +65,7 @@
     <module>docker-tests</module>
     <module>jmh-ldbc</module>
     <module>jmh-manual</module>
+    <module>jmh-telemetry</module>
   </modules>
 
   <scm>
