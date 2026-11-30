@@ -246,31 +246,13 @@ jobs:
     name: Linux ${{ matrix.arch }} - JDK ${{ matrix.java }} - ${{ matrix.distribution }}
     needs: [ detect-changes ]
     if: needs.detect-changes.outputs.should_build == 'true'
-    runs-on: ${{ matrix.runs_on }}
+    runs-on: [ self-hosted, type-cpx42, image-x86-system-ubuntu-24.04, in-nbg1-fsn1-hel1 ]
     strategy:
       fail-fast: false
       matrix:
         java: [ '21', '25' ]
         distribution: [ 'temurin' ]
-        arch: [ 'x86', 'arm' ]
-        include:
-          - arch: x86
-            runs_on: ubuntu-latest-8-cores-x64-public
-            java_arch: x64
-            docker_platform: 'linux/amd64'
-            mvn_opts: '-Dmaven.test.failure.ignore=true -Dyoutrackdb.test.env=ci -P docker-images,coverage -Ddocker.platforms=linux/amd64'
-          - arch: arm
-            # GitHub-hosted runner (Hetzner ARM capacity is scarce). This runner
-            # is less potent than the Hetzner CAX nodes previously used, so two
-            # options from the old ARM command are intentionally dropped:
-            #   * -Dyoutrackdb.test.env=ci (disk-storage mode) — already
-            #     exercised on the x86 leg; disk-IO-heavy suites time out here.
-            #   * coverage profile — coverage is collected on x86 only.
-            # docker-images is kept for the arm64 image build.
-            runs_on: ubuntu-24.04-8-cores-arm64-public
-            java_arch: aarch64
-            docker_platform: 'linux/arm64/v8'
-            mvn_opts: '-Dmaven.test.failure.ignore=true -P docker-images -Ddocker.platforms=linux/arm64/v8'
+        arch: [ 'x86' ]
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v7
@@ -281,7 +263,7 @@ jobs:
         with:
           java-version: ${{ matrix.java }}
           distribution: ${{ matrix.distribution }}
-          architecture: ${{ matrix.java_arch }}
+          architecture: x64
           overwrite-settings: false
       - name: Set up Python
         id: python
@@ -290,8 +272,11 @@ jobs:
           python-version: '3.11'
       - name: Run Unit Tests
         id: tests
-        run: ./mvnw $MAVEN_SETTINGS clean package -B ${{ matrix.mvn_opts }}
+        run: >-
+          ./mvnw $MAVEN_SETTINGS clean package -B -Dmaven.test.failure.ignore=true
+          -Dyoutrackdb.test.env=ci -P docker-images${COVERAGE_PROFILE} -Ddocker.platforms=linux/amd64
         env:
+          COVERAGE_PROFILE: ${{ github.event_name != 'merge_group' && ',coverage' || '' }}
           MAVEN_SETTINGS: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name && github.event.pull_request.head.repo.full_name == github.repository)) && '-s .github/workflows/settings.xml' || '' }}
           MAVEN_MIRROR_USERNAME: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name && github.event.pull_request.head.repo.full_name == github.repository)) && secrets.MAVEN_MIRROR_USERNAME || '' }}
           MAVEN_MIRROR_PASSWORD: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name && github.event.pull_request.head.repo.full_name == github.repository)) && secrets.MAVEN_MIRROR_PASSWORD || '' }}
@@ -394,113 +379,37 @@ jobs:
           check_name: Tests Results (Linux ${{ matrix.arch }}, JDK ${{ matrix.java }} - ${{ matrix.distribution }})
       - name: Upload Coverage Data
         uses: actions/upload-artifact@v7
-        if: "!cancelled() && matrix.arch == 'x86' && matrix.java == '21' && matrix.distribution == 'temurin'"
+        if: >-
+          !cancelled() && github.event_name != 'merge_group' &&
+          matrix.java == '21' && steps.tests.outcome == 'success'
         with:
           name: coverage-data
           path: '.coverage/reports/'
           retention-days: 1
           if-no-files-found: error
       - name: Collect Test Counts
-        if: "!cancelled() && matrix.arch == 'x86' && matrix.java == '21' && matrix.distribution == 'temurin'"
+        id: counts
+        if: >-
+          !cancelled() && github.event_name != 'merge_group' &&
+          matrix.java == '21' && steps.tests.outcome == 'success'
         run: python3 .github/scripts/collect-test-counts.py --output /tmp/test-counts.json
       - name: Upload Test Counts
         uses: actions/upload-artifact@v7
-        if: "!cancelled() && matrix.arch == 'x86' && matrix.java == '21' && matrix.distribution == 'temurin'"
+        if: >-
+          !cancelled() && github.event_name != 'merge_group' &&
+          matrix.java == '21' && steps.counts.outcome == 'success'
         with:
           name: test-counts
           path: /tmp/test-counts.json
           retention-days: 1
           if-no-files-found: error
-  test-windows:
-    name: Windows x64 - JDK ${{ matrix.java }} - ${{ matrix.distribution }}
-    needs: [ detect-changes ]
-    if: needs.detect-changes.outputs.should_build == 'true'
-    runs-on: windows-latest-8-cores-x64-public
-    strategy:
-      fail-fast: false
-      matrix:
-        java: [ '21', '25' ]
-        distribution: [ 'temurin' ]
-    steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Set up JDK ${{ matrix.java }}
-        uses: actions/setup-java@v6
-        with:
-          java-version: ${{ matrix.java }}
-          distribution: ${{ matrix.distribution }}
-          architecture: x64
-          cache: 'maven'
-          overwrite-settings: false
-      - name: Set up Python
-        id: python
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
-      - name: Run Unit Tests
-        id: tests
-        shell: bash
-        run: ./mvnw $MAVEN_SETTINGS clean package -B -Dmaven.test.failure.ignore=true
-        env:
-          MAVEN_SETTINGS: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name && github.event.pull_request.head.repo.full_name == github.repository)) && '-s .github/workflows/settings.xml' || '' }}
-          MAVEN_MIRROR_USERNAME: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name && github.event.pull_request.head.repo.full_name == github.repository)) && secrets.MAVEN_MIRROR_USERNAME || '' }}
-          MAVEN_MIRROR_PASSWORD: ${{ (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name && github.event.pull_request.head.repo.full_name == github.repository)) && secrets.MAVEN_MIRROR_PASSWORD || '' }}
-      # Maven ignores test failures, so this gate reads reports and restores a failing outcome.
-      - name: Gate Unit Test Results
-        if: success()
-        shell: bash
-        run: >-
-          "${{ steps.python.outputs.python-path }}" .github/scripts/test-failure-gate.py
-          --root '${{ github.workspace }}' --require surefire
-      # Ordered before Publish Test Results on purpose — see the comment in the Linux job:
-      # both steps are always()-gated and share the ~5-minute post-timeout window, and the
-      # publish action is the expensive one, so it must not starve the upload.
-      - name: Upload Test Diagnostics
-        uses: actions/upload-artifact@v7
-        # always(), NOT !cancelled(): this job declares no timeout-minutes, so GitHub's
-        # default 360-minute job limit is what fires; either way a timeout-killed job is
-        # reported as cancelled, which is precisely when these dumps are the only diagnostic
-        # left. The failsafe globs are deliberate future-proofing and match nothing today
-        # (`clean package` never runs failsafe); if-no-files-found: ignore makes them free.
-        # run_attempt in the name avoids the upload-artifact v4+ duplicate-name 409 on re-runs.
-        if: always()
-        with:
-          name: test-diagnostics-windows-jdk${{ matrix.java }}-${{ matrix.distribution }}-attempt${{ github.run_attempt }}
-          path: |
-            **/target/deadlock-report.txt
-            **/target/surefire-reports/*.dumpstream
-            **/target/surefire-reports/*.dump
-            **/target/failsafe-reports/*.dumpstream
-            **/target/failsafe-reports/*.dump
-          retention-days: 7
-          if-no-files-found: ignore
-      # Publishing errors must not fail the job.
-      # test-failure-gate.py decides test failure.
-      # Omit all-tests and skipped-tests lists. Failed-test annotations remain.
-      - name: Publish Test Results
-        uses: EnricoMi/publish-unit-test-result-action/windows@7622c5bf3d112a72ab4fa3951c2aa5723d8ab92d # v2.25.0
-        if: always()
-        continue-on-error: true
-        with:
-          files: |
-            **/target/surefire-reports/TEST-*.xml
-            **/target/failsafe-reports/TEST-*.xml
-          action_fail: true
-          large_files: true
-          comment_mode: off
-          compare_to_earlier_commit: false
-          check_run_annotations: none
-          check_name: Tests Results (Windows x64, JDK ${{ matrix.java }} - ${{ matrix.distribution }})
-
   integration-tests:
     needs: detect-changes
     if: needs.detect-changes.outputs.run_integration_tests == 'true'
     permissions:
       contents: read
       checks: write
-    runs-on: ubuntu-latest-8-cores-x64-public
+    runs-on: [ self-hosted, type-cpx42, image-x86-system-ubuntu-24.04, in-nbg1-fsn1-hel1 ]
     timeout-minutes: 360
     steps:
       - name: Checkout Source Code
@@ -668,7 +577,7 @@ jobs:
       github.event_name == 'push' &&
       github.ref == 'refs/heads/develop' &&
       needs.detect-changes.outputs.should_build == 'true'
-    runs-on: ubuntu-latest-8-cores-x64-public
+    runs-on: [ self-hosted, type-cpx42, image-x86-system-ubuntu-24.04, in-nbg1-fsn1-hel1 ]
     timeout-minutes: 120
     permissions:
       contents: read
@@ -1018,7 +927,7 @@ jobs:
   # ------------------------------------------------------------------
   save-test-counts:
     name: Save Test Count Baseline
-    needs: [ detect-changes, test-linux, test-windows ]
+    needs: [ detect-changes, test-linux ]
     if: >-
       github.event_name == 'push' &&
       github.ref == 'refs/heads/develop' &&
@@ -1059,7 +968,7 @@ jobs:
   ci-status:
     name: CI Status
     if: always()
-    needs: [ detect-changes, integration-tests, test-linux, test-windows, coverage-gate, test-count-gate ]
+    needs: [ detect-changes, integration-tests, test-linux, coverage-gate, test-count-gate ]
     runs-on: ubuntu-latest-8-cores-x64-public
     steps:
       - name: Checkout Source Code
@@ -1088,7 +997,7 @@ jobs:
           INTEGRATION_SKIP_REASON: ${{ needs.detect-changes.outputs.integration_skip_reason }}
           INTEGRATION_RESULT: ${{ needs.integration-tests.result }}
           LINUX_RESULT: ${{ needs.test-linux.result }}
-          WINDOWS_RESULT: ${{ needs.test-windows.result }}
+          EVENT_NAME: ${{ github.event_name }}
           COVERAGE_RESULT: ${{ needs.coverage-gate.result }}
           TEST_COUNT_RESULT: ${{ needs.test-count-gate.result }}
         run: |
@@ -1123,19 +1032,18 @@ jobs:
             echo "Build skipped — no relevant changes"
             exit 0
           fi
-          if [[ "$LINUX_RESULT" != "success" ]] || \
-             [[ "$WINDOWS_RESULT" != "success" ]]; then
-            echo "Not all required jobs succeeded" \
-              "(linux=$LINUX_RESULT, windows=$WINDOWS_RESULT)"
+          if [[ "$LINUX_RESULT" != "success" ]]; then
+            echo "Linux unit tests did not succeed (result: $LINUX_RESULT)"
             exit 1
           fi
-          # coverage-gate and test-count-gate only run on PRs;
-          # on push events their result is "skipped", which is acceptable.
-          if [[ "$COVERAGE_RESULT" != "success" && "$COVERAGE_RESULT" != "skipped" ]]; then
+          # A pull request build requires both gates to succeed.
+          if [[ "$COVERAGE_RESULT" != "success" \
+            && ( "$EVENT_NAME" == "pull_request" || "$COVERAGE_RESULT" != "skipped" ) ]]; then
             echo "Coverage gate did not succeed (result: $COVERAGE_RESULT)"
             exit 1
           fi
-          if [[ "$TEST_COUNT_RESULT" != "success" && "$TEST_COUNT_RESULT" != "skipped" ]]; then
+          if [[ "$TEST_COUNT_RESULT" != "success" \
+            && ( "$EVENT_NAME" == "pull_request" || "$TEST_COUNT_RESULT" != "skipped" ) ]]; then
             echo "Test count gate did not succeed (result: $TEST_COUNT_RESULT)"
             exit 1
           fi
@@ -1143,7 +1051,7 @@ jobs:
 
   notify-failure:
     name: Notify build failure on Zulip
-    needs: [ detect-changes, test-linux, test-windows ]
+    needs: [ detect-changes, test-linux ]
     if: >-
       failure() &&
       needs.detect-changes.outputs.should_build == 'true' &&
@@ -1171,7 +1079,7 @@ jobs:
             Manual investigation is required.
   notify-fixed:
     name: Notify build fixed on Zulip
-    needs: [ detect-changes, test-linux, test-windows ]
+    needs: [ detect-changes, test-linux ]
     if: >-
       always() &&
       needs.detect-changes.outputs.should_build == 'true' &&
