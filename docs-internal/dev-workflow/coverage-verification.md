@@ -246,11 +246,18 @@ reports remain. Investigate a surplus as well as a deficit.
 
 ## Local runs versus CI
 
-CI measures coverage in one leg of `.github/workflows/maven-pipeline.yml` (`test-linux`, x86,
-JDK 21): a full-reactor `./mvnw clean package -P docker-images,coverage` with
-`-Dmaven.test.failure.ignore=true -Dyoutrackdb.test.env=ci`, whose reports a separate
-`coverage-gate` job feeds to this script against `origin/<PR base branch>` on pull requests,
-drafts included, when the build runs.
+The continuous integration (CI) unit test pipeline runs unit tests only on Linux x86. It uses
+Java Development Kit (JDK) versions 21 and 25 on temporary self-hosted Hetzner servers. The
+nightly pipeline covers Linux Arm and Windows. A merge group measures no coverage and runs
+neither the coverage gate nor the test count gate.
+
+Outside the merge queue, both `test-linux` legs run the full reactor with
+`./mvnw clean package -P docker-images,coverage` and
+`-Dmaven.test.failure.ignore=true -Dyoutrackdb.test.env=ci`. Only the JDK 21 leg uploads
+coverage reports. For pull requests that build, including drafts, both gates run only after
+both Linux x86 unit test legs succeed. The coverage gate compares the reports against the pull
+request base branch on `origin`. `CI Status` requires both gates to succeed and fails if either
+unit test leg fails.
 CI measures modules outside the local coverage set.
 It covers disk-storage paths rather than in-memory ones and reports a number even when tests fail.
 CI is authoritative. The local run predicts its coverage result for the measured modules.

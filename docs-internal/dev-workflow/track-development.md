@@ -24,7 +24,8 @@ after all unit and integration tests pass.
 - Use `--force-with-lease`, never `--force`, for force pushes.
 - The PR description uses `.github/pull_request_template.md`.
 - Add `[no-test-number-check]` to the PR title only for intentional test refactorings that
-  restructure or consolidate tests without reducing coverage. This skips the test count gate.
+  restructure or consolidate tests without reducing coverage. The test count gate runs but bypasses
+  the count comparison.
 
 ## Peer review
 
@@ -137,8 +138,10 @@ Do not add upstream or downstream modules to the test-gate set.
 This rule also excludes a downstream module whose tests exercise the changed behavior.
 The pull request build owns those tests.
 
-Continuous integration (CI) runs the full unit suite on GitHub runners for every pull request
-push with build-relevant changes, including drafts. This includes the full disk-mode suite.
+The continuous integration (CI) unit test pipeline runs the full disk-mode unit suite for
+every pull request push with build-relevant changes, including drafts. It runs unit tests only
+on Linux x86 with Java Development Kit (JDK) versions 21 and 25. These jobs use temporary
+self-hosted Hetzner servers. The nightly pipeline covers Linux Arm and Windows.
 A new push cancels the older running pipeline for the same pull request.
 
 The ready-for-review flip starts a new run, including the full unit suite.
@@ -302,10 +305,12 @@ Production keeps fsync enabled by default.
 
 Integration tests do not run for a draft pull request or when every changed file is a Markdown
 file. A merge queue orders approved pull requests for merging. A merge group temporarily
-combines changes GitHub tests before a merge queue writes them to the target branch. Merge groups
-do not rerun integration tests because the pull request ran them for its changed modules.
-Develop runs the full suite after merge. Draft CI provides full-unit feedback while worker
-threads implement the change.
+combines changes for GitHub to test before the queue writes them to the target branch.
+A merge group runs the Linux x86 unit tests when it has build-relevant changes. It measures no
+coverage and runs neither the coverage gate nor the test count gate. It does not rerun
+integration tests because the pull request ran them for its changed modules.
+The nightly pipeline runs the full integration suite after merge. Draft CI provides
+full-unit feedback while worker threads implement the change.
 
 The exact lowercase marker `[no-it-tests]` skips integration tests when it appears in the first
 line of the head commit message. The marker comparison respects letter case and works only for a
@@ -372,8 +377,9 @@ named red result. Any other observed red result still blocks the commit.
 ### After the flip
 
 Any post-flip commit that touches code runs the related tests from the test-gate set before
-being pushed. CI runs full unit tests and the coverage gate on pull request pushes when the build runs.
-This includes drafts. Integration tests also run on ready pull requests under the skip rules above.
+being pushed. CI runs the full unit suite on pull request pushes that build. This includes drafts.
+The coverage and test count gates run only after both Linux x86 unit test legs succeed.
+`CI Status` requires both gates to succeed and fails if either unit test leg fails. Integration tests also run on ready pull requests under the skip rules above.
 The local end-of-track gate and closing-event re-run remain independent of draft CI results.
 
 ### CI build handling
