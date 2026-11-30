@@ -48,6 +48,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.L
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates;
 import com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryOnlyDiskCache;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeSnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeVisibilityKey;
@@ -60,6 +61,7 @@ import it.unimi.dsi.fastutil.longs.Long2BooleanOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.longs.LongLists;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -113,6 +115,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   private final Long2ObjectOpenHashMap<FileChanges> fileChanges = new Long2ObjectOpenHashMap<>();
   private final Object2LongOpenHashMap<String> newFileNamesId = new Object2LongOpenHashMap<>();
   private final LongOpenHashSet deletedFiles = new LongOpenHashSet();
+  @Nullable private LongLinkedOpenHashSet lifecycleFileIds;
   // Positive committed-file IDs deleted by this operation.
   // Commit deletes the committed file from the cache.
   private final Object2LongOpenHashMap<String> deletedFileNameIdMap =
@@ -996,6 +999,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
     fileChanges.fileName = fileName;
     fileChanges.nonDurable = nonDurable;
     fileChanges.maxNewPageIndex = -1;
+    recordFileLifecycle(fileId);
 
     // In-memory engine: eagerly register the file with the read cache so subsequent
     // allocatePageForWrite calls in this TX can take the eager-install branch even for
@@ -1173,6 +1177,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
 
     fileId = checkFileIdCompatibility(fileId, storageId);
 
+    recordFileLifecycle(fileId);
     final var fileChanges = this.fileChanges.remove(fileId);
     if (fileChanges != null && fileChanges.fileName != null) {
       newFileNamesId.removeLong(fileChanges.fileName);
@@ -1811,6 +1816,68 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
     }
     if (commitResultCallbacks.putIfAbsent(fileId, callback) != null) {
       throw new IllegalStateException("Commit result already registered for file " + fileId);
+    }
+  }
+
+  private void recordFileLifecycle(long id) {
+    if (lifecycleFileIds == null) {
+      lifecycleFileIds = new LongLinkedOpenHashSet();
+    }
+    lifecycleFileIds.add(id);
+  }
+
+  @Override
+  public void beginBTreeFileLifecycle(BTreeFileStates.Registry registry) {
+    if (lifecycleFileIds != null) {
+      for (var ids = lifecycleFileIds.iterator(); ids.hasNext();) {
+        long id = ids.nextLong();
+        var changes = fileChanges.get(id);
+        if (changes != null && changes.isNew) {
+          registry.beginCreate(this, id);
+        }
+      }
+    }
+  }
+
+  @Override
+  public void finishBTreeFileLifecycle(BTreeFileStates.Registry registry, CommitResult result) {
+    if (lifecycleFileIds == null) {
+      return;
+    }
+    if (result == CommitResult.IN_DOUBT) {
+      invalidateBTreeFileLifecycle(registry);
+      return;
+    }
+    for (var ids = lifecycleFileIds.iterator(); ids.hasNext();) {
+      long id = ids.nextLong();
+      var changes = fileChanges.get(id);
+      if (deletedFiles.contains(id)) {
+        if (result == CommitResult.APPLIED) {
+          registry.deleted(id);
+        }
+      } else if (changes == null || changes.isNew) {
+        registry.finishCreate(this, id, result == CommitResult.APPLIED && changes != null);
+      } else if (result == CommitResult.APPLIED) {
+        registry.readded(id);
+      }
+    }
+    lifecycleFileIds = null;
+  }
+
+  @Override
+  public void invalidateBTreeFileLifecycle(BTreeFileStates.Registry registry) {
+    if (lifecycleFileIds != null) {
+      // Do not allocate an iterator here. Invalidation also handles allocation failures.
+      while (!lifecycleFileIds.isEmpty()) {
+        long id = lifecycleFileIds.firstLong();
+        registry.invalidate(id);
+        try {
+          lifecycleFileIds.removeFirstLong();
+        } catch (OutOfMemoryError ignored) {
+          // The set removes the ID before attempting to shrink its backing arrays.
+        }
+      }
+      lifecycleFileIds = null;
     }
   }
 

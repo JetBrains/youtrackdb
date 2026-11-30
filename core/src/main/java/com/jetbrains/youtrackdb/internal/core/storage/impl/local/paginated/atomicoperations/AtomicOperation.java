@@ -12,6 +12,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeSnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeVisibilityKey;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.LinkBagValue;
@@ -315,6 +316,18 @@ public interface AtomicOperation {
 
   /** Ends callback registration and delivers the result. For use by the operation manager only. */
   void publishCommitResult(CommitResult result);
+
+  /** Marks new files before the commit can expose them in the shared cache. */
+  default void beginBTreeFileLifecycle(BTreeFileStates.Registry registry) {
+  }
+
+  /** Reports the outcome of file creation, deletion and replacement to the state registry. */
+  default void finishBTreeFileLifecycle(BTreeFileStates.Registry registry, CommitResult result) {
+  }
+
+  /** Discards remembered state for files touched by an uncertain apply or a failed report. */
+  default void invalidateBTreeFileLifecycle(BTreeFileStates.Registry registry) {
+  }
 
   // --- Edge snapshot methods (parallel to collection snapshot methods above) ---
 

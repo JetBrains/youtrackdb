@@ -40,6 +40,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -102,6 +103,11 @@ public class AtomicOperationsManager {
 
   private final ReadCache readCache;
   private final WriteCache writeCache;
+  private final BTreeFileStates.Registry btreeFileStates;
+
+  public BTreeFileStates.Registry getBTreeFileStates() {
+    return btreeFileStates;
+  }
 
   private final AtomicOperationIdGen idGen;
   private final ScalableRWLock segmentLock = new ScalableRWLock();
@@ -130,6 +136,7 @@ public class AtomicOperationsManager {
     this.writeAheadLog = storage.getWALInstance();
     this.readCache = storage.getReadCache();
     this.writeCache = storage.getWriteCache();
+    this.btreeFileStates = new BTreeFileStates.Registry(writeCache);
 
     this.idGen = storage.getIdGen();
     this.atomicOperationsTable = atomicOperationsTable;
@@ -428,7 +435,7 @@ public class AtomicOperationsManager {
           operation.rollbackInProgress();
         }
       } catch (Throwable failure) {
-        operation.publishCommitResult(CommitResult.ROLLED_BACK);
+        publishOutcome(operation, CommitResult.ROLLED_BACK);
         throw failure;
       }
 
@@ -492,7 +499,7 @@ public class AtomicOperationsManager {
           rollBack = currentError != null || operation.isRollbackInProgress();
         } catch (Throwable failure) {
           // No commit step ran. Preserve the existing table state and rethrow.
-          operation.publishCommitResult(CommitResult.ROLLED_BACK);
+          publishOutcome(operation, CommitResult.ROLLED_BACK);
           throw failure;
         }
 
@@ -500,10 +507,10 @@ public class AtomicOperationsManager {
           try {
             atomicOperationsTable.rollbackOperation(commitTs);
           } catch (Throwable failure) {
-            operation.publishCommitResult(CommitResult.ROLLED_BACK);
+            publishOutcome(operation, CommitResult.ROLLED_BACK);
             throw failure;
           }
-          operation.publishCommitResult(CommitResult.ROLLED_BACK);
+          publishOutcome(operation, CommitResult.ROLLED_BACK);
         } else {
           try {
             // Only the commit path can apply physical writes. Recovery relies on rollback
@@ -512,7 +519,18 @@ public class AtomicOperationsManager {
                 : "commitChanges reached on a rolled-back operation:"
                     + " a rollback must perform no physical write";
           } catch (Throwable failure) {
-            operation.publishCommitResult(CommitResult.ROLLED_BACK);
+            publishOutcome(operation, CommitResult.ROLLED_BACK);
+            throw failure;
+          }
+          try {
+            operation.beginBTreeFileLifecycle(btreeFileStates);
+          } catch (Throwable failure) {
+            try {
+              atomicOperationsTable.rollbackOperation(commitTs);
+            } catch (Throwable rollbackFailure) {
+              suppressCleanupFailure(failure, rollbackFailure);
+            }
+            publishOutcome(operation, CommitResult.ROLLED_BACK);
             throw failure;
           }
           final LogSequenceNumber lsn;
@@ -520,10 +538,10 @@ public class AtomicOperationsManager {
             lsn = operation.commitChanges(commitTs, writeAheadLog);
           } catch (Throwable failure) {
             // An apply failure leaves the table entry in progress.
-            operation.publishCommitResult(CommitResult.IN_DOUBT);
+            publishOutcome(operation, CommitResult.IN_DOUBT);
             throw failure;
           }
-          operation.publishCommitResult(CommitResult.APPLIED);
+          publishOutcome(operation, CommitResult.APPLIED);
           atomicOperationsTable.commitOperation(commitTs);
           if (lsn != null) {
             writeAheadLog.addEventAt(
@@ -614,6 +632,35 @@ public class AtomicOperationsManager {
       }
     } finally {
       writeOperationsFreezer.endOperation();
+    }
+  }
+
+  private void publishOutcome(AtomicOperation operation, CommitResult result) {
+    operation.publishCommitResult(result);
+    try {
+      operation.finishBTreeFileLifecycle(btreeFileStates, result);
+    } catch (Throwable failure) {
+      try {
+        operation.invalidateBTreeFileLifecycle(btreeFileStates);
+      } catch (Throwable invalidationFailure) {
+        logLifecycleFailure(result, invalidationFailure);
+      }
+      logLifecycleFailure(result, failure);
+    }
+  }
+
+  @SuppressWarnings("SystemOut") // Report even if the logging backend fails.
+  private void logLifecycleFailure(CommitResult result, Throwable failure) {
+    try {
+      LogManager.instance().error(this, "B-tree file lifecycle report failed (%s)", failure,
+          result);
+    } catch (Throwable loggingFailure) {
+      try {
+        System.err.println("B-tree file lifecycle report failed (" + result
+            + "): " + failure.getClass().getName());
+      } catch (Throwable fallbackFailure) {
+        // Reporting must not interrupt commit completion or replace its error.
+      }
     }
   }
 

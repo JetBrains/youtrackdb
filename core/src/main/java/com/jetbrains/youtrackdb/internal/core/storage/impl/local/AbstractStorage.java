@@ -1096,6 +1096,14 @@ public abstract class AbstractStorage
         } catch (Throwable secondary) {
           suppressOpenFailure(e, secondary);
         }
+        try {
+          if (atomicOperationsManager != null) {
+            atomicOperationsManager.getBTreeFileStates().clear();
+          }
+        } catch (Throwable secondary) {
+          suppressOpenFailure(e, secondary);
+        }
+
         var cacheClosed = true;
         try {
           if (physicalOpenStarted && writeCache != null) {
@@ -9366,6 +9374,7 @@ public abstract class AbstractStorage
         collectionMap.clear();
         indexEngines.clear();
         indexEngineNameMap.clear();
+        atomicOperationsManager.getBTreeFileStates().clear();
         sharedSnapshotIndex.clear();
         visibilityIndex.clear();
         snapshotIndexSize.set(0);
@@ -9492,6 +9501,7 @@ public abstract class AbstractStorage
       collectionMap.clear();
       indexEngines.clear();
       indexEngineNameMap.clear();
+      atomicOperationsManager.getBTreeFileStates().clear();
       sharedSnapshotIndex.clear();
       visibilityIndex.clear();
       snapshotIndexSize.set(0);

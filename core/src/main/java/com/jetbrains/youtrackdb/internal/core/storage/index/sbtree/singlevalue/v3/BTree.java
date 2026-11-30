@@ -47,6 +47,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.CellBTreeSingleValue;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates.State;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -119,6 +120,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   private final String nullFileExtension;
   private volatile long fileId;
   private volatile long nullBucketFileId = -1;
+  private BTreeFileStates.Binding fileStates;
   private volatile int keySize;
   private volatile BinarySerializer<K> keySerializer;
   private final BinarySerializerFactory serializerFactory;
@@ -273,6 +275,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
             fileId = addFile(atomicOperation, getFullName(), dataIdentity);
             nullBucketFileId =
                 addFile(atomicOperation, getName() + nullFileExtension, nullIdentity);
+            bindFileStates();
 
             // Fresh file: entry point lives at the well-known ENTRY_POINT_INDEX (0).
             try (final var entryPointCacheEntry =
@@ -317,11 +320,17 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
             keySerializer.serializeNativeAsWhole(
                 serializerFactory, preprocessedKey, (Object[]) keyTypes);
 
+        if (isUninitialised(atomicOperation, false)) {
+          return null;
+        }
         return executeOptimisticStorageRead(
             atomicOperation,
             () -> getOptimistic(atomicOperation, serializedKey),
             () -> getPinned(atomicOperation, preprocessedKey, serializedKey));
       } else {
+        if (isUninitialised(atomicOperation, true)) {
+          return null;
+        }
         return executeOptimisticStorageRead(
             atomicOperation,
             () -> getNullKeyOptimistic(atomicOperation),
@@ -456,6 +465,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
       final var snapshotTs = opsSnapshot.snapshotTs();
       final var inProgressVersions = opsSnapshot.inProgressTxs();
 
+      if (isUninitialised(atomicOperation, false)) {
+        return null;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> getVisibleOptimistic(
@@ -1058,6 +1070,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     try {
       fileId = openFile(atomicOperation, getFullName(), dataIdentity);
       nullBucketFileId = openFile(atomicOperation, name + nullFileExtension, nullIdentity);
+      bindFileStates();
 
       this.keySize = keySize;
       this.maxKeySize =
@@ -1073,9 +1086,66 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     }
   }
 
+  private void bindFileStates() {
+    if (formatPolicy == FormatPolicy.LAZY_PAGES) {
+      fileStates = atomicOperationsManager.getBTreeFileStates().bind(fileId, nullBucketFileId);
+    }
+  }
+
+  private boolean isUninitialised(AtomicOperation operation, boolean bucket) {
+    if (formatPolicy != FormatPolicy.LAZY_PAGES || fileStates == null) {
+      return false;
+    }
+
+    var file = fileStates.file(bucket);
+    var state = file.state();
+    if (state == State.UNKNOWN) {
+      if (!operation.isActive() || operation.hasChangesForPage(file.id(), ENTRY_POINT_INDEX)) {
+        return false;
+      }
+      acquireSharedLock();
+      try {
+        synchronized (file.pair()) {
+          state = file.state();
+          if (state == State.UNKNOWN) {
+            state = discoverFileState(file);
+            file.remember(state);
+          }
+          return state == State.UNINITIALISED;
+        }
+      } finally {
+        releaseSharedLock();
+      }
+    }
+    return state == State.UNINITIALISED && operation.isActive()
+        && !operation.hasChangesForPage(file.id(), 0);
+  }
+
+  private State discoverFileState(BTreeFileStates.File file) {
+    var page = readCache.silentLoadForRead(file.id(), ENTRY_POINT_INDEX, writeCache, true);
+    if (page == null) {
+      return State.UNINITIALISED;
+    }
+
+    try {
+      var stamp = page.acquireSharedLock();
+      try {
+        return file.bucket() || new CellBTreeSingleValueEntryPointV3<K>(page).getPagesSize() != 0
+            ? State.INITIALISED : State.UNINITIALISED;
+      } finally {
+        page.releaseSharedLock(stamp);
+      }
+    } finally {
+      readCache.releaseFromRead(page);
+    }
+  }
+
   @Override
   public long size(@Nonnull AtomicOperation atomicOperation) {
     try {
+      if (isUninitialised(atomicOperation, false)) {
+        return 0;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> {
@@ -1104,6 +1174,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   @Override
   public long getApproximateEntriesCount(@Nonnull AtomicOperation atomicOperation) {
     try {
+      if (isUninitialised(atomicOperation, false)) {
+        return 0;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> {
