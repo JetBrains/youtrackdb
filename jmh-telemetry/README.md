@@ -142,8 +142,13 @@ and `OffBenchmark.fallback` in package
 `com.jetbrains.youtrackdb.benchmarks.telemetry`.
 Each declares `telemetryScenario=off` and `rows=1,10000`.
 One row is the tiny query. 10,000 rows form the scan.
-Every path reads the whole unindexed Fixture class.
-The data contains vertices with ordinal values from zero to rows minus one.
+SQL scans the unindexed Fixture class.
+Gremlin walks Fixture to Neighbor over LINK.
+Conditional translation leaves plain `V().hasLabel` as rule-native, so the Gremlin arms
+use that one-hop shape. The tiny size (`rows=1`) still gets a MATCH boundary; the scan
+size may stay rule-native when the proved native plan wins.
+The data contains Fixture and Neighbor vertices with ordinal values from zero to rows minus one,
+and one LINK edge per ordinal.
 
 Each call opens a read transaction, consumes every result through the JMH black hole,
 closes the result, then rolls back.

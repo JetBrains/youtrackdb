@@ -17,10 +17,10 @@ public final class SetupMetadata {
     values.setProperty("count.1", "1");
     values.setProperty("count.10000", "10000");
     for (var path : List.of("sql", "translated", "fallback")) {
-      values.setProperty(path + ".query", path.equals("sql") ? OffBenchmark.SQL
-          : "g.V().hasLabel(\"" + OffBenchmark.LABEL + "\")");
+      values.setProperty(path + ".query",
+          path.equals("sql") ? OffBenchmark.SQL : OffBenchmark.GREMLIN);
       values.setProperty(path + ".data",
-          "unindexed Fixture vertices, ordinal=0..rows-1, memory database");
+          "unindexed Fixture->Neighbor LINK edges, ordinal=0..rows-1, memory database");
       values.setProperty(path + ".path", path);
       values.setProperty(path + ".scenario", "off");
       values.setProperty(path + ".transaction", "open, consume and close, rollback");

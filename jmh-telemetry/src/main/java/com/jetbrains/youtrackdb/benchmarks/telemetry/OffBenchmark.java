@@ -43,6 +43,12 @@ public class OffBenchmark {
 
   static final String SQL = "select from Fixture";
   static final String LABEL = "Fixture";
+  static final String NEIGHBOR = "Neighbor";
+  static final String EDGE = "LINK";
+  // Conditional translation keeps plain V().hasLabel as rule-native. A one-hop walk still
+  // becomes MATCH, so translated vs fallback stay distinct execution paths.
+  static final String GREMLIN =
+      "g.V().hasLabel(\"" + LABEL + "\").out(\"" + EDGE + "\").hasLabel(\"" + NEIGHBOR + "\")";
 
   @Benchmark
   public long sql(Blackhole blackhole, Fixture fixture) throws Exception {
@@ -60,7 +66,15 @@ public class OffBenchmark {
   }
 
   static void requirePath(boolean translated, long boundaries) {
-    if (boundaries != (translated ? 1 : 0)) {
+    if (!translated) {
+      if (boundaries != 0) {
+        throw new IllegalStateException("Unexpected translation boundary count: " + boundaries);
+      }
+      return;
+    }
+    // Conditional translation keeps MATCH only when it beats the proved native plan.
+    // Tiny hops still get one YTDBMatchPlanStep; larger scans stay rule-native (zero boundaries).
+    if (boundaries != 0 && boundaries != 1) {
       throw new IllegalStateException("Unexpected translation boundary count: " + boundaries);
     }
   }
@@ -118,7 +132,9 @@ public class OffBenchmark {
         g = db.openTraversal("fixture", "admin", "admin");
         tx = (YTDBTransaction) g.tx();
         for (int i = 0; i < rows; i++) {
-          g.addV(LABEL).property("ordinal", i).iterate();
+          var source = g.addV(LABEL).property("ordinal", i).next();
+          var neighbor = g.addV(NEIGHBOR).property("ordinal", i).next();
+          g.V(source).addE(EDGE).to(neighbor).iterate();
         }
         tx.commit();
         tx.open();
@@ -146,7 +162,7 @@ public class OffBenchmark {
 
     GraphTraversal<?, ?> traversal(boolean translated) {
       var source = translated ? g : g.withoutStrategies(GremlinToMatchStrategy.class);
-      return source.V().hasLabel(LABEL);
+      return source.V().hasLabel(LABEL).out(EDGE).hasLabel(NEIGHBOR);
     }
 
     // Inspect the exact consumed traversal after timing, not a separately compiled sample.
@@ -222,6 +238,7 @@ public class OffBenchmark {
     private long successes;
     private long declines;
     private long errors;
+    private long ruleNative;
 
     @Setup(Level.Iteration)
     public void setup(Fixture fixture, BenchmarkParams params) {
@@ -236,6 +253,7 @@ public class OffBenchmark {
       successes = metrics.getSuccesses();
       declines = metrics.getDeclines();
       errors = metrics.getErrors();
+      ruleNative = metrics.getRuleNative();
     }
 
     // Existing database-local strategy counters retain transient failures even if the last
@@ -247,6 +265,11 @@ public class OffBenchmark {
       requireCount(errors, metrics.getErrors());
       if (!translated) {
         requireCount(successes, metrics.getSuccesses());
+        requireCount(ruleNative, metrics.getRuleNative());
+      } else if (metrics.getSuccesses() == successes
+          && metrics.getRuleNative() == ruleNative) {
+        // Accidental fallback leaves both counters unchanged.
+        throw new IllegalStateException("Translated path made no translator progress");
       }
       fixture.verifyExecutedPath(translated);
     }

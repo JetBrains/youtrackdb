@@ -37,9 +37,10 @@ public class OffBenchmarkTest {
         assertEquals("open, consume and close, rollback",
             values.getProperty(path + ".transaction"));
         assertEquals("query-result cache disabled", values.getProperty(path + ".cache"));
-        assertEquals("unindexed Fixture vertices, ordinal=0..rows-1, memory database",
+        assertEquals(
+            "unindexed Fixture->Neighbor LINK edges, ordinal=0..rows-1, memory database",
             values.getProperty(path + ".data"));
-        assertEquals(path.equals("sql") ? OffBenchmark.SQL : "g.V().hasLabel(\"Fixture\")",
+        assertEquals(path.equals("sql") ? OffBenchmark.SQL : OffBenchmark.GREMLIN,
             values.getProperty(path + ".query"));
       }
     } finally {
@@ -245,9 +246,10 @@ public class OffBenchmarkTest {
   /// Missing or extra boundaries and a wrong preflight count reject the fixture.
   @Test
   public void wrongPathsAndCountsFailInsteadOfSubstitutingWork() {
+    // Translated may be MATCH (1) or proved rule-native (0); fallback must stay at 0.
     OffBenchmark.requirePath(true, 1);
+    OffBenchmark.requirePath(true, 0);
     OffBenchmark.requirePath(false, 0);
-    assertThrows(IllegalStateException.class, () -> OffBenchmark.requirePath(true, 0));
     assertThrows(IllegalStateException.class, () -> OffBenchmark.requirePath(true, 2));
     assertThrows(IllegalStateException.class, () -> OffBenchmark.requirePath(false, 1));
     OffBenchmark.requireCount(1, 1);
