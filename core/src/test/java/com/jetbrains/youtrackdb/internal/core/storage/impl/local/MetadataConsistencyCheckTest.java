@@ -285,6 +285,16 @@ public class MetadataConsistencyCheckTest {
             net.jpountz.xxhash.XXHashFactory.fastestInstance().hash64()
                 .hash(bytes, 0, 72, 0x648B7A2195D3L));
         Files.write(authority, bytes);
+        // Give a real data file the old layout before taking the refusal snapshot.
+        try (var dataFiles = Files.list(directory)) {
+          var dataFile = dataFiles.filter(path -> path.toString().endsWith(".pcl"))
+              .filter(path -> path.toFile().length() > 0).findFirst().orElseThrow();
+          var pages = Files.readAllBytes(dataFile);
+          var legacyHeaderSize = 1024;
+          var legacyFile = new byte[legacyHeaderSize + pages.length];
+          System.arraycopy(pages, 0, legacyFile, legacyHeaderSize, pages.length);
+          Files.write(dataFile, legacyFile);
+        }
         Files.write(directory.resolve("storage-bootstrap-2.bsm.tmp"), new byte[] {7, 8});
         var lock = directory.resolve("storage-bootstrap.bsml");
         if (missingLock) {

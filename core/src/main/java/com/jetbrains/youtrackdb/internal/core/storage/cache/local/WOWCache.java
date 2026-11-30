@@ -998,7 +998,6 @@ public final class WOWCache extends AbstractWriteCache
       checkForClose();
 
       var fileId = nameIdMap.get(fileName);
-      final File fileClassic;
 
       // check that file is already registered
       if (!(fileId == null || fileId < 0)) {
@@ -1018,7 +1017,7 @@ public final class WOWCache extends AbstractWriteCache
         fileId = -fileId;
       }
 
-      fileClassic = createFileInstance(fileName, fileId);
+      final var fileClassic = createFileInstance(fileName, fileId);
 
       if (!fileClassic.exists()) {
         throw new StorageException(storageName,
@@ -1035,6 +1034,10 @@ public final class WOWCache extends AbstractWriteCache
                 logger);
 
         openFile(storageName, fileClassic);
+        if (callFsync) {
+          // Adoption registers an existing file. Defer its force to the next data-file sync.
+          fileClassic.markForSynchronization();
+        }
 
         final var externalId = composeFileId(id, fileId);
         files.add(externalId, fileClassic);
@@ -3054,6 +3057,10 @@ public final class WOWCache extends AbstractWriteCache
           fileClassic.open();
         }
         fileClassic.shrink(0);
+        if (callFsync && fileClassic instanceof AsyncFile asyncFile) {
+          // An earlier attempt can leave an empty file without ever forcing it.
+          asyncFile.markForSynchronization();
+        }
       }
 
       if (callFsync) {
@@ -3351,7 +3358,7 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
-  private File createFileInstance(final String fileName, final int fileId) {
+  private AsyncFile createFileInstance(final String fileName, final int fileId) {
     final var internalFileName = createInternalFileName(fileName, fileId);
     return new AsyncFile(
         storagePath.resolve(internalFileName),
