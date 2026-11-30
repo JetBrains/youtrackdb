@@ -108,7 +108,7 @@ public class IndexHistogramIdentityTest {
   // Both disk layouts must load persisted histogram counts and retain the same registered file.
   @Test(timeout = 120000)
   public void bothLayoutsRetainHistogramAcrossColdReopen() throws Exception {
-    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_27, StorageFormat.LAYOUT_28}) {
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30}) {
       create(DatabaseType.DISK, format);
       String name;
       int fileId;
@@ -116,7 +116,7 @@ public class IndexHistogramIdentityTest {
         createIndex(session);
         var storage = session.getStorage();
         int id = data(storage).getFileBaseId();
-        name = format == StorageFormat.LAYOUT_28
+        name = format == StorageFormat.LAYOUT_30
             ? "ytdb-p28-index-" + id + "-histogram.ixs" : "ie_" + id + ".ixs";
         fileId = AbstractWriteCache.extractFileId(storage.getWriteCache().files().get(name));
       }
@@ -138,7 +138,7 @@ public class IndexHistogramIdentityTest {
   // preserve the encoded name/id, restore counters from the tree, and remain droppable.
   @Test
   public void diskColdOpenReconstructsMissingHistogramUnderTheSameIdentity() throws Exception {
-    create(DatabaseType.DISK, StorageFormat.LAYOUT_28);
+    create(DatabaseType.DISK, StorageFormat.LAYOUT_30);
     final int id;
     final java.nio.file.Path diskFile;
     try (var session = open()) {
@@ -167,7 +167,7 @@ public class IndexHistogramIdentityTest {
   // with the same supplied id while holding the storage write lock.
   @Test
   public void memoryLoadReconstructsDeletedHistogram() throws Exception {
-    create(DatabaseType.MEMORY, StorageFormat.LAYOUT_28);
+    create(DatabaseType.MEMORY, StorageFormat.LAYOUT_30);
     try (var session = open()) {
       createIndex(session);
       var storage = session.getStorage();
@@ -210,11 +210,11 @@ public class IndexHistogramIdentityTest {
   }
 
   // Every single survivor, especially the histogram alone, activates family cleanup.
-  // Legacy stems, other identities, and non-index roles must not activate layout 28 cleanup.
+  // Legacy stems, other identities, and non-index roles must not activate layout 30 cleanup.
   @Test
   public void everyRoleAloneIsFamilyEvidenceInDiskAndMemory() throws Exception {
     for (var type : new DatabaseType[] {DatabaseType.DISK, DatabaseType.MEMORY}) {
-      create(type, StorageFormat.LAYOUT_28);
+      create(type, StorageFormat.LAYOUT_30);
       try (var session = open()) {
         var storage = session.getStorage();
         var cache = storage.getWriteCache();
@@ -245,7 +245,7 @@ public class IndexHistogramIdentityTest {
   // error. The manager must not silently disappear and family detection must also reject it.
   @Test
   public void identityConflictIsNotConvertedToMissingHistogramWarning() throws Exception {
-    create(DatabaseType.MEMORY, StorageFormat.LAYOUT_28);
+    create(DatabaseType.MEMORY, StorageFormat.LAYOUT_30);
     try (var session = open()) {
       createIndex(session);
       var storage = session.getStorage();
@@ -279,7 +279,7 @@ public class IndexHistogramIdentityTest {
   @Test
   public void failedCommitCleansIdentityFamilyAndPreservesPreviousOwner() throws Exception {
     for (var type : new DatabaseType[] {DatabaseType.DISK, DatabaseType.MEMORY}) {
-      create(type, StorageFormat.LAYOUT_28);
+      create(type, StorageFormat.LAYOUT_30);
       try (var session = open()) {
         // In-commit builds require an empty source collection.
         createIndex(session, false);

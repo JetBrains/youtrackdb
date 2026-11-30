@@ -95,7 +95,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
     try {
       try (var tracks = (YouTrackDBImpl) YourTracks.instance(directory)) {
         try (var ignored =
-            StorageBirthTestSupport.selectBirthFormat(tracks, DB, StorageFormat.LAYOUT_28)) {
+            StorageBirthTestSupport.selectBirthFormat(tracks, DB, StorageFormat.LAYOUT_30)) {
           tracks.create(DB, DatabaseType.DISK, "admin", "admin", "admin");
         }
         try (var session = (DatabaseSessionEmbedded) tracks.open(DB, "admin", "admin")) {
@@ -132,7 +132,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // Every birth-created collection already has a computed registration and a separate tree lock.
   @Test
   public void birthAndCreationUseComputedTreeIdentityAndDistinctLock() throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var storage = session.getStorage();
       var manager =
           (LinkCollectionsBTreeManagerShared) storage.getLinkCollectionsBtreeCollectionManager();
@@ -168,7 +168,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // Empty configured trees still restore the maximum stored bag counter.
   @Test
   public void configuredDiscoveryIgnoresLeftoversAndRestoresEmptyTreeCounter() throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var storage = session.getStorage();
       int id = session.addCollection("configured");
       var serving =
@@ -219,7 +219,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // Both layouts restore only the counters persisted in trees found by their discovery rules.
   @Test
   public void reloadDiscardsLeftoverStateAndRestoresPersistedCounter() throws Exception {
-    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_27, StorageFormat.LAYOUT_28}) {
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30}) {
       withStorage(format, session -> {
         var storage = session.getStorage();
         int collectionId = session.addCollection("reloadowner");
@@ -275,7 +275,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // Both owner-capture entry points reject absent operation-visible configuration without repair.
   @Test
   public void missingConfiguredOwnerFailsStorageCaptureAndBagAllocation() throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var storage = session.getStorage();
       var manager =
           (LinkCollectionsBTreeManagerShared) storage.getLinkCollectionsBtreeCollectionManager();
@@ -296,7 +296,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   @Test
   public void missingRegistrationFailsRequiredAccessAllocationAndDiscoveryWithoutReplacement()
       throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var storage = session.getStorage();
       int id = session.addCollection("missing");
       var manager =
@@ -324,7 +324,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // A correct registration without loaded state fails before allocation or direct pointer use.
   @Test
   public void missingLoadedStateFailsAllocationAndDirectPointerLookup() throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var storage = session.getStorage();
       int id = session.addCollection("unloaded");
       var manager =
@@ -341,7 +341,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // Cleanup with an early capture has no tree handle. It still removes only B, not A in its slot.
   @Test
   public void earlyCaptureCleanupUsesIdentityRatherThanReusedSlot() throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var storage = session.getStorage();
       int id = session.addCollection("kept");
       var manager =
@@ -369,7 +369,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // A registered name with another file id is rejected even when a cached owner still exists.
   @Test
   public void wrongRegistrationFailsRequiredAccessAndConfiguredDiscovery() throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var storage = session.getStorage();
       int id = session.addCollection("wrong");
       var manager =
@@ -394,7 +394,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // An unreadable configured entry point fails discovery instead of publishing an empty tree.
   @Test
   public void configuredTreeWithoutEntryPointFailsDiscovery() throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var storage = session.getStorage();
       int id = session.addCollection("broken");
       var owner = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
@@ -429,7 +429,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
     try {
       try (var tracks = (YouTrackDBImpl) YourTracks.instance(directory)) {
         try (var ignored =
-            StorageBirthTestSupport.selectBirthFormat(tracks, DB, StorageFormat.LAYOUT_28)) {
+            StorageBirthTestSupport.selectBirthFormat(tracks, DB, StorageFormat.LAYOUT_30)) {
           tracks.create(DB, DatabaseType.DISK, "admin", "admin", "admin");
         }
         try (var session = (DatabaseSessionEmbedded) tracks.open(DB, "admin", "admin")) {
@@ -510,7 +510,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // Restoration rejects another owner's captured handle and reloads only when no handle exists.
   @Test
   public void restorationChecksCapturedIdentityAndSupportsEarlyCapture() throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var storage = session.getStorage();
       int a = session.addCollection("restorea");
       int b = session.addCollection("restoreb");
@@ -541,7 +541,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // A published tree stays exclusively locked and epoch-registered until its drop operation ends.
   @Test
   public void deletionRegistersCapturedTreeLockForOperationLifetime() throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var storage = session.getStorage();
       int id = session.addCollection("dropowner");
       var manager =
@@ -567,7 +567,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // Operation-visible configuration wins even when runtime membership still contains the owner.
   @Test
   public void discoveryExcludesRuntimeOwnerRemovedFromCurrentConfiguration() throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var storage = session.getStorage();
       int id = session.addCollection("staleruntime");
       var owner = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
@@ -591,7 +591,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   @Test
   public void plainRecordCommitRejectsMissingWrongAndUnloadedTrees() throws Exception {
     for (var fault : new String[] {"missing", "wrong", "unloaded", "unreadable"}) {
-      withStorage(StorageFormat.LAYOUT_28, session -> {
+      withStorage(StorageFormat.LAYOUT_30, session -> {
         var cls = session.getMetadata().getSchema().createClass("Plain", 1);
         int id = cls.getCollectionIds()[0];
         var rid = session.computeInTx(tx -> {
@@ -658,7 +658,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   // reconstruct a missing identity-owned file.
   @Test
   public void serializationRejectsMissingTreeWithoutReplacement() throws Exception {
-    withStorage(StorageFormat.LAYOUT_28, session -> {
+    withStorage(StorageFormat.LAYOUT_30, session -> {
       var cls = session.getMetadata().getSchema().createClass("BagOwner", 1);
       int id = cls.getCollectionIds()[0];
       var rid = session.computeInTx(tx -> tx.newEntity("BagOwner").getIdentity());
@@ -711,7 +711,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
     return new StackTraceElement[0];
   }
 
-  // Layout 27 cold open reconstructs a missing tree through open-time repair.
+  // Layout 29 cold open reconstructs a missing tree through open-time repair.
   @Test
   public void legacyColdOpenRepairsMissingTree() throws Exception {
     var directory = DbTestBase.getBaseDirectoryPathStr(getClass()) + "-legacyrepair";
@@ -720,7 +720,7 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
     try {
       try (var tracks = (YouTrackDBImpl) YourTracks.instance(directory)) {
         try (var ignored = StorageBirthTestSupport.selectBirthFormat(tracks, DB,
-            StorageFormat.LAYOUT_27)) {
+            StorageFormat.LAYOUT_29)) {
           tracks.create(DB, DatabaseType.DISK, "admin", "admin", "admin");
         }
         try (var session = (DatabaseSessionEmbedded) tracks.open(DB, "admin", "admin")) {
@@ -746,10 +746,10 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
     }
   }
 
-  // Layout 27 keeps registry discovery and lazy creation for collections without a tree.
+  // Layout 29 keeps registry discovery and lazy creation for collections without a tree.
   @Test
   public void legacyRegistryDiscoveryAndLazyRepairRemainAvailable() throws Exception {
-    withStorage(StorageFormat.LAYOUT_27, session -> {
+    withStorage(StorageFormat.LAYOUT_29, session -> {
       var storage = session.getStorage();
       var manager =
           (LinkCollectionsBTreeManagerShared) storage.getLinkCollectionsBtreeCollectionManager();

@@ -84,7 +84,7 @@ public class ComponentIdAllocationTest {
       ytdb.create("counters", type, "admin", "adminpwd", "admin");
     }
     try (var session = open()) {
-      assertEquals(format == StorageFormat.LAYOUT_28 ? 28 : 27,
+      assertEquals(format == StorageFormat.LAYOUT_30 ? 30 : 29,
           session.getStorage().getStorageFormat().layoutVersion());
     }
   }
@@ -145,10 +145,10 @@ public class ComponentIdAllocationTest {
   @Test
   public void birthReservesFixedConfigurationIdentityInDiskAndMemory() throws Exception {
     for (var type : new DatabaseType[] {DatabaseType.DISK, DatabaseType.MEMORY}) {
-      create(StorageFormat.LAYOUT_28, type);
+      create(StorageFormat.LAYOUT_30, type);
       try (var session = open()) {
         var storage = session.getStorage();
-        assertEquals(28, storage.getStorageFormat().layoutVersion());
+        assertEquals(30, storage.getStorageFormat().layoutVersion());
         var ids = new HashSet<Integer>();
         for (var collection : storage.getCollectionInstances()) {
           var entry = storedCollection(storage, collection.getId());
@@ -175,13 +175,13 @@ public class ComponentIdAllocationTest {
     }
   }
 
-  // Real engine creation must advance the file base id and durable floor together in layout 28.
+  // Real engine creation must advance the file base id and durable floor together in layout 30.
   @Test
-  public void layout28IndexCreationPersistsLiteralFileBaseIdsAndFloor() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+  public void layout30IndexCreationPersistsLiteralFileBaseIdsAndFloor() throws Exception {
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
-      assertEquals(28, storage.getStorageFormat().layoutVersion());
+      assertEquals(30, storage.getStorageFormat().layoutVersion());
       var cls = session.getMetadata().getSchema().createClass("CounterIndex");
       cls.createProperty("first", PropertyType.STRING);
       cls.createProperty("second", PropertyType.STRING);
@@ -210,18 +210,18 @@ public class ComponentIdAllocationTest {
 
   // Both engine types must register canonical roles and computed ids on disk and survive cold load.
   @Test
-  public void layout28IndexTreesSurviveDiskReopenAndDrop() throws Exception {
+  public void layout30IndexTreesSurviveDiskReopenAndDrop() throws Exception {
     indexTreeLifecycle(DatabaseType.DISK);
   }
 
   // Sequential memory ids must coexist with supplied ids for both engines and all four roles.
   @Test
-  public void layout28IndexTreesRegisterAndDropInMemory() throws Exception {
+  public void layout30IndexTreesRegisterAndDropInMemory() throws Exception {
     indexTreeLifecycle(DatabaseType.MEMORY);
   }
 
   private void indexTreeLifecycle(DatabaseType type) throws Exception {
-    create(StorageFormat.LAYOUT_28, type);
+    create(StorageFormat.LAYOUT_30, type);
     int singleId;
     int multiId;
     try (var session = open()) {
@@ -336,7 +336,7 @@ public class ComponentIdAllocationTest {
   // Another thread's write lock must not admit allocation. Abortable acquisition must admit its owner.
   @Test
   public void allocationRequiresCurrentWriteOwnerIncludingAbortableAcquisition() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open(); var executor = Executors.newSingleThreadExecutor()) {
       var storage = session.getStorage();
       int before = counter(storage, PageFileKind.COLLECTION);
@@ -363,8 +363,8 @@ public class ComponentIdAllocationTest {
 
   // Fixed legacy bytes and names pin the on-disk contract independently of identity helpers.
   @Test(timeout = 60000)
-  public void layout27KeepsLiteralFilesIdsBytesRenameAndAllocationCeiling() throws Exception {
-    create(StorageFormat.LAYOUT_27, DatabaseType.DISK);
+  public void layout29KeepsLiteralFilesIdsBytesRenameAndAllocationCeiling() throws Exception {
+    create(StorageFormat.LAYOUT_29, DatabaseType.DISK);
     long position;
     try (var session = open()) {
       var storage = session.getStorage();
@@ -435,13 +435,13 @@ public class ComponentIdAllocationTest {
     return files;
   }
 
-  // Raw property reads distinguish an absent layout 27 counter from a default or cache value.
+  // Raw property reads distinguish an absent layout 29 counter from a default or cache value.
   @Test
-  public void layout27HasNoNewPropertiesAndKeepsIntegerIndexCeiling() throws Exception {
-    create(StorageFormat.LAYOUT_27, DatabaseType.DISK);
+  public void layout29HasNoNewPropertiesAndKeepsIntegerIndexCeiling() throws Exception {
+    create(StorageFormat.LAYOUT_29, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
-      assertEquals(27, storage.getStorageFormat().layoutVersion());
+      assertEquals(29, storage.getStorageFormat().layoutVersion());
       var read = CollectionBasedStorageConfiguration.class.getDeclaredMethod(
           "readProperty", String.class, AtomicOperation.class);
       read.setAccessible(true);
@@ -459,7 +459,7 @@ public class ComponentIdAllocationTest {
   // Every kind persists the highest issued value and a real new storage object resumes above it.
   @Test
   public void everyKindPersistsAcrossRealCloseAndReopen() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     int[] issued = new int[3];
     try (var session = open()) {
       var storage = session.getStorage();
@@ -472,7 +472,7 @@ public class ComponentIdAllocationTest {
     ytdb = (YouTrackDBImpl) YourTracks.instance(directory);
     try (var session = open()) {
       var storage = session.getStorage();
-      assertEquals(28, storage.getStorageFormat().layoutVersion());
+      assertEquals(30, storage.getStorageFormat().layoutVersion());
       for (var kind : PageFileKind.values()) {
         assertEquals(issued[kind.ordinal()], counter(storage, kind));
         assertEquals(issued[kind.ordinal()] + 1, allocate(storage, kind));
@@ -483,7 +483,7 @@ public class ComponentIdAllocationTest {
   // A real atomic rollback restores each durable counter but burns the issued live value.
   @Test
   public void rollbackBurnsIdsForEveryKindInTheSameStorageObject() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
       for (var kind : PageFileKind.values()) {
@@ -508,7 +508,7 @@ public class ComponentIdAllocationTest {
   // The final 25-bit id succeeds, then repeated exhaustion neither wraps nor changes the counter.
   @Test
   public void everyKindStopsAtThe25BitCeiling() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
       for (var kind : PageFileKind.values()) {
@@ -526,7 +526,7 @@ public class ComponentIdAllocationTest {
   // Missing, negative and oversized values are errors for every kind, not allocation defaults.
   @Test
   public void everyKindRejectsCorruptAndMissingCounterBytes() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
       var drop = CollectionBasedStorageConfiguration.class.getDeclaredMethod(
@@ -557,11 +557,11 @@ public class ComponentIdAllocationTest {
 
   // Configuration load rejects a missing counter before it can admit component allocation.
   @Test
-  public void reopenRejectsMissingLayout28Counter() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+  public void reopenRejectsMissingLayout30Counter() throws Exception {
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
-      assertEquals(28, storage.getStorageFormat().layoutVersion());
+      assertEquals(30, storage.getStorageFormat().layoutVersion());
       var drop = CollectionBasedStorageConfiguration.class.getDeclaredMethod(
           "dropProperty", AtomicOperation.class, String.class);
       drop.setAccessible(true);
@@ -584,7 +584,7 @@ public class ComponentIdAllocationTest {
   // Registered crash leftovers exceed every durable counter and seed all three kinds on cold open.
   @Test
   public void coldOpenSeedsEveryKindFromRegisteredNamesWithoutWritingCounters() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     final int[] counters;
     try (var session = open()) {
       registerEvidence(session.getStorage(), 9000);
@@ -594,7 +594,7 @@ public class ComponentIdAllocationTest {
     ytdb = (YouTrackDBImpl) YourTracks.instance(directory);
     try (var session = open()) {
       var storage = session.getStorage();
-      assertEquals(28, storage.getStorageFormat().layoutVersion());
+      assertEquals(30, storage.getStorageFormat().layoutVersion());
       assertEvidenceAndAllocate(storage, 9000, counters);
     }
   }
@@ -608,7 +608,7 @@ public class ComponentIdAllocationTest {
         {PageFileRole.RECORD_DATA, PageFileRole.INDEX_DATA, PageFileRole.CONFIG_DATA},
         {PageFileRole.FREE_SPACE_MAP, PageFileRole.HISTOGRAM,
             PageFileRole.CONFIG_FREE_SPACE_MAP}}) {
-      create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+      create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
       final WOWCache cache;
       final int[] counters;
       final byte[][] bytes;
@@ -647,7 +647,7 @@ public class ComponentIdAllocationTest {
   // Replay converts the former to deletion evidence, while all non-strict names stay irrelevant.
   @Test
   public void coldOpenCountsLogicalTombstonesButIgnoresAliasesAndMalformedNames() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     final WOWCache cache;
     final int[] counters;
     final byte[][] bytes;
@@ -744,7 +744,7 @@ public class ComponentIdAllocationTest {
   // The hook also works in memory and an index name cannot raise collection or configuration ids.
   @Test
   public void memorySeedIsKindIsolatedAndNeverLowersLiveMarks() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.MEMORY);
+    create(StorageFormat.LAYOUT_30, DatabaseType.MEMORY);
     try (var session = open()) {
       var storage = session.getStorage();
       final var counters = counters(storage);
@@ -769,7 +769,7 @@ public class ComponentIdAllocationTest {
   @Test
   public void sameObjectFullAndIncrementalRestoreSeedEveryKindAndPreserveHigherMarks()
       throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     Path backup = Files.createDirectory(Path.of(directory, "seed-backup"));
     try (var session = open()) {
       var storage = session.getStorage();
@@ -779,7 +779,7 @@ public class ComponentIdAllocationTest {
       final var fullCounters = counters(storage);
       storage.backup(backup);
       storage.restoreFromBackup(backup, null);
-      assertEquals(28, storage.getStorageFormat().layoutVersion());
+      assertEquals(30, storage.getStorageFormat().layoutVersion());
       assertEquals(family.keySet(), assertOrdinaryFamily(storage, ordinaryId).keySet());
       assertEvidenceAndAllocate(storage, 9000, fullCounters);
       for (var kind : PageFileKind.values()) {
@@ -815,7 +815,7 @@ public class ComponentIdAllocationTest {
   @Test(timeout = 120000)
   public void fullAndIncrementalLiveRestoreCreateRealComponentsAboveRestoredEvidence()
       throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     var backup = Files.createDirectory(Path.of(directory, "creation-backup"));
     try (var session = open()) {
       var storage = session.getStorage();
@@ -845,10 +845,10 @@ public class ComponentIdAllocationTest {
     }
   }
 
-  // Layout 27 must ignore prefix-shaped collection names and still accept legacy ids above 25 bits.
+  // Layout 29 must ignore prefix-shaped collection names and still accept legacy ids above 25 bits.
   @Test
-  public void layout27PrefixCollectionDoesNotSeedAndLegacyNameKeepsIntegerBound() throws Exception {
-    create(StorageFormat.LAYOUT_27, DatabaseType.DISK);
+  public void layout29PrefixCollectionDoesNotSeedAndLegacyNameKeepsIntegerBound() throws Exception {
+    create(StorageFormat.LAYOUT_29, DatabaseType.DISK);
     long before;
     try (var session = open()) {
       var storage = session.getStorage();
@@ -859,7 +859,7 @@ public class ComponentIdAllocationTest {
     ytdb = (YouTrackDBImpl) YourTracks.instance(directory);
     try (var session = open()) {
       var storage = session.getStorage();
-      assertEquals(27, storage.getStorageFormat().layoutVersion());
+      assertEquals(29, storage.getStorageFormat().layoutVersion());
       assertEquals(before, hwm(storage, PageFileKind.INDEX_ENGINE));
       assertEquals(0, hwm(storage, PageFileKind.COLLECTION));
       assertEquals(0, hwm(storage, PageFileKind.CONFIGURATION));
@@ -869,7 +869,7 @@ public class ComponentIdAllocationTest {
     ytdb = (YouTrackDBImpl) YourTracks.instance(directory);
     try (var session = open()) {
       var storage = session.getStorage();
-      assertEquals(27, storage.getStorageFormat().layoutVersion());
+      assertEquals(29, storage.getStorageFormat().layoutVersion());
       assertEquals(33554432, hwm(storage, PageFileKind.INDEX_ENGINE));
       assertEquals(33554433, allocate(storage, PageFileKind.INDEX_ENGINE));
     }
@@ -877,7 +877,7 @@ public class ComponentIdAllocationTest {
 
   // All reserved-prefix parse failures are visible storage errors, including every kind over bound.
   @Test
-  public void layout28ColdOpenRejectsInvalidRegisteredEvidenceWithFileName() throws Exception {
+  public void layout30ColdOpenRejectsInvalidRegisteredEvidenceWithFileName() throws Exception {
     for (String file : new String[] {
         "ie_33554432.cbt", "ie_033554432$null.ixs",
         "ie_2147483648.cbt", "ie_9223372036854775808$null.ixs",
@@ -885,7 +885,7 @@ public class ComponentIdAllocationTest {
         "ytdb-p28-index-33554432-tree-data.cbt",
         "ytdb-p28-configuration-33554432-data.cd",
         "ytdb-p28-index-9000-unknown.cbt"}) {
-      create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+      create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
       try (var session = open()) {
         session.getStorage().getWriteCache().addFile(file);
       }
@@ -901,8 +901,8 @@ public class ComponentIdAllocationTest {
 
   // Persisted raw engine ids above 25 bits must fail before an engine attempts to open its files.
   @Test
-  public void layout28ColdOpenRejectsOversizedPersistedEngineEntry() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+  public void layout30ColdOpenRejectsOversizedPersistedEngineEntry() throws Exception {
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
       var entry = new IndexEngineData(
@@ -917,10 +917,10 @@ public class ComponentIdAllocationTest {
     assertStorageFailureNames(assertThrows(DatabaseException.class, this::open), "oversized-entry");
   }
 
-  // Overflow-shaped names remain nonmatches in layout 27, even after a real cold reopen.
+  // Overflow-shaped names remain nonmatches in layout 29, even after a real cold reopen.
   @Test
-  public void layout27ColdOpenIgnoresLegacyNumericOverflow() throws Exception {
-    create(StorageFormat.LAYOUT_27, DatabaseType.DISK);
+  public void layout29ColdOpenIgnoresLegacyNumericOverflow() throws Exception {
+    create(StorageFormat.LAYOUT_29, DatabaseType.DISK);
     final long before;
     try (var session = open()) {
       var storage = session.getStorage();
@@ -932,7 +932,7 @@ public class ComponentIdAllocationTest {
     ytdb = (YouTrackDBImpl) YourTracks.instance(directory);
     try (var session = open()) {
       var storage = session.getStorage();
-      assertEquals(27, storage.getStorageFormat().layoutVersion());
+      assertEquals(29, storage.getStorageFormat().layoutVersion());
       assertEquals(before, hwm(storage, PageFileKind.INDEX_ENGINE));
       assertEquals(before + 1, allocate(storage, PageFileKind.INDEX_ENGINE));
     }
@@ -940,8 +940,8 @@ public class ComponentIdAllocationTest {
 
   // A negative persisted file base id is corruption, not an absent-id sentinel.
   @Test
-  public void layout28ColdOpenRejectsNegativePersistedEngineEntry() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+  public void layout30ColdOpenRejectsNegativePersistedEngineEntry() throws Exception {
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
       var entry = new IndexEngineData(
@@ -958,8 +958,8 @@ public class ComponentIdAllocationTest {
 
   // The maximum legal evidence loads without counter writes and exhausts all three allocators.
   @Test
-  public void layout28MaximumRegisteredEvidenceLoadsAndRefusesNextAllocation() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+  public void layout30MaximumRegisteredEvidenceLoadsAndRefusesNextAllocation() throws Exception {
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     final int[] counters;
     try (var session = open()) {
       var storage = session.getStorage();
@@ -983,8 +983,8 @@ public class ComponentIdAllocationTest {
 
   // Both construction routes enforce ownership before init can change ids, metrics or strategy.
   @Test
-  public void layout28ConfigureRejectsOwnerReplacementBeforeAnyMutation() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.MEMORY);
+  public void layout30ConfigureRejectsOwnerReplacementBeforeAnyMutation() throws Exception {
+    create(StorageFormat.LAYOUT_30, DatabaseType.MEMORY);
     try (var session = open()) {
       var storage = session.getStorage();
       for (boolean explicit : new boolean[] {true, false}) {
@@ -1022,10 +1022,10 @@ public class ComponentIdAllocationTest {
     }
   }
 
-  // Layout 27 retains reconfiguration, including clearing a previously supplied owner.
+  // Layout 29 retains reconfiguration, including clearing a previously supplied owner.
   @Test
-  public void layout27ConfigureKeepsLegacyReassignment() throws Exception {
-    create(StorageFormat.LAYOUT_27, DatabaseType.MEMORY);
+  public void layout29ConfigureKeepsLegacyReassignment() throws Exception {
+    create(StorageFormat.LAYOUT_29, DatabaseType.MEMORY);
     try (var session = open()) {
       var storage = session.getStorage();
       var collection = new PaginatedCollectionV2("legacy", storage);
@@ -1039,10 +1039,10 @@ public class ComponentIdAllocationTest {
     }
   }
 
-  // The actual reuse caller accepts the stored layout 28 owner and rejects retargeting.
+  // The actual reuse caller accepts the stored layout 30 owner and rejects retargeting.
   @Test
   public void createCollectionFromConfigReuseKeepsThePublishedOwner() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.MEMORY);
+    create(StorageFormat.LAYOUT_30, DatabaseType.MEMORY);
     try (var session = open()) {
       var storage = session.getStorage();
       int id = session.addCollection("reusedconfiguration");
@@ -1077,7 +1077,7 @@ public class ComponentIdAllocationTest {
   // Refresh, rename and a happens-before handoff must retain the shared epoch and owner.
   @Test
   public void preparedFamilyKeepsOneAcquiredLockAndEpochAndSeparateTrees() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.MEMORY);
+    create(StorageFormat.LAYOUT_30, DatabaseType.MEMORY);
     try (var session = open()) {
       var storage = session.getStorage();
       int owner = allocate(storage, PageFileKind.COLLECTION);
@@ -1192,7 +1192,7 @@ public class ComponentIdAllocationTest {
   @Test
   public void productionOrdinaryFamiliesUseComputedIdsOnDiskAndMemory() throws Exception {
     for (var type : new DatabaseType[] {DatabaseType.DISK, DatabaseType.MEMORY}) {
-      create(StorageFormat.LAYOUT_28, type);
+      create(StorageFormat.LAYOUT_30, type);
       try (var session = open()) {
         var storage = session.getStorage();
         for (var collection : storage.getCollectionInstances()) {
@@ -1224,7 +1224,7 @@ public class ComponentIdAllocationTest {
   @Test
   public void productionRenameRetainsFilesAndSeparatesReusedDisplayNames() throws Exception {
     for (var type : new DatabaseType[] {DatabaseType.DISK, DatabaseType.MEMORY}) {
-      create(StorageFormat.LAYOUT_28, type);
+      create(StorageFormat.LAYOUT_30, type);
       int id;
       com.jetbrains.youtrackdb.internal.core.db.record.record.RID rid;
       com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkBagPointer pointer;
@@ -1311,7 +1311,7 @@ public class ComponentIdAllocationTest {
   // preserve updated record contents, and allow further writes and reads.
   @Test
   public void ordinaryColdReopenRebuildsMissingAuxiliariesAtComputedIds() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     int id;
     java.util.Map<String, Long> files;
     var expected =
@@ -1412,7 +1412,7 @@ public class ComponentIdAllocationTest {
   // Owner-aware dispatch must reject the same unsupported versions as the legacy route.
   @Test
   public void ownerAwareFactoryPreservesVersionChecks() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.MEMORY);
+    create(StorageFormat.LAYOUT_30, DatabaseType.MEMORY);
     try (var session = open()) {
       var storage = session.getStorage();
       var legacy = StorageCollectionFactory.createCollection("legacyfactory", 6, 3, storage);
@@ -1438,7 +1438,7 @@ public class ComponentIdAllocationTest {
   // Production creation and cold open use computed registrations for every ordinary role.
   @Test
   public void productionCollectionNamesRemainUnchangedAcrossColdReopen() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     final int id;
     final java.util.Map<String, Long> registered = new HashMap<>();
     try (var session = open()) {
@@ -1470,7 +1470,7 @@ public class ComponentIdAllocationTest {
   // Explicit add, metadata updates, slot reuse and cold load must preserve independent identities.
   @Test
   public void collectionIdentitySurvivesUpdatesSlotReuseAndReopen() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     var expected = new HashMap<Integer, Integer>();
     try (var session = open()) {
       var storage = session.getStorage();
@@ -1503,7 +1503,7 @@ public class ComponentIdAllocationTest {
   // Reconciliation allocates during commit, not provisional class creation. Failed apply burns ids.
   @Test
   public void schemaCommitAllocatesAndFailedCommitBurnsCollectionIdentities() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
       int before = counter(storage, PageFileKind.COLLECTION);
@@ -1547,7 +1547,7 @@ public class ComponentIdAllocationTest {
   // A rollback after physical creation restores the persistent counter, but not the live watermark.
   @Test
   public void rolledBackCollectionCreationBurnsItsComponentId() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
       int before = counter(storage, PageFileKind.COLLECTION);
@@ -1573,8 +1573,8 @@ public class ComponentIdAllocationTest {
 
   // Production layout creation and metadata updates keep version zero and never create a counter.
   @Test
-  public void layout27CollectionCreationAndUpdatesNeverAllocateComponentIds() throws Exception {
-    create(StorageFormat.LAYOUT_27, DatabaseType.DISK);
+  public void layout29CollectionCreationAndUpdatesNeverAllocateComponentIds() throws Exception {
+    create(StorageFormat.LAYOUT_29, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
       int id = session.addCollection("legacyidentity");
@@ -1597,16 +1597,16 @@ public class ComponentIdAllocationTest {
     }
   }
 
-  // A layout 28 writer must reject an absent id before changing the stored entry or counter.
+  // A layout 30 writer must reject an absent id before changing the stored entry or counter.
   @Test
-  public void layout28CollectionWriteRejectsMissingIdentity() throws Exception {
-    assertMismatchedCollectionWriteRejected(StorageFormat.LAYOUT_28, null);
+  public void layout30CollectionWriteRejectsMissingIdentity() throws Exception {
+    assertMismatchedCollectionWriteRejected(StorageFormat.LAYOUT_30, null);
   }
 
-  // A layout 27 writer must reject even a present zero id without changing legacy metadata.
+  // A layout 29 writer must reject even a present zero id without changing legacy metadata.
   @Test
-  public void layout27CollectionWriteRejectsPresentIdentity() throws Exception {
-    assertMismatchedCollectionWriteRejected(StorageFormat.LAYOUT_27, 0);
+  public void layout29CollectionWriteRejectsPresentIdentity() throws Exception {
+    assertMismatchedCollectionWriteRejected(StorageFormat.LAYOUT_29, 0);
   }
 
   private void assertMismatchedCollectionWriteRejected(StorageFormat format, Integer mismatchedId)
@@ -1619,7 +1619,7 @@ public class ComponentIdAllocationTest {
       id = session.addCollection("mismatchedwrite");
       var original = storedCollection(storage, id);
       originalId = original.getComponentId();
-      int before = format == StorageFormat.LAYOUT_28
+      int before = format == StorageFormat.LAYOUT_30
           ? counter(storage, PageFileKind.COLLECTION) : 0;
       var collection = storage.getCollectionInstances().stream()
           .filter(c -> c.getId() == id).findFirst().orElseThrow();
@@ -1653,7 +1653,7 @@ public class ComponentIdAllocationTest {
               "collection_" + id, op);
           assertEquals(entryBefore.second, entryAfter.second);
           assertArrayEquals((byte[]) entryBefore.first, (byte[]) entryAfter.first);
-          if (format == StorageFormat.LAYOUT_28) {
+          if (format == StorageFormat.LAYOUT_30) {
             assertEquals(before,
                 config(storage).getComponentIdCounter(PageFileKind.COLLECTION, op));
           } else {
@@ -1665,7 +1665,7 @@ public class ComponentIdAllocationTest {
         storage.stateLock.writeLock().unlock();
       }
       assertCollectionIdentity(storage, id, originalId, originalId == null ? 0 : 1);
-      if (format == StorageFormat.LAYOUT_28) {
+      if (format == StorageFormat.LAYOUT_30) {
         assertEquals(before, counter(storage, PageFileKind.COLLECTION));
       } else {
         assertEquals(0, hwm(storage, PageFileKind.COLLECTION));
@@ -1681,12 +1681,12 @@ public class ComponentIdAllocationTest {
   // Cold load rejects both directions of layout mismatch with the offending collection name.
   @Test
   public void coldLoadRejectsCollectionIdentityLayoutMismatch() throws Exception {
-    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_27, StorageFormat.LAYOUT_28}) {
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30}) {
       create(format, DatabaseType.DISK);
       try (var session = open()) {
         var storage = session.getStorage();
         int id = session.addCollection("mismatchedidentity");
-        replaceCollectionIdentity(storage, id, format == StorageFormat.LAYOUT_28 ? null : 0);
+        replaceCollectionIdentity(storage, id, format == StorageFormat.LAYOUT_30 ? null : 0);
       }
       ytdb.close();
       ytdb = (YouTrackDBImpl) YourTracks.instance(directory);
@@ -1701,7 +1701,7 @@ public class ComponentIdAllocationTest {
   // Zero is a present identity, not a missing identity. Load and update must retain it.
   @Test
   public void coldLoadAcceptsPresentZeroComponentIdentity() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     final int id;
     try (var session = open()) {
       id = session.addCollection("zeroidentity");
@@ -1743,7 +1743,7 @@ public class ComponentIdAllocationTest {
   @Test
   public void failedPublicDropProtectsSlotNameAndRecordsOnDiskAndMemory() throws Exception {
     for (var type : new DatabaseType[] {DatabaseType.DISK, DatabaseType.MEMORY}) {
-      create(StorageFormat.LAYOUT_28, type);
+      create(StorageFormat.LAYOUT_30, type);
       int id;
       Integer owner;
       com.jetbrains.youtrackdb.internal.core.db.record.record.RID rid;
@@ -1826,12 +1826,12 @@ public class ComponentIdAllocationTest {
   // skip commitChanges entirely. A commitChanges exception must keep the rollback flag clear.
   @Test
   public void publicDropRollbackBoundariesOnBothLayoutsAndEngines() throws Exception {
-    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_27, StorageFormat.LAYOUT_28}) {
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30}) {
       for (var type : new DatabaseType[] {DatabaseType.DISK, DatabaseType.MEMORY}) {
         for (var phase : new String[] {"capture", "delete", "registry", "tree", "restore", "error",
             "occupied", "commit", "errorRestore"}) {
           if ((phase.equals("capture") || phase.equals("errorRestore"))
-              && format == StorageFormat.LAYOUT_27) {
+              && format == StorageFormat.LAYOUT_29) {
             continue;
           }
           create(format, type);
@@ -1871,7 +1871,7 @@ public class ComponentIdAllocationTest {
             final var initialCollection = original;
             var owner = realOperations.calculateInsideAtomicOperation(
                 op -> ((LinkCollectionsBTreeManagerShared) realTrees)
-                    .captureOwner(id, format == StorageFormat.LAYOUT_28
+                    .captureOwner(id, format == StorageFormat.LAYOUT_30
                         ? ((PaginatedCollection) initialCollection).generateCollectionConfig()
                             .getComponentId()
                         : null, op));
@@ -1910,7 +1910,7 @@ public class ComponentIdAllocationTest {
                 }
                 throw expected;
               };
-              if (format == StorageFormat.LAYOUT_28) {
+              if (format == StorageFormat.LAYOUT_30) {
                 org.mockito.Mockito.doAnswer(failAfterTree).when(trees).deleteComponent(
                     org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
               } else {
@@ -1920,7 +1920,7 @@ public class ComponentIdAllocationTest {
               }
             }
             org.mockito.stubbing.Answer<Object> restore = call -> {
-              if (format == StorageFormat.LAYOUT_28) {
+              if (format == StorageFormat.LAYOUT_30) {
                 assertNull(runtimeSlot(storage, id));
               } else {
                 assertNotNull(runtimeSlot(storage, id));
@@ -1930,7 +1930,7 @@ public class ComponentIdAllocationTest {
               }
               return call.callRealMethod();
             };
-            if (format == StorageFormat.LAYOUT_28) {
+            if (format == StorageFormat.LAYOUT_30) {
               org.mockito.Mockito.doAnswer(restore).when(trees).restoreComponent(
                   org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
             } else {
@@ -1951,7 +1951,7 @@ public class ComponentIdAllocationTest {
                 assertSame(unexpectedOccupant, runtimeSlot(storage, id));
                 assertEquals(1, expected.getSuppressed().length);
               } else if (phase.equals("commit") || phase.equals("errorRestore")
-                  || (phase.equals("restore") && format == StorageFormat.LAYOUT_28)) {
+                  || (phase.equals("restore") && format == StorageFormat.LAYOUT_30)) {
                 assertNull(runtimeSlot(storage, id));
               } else {
                 assertSame(original, runtimeSlot(storage, id));
@@ -1967,7 +1967,7 @@ public class ComponentIdAllocationTest {
               }
               assertEquals(phase.equals("error") || phase.equals("errorRestore")
                   || ((phase.equals("restore") || phase.equals("occupied"))
-                      && format == StorageFormat.LAYOUT_28),
+                      && format == StorageFormat.LAYOUT_30),
                   storage.isInError());
               if (phase.equals("error") || phase.equals("errorRestore")) {
                 var errorField = AbstractStorage.class.getDeclaredField("error");
@@ -1982,7 +1982,7 @@ public class ComponentIdAllocationTest {
               }
               if (phase.equals("restore") || phase.equals("errorRestore")) {
                 assertTrue(java.util.Arrays.asList(expected.getSuppressed()).contains(secondary));
-              } else if (phase.equals("tree") && format == StorageFormat.LAYOUT_28) {
+              } else if (phase.equals("tree") && format == StorageFormat.LAYOUT_30) {
                 var restored = realOperations.calculateInsideAtomicOperation(
                     op -> ((LinkCollectionsBTreeManagerShared) realTrees)
                         .captureOwner(id, owner.componentId(), op));
@@ -2004,7 +2004,7 @@ public class ComponentIdAllocationTest {
   // collection resolution must happen only after rollback has republished the original object.
   @Test
   public void preallocationWaitsForDropRollbackBeforeResolvingCollection() throws Exception {
-    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_27, StorageFormat.LAYOUT_28}) {
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30}) {
       for (var type : new DatabaseType[] {DatabaseType.DISK, DatabaseType.MEMORY}) {
         create(format, type);
         try (var session = open()) {
@@ -2106,7 +2106,7 @@ public class ComponentIdAllocationTest {
   public void storedOnlyOwnerStillProtectsSlotAndName() throws Exception {
     for (var type : new DatabaseType[] {DatabaseType.DISK, DatabaseType.MEMORY}) {
       for (boolean cachedOwner : new boolean[] {true, false}) {
-        create(StorageFormat.LAYOUT_28, type);
+        create(StorageFormat.LAYOUT_30, type);
         try (var session = open()) {
           var storage = session.getStorage();
           int id = session.addCollection("storedonly");
@@ -2144,7 +2144,7 @@ public class ComponentIdAllocationTest {
   // Reopen first so the capture cannot rely on the manager's newly-created-owner cache.
   @Test
   public void publicAndSchemaDropsDeleteCapturedTreesAfterRegistryRemoval() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     int publicId;
     int schemaId;
     try (var session = open()) {
@@ -2182,7 +2182,7 @@ public class ComponentIdAllocationTest {
   // restored into the configuration slot. Ordinary files always belong to the failed capture.
   @Test
   public void failedCreationCleanupSeparatesFilesLoadedStateAndConfiguredOwner() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
       var manager =
@@ -2252,7 +2252,7 @@ public class ComponentIdAllocationTest {
   // while the cache still reports the failed drop. A same-operation replacement is legal.
   @Test
   public void operationVisibleOwnershipAllowsSameOperationReuse() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.DISK);
+    create(StorageFormat.LAYOUT_30, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
       int id = session.addCollection("sameoperation");
@@ -2300,7 +2300,7 @@ public class ComponentIdAllocationTest {
 
   private void schemaDropAndCreateReusesSlot(boolean failCommit) throws Exception {
     for (var type : new DatabaseType[] {DatabaseType.DISK, DatabaseType.MEMORY}) {
-      create(StorageFormat.LAYOUT_28, type);
+      create(StorageFormat.LAYOUT_30, type);
       int id;
       Integer expectedOwner;
       String expectedClass = failCommit ? "OriginalOwner" : "ReplacementOwner";
@@ -2407,30 +2407,30 @@ public class ComponentIdAllocationTest {
   // The second waits until B is published in A's slot before failing a later create.
   @Test
   public void identityReplacementCreationFailureRestoresPopulatedBag() throws Exception {
-    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_28, false);
+    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_30, false);
   }
 
   @Test
   public void identityReplacementLaterCreateFailureRestoresPopulatedBag() throws Exception {
-    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_28, true);
+    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_30, true);
   }
 
   // Legacy restoration uses only shared drop retention, including the memory-storage path.
   @Test
   public void legacyCreationFailureRestoresPopulatedBag() throws Exception {
-    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_27, false);
+    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_29, false);
   }
 
   @Test
   public void legacyLaterCreateFailureRestoresPopulatedBag() throws Exception {
-    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_27, true);
+    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_29, true);
   }
 
   // Ordinary listener exceptions poison storage before undo. Loaded cleanup and read-only A
   // restoration must still complete even though fresh component writes are rejected.
   @Test
   public void identityReplacementErrorStateStillRestoresOwner() throws Exception {
-    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_28, true, true);
+    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_30, true, true);
   }
 
   private void reconcileFailureRestoresOwner(StorageFormat format, boolean later) throws Exception {
@@ -2440,7 +2440,7 @@ public class ComponentIdAllocationTest {
   // Fail after B has a real tree but before its early undo capture receives the handle.
   @Test
   public void identityReplacementTreeCreationFailureRestoresPopulatedBag() throws Exception {
-    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_28, false, false, true);
+    reconcileFailureRestoresOwner(StorageFormat.LAYOUT_30, false, false, true);
   }
 
   private void reconcileFailureRestoresOwner(StorageFormat format, boolean later, boolean poison)
@@ -2520,7 +2520,7 @@ public class ComponentIdAllocationTest {
             return;
           }
           assertEquals(id, entry.id);
-          if (format == StorageFormat.LAYOUT_28) {
+          if (format == StorageFormat.LAYOUT_30) {
             assertFalse(originalId.equals(entry.getComponentId()));
             replacementId.set(entry.getComponentId());
           }
@@ -2556,7 +2556,7 @@ public class ComponentIdAllocationTest {
         if (poison) {
           assertTrue(storage.isInError());
         }
-        if (format == StorageFormat.LAYOUT_28) {
+        if (format == StorageFormat.LAYOUT_30) {
           assertNotNull(replacementId.get());
           var ownersField = manager.getClass().getDeclaredField("createdOwners");
           ownersField.setAccessible(true);
@@ -2629,7 +2629,7 @@ public class ComponentIdAllocationTest {
   public void reusedSlotCleanupRemovesPublishedOwnerWithoutRestoration() throws Exception {
     for (var type : new DatabaseType[] {DatabaseType.DISK, DatabaseType.MEMORY}) {
       for (boolean poison : new boolean[] {false, true}) {
-        create(StorageFormat.LAYOUT_28, type);
+        create(StorageFormat.LAYOUT_30, type);
         try (var session = open()) {
           var storage = session.getStorage();
           int id = session.addCollection("cleanuporiginal");
@@ -2705,7 +2705,7 @@ public class ComponentIdAllocationTest {
 
   private void assertMissingRequiredTreeDoesNotPublishOriginal(boolean ordinaryFailure)
       throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.MEMORY);
+    create(StorageFormat.LAYOUT_30, DatabaseType.MEMORY);
     try (var session = open()) {
       session
           .executeInTx(tx -> session.getMetadata().getSchema().createClass("MissingOriginal", 1));
@@ -2756,7 +2756,7 @@ public class ComponentIdAllocationTest {
   // Required identity-layout restoration rejects absence rather than silently accepting it.
   @Test
   public void identityRestoreRejectsMissingTreeButLegacyRestoreToleratesIt() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.MEMORY);
+    create(StorageFormat.LAYOUT_30, DatabaseType.MEMORY);
     try (var session = open()) {
       var storage = session.getStorage();
       int id = session.addCollection("missingtree");
@@ -2779,7 +2779,7 @@ public class ComponentIdAllocationTest {
   // Restoration must invalidate the creation-owner cache so captures and writers share one tree.
   @Test
   public void restoredTreeRetainsCapturedLockAndInvalidatesCachedCreationOwner() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.MEMORY);
+    create(StorageFormat.LAYOUT_30, DatabaseType.MEMORY);
     try (var session = open()) {
       int id = session.addCollection("restoredtree");
       var storage = session.getStorage();
@@ -2810,7 +2810,7 @@ public class ComponentIdAllocationTest {
   // A state read-lock re-entry cannot succeed, so the timeout makes that regression fail.
   @Test(timeout = 30000)
   public void ownerAwareBagAllocationDoesNotReenterStateLock() throws Exception {
-    create(StorageFormat.LAYOUT_28, DatabaseType.MEMORY);
+    create(StorageFormat.LAYOUT_30, DatabaseType.MEMORY);
     try (var session = open()) {
       int id = session.addCollection("lockedallocation");
       var storage = session.getStorage();
@@ -2832,10 +2832,10 @@ public class ComponentIdAllocationTest {
     }
   }
 
-  // Layout 27 retains its first-null allocator even when a stored configuration owns that slot.
+  // Layout 29 retains its first-null allocator even when a stored configuration owns that slot.
   @Test
-  public void layout27StillSelectsConfigurationOwnedNullSlot() throws Exception {
-    create(StorageFormat.LAYOUT_27, DatabaseType.DISK);
+  public void layout29StillSelectsConfigurationOwnedNullSlot() throws Exception {
+    create(StorageFormat.LAYOUT_29, DatabaseType.DISK);
     try (var session = open()) {
       var storage = session.getStorage();
       int id = session.addCollection("legacyslot");
@@ -2899,7 +2899,7 @@ public class ComponentIdAllocationTest {
   }
 
   private static void registerEvidence(AbstractStorage storage, int id) throws Exception {
-    assertEquals(28, storage.getStorageFormat().layoutVersion());
+    assertEquals(30, storage.getStorageFormat().layoutVersion());
     for (var kind : PageFileKind.values()) {
       assertTrue(counter(storage, kind) < id);
     }

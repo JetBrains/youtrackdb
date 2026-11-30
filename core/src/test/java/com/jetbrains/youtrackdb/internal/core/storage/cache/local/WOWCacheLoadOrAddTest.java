@@ -269,7 +269,7 @@ public class WOWCacheLoadOrAddTest {
     assertEquals(bytes.length, Files.size(backing));
   }
 
-  /** Only strict layout 28 rebuildable roles authorize reconstruction, never primary data. */
+  /** Only strict layout 30 rebuildable roles authorize reconstruction, never primary data. */
   @Test
   public void reconstructionPermissionRequiresRebuildableLogicalRole() {
     for (var role : PageFileRole.values()) {

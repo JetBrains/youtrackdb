@@ -266,7 +266,7 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
    */
   private volatile int id;
 
-  /** Stable layout 28 identity. Null for layout 27 and the configuration-owned collection. */
+  /** Stable layout 30 identity. Null for layout 29 and the configuration-owned collection. */
   private Integer componentId;
   private final @Nullable PageFileIdentity dataIdentity;
   private volatile long approximateRecordsCount;
@@ -389,7 +389,7 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
             storage.getName(), "Cannot replace collection page-file owner");
       }
     } else if (storage.getStorageFormat()
-        == StorageFormat.LAYOUT_28
+        == StorageFormat.LAYOUT_30
         && this.componentId != null && !this.componentId.equals(componentId)) {
       // Legacy construction receives its owner at registration. Never retarget that live object.
       throw new StorageException(
