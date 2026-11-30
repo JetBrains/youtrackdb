@@ -106,14 +106,17 @@ public final class BTreeMultiValueIndexEngine
 
     if (version == 1 || version == 2 || version == 3) {
       throw new IllegalArgumentException("Unsupported version of index : " + version);
-    } else if (version == 4) {
+    } else if (version == IMPLICIT_VERSION || version == LAZY_PAGES_VERSION) {
+      final var formatPolicy = version == LAZY_PAGES_VERSION
+          ? BTree.FormatPolicy.LAZY_PAGES : BTree.FormatPolicy.EAGER_PAGES;
       final boolean roleAware = storage.getStorageFormat() == StorageFormat.LAYOUT_28;
       svTree = roleAware
           ? new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
               storage.getComponentsFactory().binarySerializerFactory,
               new PageFileIdentity(PageFileRole.INDEX_DATA, fileBaseId),
-              new PageFileIdentity(PageFileRole.INDEX_NULL_BUCKET, fileBaseId))
-          : new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage);
+              new PageFileIdentity(PageFileRole.INDEX_NULL_BUCKET, fileBaseId), formatPolicy)
+          : new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, formatPolicy,
+              storage);
       svTree.setHistoryFileBaseId(this.fileBaseId);
       // User-facing diagnostics report the index's logical name, never the ie_<n> file stems.
       svTree.setDisplayName(name);
@@ -121,8 +124,9 @@ public final class BTreeMultiValueIndexEngine
           ? new BTree<>(nullTreeName, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
               storage.getComponentsFactory().binarySerializerFactory,
               new PageFileIdentity(PageFileRole.NULL_KEY_DATA, fileBaseId),
-              new PageFileIdentity(PageFileRole.NULL_KEY_NULL_BUCKET, fileBaseId))
-          : new BTree<>(nullTreeName, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage);
+              new PageFileIdentity(PageFileRole.NULL_KEY_NULL_BUCKET, fileBaseId), formatPolicy)
+          : new BTree<>(nullTreeName, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION,
+              formatPolicy, storage);
       nullTree.setHistoryFileBaseId(this.fileBaseId);
       nullTree.setDisplayName(name + AbstractStorage.NULL_TREE_SUFFIX);
       // Explicit null-tree identity for the tombstone-GC snapshot lookup — the component name

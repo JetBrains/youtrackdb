@@ -17,11 +17,22 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.exception.CommandInterruptedException;
 import com.jetbrains.youtrackdb.internal.core.exception.ConfigurationException;
 import com.jetbrains.youtrackdb.internal.core.exception.InconsistentStorageMetadataException;
+import com.jetbrains.youtrackdb.internal.core.index.Index;
 import com.jetbrains.youtrackdb.internal.core.index.IndexAbstract;
+import com.jetbrains.youtrackdb.internal.core.index.IndexEngineTestSupport;
+import com.jetbrains.youtrackdb.internal.core.index.IndexNotUnique;
+import com.jetbrains.youtrackdb.internal.core.index.engine.BaseIndexEngine;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeMultiValueIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree.FormatPolicy;
 import java.io.File;
 import java.util.ArrayList;
 import org.apache.commons.io.FileUtils;
@@ -140,6 +151,173 @@ public class IndexEngineFileBaseIdTest {
       assertEquals("the first post-reopen allocation must continue the sequence",
           floorBeforeClose + 1, newEngineData.getFileBaseId());
     }
+  }
+
+  /** Immediate creation stores version 5, selects its policy, and allocates the tree pages. */
+  @Test
+  public void immediateCreationPersistsVersion5AndAllocatesPages() throws Exception {
+    var dbName = "indexImmediate5";
+    ytdb.create(dbName, DatabaseType.DISK, ADMIN, PWD, "admin");
+
+    try (var session = (DatabaseSessionEmbedded) ytdb.open(dbName, ADMIN, PWD)) {
+      createIndexedClass(session, "Immediate");
+      var engineData = assertPersistedVersions(session, "Immediate.val", 5, 5);
+      assertLiveTreePolicies(session, "Immediate.val", FormatPolicy.LAZY_PAGES);
+      assertTreePages(session.getStorage(), engineData, PageFileRole.INDEX_DATA,
+          PageFileRole.INDEX_NULL_BUCKET, "");
+    }
+  }
+
+  /** Deferred creation stores version 5 and selects its policy for both allocated trees. */
+  @Test
+  public void deferredCreationPersistsVersion5AndAllocatesPages() throws Exception {
+    var dbName = "indexDeferred5";
+    ytdb.create(dbName, DatabaseType.DISK, ADMIN, PWD, "admin");
+
+    try (var session = (DatabaseSessionEmbedded) ytdb.open(dbName, ADMIN, PWD)) {
+      var cls = session.createClass("Deferred");
+      cls.createProperty("val", PropertyType.STRING);
+      session.executeInTx(
+          tx -> cls.createIndex("Deferred.val", SchemaClass.INDEX_TYPE.NOTUNIQUE, "val"));
+
+      var engineData = assertPersistedVersions(session, "Deferred.val", 5, 5);
+      assertLiveTreePolicies(session, "Deferred.val", FormatPolicy.LAZY_PAGES);
+      assertTreePages(session.getStorage(), engineData, PageFileRole.INDEX_DATA,
+          PageFileRole.INDEX_NULL_BUCKET, "");
+      assertTreePages(session.getStorage(), engineData, PageFileRole.NULL_KEY_DATA,
+          PageFileRole.NULL_KEY_NULL_BUCKET, AbstractStorage.NULL_TREE_SUFFIX);
+    }
+  }
+
+  /** Cold open uses engine versions for policy. Rebuild keeps agreeing records and policy. */
+  @Test
+  public void coldOpenAndRebuildPreserveVersionsAndPolicies()
+      throws Exception {
+    var dbName = "indexVersionReopen";
+    ytdb.create(dbName, DatabaseType.DISK, ADMIN, PWD, "admin");
+
+    try (var session = (DatabaseSessionEmbedded) ytdb.open(dbName, ADMIN, PWD)) {
+      var explicitClass = session.createClass("Explicit");
+      explicitClass.createProperty("val", PropertyType.STRING);
+      explicitClass.createIndex("Explicit.val", SchemaClass.INDEX_TYPE.NOTUNIQUE, "val");
+      createIndexedClass(session, "Implicit");
+      createIndexedClass(session, "Missing");
+      for (var cls : new String[] {"Explicit", "Implicit", "Missing"}) {
+        session.executeInTx(tx -> tx.newEntity(cls).setProperty("val", "key"));
+      }
+
+      // All supported formats share the same eager page layout. Change only the stored metadata
+      // to make the fixture match a database written with an implicit version.
+      var legacy = readEngineData(session, "Implicit.val");
+      var storage = session.getStorage();
+      var config = (CollectionBasedStorageConfiguration) storage.configuration;
+      storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
+        config.deleteIndexEngine(op, legacy.getName());
+        config.addIndexEngine(op, legacy.getName(), new IndexEngineData(
+            legacy.getIndexId(), legacy.getFileBaseId(), legacy.getName(), legacy.getAlgorithm(),
+            legacy.getIndexType(), legacy.getDurableInNonTxMode(), -1, legacy.getApiVersion(),
+            legacy.isMultivalue(), legacy.getValueSerializerId(), legacy.getKeySerializedId(),
+            legacy.isAutomatic(), legacy.getKeyTypes(), legacy.isNullValuesSupport(),
+            legacy.getKeySize(), legacy.getEncryption(), legacy.getEncryptionOptions(),
+            legacy.getEngineProperties()));
+      });
+
+      var manager = session.getSharedContext().getIndexManager();
+      session.executeInTx(tx -> {
+        tx.loadEntity(manager.getIndex("Implicit.val").getIdentity())
+            .setInt(Index.INDEX_VERSION, -1);
+        tx.loadEntity(manager.getIndex("Missing.val").getIdentity())
+            .removeProperty(Index.INDEX_VERSION);
+      });
+    }
+
+    ytdb.close();
+    ytdb = (YouTrackDBImpl) YourTracks.instance(testDir);
+
+    try (var session = (DatabaseSessionEmbedded) ytdb.open(dbName, ADMIN, PWD)) {
+      assertPersistedVersions(session, "Explicit.val", 5, 5);
+      assertPersistedVersions(session, "Implicit.val", -1, -1);
+      assertPersistedVersions(session, "Missing.val", 5, null);
+      assertLiveTreePolicies(session, "Explicit.val", FormatPolicy.LAZY_PAGES);
+      assertLiveTreePolicies(session, "Implicit.val", FormatPolicy.EAGER_PAGES);
+      assertLiveTreePolicies(session, "Missing.val", FormatPolicy.LAZY_PAGES);
+
+      var manager = session.getSharedContext().getIndexManager();
+      var explicit = (IndexNotUnique) manager.getIndex("Explicit.val");
+      var implicit = manager.getIndex("Implicit.val");
+      var missing = manager.getIndex("Missing.val");
+      assertEquals(5, explicit.getVersion());
+      assertEquals(-1, implicit.getVersion());
+      assertEquals(1, missing.getVersion());
+      session.executeInTx(tx -> {
+        assertFalse(explicit.get(session, "key").isEmpty());
+        assertNotNull(implicit.get(session, "key"));
+        assertNotNull(missing.get(session, "key"));
+      });
+
+      explicit.rebuild(session);
+      assertPersistedVersions(session, "Explicit.val", 5, 5);
+      assertLiveTreePolicies(session, "Explicit.val", FormatPolicy.LAZY_PAGES);
+      implicit.rebuild(session);
+      assertPersistedVersions(session, "Implicit.val", -1, -1);
+      assertLiveTreePolicies(session, "Implicit.val", FormatPolicy.EAGER_PAGES);
+      session.executeInTx(tx -> {
+        assertFalse(explicit.get(session, "key").isEmpty());
+        assertNotNull(implicit.get(session, "key"));
+      });
+    }
+  }
+
+  private static void assertLiveTreePolicies(DatabaseSessionEmbedded session, String name,
+      FormatPolicy expected) throws ReflectiveOperationException {
+    var engine = IndexEngineTestSupport.engine(session, name);
+    if (engine instanceof BTreeMultiValueIndexEngine) {
+      assertTreePolicy(engine, "svTree", expected);
+      assertTreePolicy(engine, "nullTree", expected);
+    } else {
+      assertTreePolicy(engine, "sbTree", expected);
+    }
+  }
+
+  private static void assertTreePolicy(BaseIndexEngine engine, String fieldName,
+      FormatPolicy expected) throws ReflectiveOperationException {
+    var field = engine.getClass().getDeclaredField(fieldName);
+    field.setAccessible(true);
+    var tree = (BTree<?>) field.get(engine);
+    assertEquals(engine.getName() + " " + fieldName + " policy", expected, tree.getFormatPolicy());
+  }
+
+  private static IndexEngineData assertPersistedVersions(DatabaseSessionEmbedded session,
+      String name, int engineVersion, Integer descriptorVersion) throws Exception {
+    var index = session.getSharedContext().getIndexManager().getIndex(name);
+    var storedDescriptorVersion = session.computeInTx(
+        tx -> tx.loadEntity(index.getIdentity()).<Integer>getProperty(Index.INDEX_VERSION));
+    assertEquals(name + " descriptor version", descriptorVersion, storedDescriptorVersion);
+    var data = readEngineData(session, name);
+    assertEquals(name + " engine data version", engineVersion, data.getVersion());
+    return data;
+  }
+
+  private static IndexEngineData readEngineData(DatabaseSessionEmbedded session, String name)
+      throws Exception {
+    var storage = session.getStorage();
+    return storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
+        op -> storage.configuration.getIndexEngine(name, -1, op));
+  }
+
+  private static void assertTreePages(AbstractStorage storage, IndexEngineData data,
+      PageFileRole dataRole, PageFileRole bucketRole, String suffix) {
+    assertPageCount(storage, data.getFileBaseId(), dataRole, suffix, ".cbt", 2);
+    assertPageCount(storage, data.getFileBaseId(), bucketRole, suffix, ".nbt", 1);
+  }
+
+  private static void assertPageCount(AbstractStorage storage, int baseId, PageFileRole role,
+      String suffix, String extension, long expected) {
+    var fileName = storage.getStorageFormat() == StorageFormat.LAYOUT_28
+        ? PageFileNames.layout28(new PageFileIdentity(role, baseId))
+        : AbstractStorage.indexEngineFileStem(baseId) + suffix + extension;
+    var cache = storage.getWriteCache();
+    assertEquals(fileName, expected, cache.getFilledUpTo(cache.fileIdByName(fileName)));
   }
 
   /**

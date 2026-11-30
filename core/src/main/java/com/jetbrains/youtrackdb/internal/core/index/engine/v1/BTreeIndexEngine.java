@@ -10,7 +10,9 @@ import javax.annotation.Nullable;
 
 public interface BTreeIndexEngine extends V1IndexEngine {
 
-  int VERSION = 4;
+  // Negative versions in persisted definitions refer to this format, not the latest format.
+  int IMPLICIT_VERSION = 4;
+  int LAZY_PAGES_VERSION = 5;
 
   /**
    * The engine's stable, never-reused file base id: every storage-component name of the engine's

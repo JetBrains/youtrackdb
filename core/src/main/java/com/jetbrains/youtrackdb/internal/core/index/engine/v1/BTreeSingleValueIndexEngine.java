@@ -90,14 +90,17 @@ public final class BTreeSingleValueIndexEngine
     this.storage = storage;
     this.engineReference = storage.allocateIndexEngineReference(id, API_VERSION);
 
-    if (version == 3 || version == 4) {
+    if (version == 3 || version == IMPLICIT_VERSION || version == LAZY_PAGES_VERSION) {
+      final var formatPolicy = version == LAZY_PAGES_VERSION
+          ? BTree.FormatPolicy.LAZY_PAGES : BTree.FormatPolicy.EAGER_PAGES;
       final var stem = AbstractStorage.indexEngineFileStem(fileBaseId);
       this.sbTree = storage.getStorageFormat() == StorageFormat.LAYOUT_28
           ? new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
               storage.getComponentsFactory().binarySerializerFactory,
               new PageFileIdentity(PageFileRole.INDEX_DATA, fileBaseId),
-              new PageFileIdentity(PageFileRole.INDEX_NULL_BUCKET, fileBaseId))
-          : new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage);
+              new PageFileIdentity(PageFileRole.INDEX_NULL_BUCKET, fileBaseId), formatPolicy)
+          : new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, formatPolicy,
+              storage);
       this.sbTree.setHistoryFileBaseId(this.fileBaseId);
       // User-facing diagnostics report the index's logical name, never the ie_<n> file stem.
       this.sbTree.setDisplayName(name);

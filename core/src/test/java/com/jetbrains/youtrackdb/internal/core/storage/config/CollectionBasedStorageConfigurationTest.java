@@ -50,6 +50,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -106,6 +107,10 @@ public class CollectionBasedStorageConfigurationTest {
             var field = AbstractStorage.class.getDeclaredField("configuration");
             field.setAccessible(true);
             var configuration = (CollectionBasedStorageConfiguration) field.get(selected);
+            var treeField = CollectionBasedStorageConfiguration.class.getDeclaredField("btree");
+            treeField.setAccessible(true);
+            assertEquals(BTree.FormatPolicy.EAGER_PAGES,
+                ((BTree<?>) treeField.get(configuration)).getFormatPolicy());
             selected.getAtomicOperationsManager().executeInsideAtomicOperation(
                 op -> configuration.setProperty(op, "activation", "persisted"));
           }

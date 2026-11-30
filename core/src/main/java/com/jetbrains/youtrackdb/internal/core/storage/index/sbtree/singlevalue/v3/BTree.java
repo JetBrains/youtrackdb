@@ -135,12 +135,24 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   // the config b-tree, and any other non-engine use.
   private volatile boolean nullTree;
 
+  public enum FormatPolicy {
+    EAGER_PAGES, LAZY_PAGES
+  }
+
+  private final FormatPolicy formatPolicy;
+
   public BTree(
       @Nonnull final String name,
       final String dataFileExtension,
       final String nullFileExtension,
       final AbstractStorage storage) {
+    this(name, dataFileExtension, nullFileExtension, FormatPolicy.EAGER_PAGES, storage);
+  }
+
+  public BTree(String name, String dataFileExtension, String nullFileExtension,
+      FormatPolicy formatPolicy, AbstractStorage storage) {
     super(storage, name, dataFileExtension, name + dataFileExtension, true);
+    this.formatPolicy = formatPolicy;
     this.dataIdentity = null;
     this.nullIdentity = null;
     acquireExclusiveLock();
@@ -168,6 +180,13 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   public BTree(String name, String dataFileExtension, String nullFileExtension,
       AbstractStorage storage, BinarySerializerFactory serializerFactory,
       PageFileIdentity dataIdentity, PageFileIdentity nullIdentity) {
+    this(name, dataFileExtension, nullFileExtension, storage, serializerFactory,
+        dataIdentity, nullIdentity, FormatPolicy.EAGER_PAGES);
+  }
+
+  public BTree(String name, String dataFileExtension, String nullFileExtension,
+      AbstractStorage storage, BinarySerializerFactory serializerFactory,
+      PageFileIdentity dataIdentity, PageFileIdentity nullIdentity, FormatPolicy formatPolicy) {
     super(storage, name, dataFileExtension,
         dataIdentity == null ? name + dataFileExtension : PageFileNames.layout28(dataIdentity),
         true);
@@ -176,12 +195,17 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     this.nullFileExtension = nullFileExtension;
     this.dataIdentity = dataIdentity;
     this.nullIdentity = nullIdentity;
+    this.formatPolicy = formatPolicy;
     acquireExclusiveLock();
     try {
       this.serializerFactory = serializerFactory;
     } finally {
       releaseExclusiveLock();
     }
+  }
+
+  public FormatPolicy getFormatPolicy() {
+    return formatPolicy;
   }
 
   private static void validateTreeIdentities(AbstractStorage storage,
