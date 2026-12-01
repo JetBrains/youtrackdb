@@ -3125,7 +3125,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         // MARKER — demote if no active snapshot entries exist
         if (key instanceof CompositeKey compositeKey
             && !hasActiveSnapshotEntries(compositeKey, isNullTree, lwm)) {
-          // Demote in-place on the page (WAL-tracked via setLongValue)
+          // Demotion registers no page operation. The survivor append or split logs its bytes.
           keyBucket.demoteSnapshotMarkerValue(
               i, keySerializer, serializerFactory);
         }
@@ -3157,9 +3157,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         : "Survivors (" + survivors.size()
             + ") cannot exceed original bucket size (" + bucketSize + ")";
 
-    keyBucket.clear();
+    keyBucket.shrink(0, keySerializer, serializerFactory);
     assert keyBucket.size() == 0
-        : "Bucket must be empty after clear(), got " + keyBucket.size();
+        : "Bucket must be empty after shrink to zero, got " + keyBucket.size();
     keyBucket.addAll(survivors, keySerializer);
     assert keyBucket.size() == survivors.size()
         : "Bucket size after rebuild (" + keyBucket.size()
