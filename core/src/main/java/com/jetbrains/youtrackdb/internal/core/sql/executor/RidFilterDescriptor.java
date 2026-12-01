@@ -38,8 +38,8 @@ public sealed interface RidFilterDescriptor {
    * <p>Accuracy varies by descriptor type:
    * <ul>
    *   <li>{@link DirectRid} — always 1 (exact)
-   *   <li>{@link EdgeRidLookup} — reverse link bag size (exact, O(1)
-   *       stored field; requires loading the target vertex)
+   *   <li>{@link EdgeRidLookup} — total reverse bag entries across the selected fields
+   *       (requires loading the target vertex)
    *   <li>{@link IndexLookup} — histogram-based estimate (approximate)
    *   <li>{@link Composite} — minimum of child estimates
    * </ul>
@@ -164,8 +164,8 @@ public sealed interface RidFilterDescriptor {
    * Reverse edge lookup: {@code WHERE out/in('EdgeClass').@rid = <expr>}.
    *
    * <p>Resolves the target RID from the expression, loads the target vertex,
-   * reads the reverse link bag (e.g. for {@code out('X').@rid = Y}, reads
-   * the {@code in_X} field on vertex Y), and collects the secondary RIDs
+   * reads the traversal's reverse link fields for the class and its subclasses,
+   * and collects the secondary RIDs
    * (the vertices on the other side of each edge) into a {@link RidSet}.
    *
    * <p>Also used by the MATCH engine for back-reference intersection:
@@ -178,11 +178,98 @@ public sealed interface RidFilterDescriptor {
    * for {@code .outE()}/{@code .inE()} traversals where the link bag
    * iterator filters on edge RIDs, not vertex RIDs.
    */
-  record EdgeRidLookup(
-      String edgeClassName,
-      String traversalDirection,
-      SQLExpression targetRidExpression,
-      boolean collectEdgeRids) implements RidFilterDescriptor {
+  final class EdgeRidLookup implements RidFilterDescriptor {
+
+    private final String edgeClassName;
+    private final String traversalDirection;
+    private final SQLExpression targetRidExpression;
+    private final boolean collectEdgeRids;
+    private final boolean singleField;
+    @Nullable private final String literalField;
+    private volatile Fields cachedFields;
+
+    private record Fields(Object snapshot, List<String> names, int incomingCount) {
+    }
+
+    public EdgeRidLookup(String edgeClassName, String traversalDirection,
+        SQLExpression targetRidExpression, boolean collectEdgeRids) {
+      this(edgeClassName, traversalDirection, targetRidExpression, collectEdgeRids, false);
+    }
+
+    public EdgeRidLookup(String edgeClassName, String traversalDirection,
+        SQLExpression targetRidExpression, boolean collectEdgeRids, boolean singleField) {
+      this.edgeClassName = edgeClassName;
+      this.traversalDirection = traversalDirection;
+      this.targetRidExpression = targetRidExpression;
+      this.collectEdgeRids = collectEdgeRids;
+      this.singleField = singleField;
+      this.literalField = singleField
+          ? ("out".equals(traversalDirection) ? "in_" : "out_") + edgeClassName : null;
+    }
+
+    public String edgeClassName() {
+      return edgeClassName;
+    }
+
+    public String traversalDirection() {
+      return traversalDirection;
+    }
+
+    public SQLExpression targetRidExpression() {
+      return targetRidExpression;
+    }
+
+    public boolean collectEdgeRids() {
+      return collectEdgeRids;
+    }
+
+    private Fields fields(CommandContext ctx) {
+      var snapshot = ctx.getDatabaseSession().getMetadata().getImmutableSchemaSnapshot();
+      var cached = cachedFields;
+      if (cached != null && cached.snapshot() == snapshot) {
+        return cached;
+      }
+      var names = TraversalPreFilterHelper.reverseLinkFields(
+          snapshot, edgeClassName, traversalDirection);
+      int incomingCount = 0;
+      if ("both".equals(traversalDirection)) {
+        // Group directions once per schema snapshot, not once per source vertex.
+        var ordered = new ArrayList<String>(names.size());
+        for (var name : names) {
+          if (name.startsWith("in_")) {
+            ordered.add(name);
+          }
+        }
+        incomingCount = ordered.size();
+        for (var name : names) {
+          if (!name.startsWith("in_")) {
+            ordered.add(name);
+          }
+        }
+        names = ordered;
+      }
+      var resolved = new Fields(snapshot, names, incomingCount);
+      cachedFields = resolved;
+      return resolved;
+    }
+
+    /** Returns the sole field name when the traversal can use a single-field lookup. */
+    @Nullable public String singleReverseField(CommandContext ctx) {
+      if (literalField != null) {
+        return literalField;
+      }
+      if (ctx.getDatabaseSession() == null) {
+        return null;
+      }
+      var names = fields(ctx).names();
+      return names.size() == 1 ? names.getFirst() : null;
+    }
+
+    /** Reads a single link field without deserializing the other vertex properties. */
+    public int singleFieldSize(CommandContext ctx, @Nullable Object cacheKey, String field) {
+      RID target = cacheKey instanceof RID rid ? rid : resolveTargetRid(ctx);
+      return target == null ? -1 : TraversalPreFilterHelper.reverseLinkBagSize(target, field, ctx);
+    }
 
     /**
      * Overlap-based ratio check: {@code resolvedSize / linkBagSize <=
@@ -202,18 +289,18 @@ public sealed interface RidFilterDescriptor {
     }
 
     /**
-     * Returns the reverse link bag size — exact, O(1) stored field.
+     * Returns the directional total, or the larger directional total for both().
      * Uses the pre-computed target RID from {@code cacheKey} to avoid
      * re-evaluating the expression.
      */
     @Override
     public int estimatedSize(CommandContext ctx, @Nullable Object cacheKey) {
-      RID targetRid = cacheKey instanceof RID rid ? rid : resolveTargetRid(ctx);
-      if (targetRid == null) {
-        return -1;
+      var field = singleReverseField(ctx);
+      if (field != null) {
+        return singleFieldSize(ctx, cacheKey, field);
       }
-      return TraversalPreFilterHelper.reverseLinkBagSize(
-          targetRid, edgeClassName, traversalDirection, ctx);
+      var sizes = prepare(ctx, cacheKey);
+      return sizes == null ? -1 : sizes.estimate();
     }
 
     /**
@@ -223,11 +310,38 @@ public sealed interface RidFilterDescriptor {
     @Override
     @Nullable public RidSet resolve(CommandContext ctx, @Nullable Object cacheKey) {
       RID targetRid = cacheKey instanceof RID rid ? rid : resolveTargetRid(ctx);
-      if (targetRid == null) {
+      if (targetRid == null || ctx.getDatabaseSession() == null) {
         return null;
       }
+      if (literalField != null) {
+        return TraversalPreFilterHelper.resolveReverseEdgeLookup(
+            targetRid, literalField, collectEdgeRids, ctx);
+      }
       return TraversalPreFilterHelper.resolveReverseEdgeLookup(
-          targetRid, edgeClassName, traversalDirection, collectEdgeRids, ctx);
+          targetRid, fields(ctx).names(), collectEdgeRids, ctx);
+    }
+
+    /** Loads and measures all selected link fields for MATCH execution. */
+    @Nullable public TraversalPreFilterHelper.ReverseLookup prepare(
+        CommandContext ctx, @Nullable Object cacheKey) {
+      RID target = cacheKey instanceof RID rid ? rid : resolveTargetRid(ctx);
+      if (target == null || ctx.getDatabaseSession() == null) {
+        return null;
+      }
+      if (literalField != null) {
+        int size = TraversalPreFilterHelper.reverseLinkBagSize(target, literalField, ctx);
+        return new TraversalPreFilterHelper.ReverseLookup(size, size);
+      }
+      var selection = fields(ctx);
+      return TraversalPreFilterHelper.prepareReverseLookup(
+          target, selection.names(), selection.incomingCount(), "both".equals(traversalDirection),
+          ctx);
+    }
+
+    /** Gives each execution step its own snapshot-keyed field-list cache. */
+    public EdgeRidLookup copyForExecution() {
+      return new EdgeRidLookup(
+          edgeClassName, traversalDirection, targetRidExpression, collectEdgeRids, singleField);
     }
 
     /** Resolves the target RID from the expression. */
