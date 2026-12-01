@@ -10,8 +10,8 @@ import static org.junit.Assert.assertTrue;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.ContextKey;
 import java.lang.reflect.Modifier;
-import java.util.OptionalLong;
 import java.util.Set;
+import javax.annotation.Nullable;
 import org.junit.Test;
 
 public class CompletionValuesTest {
@@ -45,10 +45,10 @@ public class CompletionValuesTest {
     assertNull(value.collectionName());
     assertNull(value.databaseName());
     assertNull(value.outcome());
-    assertEquals(OptionalLong.empty(), value.resultCount());
-    assertEquals(OptionalLong.empty(), value.startedAtEpochNanos());
-    assertEquals(OptionalLong.empty(), value.finishedAtEpochNanos());
-    assertEquals(OptionalLong.empty(), value.slowQueryThresholdOverrideNanos());
+    assertNull(value.resultCount());
+    assertNull(value.startedAtEpochNanos());
+    assertNull(value.finishedAtEpochNanos());
+    assertNull(value.slowQueryThresholdOverrideNanos());
     assertNull(details.getErrorType());
     assertNull(details.getParentContext());
     assertNull(details.getExecutionPlan());
@@ -110,23 +110,23 @@ public class CompletionValuesTest {
       }
 
       @Override
-      public OptionalLong getResultCount() {
-        return OptionalLong.of(0);
+      @Nullable public Long getResultCount() {
+        return 0L;
       }
 
       @Override
-      public OptionalLong getStartedAtEpochNanos() {
-        return OptionalLong.of(100);
+      @Nullable public Long getStartedAtEpochNanos() {
+        return 100L;
       }
 
       @Override
-      public OptionalLong getFinishedAtEpochNanos() {
-        return OptionalLong.of(500);
+      @Nullable public Long getFinishedAtEpochNanos() {
+        return 500L;
       }
 
       @Override
-      public OptionalLong getSlowQueryThresholdOverrideNanos() {
-        return OptionalLong.of(0);
+      @Nullable public Long getSlowQueryThresholdOverrideNanos() {
+        return 0L;
       }
 
       @Override
@@ -144,10 +144,10 @@ public class CompletionValuesTest {
     assertEquals("Item", value.collectionName());
     assertEquals("db", value.databaseName());
     assertEquals(CompletionOutcome.succeeded(), value.outcome());
-    assertEquals(OptionalLong.of(0), value.resultCount());
-    assertEquals(OptionalLong.of(100), value.startedAtEpochNanos());
-    assertEquals(OptionalLong.of(500), value.finishedAtEpochNanos());
-    assertEquals(OptionalLong.of(0), value.slowQueryThresholdOverrideNanos());
+    assertEquals(Long.valueOf(0L), value.resultCount());
+    assertEquals(Long.valueOf(100L), value.startedAtEpochNanos());
+    assertEquals(Long.valueOf(500L), value.finishedAtEpochNanos());
+    assertEquals(Long.valueOf(0L), value.slowQueryThresholdOverrideNanos());
   }
 
   @Test
@@ -187,8 +187,7 @@ public class CompletionValuesTest {
     assertEquals(outcome, retained.outcome());
     assertEquals(details.getErrorType(), retained.outcome().errorType());
     // Allow only the scalar types that the callback can safely hand off.
-    var allowedTypes = Set.of(boolean.class, OptionalLong.class, String.class,
-        CompletionOutcome.class);
+    var allowedTypes = Set.of(boolean.class, Long.class, String.class, CompletionOutcome.class);
     for (var type : new Class<?>[] {QueryCompletion.class, CompletionOutcome.class}) {
       for (var field : type.getDeclaredFields()) {
         if (!Modifier.isStatic(field.getModifiers())) {

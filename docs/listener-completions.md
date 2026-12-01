@@ -47,9 +47,9 @@ It never reads query text, a plan or Context.
 Producers must capture entry-bound identity and transaction choices before execution.
 Completion must use that capture, not a later transaction.
 
-Null means an object value is not available.
-An empty `OptionalLong` means a number is not available.
+For every completion value, null means that the value is not available.
 A present zero is a real zero.
+Check for null before reading a number as a primitive `long`.
 A present row count of zero means that the query returned no rows.
 A present threshold of zero is a valid override.
 

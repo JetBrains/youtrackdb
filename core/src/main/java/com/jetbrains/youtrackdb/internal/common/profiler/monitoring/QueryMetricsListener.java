@@ -2,7 +2,6 @@ package com.jetbrains.youtrackdb.internal.common.profiler.monitoring;
 
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
 import io.opentelemetry.context.Context;
-import java.util.OptionalLong;
 import javax.annotation.Nullable;
 
 /// Transaction-level listener that gets notified when a query is finished.
@@ -23,14 +22,15 @@ public interface QueryMetricsListener {
 
   /// Callback-scoped query view. Copy owned scalar values with [QueryCompletion#capture].
   /// Do not retain this view, its plan or its Context. Query text is not a retained value.
-  /// Null means an object value is not available.
-  /// An empty `OptionalLong` means a number is not available. A present zero is a real zero.
+  /// For every completion value, null means that the value is not available.
+  /// A present zero is a real zero.
+  /// Check for null before reading a number as a primitive `long`.
   interface QueryDetails {
 
     /// Get the string representation of the query.
     String getQuery();
 
-    /// Optional client-provided summary of the query.
+    /// Client-provided query summary, or null if the client did not supply one.
     @Nullable String getQuerySummary();
 
     /// Transaction tracking identifier, or null when the operation has no transaction.
@@ -69,24 +69,24 @@ public interface QueryMetricsListener {
     }
 
     /// Returned rows, absent when unavailable. A known zero is present.
-    default OptionalLong getResultCount() {
-      return OptionalLong.empty();
+    @Nullable default Long getResultCount() {
+      return null;
     }
 
     /// Real start on the epoch timeline in nanoseconds, absent when unavailable.
-    default OptionalLong getStartedAtEpochNanos() {
-      return OptionalLong.empty();
+    @Nullable default Long getStartedAtEpochNanos() {
+      return null;
     }
 
     /// Real end on the epoch timeline in nanoseconds, absent when unavailable.
     /// This endpoint includes consumer pauses and cleanup, unlike EXACT active time.
-    default OptionalLong getFinishedAtEpochNanos() {
-      return OptionalLong.empty();
+    @Nullable default Long getFinishedAtEpochNanos() {
+      return null;
     }
 
     /// Captured transaction threshold in nanoseconds, absent when unset. Zero is valid.
-    default OptionalLong getSlowQueryThresholdOverrideNanos() {
-      return OptionalLong.empty();
+    @Nullable default Long getSlowQueryThresholdOverrideNanos() {
+      return null;
     }
 
     /// Entry-captured parent Context, absent when not captured.
