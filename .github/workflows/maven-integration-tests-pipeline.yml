@@ -111,14 +111,11 @@ jobs:
             required_report_kinds: 'surefire,failsafe'
             java_arch: x64
           - arch: arm
-            # Supplied hosted ARM runner. It runs the light test build: clean
-            # package with unit tests only, no failsafe integration-test/verify
-            # phase. The Docker image build is bound to the package phase, so it
-            # still produces the arm64 image without running integration tests.
+            # This leg runs unit tests and builds the arm64 Docker image.
+            # The integration job below runs Failsafe separately.
             runs_on: ubuntu-24.04-8-cores-arm64-public
             maven_goals: 'clean package'
-            mvn_opts: '-Dmaven.test.failure.ignore=true -P ci-integration-tests -P docker-images -Ddocker.platforms=linux/arm64/v8'
-            # The ARM leg never reaches integration tests, so it requires unit test reports only.
+            mvn_opts: '-Dmaven.test.failure.ignore=true -Dyoutrackdb.storage.callFsync=false -P ci-integration-tests -P docker-images -Ddocker.platforms=linux/arm64/v8'
             required_report_kinds: 'surefire'
             java_arch: aarch64
     steps:
@@ -297,12 +294,14 @@ jobs:
         with:
           python-version: '3.11'
 
-      # Windows uses memory storage to stay within the 6-hour hosted job limit.
-      # Linux keeps disk-storage coverage.
+      # The disk-mode user property also activates the server module's ci profile.
       - name: Run Maven Test
         id: tests
         shell: bash
-        run: ./mvnw -s .github/workflows/settings.xml clean package -B -Dmaven.test.failure.ignore=true
+        run: >-
+          ./mvnw -s .github/workflows/settings.xml clean package -B
+          -Dyoutrackdb.test.env=ci -Dyoutrackdb.storage.callFsync=false
+          -Dmaven.test.failure.ignore=true
         env:
           MAVEN_MIRROR_USERNAME: ${{ secrets.MAVEN_MIRROR_USERNAME }}
           MAVEN_MIRROR_PASSWORD: ${{ secrets.MAVEN_MIRROR_PASSWORD }}
@@ -359,9 +358,117 @@ jobs:
           check_run_annotations: none
           check_name: Integration Tests Results (Windows x64, JDK ${{ matrix.java }} - ${{ matrix.distribution }})
 
+  integration-arm-windows:
+    name: Integration tests (${{ matrix.platform }}, JDK ${{ matrix.java }}, shard ${{ matrix.shard }})
+    needs: check-changes
+    if: needs.check-changes.outputs.should_run == 'true'
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ 'Linux Arm', 'Windows x64' ]
+        java: [ '21', '25' ]
+        shard: [ 1, 2, 3 ]
+        include:
+          - platform: Linux Arm
+            runs_on: ubuntu-24.04-8-cores-arm64-public
+            java_arch: aarch64
+          - platform: Windows x64
+            runs_on: windows-latest-8-cores-x64-public
+            java_arch: x64
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v7
+        timeout-minutes: 10
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'develop' }}
+          fetch-depth: 0
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v6
+        timeout-minutes: 10
+        with:
+          java-version: ${{ matrix.java }}
+          distribution: temurin
+          architecture: ${{ matrix.java_arch }}
+          overwrite-settings: false
+
+      - name: Set up Python
+        id: python
+        uses: actions/setup-python@v7
+        timeout-minutes: 10
+        with:
+          python-version: '3.11'
+
+      - name: Run and Gate Integration Tests
+        # A step timeout fails the job. The step limits total 335 minutes before post actions.
+        # Leave room under the 360-minute job cap for checkout cleanup and runner overhead.
+        timeout-minutes: 300
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          PYTHON: ${{ steps.python.outputs.python-path }}
+          SHARD_1: >-
+            com.jetbrains.youtrackdb.internal.core.storage.index.edgebtree.btree.BTreeTestIT,
+            com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLogIT
+          SHARD_2: >-
+            com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeTestIT,
+            com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBackupMTIT
+          MAVEN_MIRROR_USERNAME: ${{ secrets.MAVEN_MIRROR_USERNAME }}
+          MAVEN_MIRROR_PASSWORD: ${{ secrets.MAVEN_MIRROR_PASSWORD }}
+        run: |
+          shard_1=${SHARD_1// /}
+          shard_2=${SHARD_2// /}
+          maven_args=()
+          gate_args=()
+          case "$SHARD" in
+            1|2)
+              classes=$shard_1
+              if [[ "$SHARD" == 2 ]]; then
+                classes=$shard_2
+              fi
+              # Peer reactor modules do not contain these core classes.
+              maven_args+=("-Dit.test=$classes" -Dfailsafe.failIfNoSpecifiedTests=false)
+              gate_args+=(--expected-modules core --require-failsafe-classes "$classes")
+              ;;
+            3)
+              # Keep every module's Failsafe includes. Use a native absolute path for Java.
+              excludes=$(mktemp)
+              trap 'rm -f -- "$excludes"' EXIT
+              # An explicit exclusion file must also list Failsafe's default for nested classes.
+              printf '%s\n' '**/*$*' > "$excludes"
+              printf '%s\n' "$shard_1,$shard_2" | tr ',' '\n' | tr '.' '/' >> "$excludes"
+              if [[ "$RUNNER_OS" == Windows ]]; then
+                maven_args+=("-Dfailsafe.excludesFile=$(cygpath -am "$excludes")")
+              else
+                maven_args+=("-Dfailsafe.excludesFile=$excludes")
+              fi
+              ;;
+          esac
+          ./mvnw -s .github/workflows/settings.xml clean verify -B -P ci-integration-tests \
+            -DskipUnitTests -Dyoutrackdb.storage.callFsync=false \
+            -Dmaven.test.failure.ignore=true "${maven_args[@]}"
+          "$PYTHON" .github/scripts/test-failure-gate.py --root . --require failsafe "${gate_args[@]}"
+
+      - name: Upload Integration Test Reports and Diagnostics
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: integration-${{ matrix.platform }}-jdk${{ matrix.java }}-shard${{ matrix.shard }}-attempt${{ github.run_attempt }}
+          path: |
+            **/target/deadlock-report.txt
+            **/target/failsafe-reports/TEST-*.xml
+            **/target/failsafe-reports/*.dumpstream
+            **/target/failsafe-reports/*.dump
+          retention-days: 7
+          if-no-files-found: ignore
+
   merge-to-main:
     name: Merge develop into main
-    needs: [ test-linux, test-windows ]
+    needs: [ test-linux, test-windows, integration-arm-windows ]
     if: success() && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest-8-cores-x64-public
     # Every GitHub operation here authenticates with the minted App token
@@ -423,12 +530,12 @@ jobs:
   # JOB: DEPLOY
   # Publishes artifacts to Maven Central, gated on the integration
   # tests passing. Runs on develop pushes, the nightly schedule, and
-  # manual dispatch. Parallel to merge-to-main; both
-  # depend on test-linux + test-windows. Uses JDK 21.
+  # manual dispatch. Runs alongside merge-to-main after all test jobs pass.
+  # Uses JDK 21.
   # ------------------------------------------------------------------
   deploy:
     name: Deploy Artifacts
-    needs: [ test-linux, test-windows ]
+    needs: [ test-linux, test-windows, integration-arm-windows ]
     if: success()
     runs-on: ubuntu-latest-8-cores-x64-public
     # The timestamped coordinate is the uniquely addressable artifact just
@@ -544,13 +651,14 @@ jobs:
 
   notify-failure:
     name: Notify build failure on Zulip
-    needs: [ test-linux, test-windows, merge-to-main, deploy ]
+    needs: [ test-linux, test-windows, integration-arm-windows, merge-to-main, deploy ]
     if: >-
       always() &&
       github.event_name != 'workflow_dispatch' &&
       (
         needs.test-linux.result == 'failure' ||
         needs.test-windows.result == 'failure' ||
+        needs.integration-arm-windows.result == 'failure' ||
         needs.merge-to-main.result == 'failure' ||
         needs.deploy.result == 'failure'
       )
@@ -609,7 +717,7 @@ jobs:
     # now eligible on the nightly schedule, so a successful scheduled deploy
     # may fire the fixed signal when the previous run failed. If a needed job
     # is skipped, GitHub skips this job despite the success() condition.
-    needs: [ test-linux, test-windows, merge-to-main, deploy ]
+    needs: [ test-linux, test-windows, integration-arm-windows, merge-to-main, deploy ]
     if: success() && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest-8-cores-x64-public
     steps:
