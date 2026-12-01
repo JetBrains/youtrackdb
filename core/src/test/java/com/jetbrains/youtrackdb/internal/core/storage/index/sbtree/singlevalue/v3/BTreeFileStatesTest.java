@@ -28,12 +28,15 @@ import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -41,6 +44,7 @@ import static org.mockito.Mockito.withSettings;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
@@ -56,17 +60,25 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationTestBridge;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AbstractPageWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates.State;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -132,6 +144,646 @@ public class BTreeFileStatesTest {
   }
 
   @Test
+  public void endpointsDiscoverOnlyTheirDataFileBeforeAnyOrdinaryRead() throws Exception {
+    for (Endpoint endpoint : Endpoint.values()) {
+      var ids = createEmptyFiles();
+      var tree = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+      operations.executeInsideAtomicOperation(op -> {
+        var observed = observedOperation(op);
+        for (boolean cold : new boolean[] {true, false}) {
+          clearInvocations(reads, observed);
+          assertThat(endpoint.read(tree, observed)).as(endpoint.name()).isNull();
+          verify(observed).hasChangesForPage(ids[0], 0);
+          verify(observed, never()).getOptimisticReadScope();
+          verify(observed, never()).loadPageForRead(anyLong(), anyLong());
+          if (cold) {
+            verifyNoOrdinaryReads(ids[0]);
+            verifySilentProbes(ids[0], 1);
+          } else {
+            verifyNoReadAttempts(ids[0]);
+          }
+          verifyNoReadAttempts(ids[1]);
+        }
+        tree.delete(op);
+      });
+    }
+  }
+
+  @Test
+  public void populatedEndpointsReturnKeysAndVisibleValueInBothFormats() throws Exception {
+    for (var policy : BTree.FormatPolicy.values()) {
+      var tree = createPopulatedTree(policy);
+      operations.executeInsideAtomicOperation(op -> {
+        assertThat(tree.firstKey(op)).isEqualTo(KEY);
+        var token = policy == BTree.FormatPolicy.LAZY_PAGES ? observeDataToken(tree) : null;
+        clearInvocations(reads);
+        for (var endpoint : Endpoint.values()) {
+          var expected = switch (endpoint) {
+            case FIRST, LAST, HISTOGRAM_FIRST -> KEY;
+            case HISTOGRAM_VISIBLE -> VALUE;
+            case FREE_PAGES -> null;
+          };
+          assertThat(endpoint.read(tree, op)).as(endpoint.name()).isEqualTo(expected);
+          if (token != null) {
+            verify(token).state();
+            clearInvocations(token);
+          }
+        }
+        verify(reads, never()).silentLoadForRead(eq(tree.getFileId()), anyInt(), any(),
+            anyBoolean());
+        tree.delete(op);
+      });
+    }
+  }
+
+  private enum Endpoint {
+    FIRST, LAST, HISTOGRAM_FIRST, HISTOGRAM_VISIBLE, FREE_PAGES;
+
+    Object read(BTree<CompositeKey> tree, AtomicOperation op) {
+      return switch (this) {
+        case FIRST -> tree.firstKey(op);
+        case LAST -> tree.lastKey(op);
+        case HISTOGRAM_FIRST -> tree.firstKeyForHistogram(op, () -> {
+        });
+        case HISTOGRAM_VISIBLE ->
+            tree.getVisibleForHistogram(new CompositeKey("key"), snapshot(), op, () -> {
+            });
+        case FREE_PAGES -> {
+          tree.assertFreePages(op);
+          yield null;
+        }
+      };
+    }
+  }
+
+  @Test
+  public void allCursorFactoriesDeferDiscoveryUntilFetchAndEndOnAnEmptyBatch() throws Exception {
+    for (var cursor : Cursor.values()) {
+      var ids = createEmptyFiles();
+      var tree = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+      operations.executeInsideAtomicOperation(op -> {
+        var observed = observedOperation(op);
+        for (boolean cold : new boolean[] {true, false}) {
+          clearInvocations(reads, observed);
+          try (var stream = cursor.open(tree, observed, () -> {
+          })) {
+            var entries = stream.spliterator();
+            verifyNoReadAttempts(ids[0]);
+            verifyNoReadAttempts(ids[1]);
+            verify(observed, never()).hasChangesForPage(anyLong(), anyLong());
+
+            assertThat(entries.tryAdvance(ignored -> {
+              throw new AssertionError("Unexpected entry from " + cursor);
+            })).as(cursor.name()).isFalse();
+            verify(observed).hasChangesForPage(ids[0], 0);
+            if (cold) {
+              verifyNoOrdinaryReads(ids[0]);
+              verifySilentProbes(ids[0], 1);
+            } else {
+              verifyNoReadAttempts(ids[0]);
+            }
+            verifyNoReadAttempts(ids[1]);
+
+            clearInvocations(observed, reads);
+            assertThat(entries.tryAdvance(ignored -> {
+            })).isFalse();
+            verifyNoInteractions(observed, reads);
+          }
+        }
+        tree.delete(op);
+      });
+    }
+  }
+
+  @Test
+  public void cursorCreatedBeforePutSeesThePutAndChecksStateOncePerRealFetch() throws Exception {
+    var tree = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    operations.executeInsideAtomicOperation(
+        op -> tree.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length));
+    // Warm the committed token before wrapping it so the spy counts only ordinary state reads.
+    operations.executeInsideAtomicOperation(op -> assertThat(tree.firstKey(op)).isNull());
+    var files = binding(tree);
+    var token = mock(BTreeFileStates.File.class,
+        withSettings().defaultAnswer(AdditionalAnswers.delegatesTo(files.data())));
+    field(BTree.class, "fileStates").set(tree,
+        new BTreeFileStates.Binding(token, files.nullBucket()));
+
+    int batch = GlobalConfiguration.INDEX_CURSOR_PREFETCH_SIZE.getValueAsInteger();
+    operations.executeInsideAtomicOperation(op -> {
+      clearInvocations(token, reads);
+      try (var asc = tree.iterateEntriesMajor(KEY, true, true, op);
+          var desc =
+              tree.iterateEntriesMinor(new CompositeKey("key", (long) batch), true, false, op)) {
+        var forward = asc.spliterator();
+        var backward = desc.spliterator();
+        verifyNoInteractions(token, reads);
+        for (int row = 0; row <= batch; row++) {
+          tree.put(op, new CompositeKey("key", (long) row), new RecordId(7, row));
+        }
+        for (int row = 0; row < batch; row++) {
+          int expected = row;
+          assertThat(forward.tryAdvance(
+              entry -> assertThat(entry.second()).isEqualTo(new RecordId(7, expected + 1))))
+              .isTrue();
+          assertThat(backward.tryAdvance(
+              entry -> assertThat(entry.second()).isEqualTo(new RecordId(7, batch - expected))))
+              .isTrue();
+        }
+        verify(token, times(2)).state();
+        assertThat(
+            backward.tryAdvance(entry -> assertThat(entry.second()).isEqualTo(new RecordId(7, 0))))
+            .isTrue();
+        verify(token, times(3)).state();
+        assertThat(forward.tryAdvance(ignored -> {
+        })).isFalse();
+        verify(token, times(4)).state();
+      }
+
+      clearInvocations(token);
+      var guardCalls = new AtomicInteger();
+      var retired = new IllegalStateException("read retired during refill");
+      try (var guarded = tree.iterateEntriesMajorForHistogram(KEY, true, op, () -> {
+        int previousCalls = guardCalls.getAndIncrement();
+        verify(token, times(previousCalls)).state();
+        if (previousCalls == 1) {
+          throw retired;
+        }
+      })) {
+        var cursor = guarded.spliterator();
+        for (int row = 0; row < batch; row++) {
+          int expected = row;
+          assertThat(cursor.tryAdvance(
+              entry -> assertThat(entry.second()).isEqualTo(new RecordId(7, expected + 1))))
+              .isTrue();
+        }
+        assertThatThrownBy(() -> cursor.tryAdvance(ignored -> {
+        })).isSameAs(retired);
+        assertThat(guardCalls.get()).isEqualTo(2);
+        verify(token).state();
+      }
+    });
+  }
+
+  @Test
+  public void populatedCursorRefillsReadStateUnderSharedHoldBeforeLoadingSavedPage()
+      throws Exception {
+    var tree = createPopulatedTree(BTree.FormatPolicy.LAZY_PAGES);
+    int batch = GlobalConfiguration.INDEX_CURSOR_PREFETCH_SIZE.getValueAsInteger();
+    operations.executeInsideAtomicOperation(op -> {
+      for (int row = 0; row <= batch; row++) {
+        tree.put(op, new CompositeKey("row", (long) row), new RecordId(7, row));
+      }
+    });
+    var start = new CompositeKey("row", 0L);
+    var end = new CompositeKey("row", (long) batch);
+    operations.executeInsideAtomicOperation(op -> assertThat(tree.firstKey(op)).isEqualTo(KEY));
+    var realToken = binding(tree).data();
+    var token = observeDataToken(tree);
+    doAnswer(call -> {
+      assertThat(tree.isSharedOwner()).as("cursor state decision holds the shared lock").isTrue();
+      return realToken.state();
+    }).when(token).state();
+
+    operations.executeInsideAtomicOperation(op -> {
+      for (boolean ascending : new boolean[] {true, false}) {
+        var observed = observedOperation(op);
+        try (var stream = tree.iterateEntriesBetween(start, true, end, true, ascending, observed)) {
+          var cursor = stream.spliterator();
+          for (int row = 0; row < batch; row++) {
+            int expected = ascending ? row : batch - row;
+            assertThat(cursor.tryAdvance(
+                entry -> assertThat(entry.second()).isEqualTo(new RecordId(7, expected)))).isTrue();
+          }
+          clearInvocations(token, observed);
+          // Sample at the load boundary so an early load cannot hide behind a later one.
+          doAnswer(call -> {
+            verify(token).state();
+            return op.loadPageForRead(call.getArgument(0), call.getArgument(1));
+          }).when(observed).loadPageForRead(eq(tree.getFileId()), anyLong());
+          int expected = ascending ? batch : 0;
+          assertThat(cursor
+              .tryAdvance(entry -> assertThat(entry.second()).isEqualTo(new RecordId(7, expected))))
+              .isTrue();
+          verify(token).state();
+          verify(observed, atLeastOnce())
+              .loadPageForRead(eq(tree.getFileId()), anyLong());
+          clearInvocations(token);
+        }
+      }
+    });
+  }
+
+  private enum Cursor {
+    VISIBLE, KEYS, ALL, MINOR_ASC, MINOR_DESC, MAJOR_ASC, MAJOR_DESC, BETWEEN_ASC, BETWEEN_DESC, HISTOGRAM;
+
+    Stream<?> open(BTree<CompositeKey> tree, AtomicOperation op, Runnable guard) {
+      return switch (this) {
+        case VISIBLE -> tree.getVisibleStream(new CompositeKey("key"), snapshot(), op);
+        case KEYS -> tree.keyStream(op);
+        case ALL -> tree.allEntries(op);
+        case MINOR_ASC -> tree.iterateEntriesMinor(KEY, true, true, op);
+        case MINOR_DESC -> tree.iterateEntriesMinor(KEY, true, false, op);
+        case MAJOR_ASC -> tree.iterateEntriesMajor(KEY, true, true, op);
+        case MAJOR_DESC -> tree.iterateEntriesMajor(KEY, true, false, op);
+        case BETWEEN_ASC -> tree.iterateEntriesBetween(KEY, true, KEY, true, true, op);
+        case BETWEEN_DESC -> tree.iterateEntriesBetween(KEY, true, KEY, true, false, op);
+        case HISTOGRAM -> tree.iterateEntriesMajorForHistogram(KEY, true, op, guard);
+      };
+    }
+  }
+
+  @Test
+  public void histogramGuardRefusesAnEmptyReadBeforeAnyDiscoveryAndStillRunsOnWarmEmpty()
+      throws Exception {
+    var ids = createEmptyFiles();
+    var tree = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    operations.executeInsideAtomicOperation(op -> {
+      var rejected = new IllegalStateException("read retired");
+      Runnable refuse = () -> {
+        throw rejected;
+      };
+      for (boolean cold : new boolean[] {true, false}) {
+        clearInvocations(reads);
+        assertThatThrownBy(() -> tree.firstKeyForHistogram(op, refuse)).isSameAs(rejected);
+        assertThatThrownBy(
+            () -> tree.getVisibleForHistogram(new CompositeKey("key"), snapshot(), op, refuse))
+            .isSameAs(rejected);
+        assertThatThrownBy(() -> Cursor.HISTOGRAM.open(tree, op, refuse).count())
+            .isSameAs(rejected);
+        var guardRuns = new AtomicInteger();
+        assertThat(tree.getVisibleForHistogram(new CompositeKey(), snapshot(), op,
+            guardRuns::incrementAndGet)).isNull();
+        assertThat(guardRuns.get()).isEqualTo(1);
+        verifyNoReadAttempts(ids[0]);
+        verifyNoReadAttempts(ids[1]);
+        assertThat(binding(tree).data().state())
+            .isEqualTo(cold ? State.UNKNOWN : State.UNINITIALISED);
+        assertThat(tree.firstKeyForHistogram(op, guardRuns::incrementAndGet)).isNull();
+        assertThat(Cursor.HISTOGRAM.open(tree, op, guardRuns::incrementAndGet).count()).isZero();
+        assertThat(guardRuns.get()).isEqualTo(3);
+      }
+    });
+  }
+
+  @Test
+  public void histogramLookupCapturesSnapshotBeforeColdAndWarmStateDecisions() throws Exception {
+    createEmptyFiles();
+    var tree = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    var token = observeDataToken(tree);
+    operations.executeInsideAtomicOperation(op -> {
+      var observed = observedOperation(op);
+      for (int call = 0; call < 2; call++) {
+        clearInvocations(token, observed);
+        assertThat(Endpoint.HISTOGRAM_VISIBLE.read(tree, observed)).isNull();
+        var order = inOrder(observed, token);
+        order.verify(observed).getAtomicOperationsSnapshot();
+        order.verify(token, times(call == 0 ? 2 : 1)).state();
+        verify(token, times(call == 0 ? 2 : 1)).state();
+      }
+    });
+  }
+
+  @Test
+  public void remainingReadsKeepTheInactiveAndPendingDeletionFailures() throws Exception {
+    var ids = createEmptyFiles();
+    var tree = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    var eager = loadedTree(BTree.FormatPolicy.EAGER_PAGES);
+    var closed = operations.calculateInsideAtomicOperation(op -> {
+      assertThat(tree.firstKey(op)).isNull();
+      return op;
+    });
+    assertSameReadFailure(() -> eager.firstKey(closed), () -> tree.firstKey(closed));
+    operations.executeInsideAtomicOperation(op -> {
+      op.deleteFile(ids[0]);
+      clearInvocations(reads);
+      assertThatThrownBy(() -> tree.firstKey(op)).hasMessageContaining("is deleted");
+      var deleted = "File with id " + ids[0] + " is deleted.";
+      assertThatThrownBy(() -> tree.remove(op, KEY)).rootCause().hasMessageStartingWith(deleted);
+      assertThatThrownBy(() -> tree.setApproximateEntriesCount(op, 0)).rootCause()
+          .hasMessageStartingWith(deleted);
+      assertThatThrownBy(() -> tree.addToApproximateEntriesCount(op, 0)).rootCause()
+          .hasMessageStartingWith(deleted);
+      assertThatThrownBy(() -> tree.addToApproximateEntriesCount(op, 1)).rootCause()
+          .hasMessageStartingWith(deleted);
+      verifyNoReadAttempts(ids[0]);
+      op.rollbackInProgress();
+    });
+  }
+
+  @Test
+  public void removalSerializesBeforeDiscoveryEvenForAnEmptyTree() throws Exception {
+    var ids = createEmptyFiles();
+    var tree = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    operations.executeInsideAtomicOperation(op -> {
+      clearInvocations(reads);
+      var invalid = new CompositeKey("key", new Object());
+      assertThatThrownBy(() -> tree.remove(op, invalid)).isInstanceOf(RuntimeException.class);
+      verifyNoReadAttempts(ids[0]);
+      verifyNoReadAttempts(ids[1]);
+      assertThat(binding(tree).data().state()).isEqualTo(State.UNKNOWN);
+    });
+  }
+
+  @Test
+  public void privatePagesRemainUsableForEndpointsRemovalAndCounts() throws Exception {
+    var tree = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    operations.executeInsideAtomicOperation(op -> {
+      populateNewTree(tree, op);
+      clearInvocations(reads);
+      assertThat(tree.firstKey(op)).isEqualTo(KEY);
+      tree.setApproximateEntriesCount(op, 15);
+      tree.addToApproximateEntriesCount(op, -2);
+      assertThat(tree.getApproximateEntriesCount(op)).isEqualTo(13);
+      assertThat(tree.remove(op, KEY)).isEqualTo(VALUE);
+      assertThat(tree.remove(op, null)).isEqualTo(VALUE);
+      verifyNoReadAttempts(tree.getFileId());
+    });
+  }
+
+  @Test
+  public void rawNullRemovalUsesTheBucketEvenWhenDataIsInitialised() throws Exception {
+    var tree = createPopulatedTree(BTree.FormatPolicy.EAGER_PAGES);
+    var id = tree.getFileId();
+    operations.executeInsideAtomicOperation(op -> op.deleteFile(op.loadFile(BUCKET)));
+    long emptyBucket = operations.calculateInsideAtomicOperation(op -> op.addFile(BUCKET));
+    var lazy = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    operations.executeInsideAtomicOperation(op -> {
+      var observed = observedOperation(op);
+      assertThat(lazy.firstKey(op)).isEqualTo(KEY);
+      clearInvocations(reads);
+      assertThat(lazy.remove(observed, null)).isNull();
+      verifyNoOrdinaryReads(emptyBucket);
+      verifySilentProbes(emptyBucket, 1);
+      verifyNoReadAttempts(id);
+      verifyNoWriteAttempts(observed);
+      assertThat(lazy.size(op)).isEqualTo(2);
+    });
+  }
+
+  @Test
+  public void rawNullRemovalReportsPendingDeletionOfRememberedEmptyBucket() throws Exception {
+    var ids = createEmptyFiles();
+    var tree = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    operations.executeInsideAtomicOperation(op -> {
+      assertThat(tree.get(null, op)).isNull();
+      assertThat(binding(tree).nullBucket().state()).isEqualTo(State.UNINITIALISED);
+      op.deleteFile(ids[1]);
+      var observed = observedOperation(op);
+      clearInvocations(reads);
+      assertThatThrownBy(() -> tree.remove(observed, null)).rootCause()
+          .hasMessageStartingWith("File with id " + ids[1] + " is deleted.");
+      verifyNoReadAttempts(ids[0]);
+      verifyNoReadAttempts(ids[1]);
+      verify(observed, never()).allocatePageForWrite(anyLong(), anyLong());
+      // The public page-change query also returns true for deletions.
+      var changes = (Map<?, ?>) field(op.getClass(), "fileChanges").get(op);
+      assertThat(changes.containsKey(ids[1])).as("no bucket overlay after deletion").isFalse();
+      op.rollbackInProgress();
+    });
+  }
+
+  @Test
+  public void rawNullRemovalIgnoresZeroDataMarker() throws Exception {
+    var tree = treeWithZeroDataMarker();
+    operations.executeInsideAtomicOperation(op -> {
+      assertThat(tree.firstKey(op)).isNull();
+      assertThat(tree.get(null, op)).isEqualTo(VALUE);
+      assertThat(tree.remove(op, null)).isEqualTo(VALUE);
+      assertThat(tree.get(null, op)).isNull();
+    });
+  }
+
+  @Test
+  public void bothEmptyRemovalsAndZeroCountWritesLeaveNoOverlayOrPageWal() throws Exception {
+    var ids = createEmptyFiles();
+    var tree = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    var wal = storage.getWALInstance();
+    var before = wal.end();
+    for (boolean cold : new boolean[] {true, false}) {
+      operations.executeInsideAtomicOperation(op -> {
+        var observed = observedOperation(op);
+        clearInvocations(reads);
+        assertThat(tree.remove(observed, KEY)).isNull();
+        assertThat(tree.remove(observed, null)).isNull();
+        tree.setApproximateEntriesCount(observed, 0);
+        tree.addToApproximateEntriesCount(observed, 0);
+        verifyNoWriteAttempts(observed);
+        for (long id : ids) {
+          assertThat(op.hasChangesForPage(id, 0)).isFalse();
+          assertThat(op.hasChangesForPage(id, 1)).isFalse();
+          if (cold) {
+            verifyNoOrdinaryReads(id);
+            verifySilentProbes(id, 1);
+          } else {
+            verifyNoReadAttempts(id);
+          }
+        }
+      });
+    }
+    assertThat(pageWalSince(before, ids)).isEmpty();
+    for (long id : ids) {
+      assertThat(storage.getWriteCache().getFilledUpTo(id)).isZero();
+    }
+  }
+
+  @Test
+  public void coldAbsoluteZeroCountOnPageFreeDataDoesNotWrite() throws Exception {
+    checkColdZeroCountOnPageFreeData(ZeroCount.ABSOLUTE);
+  }
+
+  @Test
+  public void coldZeroCountDeltaOnPageFreeDataDoesNotWrite() throws Exception {
+    checkColdZeroCountOnPageFreeData(ZeroCount.DELTA);
+  }
+
+  private void checkColdZeroCountOnPageFreeData(ZeroCount writer) throws Exception {
+    var ids = createEmptyFiles();
+    var tree = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    var before = storage.getWALInstance().end();
+    operations.executeInsideAtomicOperation(op -> {
+      var observed = observedOperation(op);
+      assertThat(binding(tree).data().state()).isEqualTo(State.UNKNOWN);
+      clearInvocations(reads);
+      writer.write(tree, observed);
+      verifyEmptyDataAccess(observed, ids[0], ids[1], true);
+      for (long id : ids) {
+        assertThat(op.hasChangesForPage(id, 0)).isFalse();
+        assertThat(op.hasChangesForPage(id, 1)).isFalse();
+      }
+    });
+    assertThat(pageWalSince(before, ids)).isEmpty();
+    assertThat(storage.getWriteCache().getFilledUpTo(ids[0])).isZero();
+  }
+
+  @Test
+  public void coldAbsoluteZeroCountOnPopulatedDataResetsSeededCount() throws Exception {
+    checkColdZeroCountOnPopulatedData(ZeroCount.ABSOLUTE, 0);
+  }
+
+  @Test
+  public void coldZeroCountDeltaOnPopulatedDataKeepsSeededCount() throws Exception {
+    checkColdZeroCountOnPopulatedData(ZeroCount.DELTA, 7);
+  }
+
+  private void checkColdZeroCountOnPopulatedData(ZeroCount writer, long expected) throws Exception {
+    var tree = createPopulatedTree(BTree.FormatPolicy.LAZY_PAGES);
+    long id = tree.getFileId();
+    operations.executeInsideAtomicOperation(
+        op -> updateEntryPoint(op, id, entry -> entry.setApproximateEntriesCount(7)));
+    operations.executeInsideAtomicOperation(op -> {
+      var observed = observedOperation(op);
+      assertThat(binding(tree).data().state()).isEqualTo(State.UNKNOWN);
+      clearInvocations(reads);
+      writer.write(tree, observed);
+      verifySilentProbes(id, 1);
+      verify(observed).loadPageForWrite(id, 0, 1, true);
+      assertThat(tree.getApproximateEntriesCount(op)).isEqualTo(expected);
+    });
+  }
+
+  private enum ZeroCount {
+    ABSOLUTE, DELTA;
+
+    void write(BTree<CompositeKey> tree, AtomicOperation op) {
+      switch (this) {
+        case ABSOLUTE -> tree.setApproximateEntriesCount(op, 0);
+        case DELTA -> tree.addToApproximateEntriesCount(op, 0);
+      }
+    }
+  }
+
+  @Test
+  public void nonzeroCountWritesRejectBeforeWriteLoadButRetainAbsoluteArgumentCheck()
+      throws Exception {
+    var ids = createEmptyFiles();
+    var tree = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    operations.executeInsideAtomicOperation(op -> {
+      var observed = observedOperation(op);
+      clearInvocations(reads);
+      assertThatThrownBy(() -> tree.setApproximateEntriesCount(observed, -2))
+          .isInstanceOf(AssertionError.class).hasMessageContaining("negative count");
+      verifyNoReadAttempts(ids[0]);
+
+      assertCountWriteFailure(() -> tree.setApproximateEntriesCount(observed, 19), 19);
+      verifyNoOrdinaryReads(ids[0]);
+      verifySilentProbes(ids[0], 1);
+      clearInvocations(reads);
+      assertCountWriteFailure(() -> tree.addToApproximateEntriesCount(observed, -11), -11);
+      assertCountWriteFailure(() -> tree.addToApproximateEntriesCount(observed, 3), 3);
+      verifyNoReadAttempts(ids[0]);
+      verifyNoReadAttempts(ids[1]);
+      verifyNoWriteAttempts(observed);
+    });
+  }
+
+  @Test
+  public void populatedCountAndRemovalControlsChangePagesAndLogTheChanges() throws Exception {
+    for (var policy : BTree.FormatPolicy.values()) {
+      var tree = createPopulatedTree(policy);
+      var ids = operations
+          .calculateInsideAtomicOperation(op -> new long[] {tree.getFileId(), op.loadFile(BUCKET)});
+      var before = storage.getWALInstance().end();
+      operations.executeInsideAtomicOperation(op -> {
+        var observed = observedOperation(op);
+        tree.setApproximateEntriesCount(observed, 7);
+        tree.addToApproximateEntriesCount(observed, 4);
+        assertThat(tree.getApproximateEntriesCount(op)).isEqualTo(11);
+        tree.addToApproximateEntriesCount(observed, 0);
+        assertThat(tree.getApproximateEntriesCount(op)).isEqualTo(11);
+        tree.setApproximateEntriesCount(observed, 0);
+        verify(observed, times(4)).loadPageForWrite(ids[0], 0, 1, true);
+        assertThat(tree.getApproximateEntriesCount(op)).isZero();
+        assertThat(tree.remove(op, KEY)).isEqualTo(VALUE);
+        assertThat(tree.remove(op, null)).isEqualTo(VALUE);
+        assertThat(tree.size(op)).isZero();
+      });
+      assertThat(pageWalSince(before, ids)).contains(ids[0], ids[1]);
+      operations.executeInsideAtomicOperation(tree::delete);
+    }
+  }
+
+  @Test
+  public void lazyRecoverySkipReadsNoPageOrStateAndRunsSiblingHookOnRealZeroExtent()
+      throws Exception {
+    checkLazyRecoverySkipOnRealZeroExtent(false);
+  }
+
+  @Test
+  public void lazyRecoverySkipIgnoresRememberedEmptyStateOnRealZeroExtent() throws Exception {
+    checkLazyRecoverySkipOnRealZeroExtent(true);
+  }
+
+  private void checkLazyRecoverySkipOnRealZeroExtent(boolean warm) throws Exception {
+    var ids = createEmptyFiles();
+    var siblings = new AtomicInteger();
+    var tree = spy(loadedTree(BTree.FormatPolicy.LAZY_PAGES));
+    var hook = StorageComponent.class.getDeclaredMethod("verifyAndTruncateOrphansSiblings",
+        AtomicOperation.class, ReadCache.class, WriteCache.class);
+    hook.setAccessible(true);
+    var stubbing = doAnswer(call -> {
+      verifyNoReadAttempts(ids[0]);
+      siblings.incrementAndGet();
+      return null;
+    }).when(tree);
+    hook.invoke(stubbing, any(AtomicOperation.class), eq(reads), eq(storage.getWriteCache()));
+    var token = observeDataToken(tree);
+    operations.executeInsideAtomicOperation(op -> {
+      if (warm) {
+        assertThat(tree.firstKey(op)).isNull();
+      }
+      var expectedState = warm ? State.UNINITIALISED : State.UNKNOWN;
+      assertThat(token.state()).isEqualTo(expectedState);
+      var observed = observedOperation(op);
+      clearInvocations(reads, token);
+      tree.verifyAndTruncateOrphans(observed, reads, storage.getWriteCache());
+      verify(observed).filledUpTo(ids[0]);
+      verify(observed, never()).loadPageForRead(anyLong(), anyLong());
+      verify(reads, never()).shrinkFile(anyLong(), anyLong(), any());
+      verifyNoReadAttempts(ids[0]);
+      verifyNoReadAttempts(ids[1]);
+      verifyNoInteractions(token);
+      var filesAfterTrim = binding(tree);
+      assertThat(filesAfterTrim).as("file-state binding after trim").isNotNull();
+      assertThat(filesAfterTrim.data().state()).isEqualTo(expectedState);
+      assertThat(siblings.get()).isEqualTo(1);
+    });
+    assertThat(storage.getWriteCache().getFilledUpTo(ids[0])).isZero();
+  }
+
+  private static void assertCountWriteFailure(Runnable write, long value) {
+    assertThatThrownBy(write::run).hasRootCauseInstanceOf(CellBTreeSingleValueV3Exception.class)
+        .rootCause().hasMessageStartingWith("Cannot write approximate entry count value " + value
+            + " to uninitialised B-tree " + NAME + ".");
+  }
+
+  private List<Long> pageWalSince(LogSequenceNumber start, long... ids) throws IOException {
+    var wal = storage.getWALInstance();
+    var fileIds = new ArrayList<Long>();
+    wal.flush();
+    var records = wal.next(start, 128);
+    while (!records.isEmpty()) {
+      for (var record : records) {
+        if (record instanceof AbstractPageWALRecord page
+            && (page.getFileId() == ids[0] || page.getFileId() == ids[1])) {
+          fileIds.add(page.getFileId());
+        }
+      }
+      records = wal.next(records.getLast().getLsn(), 128);
+    }
+    return fileIds;
+  }
+
+  private static AtomicOperation observedOperation(AtomicOperation operation) {
+    return mock(AtomicOperation.class,
+        withSettings().defaultAnswer(AdditionalAnswers.delegatesTo(operation)));
+  }
+
+  private static void verifyNoWriteAttempts(AtomicOperation operation) throws IOException {
+    verify(operation, never()).loadPageForWrite(anyLong(), anyLong(), anyInt(), anyBoolean());
+    verify(operation, never()).allocatePageForWrite(anyLong(), anyLong());
+  }
+
+  @Test
   public void fiveRememberedEmptyReadsDoNotAttemptAnyPageLoad() throws Exception {
     var ids = createEmptyFiles();
     var tree = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
@@ -143,10 +795,10 @@ public class BTreeFileStatesTest {
       assertThat(binding(tree).data().state()).isEqualTo(State.UNKNOWN);
 
       assertThat(tree.get(KEY, op)).isNull();
-      verify(reads).silentLoadForRead(ids[0], 0, storage.getWriteCache(), true);
+      verifySilentProbes(ids[0], 1);
       assertThat(binding(tree).nullBucket().state()).isEqualTo(State.UNKNOWN);
       assertThat(tree.get(null, op)).isNull();
-      verify(reads).silentLoadForRead(ids[1], 0, storage.getWriteCache(), true);
+      verifySilentProbes(ids[1], 1);
       verifyNoOrdinaryReads(ids[0]);
       verifyNoOrdinaryReads(ids[1]);
     });
@@ -184,13 +836,73 @@ public class BTreeFileStatesTest {
       assertThat(tree.get(KEY, op)).isNull();
       assertThat(files.data().state()).isEqualTo(State.UNINITIALISED);
       assertThat(files.nullBucket().state()).isEqualTo(State.UNKNOWN);
-      verify(reads).silentLoadForRead(tree.getFileId(), 0, storage.getWriteCache(), true);
+      verifySilentProbes(tree.getFileId(), 1);
       verifyNoOrdinaryReads(tree.getFileId());
 
       assertThat(tree.get(null, op)).isEqualTo(VALUE);
       assertThat(files.nullBucket().state()).isEqualTo(State.INITIALISED);
       assertThat(files.data().state()).isEqualTo(State.UNINITIALISED);
     });
+  }
+
+  @Test
+  public void remainingDataAccessesHonorCommittedZeroMarkerWithPopulatedRoot() throws Exception {
+    for (var endpoint : Endpoint.values()) {
+      checkZeroMarkerAccess((tree, op) -> {
+        assertThat(endpoint.read(tree, op)).as(endpoint.name()).isNull();
+        verify(op, never()).getOptimisticReadScope();
+      });
+    }
+    for (var cursor : List.of(Cursor.MAJOR_ASC, Cursor.MINOR_DESC)) {
+      checkZeroMarkerAccess((tree, op) -> {
+        try (var stream = cursor.open(tree, op, () -> {
+        })) {
+          assertThat(stream.count()).as(cursor.name()).isZero();
+        }
+      });
+    }
+    checkZeroMarkerAccess((tree, op) -> assertThat(tree.remove(op, KEY)).isNull());
+    for (var writer : ZeroCount.values()) {
+      checkZeroMarkerAccess(writer::write);
+    }
+  }
+
+  private void checkZeroMarkerAccess(
+      BiConsumer<BTree<CompositeKey>, AtomicOperation> access) throws Exception {
+    var tree = treeWithZeroDataMarker();
+    long id = tree.getFileId();
+    long bucketId = binding(tree).nullBucket().id();
+    assertThat(storage.getWriteCache().getFilledUpTo(id)).isGreaterThan(1);
+    var before = storage.getWALInstance().end();
+    operations.executeInsideAtomicOperation(op -> {
+      var observed = observedOperation(op);
+      assertThat(binding(tree).data().state()).isEqualTo(State.UNKNOWN);
+      for (boolean cold : new boolean[] {true, false}) {
+        clearInvocations(reads, observed);
+        access.accept(tree, observed);
+        verifyEmptyDataAccess(observed, id, bucketId, cold);
+        assertThat(op.hasChangesForPage(id, 0)).isFalse();
+        assertThat(op.hasChangesForPage(id, 1)).isFalse();
+      }
+    });
+    assertThat(pageWalSince(before, id, bucketId)).isEmpty();
+    operations.executeInsideAtomicOperation(tree::delete);
+  }
+
+  private BTree<CompositeKey> treeWithZeroDataMarker() throws IOException {
+    var tree = createPopulatedTree(BTree.FormatPolicy.LAZY_PAGES);
+    operations.executeInsideAtomicOperation(op -> updateEntryPoint(op, tree.getFileId(),
+        entry -> entry.setPagesSize(0)));
+    return tree;
+  }
+
+  private void verifyEmptyDataAccess(AtomicOperation observed, long id, long bucketId, boolean cold)
+      throws IOException {
+    verify(observed, never()).loadPageForRead(anyLong(), anyLong());
+    verifyNoWriteAttempts(observed);
+    verifyNoOrdinaryReads(id);
+    verifySilentProbes(id, cold ? 1 : 0);
+    verifyNoReadAttempts(bucketId);
   }
 
   @Test
@@ -211,7 +923,7 @@ public class BTreeFileStatesTest {
       assertThat(binding(other).data().state()).isEqualTo(State.UNKNOWN);
       assertThat(other.size(op)).isEqualTo(2);
       assertThat(binding(tree).data().state()).isEqualTo(State.INITIALISED);
-      verify(reads, times(2)).silentLoadForRead(id, 0, storage.getWriteCache(), true);
+      verifySilentProbes(id, 2);
     });
   }
 
@@ -225,9 +937,12 @@ public class BTreeFileStatesTest {
       assertThat(op.filledUpTo(ids[0])).isEqualTo(2);
       assertThat(op.hasChangesForPage(ids[0], 0)).isFalse();
       assertThat(op.hasChangesForPage(ids[0], 1)).isTrue();
-      assertThat(tree.size(op)).isZero();
+      var observed = observedOperation(op);
+      assertThat(tree.size(observed)).isZero();
       assertThat(binding(tree).data().state()).isEqualTo(State.UNINITIALISED);
-      verify(reads).silentLoadForRead(ids[0], 0, storage.getWriteCache(), true);
+      verify(observed, never()).loadPageForRead(anyLong(), anyLong());
+      verifyNoOrdinaryReads(ids[0]);
+      verifySilentProbes(ids[0], 1);
       op.rollbackInProgress();
     });
     assertThat(storage.getWriteCache().getFilledUpTo(ids[0])).isZero();
@@ -342,7 +1057,7 @@ public class BTreeFileStatesTest {
     });
     operations.executeInsideAtomicOperation(op -> {
       assertThat(tree.size(op)).isEqualTo(2);
-      verify(reads).silentLoadForRead(file.id(), 0, storage.getWriteCache(), true);
+      verifySilentProbes(file.id(), 1);
     });
   }
 
@@ -404,12 +1119,12 @@ public class BTreeFileStatesTest {
       clearInvocations(reads);
       assertThat(other.get(KEY, op)).isEqualTo(PRIVATE_VALUE);
       assertThat(binding(tree).data().state()).isEqualTo(State.INITIALISED);
-      verify(reads).silentLoadForRead(id, 0, storage.getWriteCache(), true);
+      verifySilentProbes(id, 1);
       op.rollbackInProgress();
     });
     operations.executeInsideAtomicOperation(op -> {
       assertThat(tree.get(KEY, op)).isEqualTo(VALUE);
-      verify(reads).silentLoadForRead(id, 0, storage.getWriteCache(), true);
+      verifySilentProbes(id, 1);
     });
   }
 
@@ -429,7 +1144,7 @@ public class BTreeFileStatesTest {
     });
     operations.executeInsideAtomicOperation(op -> {
       assertThat(other.size(op)).isEqualTo(2);
-      verify(reads).silentLoadForRead(id, 0, storage.getWriteCache(), true);
+      verifySilentProbes(id, 1);
     });
   }
 
@@ -509,6 +1224,8 @@ public class BTreeFileStatesTest {
     assertThat(probes.get()).as("successful probe shared by both readers").isEqualTo(1);
     firstRead.get(20, TimeUnit.SECONDS);
     secondRead.get(20, TimeUnit.SECONDS);
+    verifySilentProbes(id, 1);
+    verifyNoOrdinaryReads(id);
 
     readEmptyTree(bucket, loadedTree(BTree.FormatPolicy.LAZY_PAGES));
     assertThat(probes.get()).as("probe reused by a replacement handle").isEqualTo(1);
@@ -559,7 +1276,7 @@ public class BTreeFileStatesTest {
     assertThat(binding(recreated).nullBucket()).isSameAs(old.nullBucket());
     operations.executeInsideAtomicOperation(op -> {
       assertThat(recreated.size(op)).isZero();
-      verify(reads).silentLoadForRead(ids[0], 0, storage.getWriteCache(), true);
+      verifySilentProbes(ids[0], 1);
     });
   }
 
@@ -588,7 +1305,7 @@ public class BTreeFileStatesTest {
       assertThat(fresh.get(null, op)).isEqualTo(VALUE);
       assertThat(retained.get(null, op)).isEqualTo(VALUE);
       for (long id : ids) {
-        verify(reads).silentLoadForRead(id, 0, storage.getWriteCache(), true);
+        verifySilentProbes(id, 1);
       }
     });
   }
@@ -778,7 +1495,7 @@ public class BTreeFileStatesTest {
       clearInvocations(reads);
       assertThat(foreign.get(KEY, op)).isEqualTo(VALUE);
       assertThat(committed.get(KEY, op)).isEqualTo(VALUE);
-      verify(reads).silentLoadForRead(files.data().id(), 0, storage.getWriteCache(), true);
+      verifySilentProbes(files.data().id(), 1);
     });
   }
 
@@ -939,6 +1656,11 @@ public class BTreeFileStatesTest {
         var loaded = newTree(BTree.FormatPolicy.LAZY_PAGES, memory);
         load(loaded, op);
         assertThat(loaded.get(KEY, op)).isEqualTo(VALUE);
+        assertThat(loaded.firstKey(op)).isEqualTo(KEY);
+        assertThat(loaded.lastKey(op)).isEqualTo(KEY);
+        try (var entries = loaded.allEntries(op)) {
+          assertThat(entries.map(entry -> entry.second()).toList()).containsExactly(VALUE);
+        }
         assertThat(binding(loaded).data()).isSameAs(binding(tree).data());
         assertThat(binding(tree).data().state()).isEqualTo(State.INITIALISED);
       });
@@ -1037,6 +1759,11 @@ public class BTreeFileStatesTest {
     }
   }
 
+  private void verifySilentProbes(long id, int count) throws IOException {
+    verify(reads, times(count)).silentLoadForRead(eq(id), anyInt(), any(), anyBoolean());
+    verify(reads, times(count)).silentLoadForRead(id, 0, storage.getWriteCache(), true);
+  }
+
   private void verifyNoReadAttempts(long id) throws IOException {
     verifyNoOrdinaryReads(id);
     verify(reads, never()).silentLoadForRead(eq(id), anyInt(), any(), anyBoolean());
@@ -1053,6 +1780,16 @@ public class BTreeFileStatesTest {
     var field = owner.getDeclaredField("readCache");
     field.setAccessible(true);
     field.set(holder, cache);
+  }
+
+  private static BTreeFileStates.File observeDataToken(BTree<?> tree)
+      throws ReflectiveOperationException {
+    var files = binding(tree);
+    var observed = mock(BTreeFileStates.File.class,
+        withSettings().defaultAnswer(AdditionalAnswers.delegatesTo(files.data())));
+    field(BTree.class, "fileStates").set(tree,
+        new BTreeFileStates.Binding(observed, files.nullBucket()));
+    return observed;
   }
 
   private static BTreeFileStates.Binding binding(BTree<?> tree)

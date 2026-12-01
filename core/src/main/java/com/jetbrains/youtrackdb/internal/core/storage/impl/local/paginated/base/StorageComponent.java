@@ -469,6 +469,10 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * logical horizon (the partial-flush "orphan" pages that survive a crash between an
    * allocator-only physical extend and the corresponding logical-counter advance).
    *
+   * <p>Components that allow an absent entry point check the physical extent first. A zero extent
+   * runs only the sibling hook. The corruption check reuses a positive extent. The logical
+   * count and page size determine the truncate target.
+   *
    * <p>The {@code max(pageSize, ...)} floor preserves the EP page itself on the fresh-component
    * branch ({@code logicalPages == 0}): a healthy CPMV2 or PCV2 computes a target of
    * {@code 1 * pageSize}, which keeps the EP / state page and is a no-op against current
@@ -522,13 +526,22 @@ public abstract class StorageComponent extends SharedResourceAbstract {
       @Nonnull final WriteCache writeCache)
       throws IOException {
     final long fileId = getFileId();
-    final int logicalPages = readLogicalPageCountFromEntryPoint(atomicOperation);
-    final int pageSize = writeCache.pageSize();
-    // Physical size in pages, read via the gated StorageComponent.physicalSize helper
-    // (RECOVERY_REBUILD intent — the recovery pass is a one-shot scan over committed
-    // pages to decide whether to drop a physical-orphan tail).
-    final long physicalPages =
-        physicalSize(atomicOperation, fileId, PhysicalReadIntent.RECOVERY_REBUILD);
+    final int logicalPages;
+    final int pageSize;
+    final long physicalPages;
+    if (checksExtentBeforeOrphanTrim()) {
+      physicalPages = physicalSize(atomicOperation, fileId, PhysicalReadIntent.RECOVERY_REBUILD);
+      if (physicalPages == 0) {
+        verifyAndTruncateOrphansSiblings(atomicOperation, readCache, writeCache);
+        return;
+      }
+      logicalPages = readLogicalPageCountFromEntryPoint(atomicOperation);
+      pageSize = writeCache.pageSize();
+    } else {
+      logicalPages = readLogicalPageCountFromEntryPoint(atomicOperation);
+      pageSize = writeCache.pageSize();
+      physicalPages = physicalSize(atomicOperation, fileId, PhysicalReadIntent.RECOVERY_REBUILD);
+    }
     final long physicalBytes = physicalPages * (long) pageSize;
 
     if (logicalPages == 0 && physicalBytes > pageSize) {
@@ -549,6 +562,11 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     // Hook for components with embedded sibling files (PCV2's embedded CPM is the only
     // current case). Default no-op; overridden where needed.
     verifyAndTruncateOrphansSiblings(atomicOperation, readCache, writeCache);
+  }
+
+  /** Returns whether recovery can skip the entry-point read for a file with zero pages. */
+  protected boolean checksExtentBeforeOrphanTrim() {
+    return false;
   }
 
   /**

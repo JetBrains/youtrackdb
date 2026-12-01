@@ -502,8 +502,13 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
       final var serializedKey = keySerializer.serializeNativeAsWhole(
           serializerFactory, preprocessedKey, (Object[]) keyTypes);
       final var opsSnapshot = atomicOperation.getAtomicOperationsSnapshot();
+      final var snapshotTs = opsSnapshot.snapshotTs();
+      final var inProgressVersions = opsSnapshot.inProgressTxs();
+      if (isUninitialised(atomicOperation, false)) {
+        return null;
+      }
       return getVisiblePinnedForHistogram(atomicOperation, preprocessedKey, serializedKey,
-          snapshot, opsSnapshot.snapshotTs(), opsSnapshot.inProgressTxs());
+          snapshot, snapshotTs, inProgressVersions);
     } catch (final IOException e) {
       throw BaseException.wrapException(
           new CellBTreeSingleValueV3Exception(
@@ -1037,6 +1042,11 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   }
 
   @Override
+  protected boolean checksExtentBeforeOrphanTrim() {
+    return formatPolicy == FormatPolicy.LAZY_PAGES;
+  }
+
+  @Override
   protected int readLogicalPageCountFromEntryPoint(@Nonnull final AtomicOperation atomicOperation)
       throws IOException {
     try (final var entryPointCacheEntry =
@@ -1212,6 +1222,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     executeInsideComponentOperation(
         atomicOperation,
         operation -> {
+          if (skipApproximateCountWrite(operation, count)) {
+            return;
+          }
           try (final var entryPointCacheEntry =
               loadPageForWrite(
                   atomicOperation, fileId, ENTRY_POINT_INDEX, true)) {
@@ -1228,6 +1241,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     executeInsideComponentOperation(
         atomicOperation,
         operation -> {
+          if (skipApproximateCountWrite(operation, delta)) {
+            return;
+          }
           try (final var entryPointCacheEntry =
               loadPageForWrite(
                   atomicOperation, fileId, ENTRY_POINT_INDEX, true)) {
@@ -1241,6 +1257,19 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
             entryPoint.setApproximateEntriesCount(updated);
           }
         });
+  }
+
+  private boolean skipApproximateCountWrite(AtomicOperation operation, long value) {
+    if (!isUninitialised(operation, false)) {
+      return false;
+    }
+    if (value != 0) {
+      throw new CellBTreeSingleValueV3Exception(
+          "Cannot write approximate entry count value " + value
+              + " to uninitialised B-tree " + getName() + ".",
+          this);
+    }
+    return true;
   }
 
   /**
@@ -1300,7 +1329,8 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
               return removedValue;
             } else {
-              return removeNullBucket(atomicOperation);
+              return isUninitialised(atomicOperation, true) ? null
+                  : removeNullBucket(atomicOperation);
             }
           } finally {
             releaseExclusiveLock();
@@ -1642,7 +1672,11 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   }
 
   void assertFreePages(AtomicOperation atomicOperation) {
+    assert atomicOperation != null;
     try {
+      if (isUninitialised(atomicOperation, false)) {
+        return;
+      }
       executeOptimisticStorageRead(
           atomicOperation,
           () -> doAssertFreePages(atomicOperation),
@@ -1806,7 +1840,11 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
   @Override
   @Nullable public K firstKey(@Nonnull AtomicOperation atomicOperation) {
+    assert atomicOperation != null;
     try {
+      if (isUninitialised(atomicOperation, false)) {
+        return null;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> doFirstKey(atomicOperation),
@@ -1827,6 +1865,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     acquireSharedLock();
     try {
       readGuard.run();
+      if (isUninitialised(atomicOperation, false)) {
+        return null;
+      }
       return doFirstKey(atomicOperation);
     } catch (final IOException e) {
       throw BaseException.wrapException(
@@ -1857,7 +1898,11 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
   @Override
   @Nullable public K lastKey(@Nonnull AtomicOperation atomicOperation) {
+    assert atomicOperation != null;
     try {
+      if (isUninitialised(atomicOperation, false)) {
+        return null;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> doLastKey(atomicOperation),
@@ -2575,9 +2620,13 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   private Optional<RemoveSearchResult> findBucketForRemove(
       final K key, final AtomicOperation atomicOperation) throws IOException {
 
-    final var path = new ArrayList<RemovalPathItem>(8);
     final var serializedKey =
         keySerializer.serializeNativeAsWhole(serializerFactory, key, (Object[]) keyTypes);
+    if (isUninitialised(atomicOperation, false)) {
+      return Optional.empty();
+    }
+
+    final var path = new ArrayList<RemovalPathItem>(8);
 
     var pageIndex = ROOT_INDEX;
 
@@ -2843,6 +2892,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
   private void doFetchBackwardCachePortion(SpliteratorBackward<K> iter,
       AtomicOperation atomicOperation, K lastKey) throws IOException {
+    if (isUninitialised(atomicOperation, false)) {
+      return;
+    }
     if (iter.getPageIndex() > -1) {
       if (readKeysFromBucketsBackward(atomicOperation, iter)) {
         return;
@@ -2944,6 +2996,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
   private void doFetchForwardCachePortion(SpliteratorForward<K> iter,
       AtomicOperation atomicOperation, K lastKey) throws IOException {
+    if (isUninitialised(atomicOperation, false)) {
+      return;
+    }
     if (iter.getPageIndex() > -1) {
       if (readKeysFromBucketsForward(atomicOperation, iter)) {
         return;
