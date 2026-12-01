@@ -2,7 +2,6 @@ package com.jetbrains.youtrackdb.internal.common.profiler.monitoring;
 
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
 import io.opentelemetry.context.Context;
-import java.util.Optional;
 import java.util.OptionalLong;
 import javax.annotation.Nullable;
 
@@ -24,6 +23,8 @@ public interface QueryMetricsListener {
 
   /// Callback-scoped query view. Copy owned scalar values with [QueryCompletion#capture].
   /// Do not retain this view, its plan or its Context. Query text is not a retained value.
+  /// Null means an object value is not available.
+  /// An empty `OptionalLong` means a number is not available. A present zero is a real zero.
   interface QueryDetails {
 
     /// Get the string representation of the query.
@@ -37,33 +38,34 @@ public interface QueryMetricsListener {
     @Nullable String getTransactionTrackingId();
 
     /// Explicit caller tracking identifier, absent when unset or without a transaction.
-    default Optional<String> getExplicitTrackingId() {
-      return Optional.empty();
+    @Nullable default String getExplicitTrackingId() {
+      return null;
     }
 
     /// Whole-call operation name, absent when classification cannot prove one operation.
-    default Optional<String> getOperationName() {
-      return Optional.empty();
+    @Nullable default String getOperationName() {
+      return null;
     }
 
     /// Whole-call collection name, absent when classification cannot prove one collection.
-    default Optional<String> getCollectionName() {
-      return Optional.empty();
+    @Nullable default String getCollectionName() {
+      return null;
     }
 
     /// Database name captured for this operation, absent when unavailable.
-    default Optional<String> getDatabaseName() {
-      return Optional.empty();
+    @Nullable default String getDatabaseName() {
+      return null;
     }
 
     /// Known outcome, absent when the producer does not report it.
-    default Optional<CompletionOutcome> getOutcome() {
-      return Optional.empty();
+    @Nullable default CompletionOutcome getOutcome() {
+      return null;
     }
 
     /// Failure class name, absent on success or when the outcome is unavailable.
-    default Optional<String> getErrorType() {
-      return getOutcome().flatMap(CompletionOutcome::errorType);
+    @Nullable default String getErrorType() {
+      var outcome = getOutcome();
+      return outcome == null ? null : outcome.errorType();
     }
 
     /// Returned rows, absent when unavailable. A known zero is present.
@@ -89,8 +91,8 @@ public interface QueryMetricsListener {
 
     /// Entry-captured parent Context, absent when not captured.
     /// Context can contain live objects. Use it only within the synchronous callback.
-    default Optional<Context> getParentContext() {
-      return Optional.empty();
+    @Nullable default Context getParentContext() {
+      return null;
     }
 
     /// The execution plan of the monitored query, or {@code null} if no plan was captured.

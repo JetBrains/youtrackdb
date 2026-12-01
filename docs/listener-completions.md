@@ -16,8 +16,9 @@ It never reads query text, a plan or Context.
 Producers must capture entry-bound identity and transaction choices before execution.
 Completion must use that capture, not a later transaction.
 
-Every new accessor defaults to an empty optional.
-Empty means unavailable, not zero or success.
+Null means an object value is not available.
+An empty `OptionalLong` means a number is not available.
+A present zero is a real zero.
 A present row count of zero means that the query returned no rows.
 A present threshold of zero is a valid override.
 
@@ -32,8 +33,8 @@ With a transaction, the tracking identifier can use its numeric fallback.
 Only an explicitly supplied identifier belongs in an explicit-only tracking attribute.
 
 `CompletionOutcome` holds success or failure plus the failure class name.
-Success has no error type.
-Unknown outcome stays absent.
+On success, the error type is `null`.
+When the outcome is unknown, both the outcome and the error type are `null`.
 Never retain an exception, its message or its cause chain.
 Never put raw query text or parameter values in a completion snapshot.
 

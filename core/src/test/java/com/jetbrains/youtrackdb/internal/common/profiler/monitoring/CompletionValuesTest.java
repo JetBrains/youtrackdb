@@ -10,7 +10,6 @@ import static org.junit.Assert.assertTrue;
 import io.opentelemetry.context.Context;
 import io.opentelemetry.context.ContextKey;
 import java.lang.reflect.Modifier;
-import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import org.junit.Test;
@@ -39,24 +38,24 @@ public class CompletionValuesTest {
   public void legacyDetailsHaveExplicitAbsenceWithoutInventingSuccessOrZero() {
     var details = new LegacyDetails();
     var value = QueryCompletion.capture(details);
-    assertEquals(Optional.empty(), value.transactionTrackingId());
-    assertEquals(Optional.empty(), value.explicitTrackingId());
-    assertEquals(Optional.empty(), value.querySummary());
-    assertEquals(Optional.empty(), value.operationName());
-    assertEquals(Optional.empty(), value.collectionName());
-    assertEquals(Optional.empty(), value.databaseName());
-    assertEquals(Optional.empty(), value.outcome());
+    assertNull(value.transactionTrackingId());
+    assertNull(value.explicitTrackingId());
+    assertNull(value.querySummary());
+    assertNull(value.operationName());
+    assertNull(value.collectionName());
+    assertNull(value.databaseName());
+    assertNull(value.outcome());
     assertEquals(OptionalLong.empty(), value.resultCount());
     assertEquals(OptionalLong.empty(), value.startedAtEpochNanos());
     assertEquals(OptionalLong.empty(), value.finishedAtEpochNanos());
     assertEquals(OptionalLong.empty(), value.slowQueryThresholdOverrideNanos());
-    assertEquals(Optional.empty(), details.getErrorType());
-    assertEquals(Optional.empty(), details.getParentContext());
+    assertNull(details.getErrorType());
+    assertNull(details.getParentContext());
     assertNull(details.getExecutionPlan());
     TransactionMetricsListener.TransactionDetails tx = () -> "42";
     assertEquals("42", tx.getTransactionTrackingId());
-    assertEquals(Optional.empty(), tx.getDatabaseName());
-    assertEquals(Optional.empty(), tx.getExplicitTrackingId());
+    assertNull(tx.getDatabaseName());
+    assertNull(tx.getExplicitTrackingId());
     TransactionMetricsListener.NO_OP.writeTransactionCommitted(tx, 1, 2);
     TransactionMetricsListener.NO_OP.writeTransactionFailed(tx, 1, 2, new Exception());
     QueryMetricsListener.NO_OP.queryFinished(details, 1, 2);
@@ -86,28 +85,28 @@ public class CompletionValuesTest {
       }
 
       @Override
-      public Optional<String> getExplicitTrackingId() {
-        return Optional.of("caller-id");
+      public String getExplicitTrackingId() {
+        return "caller-id";
       }
 
       @Override
-      public Optional<String> getOperationName() {
-        return Optional.of("select");
+      public String getOperationName() {
+        return "select";
       }
 
       @Override
-      public Optional<String> getCollectionName() {
-        return Optional.of("Item");
+      public String getCollectionName() {
+        return "Item";
       }
 
       @Override
-      public Optional<String> getDatabaseName() {
-        return Optional.of("db");
+      public String getDatabaseName() {
+        return "db";
       }
 
       @Override
-      public Optional<CompletionOutcome> getOutcome() {
-        return Optional.of(CompletionOutcome.succeeded());
+      public CompletionOutcome getOutcome() {
+        return CompletionOutcome.succeeded();
       }
 
       @Override
@@ -131,19 +130,20 @@ public class CompletionValuesTest {
       }
 
       @Override
-      public Optional<Context> getParentContext() {
+      public Context getParentContext() {
         throw new AssertionError("Context is callback-scoped");
       }
     };
+    assertNull(live.getErrorType());
     var value = QueryCompletion.capture(live);
     live.closed = true;
-    assertEquals(Optional.of("entry-tx"), value.transactionTrackingId());
-    assertEquals(Optional.of("caller-id"), value.explicitTrackingId());
-    assertEquals(Optional.of("caller-tag"), value.querySummary());
-    assertEquals(Optional.of("select"), value.operationName());
-    assertEquals(Optional.of("Item"), value.collectionName());
-    assertEquals(Optional.of("db"), value.databaseName());
-    assertEquals(Optional.of(CompletionOutcome.succeeded()), value.outcome());
+    assertEquals("entry-tx", value.transactionTrackingId());
+    assertEquals("caller-id", value.explicitTrackingId());
+    assertEquals("caller-tag", value.querySummary());
+    assertEquals("select", value.operationName());
+    assertEquals("Item", value.collectionName());
+    assertEquals("db", value.databaseName());
+    assertEquals(CompletionOutcome.succeeded(), value.outcome());
     assertEquals(OptionalLong.of(0), value.resultCount());
     assertEquals(OptionalLong.of(100), value.startedAtEpochNanos());
     assertEquals(OptionalLong.of(500), value.finishedAtEpochNanos());
@@ -155,10 +155,10 @@ public class CompletionValuesTest {
     var failure = new IllegalArgumentException("sensitive-value", new Exception("sensitive-cause"));
     var outcome = CompletionOutcome.failed(failure);
     assertFalse(outcome.success());
-    assertEquals(Optional.of(IllegalArgumentException.class.getName()), outcome.errorType());
+    assertEquals(IllegalArgumentException.class.getName(), outcome.errorType());
     assertFalse(outcome.toString().contains("sensitive"));
     assertTrue(CompletionOutcome.succeeded().success());
-    assertEquals(Optional.empty(), CompletionOutcome.succeeded().errorType());
+    assertNull(CompletionOutcome.succeeded().errorType());
     assertThrows(NullPointerException.class, () -> CompletionOutcome.failed(null));
     // No caller can inject a message or construct contradictory success and error values.
     assertTrue(Modifier.isFinal(CompletionOutcome.class.getModifiers()));
@@ -168,30 +168,32 @@ public class CompletionValuesTest {
     var sameType = CompletionOutcome.failed(new IllegalArgumentException("different-message"));
     assertEquals(outcome, sameType);
     assertEquals(outcome.hashCode(), sameType.hashCode());
-    assertEquals(CompletionOutcome.succeeded(), CompletionOutcome.succeeded());
+    var success = CompletionOutcome.succeeded();
+    assertEquals(success, CompletionOutcome.succeeded());
+    assertEquals(success.hashCode(), CompletionOutcome.succeeded().hashCode());
+    assertEquals("CompletionOutcome[success=true, errorType=null]", success.toString());
     assertFalse(outcome.equals(null));
     assertFalse(outcome.equals("not an outcome"));
     assertFalse(outcome.equals(CompletionOutcome.succeeded()));
     assertFalse(outcome.equals(CompletionOutcome.failed(new IllegalStateException())));
     var details = new LegacyDetails() {
       @Override
-      public Optional<CompletionOutcome> getOutcome() {
-        return Optional.of(outcome);
+      public CompletionOutcome getOutcome() {
+        return outcome;
       }
     };
     assertEquals(outcome.errorType(), details.getErrorType());
     var retained = QueryCompletion.capture(details);
-    assertEquals(Optional.of(outcome), retained.outcome());
-    assertEquals(details.getErrorType(), retained.outcome().flatMap(CompletionOutcome::errorType));
-    // Check generic payloads too. Optional<Throwable> or Optional<Context> must not pass.
-    var allowedTypes = Set.of("boolean", "java.util.OptionalLong",
-        "java.util.Optional<java.lang.String>",
-        "java.util.Optional<" + CompletionOutcome.class.getName() + ">");
+    assertEquals(outcome, retained.outcome());
+    assertEquals(details.getErrorType(), retained.outcome().errorType());
+    // Allow only the scalar types that the callback can safely hand off.
+    var allowedTypes = Set.of(boolean.class, OptionalLong.class, String.class,
+        CompletionOutcome.class);
     for (var type : new Class<?>[] {QueryCompletion.class, CompletionOutcome.class}) {
       for (var field : type.getDeclaredFields()) {
         if (!Modifier.isStatic(field.getModifiers())) {
           assertTrue("Unexpected retained field: " + field,
-              allowedTypes.contains(field.getGenericType().getTypeName()));
+              allowedTypes.contains(field.getGenericType()));
         }
       }
     }
