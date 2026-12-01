@@ -5,6 +5,37 @@ Core provides query and write-commit listener interfaces in
 These interfaces are internal, not part of the supported public Java API.
 Callbacks run synchronously. Slow listeners delay the calling operation.
 
+## Process-wide registration
+
+Trusted code can register query and write-commit listeners through `YourTracks`.
+The registration and removal methods take the internal listener types.
+These methods have the same support level as those interfaces.
+
+Registration controls selection. It does not yet enable global callback delivery.
+Selection does not filter by database or user.
+When delivery is available, a global listener can observe every database and user in the process.
+
+The registry keeps listeners in registration order.
+It compares objects by identity, not by equality.
+Registering the same object again leaves its position unchanged.
+Removing and registering it again places it last.
+Each registration or removal takes effect as one change.
+The method returns true only if it changes membership.
+
+The outer transaction captures both listener lists at begin.
+Nested work and implicit reads in that transaction keep the same lists.
+Removal does not revoke a selection already taken.
+Changes to the registry apply to the next transaction that begins.
+
+For SQL work without a transaction, the selection contract reads the registry once at entry.
+It selects only query listeners and has no transaction tracking identifier.
+A later begin does not replace the operation's selection.
+SQL does not yet use this contract.
+
+Listeners must handle concurrent calls from different sessions.
+Synchronous callbacks run on the calling thread.
+Registration does not allow concurrent use of one transaction.
+
 ## Values and lifetime
 
 `QueryDetails` and `TransactionDetails` are callback-scoped views.

@@ -24,6 +24,7 @@ import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.profiler.Ticker;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.GlobalMetricsListeners;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMetricsListener;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
@@ -124,6 +125,8 @@ public class FrontendTransactionImpl implements
 
   protected int txStartCounter;
   private final boolean readOnly;
+  // Null means no outer begin has completed, even if the registry itself is empty.
+  private @Nullable GlobalMetricsListeners.Snapshot globalListenerSnapshot;
 
   // Monotonic mutation counter. Incremented on every addRecordOperation call (new record or
   // collapse-update of an existing op), so it advances even when the collapse path leaves
@@ -232,6 +235,11 @@ public class FrontendTransactionImpl implements
     }
 
     if (txStartCounter == 0) {
+      // Commit callbacks can re-enter at depth zero while the outer capture is still live.
+      var listenerSnapshot = globalListenerSnapshot;
+      if (listenerSnapshot == null) {
+        listenerSnapshot = GlobalMetricsListeners.snapshot();
+      }
       status = TXSTATUS.BEGUN;
 
       session.transactionMeters()
@@ -257,6 +265,7 @@ public class FrontendTransactionImpl implements
       }
       cacheCodeDepth = 0;
       cacheResolved = false;
+      globalListenerSnapshot = listenerSnapshot;
     } else {
       if (status == TXSTATUS.ROLLED_BACK || status == TXSTATUS.ROLLBACKING) {
         throw new RollbackException(
@@ -274,6 +283,14 @@ public class FrontendTransactionImpl implements
         : "atomicOperation must be initialized after begin";
 
     return txStartCounter;
+  }
+
+  /// Returns the listener membership from outer begin until close.
+  /// Close resets the selection to the empty snapshot.
+  /// Keep the returned reference before close if you need the membership afterward.
+  @Nonnull
+  public GlobalMetricsListeners.Snapshot globalListenerSnapshot() {
+    return globalListenerSnapshot == null ? GlobalMetricsListeners.EMPTY : globalListenerSnapshot;
   }
 
   @Override
@@ -1142,6 +1159,7 @@ public class FrontendTransactionImpl implements
       }
       throw failure;
     } finally {
+      globalListenerSnapshot = null;
       // A later cleanup failure must not leave a bulk failure for a subsequent close.
       queryCloseFailure = null;
     }
