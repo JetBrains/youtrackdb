@@ -2,6 +2,7 @@ package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOutputType;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.metadata.PrivatePreparationSchemaScope;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
@@ -9,8 +10,9 @@ import java.util.Map;
 import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
+import org.apache.tinkerpop.gremlin.structure.Element;
 
-/** Private preparation seam. No strategy installs or executes these candidate plans. */
+/** Prepares owned candidate plans without changing the step list. */
 final class PrivateCandidatePreparation {
 
   /**
@@ -42,13 +44,81 @@ final class PrivateCandidatePreparation {
       long timeout, GremlinShapeKey shape) {
   }
 
-  record Prepared(PrivatePrefixDiscovery.Reason reason, int extent, boolean cacheHit,
-      Map<Object, Object> bindings, @Nullable ResultShaping shaping,
-      @Nullable InternalExecutionPlan plan, int admissionVisits) implements AutoCloseable {
+  record Boundary(String alias, BoundaryOutputType outputType,
+      Class<? extends Element> returnClass, ResultShaping shaping) {
+  }
+
+  static final class Prepared implements AutoCloseable {
+
+    private final @Nullable Traversal.Admin<?, ?> root;
+    private final PrivatePrefixDiscovery.Reason reason;
+    private final int extent;
+    private final boolean cacheHit;
+    private final Map<Object, Object> bindings;
+    private final @Nullable Boundary boundary;
+    private final int admissionVisits;
+    private @Nullable InternalExecutionPlan plan;
+
+    Prepared(@Nullable Traversal.Admin<?, ?> root, PrivatePrefixDiscovery.Reason reason, int extent,
+        boolean cacheHit, Map<Object, Object> bindings, @Nullable Boundary boundary,
+        @Nullable InternalExecutionPlan plan, int admissionVisits) {
+      this.root = root;
+      this.reason = reason;
+      this.extent = extent;
+      this.cacheHit = cacheHit;
+      this.bindings = bindings;
+      this.boundary = boundary;
+      this.plan = plan;
+      this.admissionVisits = admissionVisits;
+    }
+
+    @Nullable Traversal.Admin<?, ?> root() {
+      return root;
+    }
+
+    PrivatePrefixDiscovery.Reason reason() {
+      return reason;
+    }
+
+    int extent() {
+      return extent;
+    }
+
+    boolean cacheHit() {
+      return cacheHit;
+    }
+
+    Map<Object, Object> bindings() {
+      return bindings;
+    }
+
+    @Nullable Boundary boundary() {
+      return boundary;
+    }
+
+    @Nullable ResultShaping shaping() {
+      return boundary == null ? null : boundary.shaping();
+    }
+
+    @Nullable InternalExecutionPlan plan() {
+      return plan;
+    }
+
+    int admissionVisits() {
+      return admissionVisits;
+    }
+
+    @Nullable InternalExecutionPlan takePlan() {
+      var owned = plan;
+      plan = null;
+      return owned;
+    }
+
     @Override
     public void close() {
-      if (plan != null) {
-        plan.close();
+      var owned = takePlan();
+      if (owned != null) {
+        owned.close();
       }
     }
   }
@@ -183,8 +253,11 @@ final class PrivateCandidatePreparation {
         var context = new BasicCommandContext(session);
         context.setInputParameters(translation.inputParameters());
         invocation =
-            new Prepared(outcome.reason(), outcome.cut(), false, translation.inputParameters(),
-                OrderedFilterBinding.fresh(translation.shaping()), outcome.plan().copy(context),
+            new Prepared(traversal, outcome.reason(), outcome.cut(), false,
+                translation.inputParameters(), new Boundary(translation.boundaryAlias(),
+                    translation.outputType(), translation.returnClass(),
+                    OrderedFilterBinding.fresh(translation.shaping())),
+                outcome.plan().copy(context),
                 admission.visits());
       }
       // Original cleanup and every initialized copy precede cold publication.
@@ -236,7 +309,9 @@ final class PrivateCandidatePreparation {
     }
     var context = new BasicCommandContext(session);
     context.setInputParameters(prefix.bindings());
-    return new Prepared(candidate.reason(), extent, true, prefix.bindings(), shaping,
+    return new Prepared(traversal, candidate.reason(), extent, true, prefix.bindings(),
+        new Boundary(translate.boundaryAlias(), translate.outputType(), translate.returnClass(),
+            shaping),
         translate.planTemplate().copy(context), admission.visits());
   }
 
@@ -259,6 +334,6 @@ final class PrivateCandidatePreparation {
 
   private static Prepared refusal(PrivatePrefixDiscovery.Reason reason, boolean cacheHit,
       int admissionVisits) {
-    return new Prepared(reason, -1, cacheHit, Map.of(), null, null, admissionVisits);
+    return new Prepared(null, reason, -1, cacheHit, Map.of(), null, null, admissionVisits);
   }
 }

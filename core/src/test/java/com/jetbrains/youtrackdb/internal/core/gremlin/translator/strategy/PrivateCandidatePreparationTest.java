@@ -664,6 +664,8 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
         var declared = prepare.prepare(exact, cutPolicy,
             declaration(exact, partialExtraction(exact).key().toString(), cut))) {
       assertThat(warm.cacheHit()).isTrue();
+      assertThat(warm.boundary()).isEqualTo(cold.boundary());
+      assertThat(declared.boundary()).isEqualTo(cold.boundary());
       for (var outcome : List.of(cold, warm, declared)) {
         assertThat(outcome.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
         assertThat(outcome.extent()).isEqualTo(cut);

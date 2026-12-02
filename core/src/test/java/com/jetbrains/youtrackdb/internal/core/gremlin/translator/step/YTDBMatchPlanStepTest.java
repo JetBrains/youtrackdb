@@ -115,6 +115,71 @@ public class YTDBMatchPlanStepTest {
     lenient().when(plan.start()).thenReturn(stream);
   }
 
+  /** A missing vertex or a scalar in the edge column fails mixed projection and closes the plan. */
+  @Test
+  public void malformedMixedElementRowsFailInsteadOfEmittingNull() {
+    for (var kind : List.of(Vertex.class, Edge.class)) {
+      var row = mock(Result.class);
+      if (kind == Edge.class) {
+        when(row.getProperty("element")).thenReturn(42);
+      }
+      when(stream.hasNext(ctx)).thenReturn(true);
+      when(stream.next(ctx)).thenReturn(row);
+      var boundary = YTDBMatchPlanStep.mixedBoundary((Traversal.Admin) traversal, (Class) kind,
+          plan, "element", Map.of(), ResultShaping.NONE);
+      assertThatExceptionOfType(IllegalStateException.class)
+          .isThrownBy(boundary::processNextStart)
+          .withMessage("Mixed MATCH row lacks the expected element");
+    }
+    verify(plan, times(2)).close();
+    verify(stream, times(2)).close(ctx);
+  }
+
+  @Test
+  public void missingMixedElementCannotBecomeEmptyDedupInput() {
+    when(plan.start()).thenReturn(ExecutionStream.singleton(mock(Result.class)));
+    var boundary = YTDBMatchPlanStep.mixedBoundary(
+        traversal, Vertex.class, plan, "element", Map.of(),
+        ResultShaping.NONE.withRowDedupAlias("element"));
+    assertThatExceptionOfType(IllegalStateException.class).isThrownBy(boundary::hasNext);
+  }
+
+  @Test
+  public void mixedDedupKeepsTheFirstValidVertexAndRejectsAMalformedDuplicate() {
+    var vertex = mock(com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex.class);
+    when(vertex.isVertex()).thenReturn(true);
+    var first = mock(Result.class);
+    when(first.getVertex("element")).thenReturn(vertex);
+    when(first.getProperty("element")).thenReturn(vertex);
+    when(first.getProperty("key")).thenReturn("same");
+    var invalid = mock(Result.class);
+    when(invalid.getProperty("key")).thenReturn("same");
+    when(plan.start()).thenReturn(
+        ExecutionStream.resultIterator(List.of(first, first, invalid).iterator()));
+    var boundary = YTDBMatchPlanStep.mixedBoundary(traversal, Vertex.class, plan,
+        "element", Map.of(), ResultShaping.NONE.withRowDedupAlias("key"));
+    assertThat(boundary.next().get()).isInstanceOf(Vertex.class);
+    assertThatExceptionOfType(IllegalStateException.class).isThrownBy(boundary::hasNext);
+    verify(first).getVertex("element");
+    verify(plan).close();
+  }
+
+  private interface SpecializedEdge extends Edge {
+  }
+
+  @Test
+  public void nonNullEdgeOutsideTheDeclaredBoundaryTypeFails() {
+    var row = mock(Result.class);
+    var edge = mock(com.jetbrains.youtrackdb.internal.core.db.record.record.Edge.class);
+    when(edge.isEdge()).thenReturn(true);
+    when(edge.asEdge()).thenReturn(edge);
+    when(row.getProperty("element")).thenReturn(edge);
+    when(plan.start()).thenReturn(ExecutionStream.singleton(row));
+    var boundary = YTDBMatchPlanStep.mixedBoundary((Traversal.Admin) traversal,
+        SpecializedEdge.class, plan, "element", Map.of(), ResultShaping.NONE);
+    assertThatExceptionOfType(IllegalStateException.class).isThrownBy(boundary::hasNext);
+  }
+
   /** Parentless copies cannot read later template writes and receive only the current binding. */
   @Test
   public void copyOnOpenHasNoTemplateParentAndBindsCurrentSessionAndParameters() {
