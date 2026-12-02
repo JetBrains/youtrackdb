@@ -1,6 +1,7 @@
 package com.jetbrains.youtrackdb.internal.core.sql.executor.match;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
@@ -12,12 +13,18 @@ import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.RidFilterDescriptor;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLExpression;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLMatchPathItem;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.IntStream;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -102,6 +109,456 @@ public class BackReferenceLinkFieldsTest extends DbTestBase {
     } finally {
       GlobalConfiguration.QUERY_MATCH_HASH_JOIN_THRESHOLD.setValue(savedThreshold);
     }
+  }
+
+  private static final String ANCHOR_RID = "@rid = $matched.a.@rid";
+  private static final int NEIGHBORS = 400;
+  private static final int LINKED = 30;
+
+  /** NL2: Optional both() must keep candidates that have no link to the anchor. */
+  @Test
+  public void optionalBothKeepsUnlinkedCandidates() {
+    checkOptionalTarget("both('J')", ANCHOR_RID, "J");
+  }
+
+  /** NL2: Optional out() with subclass-only links must keep unlinked candidates too. */
+  @Test
+  public void optionalOutKeepsUnlinkedCandidates() {
+    // A second RID comparison excludes the correlated optional hash join without using recursion.
+    checkOptionalTarget("out('L')", ANCHOR_RID + " and @rid <> $matched.s.@rid", "L2");
+  }
+
+  private void checkOptionalTarget(String hop, String condition, String linkClass) {
+    schema();
+    session.execute("create class F extends E").close();
+    session.execute("create class J extends E").close();
+    session.begin();
+    var anchor = namedVertex("anchor");
+    var source = namedVertex("s0");
+    session.newRegularEdge("F", anchor, source);
+    var expected = new ArrayList<String>();
+    for (int i = 0; i < NEIGHBORS; i++) {
+      var candidate = "h0_" + i;
+      var vertex = namedVertex(candidate);
+      session.newRegularEdge("H", source, vertex);
+      if (i < LINKED) {
+        session.newRegularEdge(linkClass, vertex, anchor);
+      }
+      expected.add("s0/" + candidate + "/" + (i < LINKED ? "anchor" : "null"));
+    }
+    var query = startAt(anchor.getIdentity()) + ".out('H'){as:c}." + hop
+        + "{as:t,optional:true,where:(" + condition + ")}" + ROW_PROJECTION;
+    checkRejectedLookup(query, expected, MatchStep.class, OptionalMatchStep.class, true);
+  }
+
+  /** NL3: outV() after outE() tests the source endpoint, not the destination. */
+  @Test
+  public void sameEndpointKeepsOutgoingSubclassEdges() {
+    schema();
+    session.execute("create class F extends E").close();
+    session.execute("create class K extends E").close();
+    session.execute("create class K2 extends K").close();
+    session.begin();
+    var anchor = namedVertex("anchor");
+    session.newRegularEdge("F", anchor, anchor);
+    for (int i = 0; i < NEIGHBORS; i++) {
+      var candidate = namedVertex("k" + i);
+      session.newRegularEdge("K2", anchor, candidate).setProperty("name", "e" + i);
+      if (i < LINKED) {
+        // The old lookup reads these incoming edges, none of which P can emit.
+        session.newRegularEdge("K2", candidate, anchor);
+      }
+    }
+    var query = startAt(anchor.getIdentity()) + ".outE('K'){as:c}.outV()"
+        + "{as:t,where:(" + ANCHOR_RID + ")}" + ROW_PROJECTION;
+    var expected = IntStream.range(0, NEIGHBORS)
+        .mapToObj(i -> "anchor/e" + i + "/anchor").toList();
+    checkRejectedLookup(query, expected, MatchStep.class, MatchStep.class, true);
+  }
+
+  /** OS-1: The optional source of a reversed J must keep all null result rows. */
+  @Test
+  public void optionalSourceOfReversedHopKeepsNullRows() {
+    var anchor = recursionGraph();
+    var query = reversedHopQuery(anchor, true);
+    var expected = IntStream.range(0, 3).boxed()
+        .flatMap(i -> Collections.nCopies(NEIGHBORS, "s" + i + "/null/null").stream())
+        .toList();
+    checkRejectedLookup(query, expected, OptionalMatchStep.class, OptionalMatchStep.class, false);
+  }
+
+  /** A depth-two P must reach valid grandchildren behind unlinked neighbors. */
+  @Test
+  public void depthTwoKeepsGrandchildren() {
+    var anchor = recursionGraph();
+    var expected = depthOneRows("h");
+    expected.addAll(List.of("s0/g0/anchor", "s1/g1/anchor"));
+    checkRejectedLookup(recursionQuery(anchor, "out('H')", ",maxDepth:2"), expected,
+        MatchStep.class, MatchStep.class, true);
+  }
+
+  /** WHILE is not eligible even when the ordinary traversal stops after one hop. */
+  @Test
+  public void whileWithDepthOneDoesNotAttachLookup() {
+    var anchor = recursionGraph();
+    checkRejectedLookup(recursionQuery(anchor, "out('H')", ",while:(true),maxDepth:1"),
+        depthOneRows("h"), MatchStep.class, MatchStep.class, true);
+  }
+
+  /** Forward out() at depth one keeps the matching start and direct neighbors. */
+  @Test
+  public void depthOneOutKeepsLookup() {
+    var anchor = recursionGraph();
+    checkAppliedLookup(recursionQuery(anchor, "out('H')", ",maxDepth:1"),
+        depthOneRows("h"), true, 3, "L");
+  }
+
+  /** Written in() at depth one also keeps the matching start and direct neighbors. */
+  @Test
+  public void depthOneInKeepsLookup() {
+    var anchor = recursionGraph();
+    checkAppliedLookup(recursionQuery(anchor, "in('I')", ",maxDepth:1"),
+        depthOneRows("i"), true, 2, "L");
+  }
+
+  /** The depth-one lookup preserves the original depth and path of retained rows. */
+  @Test
+  public void depthOneMetadataKeepsLookup() {
+    var anchor = recursionGraph();
+    var expected = depthOneRows("h").stream().map(row -> {
+      var name = row.split("/")[1];
+      return row + (name.equals("s0") ? "/0/[]" : "/1/[" + fixtureIds.get(name) + "]");
+    }).toList();
+    var query = recursionQuery(anchor, "out('H')", ",maxDepth:1,depthAlias:d,pathAlias:p");
+    checkAppliedLookup(query + ", d as depth, p as path", expected, true, 3, "L");
+  }
+
+  /** A non-mutating depth-one target condition still tests the start and each retained neighbor. */
+  @Test
+  public void depthOneTargetConditionKeepsLookup() {
+    var anchor = recursionGraph();
+    var query = recursionQuery(anchor, "out('H')",
+        ",maxDepth:1,where:(name in ['s0','h0_0','h1_1','h0_30','h1_30'])");
+    checkAppliedLookup(query,
+        List.of("s0/h0_0/anchor", "s0/s0/anchor", "s1/h1_1/anchor"), true, 3, "L");
+  }
+
+  /** Reversing J into a required target keeps the normalized vertex lookup. */
+  @Test
+  public void requiredReversedHopKeepsLookup() {
+    var anchor = recursionGraph();
+    var expected = depthOneRows("h");
+    expected.removeFirst();
+    checkAppliedLookup(reversedHopQuery(anchor, false), expected, false, 3, "L");
+  }
+
+  /** Both directions in J contribute neighbors to the attached lookup. */
+  @Test
+  public void requiredBothKeepsLookup() {
+    var anchor = recursionGraph();
+    session.newRegularEdge("L2", session.load(anchor), session.load(fixtureIds.get("h0_30")));
+    var expected = depthOneRows("h");
+    expected.removeFirst();
+    expected.add("s0/h0_30/anchor");
+    checkAppliedLookup(recursionQuery(anchor, "out('H')", "").replace(".out('L')", ".both('L')"),
+        expected, true, 3, "L");
+  }
+
+  /** A vertex hop with an inner-quoted label keeps exact rows and applies P's lookup. */
+  @Test
+  public void innerQuotedVertexHopKeepsLookup() {
+    var anchor = recursionGraph();
+    session.newRegularEdge("L2", session.load(anchor), session.load(fixtureIds.get("h0_30")));
+    var expected = depthOneRows("h");
+    expected.removeFirst();
+    expected.add("s0/h0_30/anchor");
+    var query = recursionQuery(anchor, "out('H')", "").replace(".out('L')", ".both(\"'L'\")");
+    checkInnerQuotedLabelLookup(query, expected, 3);
+  }
+
+  /** Forward outE enforces its inner-quoted label and applies P's edge RID lookup. */
+  @Test
+  public void innerQuotedProducerKeepsPairedLookup() {
+    var fixture = pairedEdgeGraph(true);
+    // The explicit class keeps class inference separate from lookup admission.
+    var query = startAt(fixture.anchor()) + ".outE(\"'L'\"){as:c,class:L}"
+        + ".inV(){as:t,where:(" + ANCHOR_RID + ")}" + ROW_PROJECTION;
+    checkInnerQuotedLabelLookup(query, fixture.rows(), 1);
+  }
+
+  private void checkInnerQuotedLabelLookup(String query, List<String> expected,
+      int expectedApplications) {
+    var threshold = GlobalConfiguration.QUERY_MATCH_HASH_JOIN_THRESHOLD;
+    var minBag = GlobalConfiguration.QUERY_PREFILTER_MIN_LINKBAG_SIZE;
+    var savedThreshold = threshold.getValue();
+    var savedMinimum = minBag.getValue();
+    try {
+      threshold.setValue(0L);
+      minBag.setValue(Integer.MAX_VALUE);
+      var disabled = runPlainMatch(query, MatchStep.class, MatchStep.class, true);
+      assertEquals("prefilter disabled", 0, disabled.applied());
+      assertRows("prefilter disabled", expected, disabled.rows());
+
+      minBag.setValue(savedMinimum);
+      var active = runPlainMatch(query, MatchStep.class, MatchStep.class, true);
+      assertRows("prefilter enabled", disabled.rows(), active.rows());
+      assertEquals(query, expectedApplications, active.applied());
+      assertTrue(query, active.descriptor() instanceof RidFilterDescriptor.EdgeRidLookup);
+      assertEquals("L", ((RidFilterDescriptor.EdgeRidLookup) active.descriptor()).edgeClassName());
+    } finally {
+      threshold.setValue(savedThreshold);
+      minBag.setValue(savedMinimum);
+      session.rollback();
+    }
+  }
+
+  /** The paired outE and inV traversals retain their edge RID lookup. */
+  @Test
+  public void outEToInVKeepsLookup() {
+    checkPairedEdgeLookup(true, true);
+  }
+
+  /** The paired inE and outV traversals retain their edge RID lookup. */
+  @Test
+  public void inEToOutVKeepsLookup() {
+    checkPairedEdgeLookup(false, true);
+  }
+
+  /** A reversed, unlabeled inE runs as inV and uses the forward outE label. */
+  @Test
+  public void outEToReversedInEKeepsLookup() {
+    checkPairedEdgeLookup(true, false);
+  }
+
+  /** A reversed, unlabeled outE runs as outV and uses the forward inE label. */
+  @Test
+  public void inEToReversedOutEKeepsLookup() {
+    checkPairedEdgeLookup(false, false);
+  }
+
+  /** A dynamic outE label is evaluated at traversal time, not during lookup admission. */
+  @Test
+  public void dynamicProducerLabelDoesNotAttachLookup() {
+    var fixture = pairedEdgeGraph(true);
+    // An explicit class keeps root estimation from treating the label expression as a class.
+    var query = startAt(fixture.anchor()) + ".outE(coalesce(kind,'L')){as:c,class:L}"
+        + ".inV('L'){as:t,where:(" + ANCHOR_RID + ")}" + ROW_PROJECTION;
+    checkRejectedLookup(query, fixture.rows(), MatchStep.class, MatchStep.class, true);
+  }
+
+  private void checkPairedEdgeLookup(boolean outbound, boolean forwardJoin) {
+    var fixture = pairedEdgeGraph(outbound);
+    var producer = outbound ? ".outE('L'){as:c}" : ".inE('L'){as:c}";
+    var target = "{as:t,where:(" + ANCHOR_RID + ")}";
+    var join = forwardJoin ? (outbound ? ".inV()" : ".outV()") + target
+        : ", " + target + (outbound ? ".inE()" : ".outE()") + "{as:c}";
+    checkAppliedLookup(startAt(fixture.anchor()) + producer + join + ROW_PROJECTION,
+        fixture.rows(), forwardJoin, 1, "L");
+  }
+
+  private record PairedEdgeGraph(RID anchor, List<String> rows) {
+  }
+
+  private PairedEdgeGraph pairedEdgeGraph(boolean outbound) {
+    schema();
+    session.execute("create class F extends E").close();
+    session.begin();
+    var anchor = namedVertex("anchor");
+    var source = namedVertex("s0");
+    session.newRegularEdge("F", anchor, source);
+    var expected = new ArrayList<String>();
+    for (int i = 0; i < NEIGHBORS; i++) {
+      var other = i < LINKED ? anchor : namedVertex("v" + i);
+      var edge = outbound ? session.newRegularEdge("L2", source, other)
+          : session.newRegularEdge("L2", other, source);
+      edge.setProperty("name", "e" + i);
+      if (i < LINKED) {
+        expected.add("s0/e" + i + "/anchor");
+      }
+    }
+    return new PairedEdgeGraph(anchor.getIdentity(), expected);
+  }
+
+  /** An optional part must not suppress or contaminate a required lookup on the same P. */
+  @Test
+  public void optionalPartLeavesRequiredLookup() {
+    var anchor = recursionGraph();
+    // Link only one of the required matches on the optional branch. The others must survive.
+    session.newRegularEdge("J", session.load(fixtureIds.get("h0_0")), session.load(anchor));
+    var expected = depthOneRows("h");
+    expected.removeFirst();
+    var rows = expected.stream()
+        .map(row -> row + (row.equals("s0/h0_0/anchor") ? "/anchor" : "/null")).toList();
+    var query = startAt(anchor) + ".out('H'){as:c}.out('L'){as:t,where:(" + ANCHOR_RID + ")}, "
+        + "{as:c}.both('J'){as:extra,optional:true,where:(" + ANCHOR_RID + ")}"
+        + ROW_PROJECTION + ", extra.name as extra";
+    checkAppliedLookup(query, rows, true, 3, "L");
+  }
+
+  private void checkAppliedLookup(String query, List<String> expected, boolean forwardJoin,
+      int expectedApplications, String label) {
+    var setting = GlobalConfiguration.QUERY_MATCH_HASH_JOIN_THRESHOLD;
+    var saved = setting.getValue();
+    try {
+      setting.setValue(0L);
+      var run = runPlainMatch(query, MatchStep.class, MatchStep.class, forwardJoin);
+      assertRows(query, expected, run.rows());
+      assertEquals(query, expectedApplications, run.applied());
+      assertTrue(query, run.descriptor() instanceof RidFilterDescriptor.EdgeRidLookup);
+      assertEquals(label, ((RidFilterDescriptor.EdgeRidLookup) run.descriptor()).edgeClassName());
+    } finally {
+      setting.setValue(saved);
+      session.rollback();
+    }
+  }
+
+  private final Map<String, RID> fixtureIds = new HashMap<>();
+
+  private static final String ROW_PROJECTION = " return s.name as sn, c.name as cn, t.name as tn";
+
+  private static String startAt(RID anchor) {
+    return "match {rid:" + anchor + ",as:a}.out('F'){as:s}";
+  }
+
+  private static String recursionQuery(RID anchor, String hop, String constraints) {
+    return startAt(anchor) + "." + hop + "{as:c" + constraints + "}.out('L')"
+        + "{as:t,where:(" + ANCHOR_RID + ")}" + ROW_PROJECTION;
+  }
+
+  private static String reversedHopQuery(RID anchor, boolean optional) {
+    return startAt(anchor) + ".out('H'){as:c" + (optional ? ",optional:true" : "") + "}, "
+        + "{as:t,where:(" + ANCHOR_RID + ")}.in('L'){as:c}" + ROW_PROJECTION;
+  }
+
+  private Vertex namedVertex(String name) {
+    var vertex = session.newVertex("V");
+    vertex.setProperty("name", name);
+    fixtureIds.put(name, vertex.getIdentity());
+    return vertex;
+  }
+
+  private RID recursionGraph() {
+    schema();
+    session.execute("create class F extends E").close();
+    session.execute("create class I extends E").close();
+    session.execute("create class J extends E").close();
+    session.begin();
+    var anchor = namedVertex("anchor");
+    for (int i = 0; i < 3; i++) {
+      var start = namedVertex("s" + i);
+      session.newRegularEdge("F", anchor, start);
+      if (i == 0) {
+        session.newRegularEdge("L2", start, anchor);
+      }
+      for (int n = 0; n < NEIGHBORS; n++) {
+        var neighbor = namedVertex("h" + i + "_" + n);
+        session.newRegularEdge("H", start, neighbor);
+        if (i < 2) {
+          var inbound = namedVertex("i" + i + "_" + n);
+          session.newRegularEdge("I", inbound, start);
+          if (n < LINKED) {
+            session.newRegularEdge("L2", neighbor, anchor);
+            session.newRegularEdge("L2", inbound, anchor);
+          } else if (n == LINKED) {
+            var grandchild = namedVertex("g" + i);
+            session.newRegularEdge("H", neighbor, grandchild);
+            session.newRegularEdge("L2", grandchild, anchor);
+          }
+        }
+      }
+    }
+    return anchor.getIdentity();
+  }
+
+  private static ArrayList<String> depthOneRows(String prefix) {
+    var rows = new ArrayList<String>();
+    rows.add("s0/s0/anchor");
+    for (int i = 0; i < 2; i++) {
+      for (int n = 0; n < LINKED; n++) {
+        rows.add("s" + i + "/" + prefix + i + "_" + n + "/anchor");
+      }
+    }
+    return rows;
+  }
+
+  private void checkRejectedLookup(String query, List<String> expected,
+      Class<? extends MatchStep> producerKind, Class<? extends MatchStep> joinKind,
+      boolean forwardJoin) {
+    var threshold = GlobalConfiguration.QUERY_MATCH_HASH_JOIN_THRESHOLD;
+    var minBag = GlobalConfiguration.QUERY_PREFILTER_MIN_LINKBAG_SIZE;
+    var savedThreshold = threshold.getValue();
+    var savedMinimum = minBag.getValue();
+    try {
+      threshold.setValue(0L);
+      minBag.setValue(Integer.MAX_VALUE);
+      assertRows("prefilter disabled", expected,
+          runPlainMatch(query, producerKind, joinKind, forwardJoin).rows());
+      minBag.setValue(savedMinimum);
+      var active = runPlainMatch(query, producerKind, joinKind, forwardJoin);
+      var evidence = "applied=" + active.applied() + ", descriptor=" + active.descriptor();
+      assertRows(evidence, expected, active.rows());
+      assertFalse(evidence, hasBackReference(active.descriptor()));
+    } finally {
+      threshold.setValue(savedThreshold);
+      minBag.setValue(savedMinimum);
+      session.rollback();
+    }
+  }
+
+  private static boolean hasBackReference(RidFilterDescriptor descriptor) {
+    return descriptor instanceof RidFilterDescriptor.EdgeRidLookup
+        || descriptor instanceof RidFilterDescriptor.Composite composite
+            && composite.descriptors().stream()
+                .anyMatch(BackReferenceLinkFieldsTest::hasBackReference);
+  }
+
+  private record PlainMatchRun(List<String> rows, RidFilterDescriptor descriptor, int applied) {
+  }
+
+  private PlainMatchRun runPlainMatch(String query, Class<? extends MatchStep> producerKind,
+      Class<? extends MatchStep> joinKind, boolean forwardJoin) {
+    try (var result = session.query(query)) {
+      var rows = result.toList().stream().map(row -> {
+        var projected = row.getProperty("sn") + "/" + row.getProperty("cn")
+            + "/" + row.getProperty("tn");
+        if (row.getPropertyNames().contains("depth")) {
+          projected += "/" + row.getProperty("depth") + "/" + row.getProperty("path");
+        }
+        if (query.endsWith("extra.name as extra")) {
+          projected += "/" + row.getProperty("extra");
+        }
+        return projected;
+      }).toList();
+      var plan = result.getExecutionPlan();
+      var steps = plan.getSteps();
+      assertFalse(plan.prettyPrint(0, 2), steps.stream()
+          .anyMatch(step -> step instanceof BackRefHashJoinStep || step instanceof HashJoinMatchStep
+              || step instanceof CorrelatedOptionalHashJoinStep
+              || step instanceof InvertedWhileHashJoinStep
+              || step instanceof IndexOrderedEdgeStep));
+      var hops = steps.stream().filter(MatchStep.class::isInstance).map(MatchStep.class::cast)
+          .toList();
+      var composite = query.endsWith("extra.name as extra");
+      assertEquals(plan.prettyPrint(0, 2), composite ? 4 : 3, hops.size());
+      var producer = hops.get(1);
+      var join = hops.stream().filter(hop -> "t".equals(
+          hop.edge.out ? hop.edge.edge.in.alias : hop.edge.edge.out.alias))
+          .findFirst().orElseThrow();
+      if (composite) {
+        assertEquals(1L, hops.stream().filter(OptionalMatchStep.class::isInstance).count());
+      }
+      assertEquals(plan.prettyPrint(0, 2), producerKind, producer.getClass());
+      assertEquals(plan.prettyPrint(0, 2), joinKind, join.getClass());
+      assertEquals(plan.prettyPrint(0, 2), forwardJoin, join.edge.out);
+      return new PlainMatchRun(rows, producer.edge.getIntersectionDescriptor(),
+          producer.edge.getPreFilterAppliedCount());
+    }
+  }
+
+  private static void assertRows(String context, List<String> expected, List<String> actual) {
+    assertEquals(context + ", row count", expected.size(), actual.size());
+    assertEquals(context + ", rows and multiplicity", expected.stream().sorted().toList(),
+        actual.stream().sorted().toList());
   }
 
   /** Wide directional estimates reject before iteration, but a larger forward bag builds. */

@@ -144,10 +144,9 @@ Its `passesSelectivityCheck` always returns `true`: a single-RID filter is free 
 can never be counter-productive.
 
 **`EdgeRidLookup`** (`RidFilterDescriptor.java:181`) covers back-reference intersection.
-When the target alias's WHERE clause contains `@rid = $matched.X.@rid`, the set of matching
-vertices is exactly the set of neighbours that alias `X` is connected to via the reverse
-edge. `resolve` loads the target vertex (the already-bound `X`) and reads the reverse
-link fields selected by the traversal's schema rule. These include the edge class and its
+For an eligible hop with `@rid = $matched.X.@rid`, the lookup finds the records
+that can reach `X` through that hop. `resolve` loads the vertex already bound to `X`.
+It reads the reverse link fields selected by the traversal's schema rule. These include the edge class and its
 subclasses. For `E`, they include the bare direction prefix and the fields of the current
 schema subclasses. A `both()` lookup reads both directions. MATCH uses the current session schema snapshot to select the fields. If a selected field
 contains something other than a `LinkBag` (the collection of links stored on the vertex),
@@ -237,11 +236,15 @@ sequence:
 references a bound alias via `$matched.X.@rid`, the pass checks whether the back-reference
 pattern qualifies for the semi-join hash-table path described in Chapter 13. If it does, a
 `SingleEdgeSemiJoin` descriptor is attached instead of a `RidFilterDescriptor`, and the
-`EdgeRidLookup` path is skipped. If it does not qualify for a semi-join, an `EdgeRidLookup`
-descriptor is attached to the producing edge (`MatchExecutionPlanner.java:5584`) so that the
-forward adjacency list is intersected with the reverse-edge set of the referenced alias.
-When the RID expression is a literal or parameter with no alias reference, a `DirectRid`
-descriptor is attached directly to the current edge (`MatchExecutionPlanner.java:5616`).
+`EdgeRidLookup` path is skipped. On the plain traversal path, the planner checks whether
+a back-reference lookup can filter an earlier edge. Let **J** be the hop into the alias
+with the RID condition. Let **P** be the earlier edge that supplies the source alias of J.
+If the check passes, the planner attaches an `EdgeRidLookup` to P. If it fails, MATCH
+checks the original condition at J.
+
+The planner checks each lookup before combining descriptors on P. A rejected lookup
+does not affect other descriptors. When the RID expression is a literal or parameter
+with no alias reference, the planner attaches a `DirectRid` to the current edge.
 
 **Case 2 — NOT IN anti-semi-join.** If no semi-join descriptor was attached in Case 1, the
 pass calls `detectNotInAntiJoin` (`MatchExecutionPlanner.java:5630`). A pattern of the form
@@ -634,22 +637,26 @@ for repricing. An unsupported field representation requires the LinkBag load pat
 
 ## When the planner can apply this optimisation
 
-The eligibility conditions reduce to three requirements:
+An `IndexLookup` requires a known target class and an index that serves the target
+condition. Equality, range, and membership predicates can use an index. A literal or
+parameter RID equality can use `DirectRid` without a known target class.
 
-1. **The target alias must have a known class.** Either stated explicitly in the MATCH pattern
-   or inferred from the edge schema by `inferClassFromEdgeSchema`. Without a class, neither
-   the class filter nor the index pre-filter can be constructed.
+For an earlier-edge `EdgeRidLookup` in plain MATCH, the planner checks these conditions:
 
-2. **The WHERE clause must be indexable or match one of the recognised RID-equality patterns.**
-   Equality, range, and membership predicates on indexed fields produce `IndexLookup`
-   descriptors. `@rid = literal` produces `DirectRid`. `@rid = $matched.X.@rid` produces
-   `EdgeRidLookup` (when it does not qualify for a semi-join).
+- The source and target aliases of J are required. When J runs in reverse, the written
+  left node is its target and the written right node is its source.
+- The planner reads P and J in their scheduled directions. It accepts two hop shapes:
+  - For a vertex-to-vertex hop, J uses `in()`, `out()`, or `both()` with one literal edge label.
+  - After an edge step, J reaches the opposite endpoint. In execution order, `outE()`
+    pairs with `inV()`, and `inE()` pairs with `outV()`. A `bothE()` step cannot supply this lookup.
+    A reversed J can supply one literal label because it checks the starting edge.
+    Otherwise, the planner uses one literal label enforced by P.
+    A forward `inV()` or `outV()` does not restrict the edge label.
+- J has neither `WHILE` nor `maxDepth`. P also has neither, except that it can have
+  `maxDepth: 1` with no `WHILE` when it runs in its written direction.
 
-3. **The runtime admission must pass for the given source vertex.** Even when a descriptor
-   exists at plan time, the filter is skipped at runtime if the link bag is smaller than
-   `minLinkBagSize()`, if the estimated set exceeds the heap-adaptive cap, or if the
-   descriptor's own admission test fails — the overlap ratio for an `EdgeRidLookup`, or the
-   selectivity-and-amortization check for an `IndexLookup`.
+A planned filter still has to pass the runtime size and cost checks. These include the
+minimum link-bag size, the RID-set cap, and the check for the descriptor type.
 
 ---
 
@@ -657,9 +664,9 @@ The eligibility conditions reduce to three requirements:
 
 A few cases fall outside the current scope of index pre-filtering:
 
-**Recursive `WHILE` patterns.** Each depth of a recursive traversal is its own adjacency
-read. The pre-filter helper does not attach per-depth descriptors; recursive patterns fall
-back to post-load filtering at every depth.
+**Recursive back-references.** Pruning intermediate neighbors can hide matches deeper in
+a recursive path. The depth-one exception only prunes terminal neighbors. The lookup
+does not test the depth-zero record. MATCH still checks the original condition at J.
 
 **Small adjacency lists.** When the forward link-bag size is below `minLinkBagSize()` (default
 50), the RID-set filter is skipped entirely. Loading a handful of records is cheaper than
