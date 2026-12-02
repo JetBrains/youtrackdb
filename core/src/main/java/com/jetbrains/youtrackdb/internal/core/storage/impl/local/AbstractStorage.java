@@ -8052,9 +8052,7 @@ public abstract class AbstractStorage
         }
         LogManager.instance().debug(this, "Making fuzzy checkpoint", logger);
         saveMaintenanceFloorBeforeWalRemoval();
-        writeCache.syncDataFiles();
-        // Publish tracker coverage outside the cache checkpoint bracket and filesLock.
-        checkpointChangedPages(fuzzySegment);
+        finishMaintenanceCheckpoint(fuzzySegment);
 
         beginLSN = writeAheadLog.begin();
         endLSN = writeAheadLog.end();
@@ -8281,7 +8279,7 @@ public abstract class AbstractStorage
         if (protectedSegment > anchorSegment) {
           protectedSegment = anchorSegment;
         }
-        checkpointChangedPages(protectedSegment);
+        finishFullCheckpoint(protectedSegment, false);
         // Unresolved recovery requirements keep the dirty marker for the next open.
         LogManager.instance()
             .warn(
@@ -8290,11 +8288,7 @@ public abstract class AbstractStorage
                 (Throwable) null, name, protectedSegment);
       } else {
         // This record precedes the cache flush, so its segment cannot exceed the anchor.
-        final var result = checkpointChangedPages(lastLSN.getSegment());
-        // An unavailable preflight leaves recovery pending for the next checkpoint or open.
-        if (result.outcome() != CheckpointOutcome.PREFLIGHT_UNAVAILABLE) {
-          clearStorageDirty();
-        }
+        finishFullCheckpoint(lastLSN.getSegment(), true);
       }
 
     } catch (final IOException ioe) {
@@ -8338,6 +8332,45 @@ public abstract class AbstractStorage
    * result. IOException reporting belongs to the caller's checkpoint error boundary.
    */
   protected abstract CheckpointResult checkpointChangedPages(long fixedBoundary) throws IOException;
+
+  private void finishMaintenanceCheckpoint(long boundary) throws IOException {
+    if (usesOrderedCheckpoint()) {
+      checkpointOrdered(boundary, false, false);
+    } else {
+      writeCache.syncDataFiles();
+      checkpointChangedPages(boundary);
+    }
+  }
+
+  private void finishFullCheckpoint(long boundary, boolean clean) throws IOException {
+    if (usesOrderedCheckpoint()) {
+      checkpointOrdered(boundary, true, clean);
+    } else {
+      var result = checkpointChangedPages(boundary);
+      if (clean && result.outcome() != CheckpointOutcome.PREFLIGHT_UNAVAILABLE) {
+        clearStorageDirty();
+      }
+    }
+  }
+
+  protected boolean usesOrderedCheckpoint() {
+    return false;
+  }
+
+  protected void checkpointOrdered(long boundary, boolean full, boolean clean) throws IOException {
+    throw new UnsupportedOperationException("Ordered checkpoints require layout 28 disk storage");
+  }
+
+  /**
+   * Reports a failed or short WAL force, or a failed data file force, of an ordered checkpoint
+   * step. An interruption and a file handle error never use this type.
+   */
+  protected static final class OrderedCheckpointForceException extends IOException {
+
+    public OrderedCheckpointForceException(Exception cause) {
+      super("Ordered checkpoint WAL or data force failed", cause);
+    }
+  }
 
   /** Initializes an existing image. Storage without disk history uses its normal initializer. */
   protected void initWalAndDiskCacheOnOpen(ContextConfiguration contextConfiguration)
@@ -11022,15 +11055,19 @@ public abstract class AbstractStorage
         beforeRead.run();
       }
       saveMaintenanceFloorBeforeWalRemoval();
-      writeCache.syncDataFiles();
-      // Publish tracker coverage outside the cache checkpoint bracket and filesLock.
-      coordinatorStarted = true;
-      checkpointChangedPages(minDirtySegment);
+      if (usesOrderedCheckpoint()) {
+        coordinatorStarted = true;
+        checkpointOrdered(minDirtySegment, false, false);
+      } else {
+        writeCache.syncDataFiles();
+        coordinatorStarted = true;
+        checkpointChangedPages(minDirtySegment);
+      }
     } catch (final Exception e) {
       LogManager.instance()
           .error(
               this, "Error during flushing of data for fuzzy checkpoint, in storage %s", e, name);
-      // Keep floor and data-force failures retryable. Coordinator failures also reach callers.
+      // Keep preparatory failures retryable. Coordinator failures also reach callers.
       if (coordinatorStarted) {
         throw BaseException.wrapException(
             new StorageException(name, "Error during changed-page checkpoint for storage " + name),

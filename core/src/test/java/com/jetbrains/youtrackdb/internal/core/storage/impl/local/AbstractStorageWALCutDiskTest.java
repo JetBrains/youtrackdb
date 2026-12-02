@@ -4,45 +4,80 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.LogRecordCollector;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableEntry;
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
+import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
+import com.jetbrains.youtrackdb.internal.common.util.RawPairLongObject;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerCheckpointTest;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogGL;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPage;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPageAppendRecordOp;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageStartupMetadata;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationTestBridge;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.WALFile;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.EmptyWALRecord;
 import it.unimi.dsi.fastutil.ints.IntSets;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.AsynchronousFileChannel;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import org.apache.commons.configuration2.BaseConfiguration;
 import org.junit.After;
+import org.junit.Assume;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -67,6 +102,1215 @@ public class AbstractStorageWALCutDiskTest {
   @After
   public void removeDirectory() {
     FileUtils.deleteRecursively(root.toFile());
+  }
+
+  /** Each real release confirms WAL coverage, forces data and the directory, then cuts. */
+  @Test
+  public void layout28OrdersAllThreeReleases() throws Exception {
+    for (var step : OrderedStep.values()) {
+      for (var noSave : List.of(false, true)) {
+        assertCheckpointTrace(step, StorageFormat.LAYOUT_28, false, true, noSave, "none");
+      }
+    }
+  }
+
+  /** Fuzzy checkpoint rotates a small DWL segment. The next durable append reclaims it. */
+  @Test
+  public void fuzzyMakesBelowLimitDwlSegmentReclaimable() throws Exception {
+    assertBelowLimitDwlSegmentReclaimed(OrderedStep.FUZZY);
+  }
+
+  /** WAL vacuum rotates a small DWL segment. The next durable append reclaims it. */
+  @Test
+  public void vacuumMakesBelowLimitDwlSegmentReclaimable() throws Exception {
+    assertBelowLimitDwlSegmentReclaimed(OrderedStep.VACUUM);
+  }
+
+  private void assertBelowLimitDwlSegmentReclaimed(OrderedStep step) throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      var dwl = (DoubleWriteLogGL) field(WOWCache.class, "doubleWriteLog").get(cache);
+      var currentSegment = field(DoubleWriteLogGL.class, "currentSegment");
+      var segment = currentSegment.getLong(dwl);
+      var currentPath = DoubleWriteLogGL.class.getDeclaredMethod("createLogFilePath");
+      currentPath.setAccessible(true);
+      var oldPath = (Path) currentPath.invoke(dwl);
+      var limit = field(DoubleWriteLogGL.class, "maxSegSize").getLong(dwl);
+      var size = Files.size(oldPath);
+      assertTrue("The current segment must be nonempty and smaller than the limit",
+          size > 0 && size < limit);
+
+      var wal = storage.getWALInstance();
+      var oldBegin = wal.begin();
+      newWalSegment(wal);
+      runMaintenance(storage, step);
+      assertTrue(wal.begin().compareTo(oldBegin) > 0);
+      assertEquals(segment + 1, currentSegment.getLong(dwl));
+      assertTrue("Checkpoint rotation leaves the old segment as a tail", Files.exists(oldPath));
+
+      storage.getAtomicOperationsManager().executeInsideAtomicOperation(operation -> {
+        try (var page = operation.loadPageForWrite(id, 0, 1, true)) {
+          new CollectionPage(page).appendRecord(operation.getCommitTs(), PAYLOAD, -1,
+              IntSets.EMPTY_SET);
+        }
+      });
+      cache.flush(id);
+      assertEquals("The append does not reach the size limit", segment + 1,
+          currentSegment.getLong(dwl));
+      assertTrue(Files.size((Path) currentPath.invoke(dwl)) > 0);
+      assertTrue("The next durable append reclaims the old tail", Files.notExists(oldPath));
+    });
+  }
+
+  /** Both tracker outcomes skip the step force on Windows. NO_SAVE honors fsync off. */
+  @Test
+  public void directoryPolicyAppliesToSavedAndNoSave() throws Exception {
+    for (var windows : List.of(false, true)) {
+      assertCheckpointTrace(OrderedStep.FUZZY, StorageFormat.LAYOUT_28, windows, true, true,
+          "none");
+    }
+    assertCheckpointTrace(OrderedStep.FUZZY, StorageFormat.LAYOUT_28, true, true, false, "none");
+    assertCheckpointTrace(OrderedStep.FUZZY, StorageFormat.LAYOUT_28, false, false, true, "none");
+  }
+
+  /** Tracker cleanup can force the directory but cannot authorize a cut or clean marker. */
+  @Test
+  public void cleanupDirectoryForceCannotAuthorizeRelease() throws Exception {
+    assertCheckpointTrace(OrderedStep.FULL, StorageFormat.LAYOUT_28, false, true, false,
+        "failed-publication");
+  }
+
+  /** Failure of the explicit directory force retains WAL and leaves the marker dirty. */
+  @Test
+  public void explicitDirectoryForceFailurePreventsCutAndCleanMarker() throws Exception {
+    assertCheckpointTrace(OrderedStep.FULL, StorageFormat.LAYOUT_28, false, true, true,
+        "failed-explicit-force");
+  }
+
+  /** A missing or one-record-short confirmation cannot force data or cut WAL. */
+  @Test
+  public void unconfirmedWalRetainsRecoveryRecords() throws Exception {
+    for (var confirmation : List.of("null", "short")) {
+      assertCheckpointTrace(OrderedStep.FUZZY, StorageFormat.LAYOUT_28, false, true, false,
+          confirmation);
+      assertCheckpointTrace(OrderedStep.VACUUM, StorageFormat.LAYOUT_28, false, true, false,
+          confirmation);
+      assertCheckpointTrace(OrderedStep.FULL, StorageFormat.LAYOUT_28, false, true, false,
+          confirmation);
+    }
+  }
+
+  /** A clamped boundary adds no ordered forces unless full flush can publish a clean marker. */
+  @Test
+  public void clampedCutSkipsForcesButStillProtectsFullFlushMarker() throws Exception {
+    for (var step : OrderedStep.values()) {
+      assertCheckpointTrace(step, StorageFormat.LAYOUT_28, false, true, false, "clamp");
+    }
+  }
+
+  /** Layout 27 keeps data-before-WAL maintenance. Layout 28 memory still runs its no-op sync. */
+  @Test
+  public void legacyDiskAndMemoryDoNotConfirmFlushedWal() throws Exception {
+    assertCheckpointTrace(OrderedStep.FUZZY, StorageFormat.LAYOUT_27, false, true, false, "none");
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString());
+        var format = StorageBirthTestSupport.selectBirthFormat(manager, "memory",
+            StorageFormat.LAYOUT_28)) {
+      manager.create("memory", DatabaseType.MEMORY, "admin", "admin", "admin");
+      try (var session = manager.open("memory", "admin", "admin")) {
+        var storage = (AbstractStorage) session.getStorage();
+        assertEquals(StorageFormat.LAYOUT_28, storage.getStorageFormat());
+        assertThrows(UnsupportedOperationException.class, storage.getWALInstance()::getFlushedLsn);
+        storage.synch();
+        storage.runWALVacuum();
+      }
+    }
+  }
+
+  private void assertCheckpointTrace(OrderedStep step, StorageFormat format, boolean windows,
+      boolean fsync, boolean noSave, String condition) throws Exception {
+    var database = "order" + Long.toUnsignedString(System.nanoTime());
+    try (
+        var manager =
+            (YouTrackDBImpl) YourTracks.instance(root.toString(), checkpointConfig(fsync));
+        var selection = StorageBirthTestSupport.selectBirthFormat(manager, database, format)) {
+      manager.create(database, DatabaseType.DISK, "admin", "admin", "admin");
+      try (var session = manager.open(database, "admin", "admin")) {
+        var storage = (AbstractStorage) session.getStorage();
+        var cache = (WOWCache) storage.getWriteCache();
+        cache.pauseBackgroundFlush();
+        storage.synch();
+        var wal = storage.writeAheadLog;
+        storage.makeStorageDirty();
+        var oldBegin = wal.begin();
+        wal.appendNewSegment();
+        wal.log(new EmptyWALRecord());
+        wal.log(new EmptyWALRecord());
+        wal.flush();
+        if (noSave) {
+          var coverage = wal.begin(wal.activeSegment());
+          if (step == OrderedStep.FULL) {
+            coverage = new LogSequenceNumber(coverage.getSegment() + 1, coverage.getPosition());
+          }
+          seedCheckpointCoverage((DiskStorage) storage, coverage);
+        }
+
+        var events = new CopyOnWriteArrayList<String>();
+        var directory = ((DiskStorage) storage).getStoragePath().toAbsolutePath();
+        var dwl = (DoubleWriteLogGL) field(WOWCache.class, "doubleWriteLog").get(cache);
+        var dwlChannel = (FileChannel) field(DoubleWriteLogGL.class, "currentFile").get(dwl);
+        assertTrue("The DWL segment must contain real page writes", dwlChannel.size() > 0);
+        var directoryForce = field(DoubleWriteLogGL.class, "directoryForce");
+        var realDirectoryForce = directoryForce.get(dwl);
+        var tracedDirectoryForce = mock(directoryForce.getType(), invocation -> {
+          assertEquals(directory, invocation.getArgument(0));
+          events.add("dwl-directory");
+          return delegatesTo(realDirectoryForce).answer(invocation);
+        });
+        var metadata = field(DiskStorage.class, "startupMetadata").get(storage);
+        var metadataChannel = field(StorageStartupMetadata.class, "channel");
+        var main = (FileChannel) metadataChannel.get(metadata);
+        var tracedMain = mock(FileChannel.class, invocation -> {
+          var result = delegatesTo(main).answer(invocation);
+          if (invocation.getMethod().getName().equals("write")) {
+            events.add(storage.isDirty() ? "dirty-metadata-write" : "metadata-write");
+          }
+          return result;
+        });
+
+        var file = dataFile(cache);
+        var fileChannel = field(AsyncFile.class, "fileChannel");
+        var channel = (AsynchronousFileChannel) fileChannel.get(file);
+        var observedChannel = mock(AsynchronousFileChannel.class, invocation -> {
+          var result = delegatesTo(channel).answer(invocation);
+          if (invocation.getMethod().getName().equals("force")) {
+            events.add("data");
+          }
+          return result;
+        });
+        var expectedEnd = new AtomicReference<LogSequenceNumber>();
+        var predecessor = new AtomicReference<LogSequenceNumber>();
+        var observedWal = mock(WriteAheadLog.class, invocation -> {
+          var method = invocation.getMethod().getName();
+          if (method.equals("preflightCut")) {
+            events.add("limit");
+            if (step == OrderedStep.FULL && !condition.equals("clamp")) {
+              // Complete a batch after the preparatory pass. The ordered pass must still force it.
+              rewritePageBatch(file, cache);
+            }
+            if (condition.equals("clamp")) {
+              expectedEnd.set(wal.end());
+              return wal.preflightCut(oldBegin.getSegment());
+            }
+            var limit = delegatesTo(wal).answer(invocation);
+            if (condition.equals("short")) {
+              // Append inside preflight so sampling WAL end before it cannot satisfy the test.
+              predecessor.set(wal.log(new EmptyWALRecord()));
+              var end = wal.log(new EmptyWALRecord());
+              assertEquals(end.getSegment(), predecessor.get().getSegment());
+              assertTrue(predecessor.get().compareTo(end) < 0);
+              expectedEnd.set(end);
+            } else {
+              expectedEnd.set(wal.end());
+            }
+            return limit;
+          }
+          var result = delegatesTo(wal).answer(invocation);
+          if (method.equals("flush")) {
+            events.add("wal");
+          } else if (method.equals("getFlushedLsn")) {
+            events.add("confirm");
+            return switch (condition) {
+              case "null" -> null;
+              case "short" -> predecessor.get();
+              default -> {
+                assertTrue(((LogSequenceNumber) result).compareTo(expectedEnd.get()) >= 0);
+                yield result;
+              }
+            };
+          } else if (method.equals("cutAllSegmentsSmallerThan")) {
+            assertEquals(true, result);
+            events.add("cut");
+          }
+          return result;
+        });
+        var cacheWalField = field(WOWCache.class, "writeAheadLog");
+        var cacheWal = (WriteAheadLog) cacheWalField.get(cache);
+        cacheWalField.set(cache, mock(WriteAheadLog.class, invocation -> {
+          var result = delegatesTo(cacheWal).answer(invocation);
+          if (invocation.getMethod().getName().equals("flush")) {
+            events.add("cache-wal");
+          }
+          return result;
+        }));
+        fileChannel.set(file, observedChannel);
+        storage.writeAheadLog = observedWal;
+        if (format == StorageFormat.LAYOUT_28) {
+          directoryForce.set(dwl, tracedDirectoryForce);
+          metadataChannel.set(metadata, tracedMain);
+        }
+        var failures = List.of("null", "short", "failed-publication", "failed-explicit-force");
+        try (var filesystem = ChangedPageTrackerCheckpointTest.observeFilesystem(invocation -> {
+          return switch (invocation.getMethod().getName()) {
+            case "windows" -> windows;
+            case "write" -> {
+              trackerEvent(format, events, "tracker-write");
+              yield invocation.callRealMethod();
+            }
+            case "windowsMove" -> {
+              trackerEvent(format, events, "tracker-move");
+              Files.move(invocation.getArgument(0), invocation.getArgument(1),
+                  StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+              yield null;
+            }
+            case "move" -> {
+              if (invocation.getMethod().getParameterCount() == 2) {
+                trackerEvent(format, events, "tracker-move");
+              }
+              if (condition.equals("failed-publication")) {
+                throw new IOException("Injected tracker move failure");
+              }
+              yield invocation.callRealMethod();
+            }
+            case "forceFolder" -> {
+              assertEquals(directory, invocation.getArgument(0));
+              assertTrue("Directory force must precede clearing the marker", storage.isDirty());
+              if (condition.equals("failed-explicit-force")) {
+                events.add("directory-failed");
+                throw new IOException("Injected explicit directory force failure");
+              }
+              if (!IOUtils.isOsWindows()) {
+                invocation.callRealMethod();
+              }
+              events.add("directory");
+              yield null;
+            }
+            default -> invocation.callRealMethod();
+          };
+        })) {
+          if (step != OrderedStep.FULL && fsync) {
+            rewritePageBatch(file, cache);
+          }
+          Runnable run = switch (step) {
+            case FUZZY -> storage::makeFuzzyCheckpoint;
+            case VACUUM -> storage::runWALVacuum;
+            case FULL -> storage::synch;
+          };
+          if (failures.contains(condition)) {
+            var failure = assertThrows(RuntimeException.class, run::run);
+            if (condition.equals("null") || condition.equals("short")) {
+              assertTrue(hasCause(failure, AbstractStorage.OrderedCheckpointForceException.class));
+            }
+          } else {
+            run.run();
+          }
+        } finally {
+          directoryForce.set(dwl, realDirectoryForce);
+          metadataChannel.set(metadata, main);
+          fileChannel.set(file, channel);
+          storage.writeAheadLog = wal;
+          cacheWalField.set(cache, cacheWal);
+          cache.resumeBackgroundFlush();
+        }
+
+        if (format == StorageFormat.LAYOUT_27) {
+          assertEquals(List.of("data", "cache-wal", "limit", "directory", "cut"), events);
+        } else {
+          var expected = new ArrayList<String>();
+          if (step == OrderedStep.FULL) {
+            expected.addAll(List.of("wal", "cache-wal", "wal"));
+          }
+          expected.add("limit");
+          if (condition.equals("none") || step == OrderedStep.FULL && condition.equals("clamp")) {
+            expected.addAll(List.of("wal", "confirm"));
+            // DWL rotation follows the real host policy, not the simulated tracker policy.
+            if (step != OrderedStep.FULL && !IOUtils.isOsWindows()) {
+              expected.add("dwl-directory");
+            }
+            if (fsync && !condition.equals("clamp")) {
+              expected.add("data");
+            }
+            if (condition.equals("none") && !noSave) {
+              expected.addAll(List.of("tracker-write", "tracker-move"));
+            }
+            if (fsync && !windows) {
+              expected.add("directory");
+            }
+            if (condition.equals("none")) {
+              expected.add("cut");
+            }
+            if (step == OrderedStep.FULL) {
+              expected.add("metadata-write");
+            }
+          } else if (!condition.equals("clamp")) {
+            expected.addAll(List.of("wal", "confirm"));
+            if (condition.equals("failed-publication")) {
+              expected.addAll(List.of("data", "tracker-write", "tracker-move", "directory"));
+            } else if (condition.equals("failed-explicit-force")) {
+              expected.addAll(List.of("data", "directory-failed"));
+            }
+          }
+          assertEquals(expected, events);
+        }
+        assertEquals(step != OrderedStep.FULL || failures.contains(condition), storage.isDirty());
+        if (condition.equals("none")) {
+          assertTrue(wal.begin().compareTo(oldBegin) > 0);
+        } else {
+          assertEquals(oldBegin, wal.begin());
+        }
+      }
+    }
+  }
+
+  private static AsyncFile dataFile(WOWCache cache) throws Exception {
+    var handles = handles(cache);
+    for (var id : cache.files().values()) {
+      var file = handles.get(id);
+      if (file instanceof AsyncFile async && file.isOpen()
+          && file.getFileSize() >= cache.pageSize()) {
+        return async;
+      }
+    }
+    throw new AssertionError("No materialized data file");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static ClosableLinkedContainer<Long, File> handles(WOWCache cache) throws Exception {
+    return (ClosableLinkedContainer<Long, File>) field(WOWCache.class, "files").get(cache);
+  }
+
+  private static void rewritePageBatch(AsyncFile file, WOWCache cache) throws Exception {
+    var bytes = ByteBuffer.allocate(cache.pageSize());
+    file.read(0, bytes, true);
+    file.write(List.of(new RawPairLongObject<>(0, bytes))).await();
+  }
+
+  private static void trackerEvent(StorageFormat format, List<String> events, String event) {
+    if (format == StorageFormat.LAYOUT_28) {
+      events.add(event);
+    }
+  }
+
+  private static java.lang.reflect.Field field(Class<?> type, String name) throws Exception {
+    var field = type.getDeclaredField(name);
+    field.setAccessible(true);
+    return field;
+  }
+
+  private static BaseConfiguration checkpointConfig(boolean fsync) {
+    var config = new BaseConfiguration();
+    config.setProperty(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT.getKey(), false);
+    config.setProperty(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL.getKey(), 3600);
+    config.setProperty(GlobalConfiguration.WAL_SEGMENTS_INTERVAL.getKey(), 3600);
+    config.setProperty(GlobalConfiguration.STORAGE_CALL_FSYNC.getKey(), fsync);
+    return config;
+  }
+
+  private static void seedCheckpointCoverage(DiskStorage storage, LogSequenceNumber coverage)
+      throws Exception {
+    var field = DiskStorage.class.getDeclaredField("changedPageTracker");
+    field.setAccessible(true);
+    var tracker = field.get(storage);
+    var publisher = ChangedPageTrackerFile.class.getDeclaredMethod("save", Path.class,
+        ChangedPageTracker.class, LogSequenceNumber.class);
+    publisher.setAccessible(true);
+    assertEquals("SAVED", publisher.invoke(null,
+        storage.getStoragePath().resolve(ChangedPageTrackerFile.FILE_NAME), tracker, coverage)
+        .toString());
+  }
+
+  /** Fuzzy cuts older WAL and retains the new file's transaction before admission. */
+  @Test(timeout = 90_000)
+  public void fuzzyCutsOlderWalWhileNewFileAwaitsAdmission() throws Exception {
+    assertMaintenanceSkipsUnpublishedFile(OrderedStep.FUZZY, false);
+  }
+
+  /** Vacuum cuts older WAL and retains the new file's transaction before admission. */
+  @Test(timeout = 90_000)
+  public void vacuumCutsOlderWalWhileNewFileAwaitsAdmission() throws Exception {
+    assertMaintenanceSkipsUnpublishedFile(OrderedStep.VACUUM, false);
+  }
+
+  /** Fuzzy retains the transaction while the admitted file has not published disk presence. */
+  @Test(timeout = 90_000)
+  public void fuzzyCutsOlderWalWhileAdmittedNewFileIsUnpublished() throws Exception {
+    assertMaintenanceSkipsUnpublishedFile(OrderedStep.FUZZY, true);
+  }
+
+  /** Vacuum retains the transaction while the admitted file has not published disk presence. */
+  @Test(timeout = 90_000)
+  public void vacuumCutsOlderWalWhileAdmittedNewFileIsUnpublished() throws Exception {
+    assertMaintenanceSkipsUnpublishedFile(OrderedStep.VACUUM, true);
+  }
+
+  private void assertMaintenanceSkipsUnpublishedFile(OrderedStep step, boolean parkAfterAdmission)
+      throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var wal = storage.writeAheadLog;
+      var oldBegin = wal.begin();
+      newWalSegment(wal);
+      var creatingSegment = wal.activeSegment();
+      assertTrue(creatingSegment > oldBegin.getSegment());
+      var fileId = addCheckpointPage(storage, false);
+      newWalSegment(wal);
+      var original = handles(cache);
+      var created = new AtomicReference<AsyncFile>();
+      var parked = new CountDownLatch(1);
+      var resume = new CountDownLatch(1);
+      var stepProbes = new CopyOnWriteArrayList<String>();
+      var observed = mock(ClosableLinkedContainer.class, invocation -> {
+        var method = invocation.getMethod().getName();
+        if (method.equals("add") && invocation.getArgument(0).equals(fileId)) {
+          created.set(invocation.getArgument(1));
+          if (parkAfterAdmission) {
+            var result = delegatesTo(original).answer(invocation);
+            parked.countDown();
+            await(resume, "release writer after page-file admission");
+            return result;
+          }
+          parked.countDown();
+          await(resume, "release writer before page-file admission");
+        } else if (parked.getCount() == 0 && resume.getCount() != 0
+            && List.of("acquire", "tryAcquire", "get").contains(method)
+            && invocation.getArgument(0).equals(fileId)) {
+          stepProbes.add(method);
+        }
+        return delegatesTo(original).answer(invocation);
+      });
+      var handlesField = field(WOWCache.class, "files");
+      handlesField.set(cache, observed);
+      try (var workers = Executors.newSingleThreadExecutor()) {
+        var writer = new AtomicReference<Future<?>>();
+        storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+          var result = delegatesTo(wal).answer(invocation);
+          if (invocation.getMethod().getName().equals("preflightCut")) {
+            assertTrue(((WriteAheadLog.CutPreflight) result).removesSegments());
+            writer.set(workers.submit(() -> cache.flush(fileId)));
+            await(parked, "writer must finish the header before checkpoint data sync");
+          }
+          return result;
+        });
+        try {
+          runStep(storage, step);
+          assertEquals(creatingSegment, wal.begin().getSegment());
+          assertTrue(Files.exists(((DiskStorage) storage).getStoragePath().resolve(
+              ContextConfiguration.WAL_DEFAULT_NAME + "." + creatingSegment + ".wal")));
+          assertEquals(parkAfterAdmission, original.get(fileId) != null);
+          assertTrue(created.get().needsSynchronizationOnClose());
+          assertTrue(stepProbes.toString(), stepProbes.isEmpty());
+        } finally {
+          storage.writeAheadLog = wal;
+          resume.countDown();
+          if (writer.get() != null) {
+            writer.get().get(30, TimeUnit.SECONDS);
+          }
+        }
+      } finally {
+        handlesField.set(cache, original);
+      }
+
+      var published = (AsyncFile) original.get(fileId);
+      assertSame(created.get(), published);
+      rewritePageBatch(published, cache);
+      var events = new CopyOnWriteArrayList<String>();
+      var channelField = field(AsyncFile.class, "fileChannel");
+      var channel = channelField.get(published);
+      channelField.set(published, observeForces(channel, () -> events.add("data")));
+      storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+        var result = delegatesTo(wal).answer(invocation);
+        if (invocation.getMethod().getName().equals("cutAllSegmentsSmallerThan")
+            && Boolean.TRUE.equals(result)) {
+          events.add("cut");
+        }
+        return result;
+      });
+      try {
+        runStep(storage, step);
+        assertEquals(List.of("data", "cut"), events);
+        assertFalse(published.needsSynchronizationOnClose());
+        assertTrue(wal.begin().getSegment() > creatingSegment);
+      } finally {
+        storage.writeAheadLog = wal;
+        channelField.set(published, channel);
+      }
+    });
+  }
+
+  /** A real WAL reader blocks cuts. A clean or protected marker adds no ordered forces. */
+  @Test(timeout = 90_000)
+  public void readerClampsAlreadyCleanAndProtectedFullFlushes() throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      storage.synch();
+      var wal = storage.writeAheadLog;
+      var first = wal.begin();
+      newWalSegment(wal);
+      assertFalse(storage.isDirty());
+      var readerOpen = new CountDownLatch(1);
+      var finishRead = new CountDownLatch(1);
+      try (var workers = Executors.newSingleThreadExecutor()) {
+        var reader = workers.submit(() -> {
+          try (var files = mockStatic(WALFile.class, CALLS_REAL_METHODS)) {
+            files.when(() -> WALFile.createReadWALFile(org.mockito.ArgumentMatchers.any(),
+                org.mockito.ArgumentMatchers.anyLong())).thenAnswer(invocation -> {
+                  readerOpen.countDown();
+                  await(finishRead, "release WAL reader");
+                  return invocation.callRealMethod();
+                });
+            return wal.read(first, 1);
+          }
+        });
+        try {
+          await(readerOpen, "reader must hold the limit for the first segment");
+          var events = new CopyOnWriteArrayList<String>();
+          var handlesField = field(WOWCache.class, "files");
+          var original = handles(cache);
+          handlesField.set(cache, observeInventoryVisits(original, id, Thread.currentThread(),
+              events));
+          storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+            var method = invocation.getMethod().getName();
+            var result = delegatesTo(wal).answer(invocation);
+            if (List.of("flush", "preflightCut", "getFlushedLsn", "cutAllSegmentsSmallerThan")
+                .contains(method)) {
+              events.add(method);
+            }
+            if (method.equals("preflightCut")) {
+              assertFalse(((WriteAheadLog.CutPreflight) result).removesSegments());
+            }
+            return result;
+          });
+          var table = storage.atomicOperationsTable;
+          try (var filesystem = ChangedPageTrackerCheckpointTest.observeFilesystem(invocation -> {
+            events.add(invocation.getMethod().getName());
+            return invocation.callRealMethod();
+          })) {
+            storage.synch();
+            assertEquals(List.of("flush", "prep-visit", "flush", "preflightCut"), events);
+            assertFalse(storage.isDirty());
+            assertEquals(first, wal.begin());
+
+            storage.makeStorageDirty();
+            storage.atomicOperationsTable = mock(AtomicOperationsTable.class, delegatesTo(table));
+            doAnswer(invocation -> first.getSegment()).when(storage.atomicOperationsTable)
+                .getSegmentEarliestNotPersistedOperation();
+            events.clear();
+            storage.synch();
+            assertEquals(List.of("flush", "prep-visit", "flush", "preflightCut"), events);
+            assertTrue(storage.isDirty());
+            assertTrue(((DiskStorage) storage).readStartupMetadataForTesting()[12] != 0);
+            assertEquals(first, wal.begin());
+          } finally {
+            handlesField.set(cache, original);
+            storage.atomicOperationsTable = table;
+            storage.writeAheadLog = wal;
+          }
+        } finally {
+          finishRead.countDown();
+        }
+        assertFalse(reader.get(30, TimeUnit.SECONDS).isEmpty());
+      }
+    });
+  }
+
+  /** Releasing steps skip an open non-durable file even when its completed writes are dirty. */
+  @Test
+  public void orderedPassNeverVisitsOrForcesNonDurableFiles() throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, true);
+      cache.flush(id);
+      var original = handles(cache);
+      var file = (AsyncFile) original.get(id);
+      var events = new CopyOnWriteArrayList<String>();
+      var wal = storage.writeAheadLog;
+      var channelField = field(AsyncFile.class, "fileChannel");
+      var channel = channelField.get(file);
+      var handlesField = field(WOWCache.class, "files");
+      handlesField.set(cache, mock(ClosableLinkedContainer.class, invocation -> {
+        if (invocation.getMethod().getName().equals("acquire")
+            && invocation.getArgument(0).equals(id)) {
+          events.add("visit");
+        }
+        return delegatesTo(original).answer(invocation);
+      }));
+      channelField.set(file, observeForces(channel, () -> events.add("force")));
+      storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+        var result = delegatesTo(wal).answer(invocation);
+        var method = invocation.getMethod().getName();
+        if (method.equals("getFlushedLsn")) {
+          events.add("confirm");
+        } else if (method.equals("cutAllSegmentsSmallerThan") && Boolean.TRUE.equals(result)) {
+          events.add("cut");
+        }
+        return result;
+      });
+      try {
+        for (var step : OrderedStep.values()) {
+          events.clear();
+          rewritePageBatch(file, cache);
+          var begin = wal.begin();
+          newWalSegment(wal);
+          runStep(storage, step);
+          assertTrue(wal.begin().compareTo(begin) > 0);
+          assertTrue(file.isOpen());
+          assertTrue(file.needsSynchronizationOnClose());
+          var confirm = events.indexOf("confirm");
+          var cut = events.indexOf("cut");
+          assertTrue(events.toString(), confirm >= 0 && cut > confirm);
+          var ordered = events.subList(confirm, cut);
+          assertFalse(ordered.toString(), ordered.contains("force"));
+          assertFalse(ordered.toString(), ordered.contains("visit"));
+        }
+      } finally {
+        storage.writeAheadLog = wal;
+        channelField.set(file, channel);
+        handlesField.set(cache, original);
+      }
+    });
+  }
+
+  /** The pass reopens and forces an evicted dirty file and does not force a clean file it visits. */
+  @Test
+  public void orderedPassReopensEvictedDirtyFileAndDoesNotForceCleanFiles() throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      var cleanId = addCheckpointPage(storage, false, 101);
+      storage.synch();
+      var original = handles(cache);
+      var dirty = (AsyncFile) original.get(id);
+      var clean = (AsyncFile) original.get(cleanId);
+      rewritePageBatch(dirty, cache);
+      var evictionTarget =
+          mock(File.class, invocation -> invocation.getMethod().getName().equals("isOpen"));
+      var limited = new ClosableLinkedContainer<Long, File>(1);
+      limited.add(id, dirty);
+      var channelField = field(AsyncFile.class, "fileChannel");
+      var channel = channelField.get(dirty);
+      assertNotNull(channel);
+      var failingChannel = mock(AsynchronousFileChannel.class, invocation -> {
+        if (invocation.getMethod().getName().equals("force")) {
+          throw new IOException("Set up a closed dirty handle before the checkpoint");
+        }
+        return delegatesTo(channel).answer(invocation);
+      });
+      channelField.set(dirty, failingChannel);
+      try {
+        limited.add(cleanId, evictionTarget);
+        var pin = limited.acquire(cleanId);
+        limited.release(pin);
+        assertFalse(dirty.isOpen());
+      } finally {
+        if (channelField.get(dirty) == failingChannel) {
+          channelField.set(dirty, channel);
+        }
+      }
+      assertTrue(dirty.needsSynchronizationOnClose());
+
+      var cleanChannel = channelField.get(clean);
+      var cleanForces = new AtomicLong();
+      channelField.set(clean, observeForces(cleanChannel, cleanForces::incrementAndGet));
+      var visits = new ArrayList<Long>();
+      Set<ClosableEntry<Long, File>> reopenedEntries =
+          Collections.newSetFromMap(new IdentityHashMap<>());
+      var handlesField = field(WOWCache.class, "files");
+      handlesField.set(cache, mock(ClosableLinkedContainer.class, invocation -> {
+        var method = invocation.getMethod().getName();
+        if (method.equals("acquire")) {
+          long key = invocation.getArgument(0);
+          visits.add(key);
+          if (key == id) {
+            var entry = limited.acquire(id);
+            reopenedEntries.add(entry);
+            return entry;
+          }
+        } else if (method.equals("release")) {
+          ClosableEntry<Long, File> entry = invocation.getArgument(0);
+          if (reopenedEntries.remove(entry)) {
+            limited.release(entry);
+            return null;
+          }
+        }
+        return delegatesTo(original).answer(invocation);
+      }));
+      try {
+        cache.syncCheckpointDataFiles(false);
+        assertTrue(visits.containsAll(List.of(id, cleanId)));
+        assertTrue(dirty.isOpen());
+        assertFalse(dirty.needsSynchronizationOnClose());
+        assertEquals(0, cleanForces.get());
+      } finally {
+        channelField.set(clean, cleanChannel);
+        handlesField.set(cache, original);
+        if (!dirty.isOpen()) {
+          dirty.open();
+        }
+      }
+    });
+  }
+
+  /** Every release succeeds after it deletes a file with completed, unforced writes. */
+  @Test
+  public void deletedDirtyFileDoesNotBlockLaterReleases() throws Exception {
+    assertDeletedDirtyFileDoesNotBlockReleases(false);
+  }
+
+  /** Every release succeeds when the deleted dirty file's path was already absent. */
+  @Test
+  public void deletedDirtyFileWithMissingPathDoesNotBlockLaterReleases() throws Exception {
+    Assume.assumeFalse(IOUtils.isOsWindows());
+    assertDeletedDirtyFileDoesNotBlockReleases(true);
+  }
+
+  private void assertDeletedDirtyFileDoesNotBlockReleases(boolean missingPath) throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var wal = storage.writeAheadLog;
+      for (var step : OrderedStep.values()) {
+        var id = addCheckpointPage(storage, false, 100 + step.ordinal());
+        cache.flush(id);
+        var file = (AsyncFile) handles(cache).get(id);
+        rewritePageBatch(file, cache);
+        assertTrue(file.needsSynchronizationOnClose());
+        if (missingPath) {
+          Files.delete(((DiskStorage) storage).getStoragePath()
+              .resolve(cache.nativeFileNameById(id)));
+        }
+        storage.getReadCache().deleteFile(id, cache);
+        assertNull(handles(cache).get(id));
+        cache.flush();
+        var begin = wal.begin();
+        newWalSegment(wal);
+        if (step == OrderedStep.FULL) {
+          storage.makeStorageDirty();
+        }
+        runStep(storage, step);
+        assertTrue(wal.begin().compareTo(begin) > 0);
+        if (step == OrderedStep.FULL) {
+          assertFalse(storage.isDirty());
+        }
+      }
+    });
+  }
+
+  /** A releasing full flush visits the clean file in both passes without forcing it. */
+  @Test
+  public void releasingFullFlushRunsExactlyTwoInventoryPasses() throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      storage.synch();
+      storage.makeStorageDirty();
+      var wal = storage.writeAheadLog;
+      var begin = wal.begin();
+      var original = handles(cache);
+      var file = (AsyncFile) original.get(id);
+      var channelField = field(AsyncFile.class, "fileChannel");
+      var channel = channelField.get(file);
+      var forces = new AtomicLong();
+      var events = new CopyOnWriteArrayList<String>();
+      var handlesField = field(WOWCache.class, "files");
+      handlesField.set(cache, observeInventoryVisits(original, id, Thread.currentThread(), events));
+      channelField.set(file, observeForces(channel, forces::incrementAndGet));
+      storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+        var result = delegatesTo(wal).answer(invocation);
+        var method = invocation.getMethod().getName();
+        if (List.of("flush", "preflightCut", "getFlushedLsn", "cutAllSegmentsSmallerThan")
+            .contains(method)) {
+          events.add(method);
+        }
+        return result;
+      });
+      try {
+        storage.synch();
+        assertEquals(List.of("flush", "prep-visit", "flush", "preflightCut", "flush",
+            "getFlushedLsn", "visit", "cutAllSegmentsSmallerThan"), events);
+        assertEquals(0, forces.get());
+        assertFalse(storage.isDirty());
+        assertTrue(wal.begin().compareTo(begin) > 0);
+      } finally {
+        storage.writeAheadLog = wal;
+        channelField.set(file, channel);
+        handlesField.set(cache, original);
+      }
+    });
+  }
+
+  /** An interrupted acquire, a missing handle and a failed reopen cannot release protection. */
+  @Test
+  public void handleAcquisitionErrorsAreNotForceFailures() throws Exception {
+    for (var step : OrderedStep.values()) {
+      for (var kind : HandleFailure.values()) {
+        withLayout28(storage -> {
+          var cache = (WOWCache) storage.getWriteCache();
+          var id = prepareFailingRelease(storage, step);
+          var wal = storage.writeAheadLog;
+          var begin = wal.begin();
+          var original = handles(cache);
+          var stepThread = new AtomicReference<Thread>();
+          var handlesField = field(WOWCache.class, "files");
+          handlesField.set(cache, mock(ClosableLinkedContainer.class, invocation -> {
+            if (Thread.currentThread() != stepThread.get()
+                || !invocation.getMethod().getName().equals("acquire")
+                || !invocation.getArgument(0).equals(id)) {
+              return delegatesTo(original).answer(invocation);
+            }
+            return switch (kind) {
+              case NO_HANDLE -> null;
+              case REOPEN_FAILURE -> throw new StorageException(storage.getName(),
+                  "Injected reopen failure");
+              case INTERRUPT -> interruptedAcquire(original, id);
+            };
+          }));
+          try {
+            var result = runOnWorker(() -> {
+              stepThread.set(Thread.currentThread());
+              runStep(storage, step);
+            });
+            assertNotNull(result.failure());
+            assertFalse(hasCause(result.failure(),
+                AbstractStorage.OrderedCheckpointForceException.class));
+            assertEquals(begin, wal.begin());
+            if (step == OrderedStep.FULL) {
+              assertTrue(storage.isDirty());
+            }
+            assertEquals(kind == HandleFailure.INTERRUPT, result.interrupted());
+            stepThread.set(null);
+            runStep(storage, step);
+            assertTrue(wal.begin().compareTo(begin) > 0);
+          } finally {
+            handlesField.set(cache, original);
+          }
+        });
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static ClosableEntry<Long, File> interruptedAcquire(
+      ClosableLinkedContainer<Long, File> handles, long id) throws Exception {
+    var openLatch = (AtomicReference<
+        CountDownLatch>) field(ClosableLinkedContainer.class, "openLatch").get(handles);
+    var latch = new CountDownLatch(1);
+    assertTrue(openLatch.compareAndSet(null, latch));
+    try {
+      Thread.currentThread().interrupt();
+      return handles.acquire(id);
+    } finally {
+      openLatch.compareAndSet(latch, null);
+      latch.countDown();
+    }
+  }
+
+  /** A failed channel force retains the WAL and the dirty file until a retry succeeds. */
+  @Test
+  public void failedDataForceIsReportedAsForceFailureAndRetried() throws Exception {
+    for (var step : OrderedStep.values()) {
+      withLayout28(storage -> {
+        var cache = (WOWCache) storage.getWriteCache();
+        var id = prepareFailingRelease(storage, step);
+        var wal = storage.writeAheadLog;
+        var begin = wal.begin();
+        var file = (AsyncFile) handles(cache).get(id);
+        var channelField = field(AsyncFile.class, "fileChannel");
+        var channel = channelField.get(file);
+        var failing = new AtomicBoolean();
+        channelField.set(file, mock(AsynchronousFileChannel.class, invocation -> {
+          if (failing.get() && invocation.getMethod().getName().equals("force")) {
+            throw new IOException("Injected data force failure");
+          }
+          return delegatesTo(channel).answer(invocation);
+        }));
+        storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+          var result = delegatesTo(wal).answer(invocation);
+          if (invocation.getMethod().getName().equals("preflightCut")) {
+            // Dirty the file after preparation so the ordered pass sees the force failure.
+            rewritePageBatch(file, cache);
+            failing.set(true);
+          }
+          return result;
+        });
+        try {
+          var failure = assertThrows(RuntimeException.class, () -> runStep(storage, step));
+          assertTrue(hasCause(failure, AbstractStorage.OrderedCheckpointForceException.class));
+          assertEquals(begin, wal.begin());
+          assertTrue(file.needsSynchronizationOnClose());
+          if (step == OrderedStep.FULL) {
+            assertTrue(storage.isDirty());
+          }
+          failing.set(false);
+          storage.writeAheadLog = wal;
+          runStep(storage, step);
+          assertTrue(wal.begin().compareTo(begin) > 0);
+          assertFalse(file.needsSynchronizationOnClose());
+        } finally {
+          storage.writeAheadLog = wal;
+          channelField.set(file, channel);
+        }
+      });
+    }
+  }
+
+  /** An interrupted WAL wait preserves the interrupt flag and an I/O failure has its own type. */
+  @Test
+  public void interruptedWalForceIsNotAForceFailureButFailedWalForceIs() throws Exception {
+    for (var step : OrderedStep.values()) {
+      for (var interrupted : List.of(false, true)) {
+        withLayout28(storage -> {
+          prepareFailingRelease(storage, step);
+          var wal = storage.writeAheadLog;
+          var begin = wal.begin();
+          var armed = new AtomicBoolean();
+          storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+            var method = invocation.getMethod().getName();
+            if (method.equals("flush") && armed.get()) {
+              if (interrupted) {
+                throw new IllegalStateException(new InterruptedException("Injected WAL wait"));
+              }
+              throw new IllegalStateException(
+                  new ExecutionException(new IOException("Injected WAL force failure")));
+            }
+            var result = delegatesTo(wal).answer(invocation);
+            if (method.equals("preflightCut")) {
+              armed.set(true);
+            }
+            return result;
+          });
+          try {
+            var result = runOnWorker(() -> runStep(storage, step));
+            assertNotNull(result.failure());
+            assertEquals(!interrupted, hasCause(result.failure(),
+                AbstractStorage.OrderedCheckpointForceException.class));
+            assertEquals(interrupted, result.interrupted());
+            assertEquals(begin, wal.begin());
+          } finally {
+            storage.writeAheadLog = wal;
+          }
+        });
+      }
+    }
+  }
+
+  private static long prepareFailingRelease(AbstractStorage storage, OrderedStep step)
+      throws Exception {
+    var id = addCheckpointPage(storage, false);
+    storage.synch();
+    if (step == OrderedStep.FULL) {
+      storage.makeStorageDirty();
+    } else {
+      newWalSegment(storage.writeAheadLog);
+    }
+    return id;
+  }
+
+  private static AsynchronousFileChannel observeForces(Object channel, Runnable onForce) {
+    return mock(AsynchronousFileChannel.class, invocation -> {
+      if (invocation.getMethod().getName().equals("force")) {
+        onForce.run();
+      }
+      return delegatesTo(channel).answer(invocation);
+    });
+  }
+
+  private static ClosableLinkedContainer<?, ?> observeInventoryVisits(
+      ClosableLinkedContainer<Long, File> original, long id, Thread stepThread,
+      List<String> events) {
+    return mock(ClosableLinkedContainer.class, invocation -> {
+      if (invocation.getMethod().getName().equals("acquire")
+          && invocation.getArgument(0).equals(id)) {
+        events.add(Thread.currentThread() == stepThread ? "visit" : "prep-visit");
+      }
+      return delegatesTo(original).answer(invocation);
+    });
+  }
+
+  private static void runStep(AbstractStorage storage, OrderedStep step) {
+    switch (step) {
+      case FUZZY -> storage.makeFuzzyCheckpoint();
+      case VACUUM -> storage.runWALVacuum();
+      case FULL -> storage.synch();
+    }
+  }
+
+  private static void runMaintenance(AbstractStorage storage, OrderedStep step) {
+    if (step == OrderedStep.FUZZY) {
+      storage.makeFuzzyCheckpoint();
+    } else {
+      assertEquals(OrderedStep.VACUUM, step);
+      storage.runWALVacuum();
+    }
+  }
+
+  private static boolean hasCause(Throwable failure, Class<? extends Throwable> type) {
+    for (var cause = failure; cause != null; cause = cause.getCause()) {
+      if (type.isInstance(cause)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private static WorkerResult runOnWorker(Runnable step) throws Exception {
+    try (var worker = Executors.newSingleThreadExecutor()) {
+      return worker.submit(() -> {
+        Throwable failure = null;
+        boolean interrupted;
+        try {
+          step.run();
+        } catch (Throwable thrown) {
+          failure = thrown;
+        } finally {
+          interrupted = Thread.interrupted();
+        }
+        return new WorkerResult(failure, interrupted);
+      }).get(30, TimeUnit.SECONDS);
+    }
+  }
+
+  private record WorkerResult(Throwable failure, boolean interrupted) {
+  }
+
+  private enum HandleFailure {
+    INTERRUPT, NO_HANDLE, REOPEN_FAILURE
+  }
+
+  /** Two releasing steps serialize. A released reader limit cannot raise the first cut. */
+  @Test(timeout = 90_000)
+  public void checkpointsSerializeAndKeepPositiveCutWhileWriterMakesProgress() throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      storage.synch();
+      var wal = storage.writeAheadLog;
+      var begin = wal.begin();
+      newWalSegment(wal);
+      var retain = wal.begin(wal.activeSegment());
+      newWalSegment(wal);
+      var anchor = wal.activeSegment();
+      wal.addCutTillLimit(retain);
+      var firstLimit = new CountDownLatch(1);
+      var finishFirst = new CountDownLatch(1);
+      var secondAtLock = new CountDownLatch(1);
+      var secondLimit = new CountDownLatch(1);
+      var finishSecond = new CountDownLatch(1);
+      var cutRoutes = new AtomicLong();
+      storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+        var result = delegatesTo(wal).answer(invocation);
+        if (invocation.getMethod().getName().equals("preflightCut")) {
+          var limit = (WriteAheadLog.CutPreflight) result;
+          assertTrue(limit.removesSegments());
+          if (cutRoutes.getAndIncrement() == 0) {
+            assertEquals(retain.getSegment(), limit.effectiveBoundary());
+            firstLimit.countDown();
+            await(finishFirst, "release first checkpoint after its cut is fixed");
+          } else {
+            secondLimit.countDown();
+            await(finishSecond, "release second checkpoint after checking the first cut");
+          }
+        }
+        return result;
+      });
+      var heldReaderLimit = true;
+      try (var workers = Executors.newFixedThreadPool(3)) {
+        try {
+          var first = workers.submit(storage::makeFuzzyCheckpoint);
+          await(firstLimit, "first checkpoint must preflight its real positive cut");
+          wal.removeCutTillLimit(retain);
+          heldReaderLimit = false;
+          assertEquals(anchor, wal.preflightCut(anchor).effectiveBoundary());
+
+          var operations = storage.getAtomicOperationsManager();
+          operations.executeInsideAtomicOperation(operation -> {
+            try (var page = operation.loadPageForWrite(id, 0, 1, true)) {
+              new CollectionPage(page).appendRecord(operation.getCommitTs(), PAYLOAD, -1,
+                  IntSets.EMPTY_SET);
+            }
+          });
+          var writer = workers.submit(() -> cache.flush(id));
+          writer.get(15, TimeUnit.SECONDS);
+          assertEquals(null, cache.getMinimalNotFlushedSegment());
+          assertEquals(begin, wal.begin());
+
+          storage.setAfterMaintenanceFloorActionForTesting(ignored -> secondAtLock.countDown());
+          var second = workers.submit(storage::runWALVacuum);
+          await(secondAtLock, "vacuum must finish preparation while fuzzy checkpoint is held");
+          assertFalse("vacuum cannot preflight while fuzzy checkpoint holds the lock",
+              secondLimit.await(1, TimeUnit.SECONDS));
+          finishFirst.countDown();
+          first.get(30, TimeUnit.SECONDS);
+          await(secondLimit, "vacuum must proceed after the first checkpoint releases");
+          assertEquals(retain.getSegment(), wal.begin().getSegment());
+          finishSecond.countDown();
+          second.get(30, TimeUnit.SECONDS);
+          assertEquals(anchor, wal.begin().getSegment());
+        } finally {
+          finishFirst.countDown();
+          finishSecond.countDown();
+        }
+      } finally {
+        if (heldReaderLimit) {
+          wal.removeCutTillLimit(retain);
+        }
+        storage.clearCheckpointActionsForTesting();
+        storage.writeAheadLog = wal;
+      }
+    });
+  }
+
+  private static long addCheckpointPage(AbstractStorage storage, boolean nonDurable)
+      throws Exception {
+    return addCheckpointPage(storage, nonDurable, 100);
+  }
+
+  private static long addCheckpointPage(AbstractStorage storage, boolean nonDurable, int number)
+      throws Exception {
+    return storage.getAtomicOperationsManager().calculateInsideAtomicOperation(operation -> {
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, number);
+      var id = operation.addFile(PageFileNames.layout28(identity), nonDurable);
+      try (var entry = operation.allocatePageForWrite(id, 0)) {
+        new CollectionPage(entry).init();
+      }
+      return id;
+    });
+  }
+
+  private static void newWalSegment(WriteAheadLog wal) throws IOException {
+    wal.appendNewSegment();
+    wal.log(new EmptyWALRecord());
+    wal.flush();
+  }
+
+  private void withLayout28(CheckpointTest test) throws Exception {
+    var database = DATABASE + Long.toUnsignedString(System.nanoTime());
+    try (
+        var manager = (YouTrackDBImpl) YourTracks.instance(root.toString(), checkpointConfig(true));
+        var selection = StorageBirthTestSupport.selectBirthFormat(manager, database,
+            StorageFormat.LAYOUT_28)) {
+      manager.create(database, DatabaseType.DISK, "admin", "admin", "admin");
+      try (var session = manager.open(database, "admin", "admin")) {
+        var storage = (AbstractStorage) session.getStorage();
+        var cache = storage.getWriteCache();
+        cache.pauseBackgroundFlush();
+        try {
+          storage.synch();
+          test.run(storage);
+        } finally {
+          cache.resumeBackgroundFlush();
+        }
+      }
+    }
+  }
+
+  @FunctionalInterface
+  private interface CheckpointTest {
+    void run(AbstractStorage storage) throws Exception;
+  }
+
+  private enum OrderedStep {
+    FUZZY, VACUUM, FULL
   }
 
   /**

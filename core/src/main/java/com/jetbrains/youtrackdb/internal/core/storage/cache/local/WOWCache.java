@@ -1917,6 +1917,84 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
+  /**
+   * Forces the data files in an ordered checkpoint step of layout 28. The caller has fixed the
+   * WAL cut limit and has confirmed the WAL force before this call.
+   *
+   * <p>The pass selects the same files as {@link #syncDataFiles()}: live files with published
+   * disk presence that are durable, and only when fsync is enabled. It skips a new file that has
+   * not published disk presence. The WAL above the fixed cut limit still holds the transaction
+   * that creates such a file, and a later step forces the file after its publication.
+   *
+   * <p>Only a failed force throws {@link CheckpointDataForceException}. An interruption, a
+   * closed cache, a published file without a handle and a failed reopen use other exception
+   * types, because no force failed.
+   *
+   * @param rotateDwl true on the partial checkpoint and on the WAL cleanup, which keep the
+   *     double-write log checkpoint bracket around the pass. The full flush passes false.
+   */
+  public void syncCheckpointDataFiles(final boolean rotateDwl) throws IOException {
+    filesLock.acquireReadLock();
+    try {
+      checkForClose();
+
+      if (rotateDwl) {
+        doubleWriteLog.startCheckpoint();
+      }
+      try {
+        forceCheckpointDataFiles();
+      } finally {
+        if (rotateDwl) {
+          doubleWriteLog.endCheckpoint();
+        }
+      }
+    } catch (final java.lang.InterruptedException e) {
+      // No force failed. Restore the flag so that the caller of the step sees the interruption.
+      Thread.currentThread().interrupt();
+      throw BaseException.wrapException(
+          new ThreadInterruptedException("Checkpoint data pass was interrupted"), e, storageName);
+    } finally {
+      filesLock.releaseReadLock();
+    }
+  }
+
+  // The caller holds filesLock. Keep the file selection equal to syncDataFiles().
+  private void forceCheckpointDataFiles() throws IOException, java.lang.InterruptedException {
+    if (!callFsync) {
+      return;
+    }
+    for (final var intId : liveFileIds()) {
+      if (intId < 0 || !hasDiskFile(intId) || nonDurableFileIds.contains(intId)) {
+        continue;
+      }
+      final var entry = files.acquire(composeFileId(id, intId));
+      if (entry == null) {
+        // A published file without a handle is not forced. The step must not release WAL.
+        throw new StorageException(storageName,
+            "Published data file " + intId + " has no handle for the checkpoint data pass");
+      }
+      try {
+        entry.get().synch();
+      } catch (final RuntimeException forceFailure) {
+        throw new CheckpointDataForceException(intId, forceFailure);
+      } finally {
+        files.release(entry);
+      }
+    }
+  }
+
+  /** A data file force failed in the ordered checkpoint data pass. */
+  public static final class CheckpointDataForceException extends IOException {
+
+    private CheckpointDataForceException(final int fileId, final RuntimeException cause) {
+      super("Cannot force data file " + fileId + " in the checkpoint data pass", cause);
+    }
+  }
+
+  public boolean callsFsync() {
+    return callFsync;
+  }
+
   @Override
   public void flushTillSegment(final long segmentId) {
     final var future = commitExecutor().submit(new FlushTillSegmentTask(this, segmentId));

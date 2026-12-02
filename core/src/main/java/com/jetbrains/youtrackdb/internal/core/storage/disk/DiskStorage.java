@@ -127,6 +127,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -338,13 +339,13 @@ public class DiskStorage extends AbstractStorage {
   private final ClosableLinkedContainer<Long, File> files;
   // Replaced under lifecycle exclusion. Checkpoint callers retain storage state exclusion.
   private volatile ChangedPageTracker changedPageTracker;
+  private final ReentrantLock orderedCheckpointLock = new ReentrantLock();
 
   /**
    * Backup completion bridge. The caller holds storage state exclusion across completion, samples
    * outside tracker save order, and preflights inside it. Sibling sampling places in AbstractStorage
-   * are fuzzy checkpoint, full flush and WAL vacuum. Fuzzy checkpoint syncs data files before
-   * checkpointChangedPages. Full flush flushes WAL, appends a new segment and flushes the cache.
-   * WAL vacuum runs a flushTillSegment loop. A shared helper would couple these distinct protocols.
+   * are fuzzy checkpoint, full flush and WAL vacuum. Those paths synchronize data and can cut
+   * WAL. Backup completion only publishes tracker coverage.
    */
   class DiskBackupCoverageSource implements ChangedPageTrackerBackup.CoverageSource {
 
@@ -1269,6 +1270,55 @@ public class DiskStorage extends AbstractStorage {
     startupHistoryBarrier();
     return changedPageTracker.checkpoint(
         storagePath.resolve(ChangedPageTrackerFile.FILE_NAME), writeAheadLog, fixedBoundary);
+  }
+
+  @Override
+  protected boolean usesOrderedCheckpoint() {
+    return getStorageFormat() == StorageFormat.LAYOUT_28;
+  }
+
+  @Override
+  protected void checkpointOrdered(long boundary, boolean full, boolean clean) throws IOException {
+    orderedCheckpointLock.lock();
+    try {
+      startupHistoryBarrier();
+      var preflight = ChangedPageTracker.preflightForCheckpoint(writeAheadLog, boundary);
+      var writeCleanMarker = clean && !isInError() && isDirty();
+      if (preflight == null || (!preflight.removesSegments() && !writeCleanMarker)) {
+        return;
+      }
+      var cache = (WOWCache) writeCache;
+      var end = writeAheadLog.end();
+      try {
+        writeAheadLog.flush();
+      } catch (RuntimeException failure) {
+        if (failure.getCause() instanceof java.lang.InterruptedException) {
+          // The wait for the WAL writer was interrupted. No force is known to have failed.
+          Thread.currentThread().interrupt();
+          throw failure;
+        }
+        throw new OrderedCheckpointForceException(failure);
+      }
+      var flushed = writeAheadLog.getFlushedLsn();
+      if (end == null || flushed == null || flushed.compareTo(end) < 0) {
+        throw new OrderedCheckpointForceException(
+            new IOException("WAL flush did not reach checkpoint end " + end + ": " + flushed));
+      }
+      // The data pass follows the WAL confirmation. The full flush repeats the file pass of its
+      // preparation here, because a write can complete between that pass and the fixed limit.
+      try {
+        cache.syncCheckpointDataFiles(!full);
+      } catch (WOWCache.CheckpointDataForceException failure) {
+        throw new OrderedCheckpointForceException(failure);
+      }
+      changedPageTracker.checkpointOrdered(changedPageSideFile(), writeAheadLog, preflight,
+          cache.callsFsync());
+      if (writeCleanMarker) {
+        clearStorageDirty();
+      }
+    } finally {
+      orderedCheckpointLock.unlock();
+    }
   }
 
   @Override
