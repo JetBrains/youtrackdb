@@ -523,27 +523,19 @@ public final class CellBTreeSingleValueBucketV3<K> extends DurablePage {
   }
 
   /**
-   * Package-private: used by {@link BTreeSVBucketV3ShrinkOp#redo} during crash recovery.
-   * Resets the page (freePointer to MAX_PAGE_SIZE_BYTES, size to 0) and re-appends the
-   * retained entries. Per T5-2/R2/R10.
+   * Rebuilds an untracked page from the entries in the shrink record.
+   * During recovery, {@link BTreeSVBucketV3ShrinkOp#redo} calls this helper.
+   * Use {@link #shrink} on tracked pages.
    */
   void resetAndAddAll(List<byte[]> entries) {
+    if (getCacheEntry() instanceof CacheEntryChanges) {
+      throw new IllegalStateException("Cannot replay a shrink on a tracked page");
+    }
     setFreePointer(MAX_PAGE_SIZE_BYTES);
     setSize(0);
     addAll(entries, null);
     assert size() == entries.size()
         : "resetAndAddAll: expected size " + entries.size() + " but got " + size();
-  }
-
-  /**
-   * Resets the bucket to an empty state without reading any existing entries.
-   * More efficient than {@code shrink(0)} which materializes all entries
-   * into byte arrays only to discard them.
-   */
-  public void clear() {
-    assert isLeaf() : "clear() must only be called on leaf buckets";
-    setFreePointer(MAX_PAGE_SIZE_BYTES);
-    setSize(0);
   }
 
   /**
@@ -587,9 +579,8 @@ public final class CellBTreeSingleValueBucketV3<K> extends DurablePage {
    * Demotes a {@link SnapshotMarkerRID} value to a plain {@code RecordId}
    * in-place on the page by rewriting the encoded {@code collectionPosition}.
    *
-   * <p>{@code SnapshotMarkerRID} encodes as {@code -(realPos + 1)}. This
-   * method decodes it back to the real positive value and writes it directly
-   * to the page buffer (WAL-tracked via {@code setLongValue}).
+   * <p>This write registers no page operation of its own. The survivor append or the
+   * following split logs the demoted bytes.
    */
   public void demoteSnapshotMarkerValue(
       final int entryIndex,
