@@ -22,6 +22,7 @@ package com.jetbrains.youtrackdb.internal.core.tx;
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMetricsListener;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.record.RecordOperation;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Identifiable;
@@ -41,6 +42,30 @@ public interface FrontendTransaction extends Transaction {
 
   enum TXSTATUS {
     INVALID, BEGUN, COMMITTING, ROLLBACKING, COMPLETED, ROLLED_BACK
+  }
+
+  /// Returns the settings attached to this session transaction until it closes.
+  /// A closed or unconfigured session transaction returns the shared empty settings.
+  /// A Gremlin status callback can read the completed settings from the object returned by `g.tx()`.
+  ///
+  /// The guarantee covers transactions that the object from `g.tx()` opens and completes.
+  /// A transaction started directly on the session starts with shared empty settings.
+  /// For example, a YouTrackDB Query Language (YQL) script can start one through `g.yql()`.
+  /// The Gremlin object attaches its settings when it next configures, reads settings from,
+  /// or completes that active session transaction.
+  default TransactionMonitoringSettings monitoringSettings() {
+    return TransactionMonitoringSettings.EMPTY;
+  }
+
+  /// Returns the observed transaction's numeric identifier, or null without a transaction.
+  @Nullable default String getFallbackTrackingId() {
+    return null;
+  }
+
+  /// Returns the explicit identifier when set, or the numeric fallback.
+  @Nullable default String getTrackingId() {
+    var explicit = monitoringSettings().getExplicitTrackingId();
+    return explicit != null ? explicit : getFallbackTrackingId();
   }
 
   int beginInternal();

@@ -28,6 +28,12 @@ import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 /// query monitoring is enabled on the transaction. It passes traversers through unchanged
 /// while recording timing information.
 ///
+/// At its first advance, the step selects listeners and the effective identifier from the active
+/// session transaction. If none is active, the step uses the listeners visible on the Gremlin
+/// transaction object and reports a null identifier. This can happen after a rollback directly
+/// on the session or when the query starts inside a Gremlin status callback.
+/// Opening a transaction later does not change the selection or identifier.
+///
 /// Two timing modes are supported:
 ///
 /// - **Lightweight** ([QueryMonitoringMode#LIGHTWEIGHT]): uses an approximate [Ticker] to
@@ -57,6 +63,8 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
   private final String querySummary;
   private final Ticker ticker;
   private final boolean isLightweight;
+  private QueryMetricsListener listener;
+  private String trackingId;
   private boolean hasStarted = false;
   private boolean closed = false;
   private long startMillis;
@@ -123,39 +131,31 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
 
   @Override
   public boolean hasNext() {
-    queryHasStarted();
-    if (isLightweight) {
-      try {
-        return super.hasNext();
-      } finally {
-        endNano = ticker.approximateNanoTime();
-      }
-    } else {
-      final var now = System.nanoTime();
-      try {
-        return super.hasNext();
-      } finally {
-        nano += System.nanoTime() - now;
-      }
+    bindOnFirstAdvance();
+    var start = isLightweight ? 0 : System.nanoTime();
+    try {
+      return super.hasNext();
+    } finally {
+      finishAdvance(start);
     }
   }
 
   @Override
   public Admin<S> next() {
-    queryHasStarted();
+    bindOnFirstAdvance();
+    var start = isLightweight ? 0 : System.nanoTime();
+    try {
+      return super.next();
+    } finally {
+      finishAdvance(start);
+    }
+  }
+
+  private void finishAdvance(long start) {
     if (isLightweight) {
-      try {
-        return super.next();
-      } finally {
-        endNano = ticker.approximateNanoTime();
-      }
+      endNano = ticker.approximateNanoTime();
     } else {
-      final var now = System.nanoTime();
-      try {
-        return super.next();
-      } finally {
-        nano += System.nanoTime() - now;
-      }
+      nano += System.nanoTime() - start;
     }
   }
 
@@ -169,10 +169,13 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
       return;
     }
     closed = true;
+    final var boundListener = listener;
+    listener = null;
 
     final var duration = isLightweight ? endNano - nano : nano;
+    final var observedTrackingId = trackingId;
     try {
-      ytdbTx.getQueryMetricsListener().queryFinished(
+      boundListener.queryFinished(
           new QueryDetails() {
             private String cachedQuery;
 
@@ -192,7 +195,7 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
 
             @Override
             public String getTransactionTrackingId() {
-              return ytdbTx.getTrackingId();
+              return observedTrackingId;
             }
 
             @Override
@@ -214,6 +217,8 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
     // so this step can be iterated again. Only then clear the monitoring state, so a re-run
     // starts fresh with new timing measurements and fires queryFinished exactly once.
     super.reset();
+    this.listener = null;
+    this.trackingId = null;
     this.hasStarted = false;
     this.closed = false;
     this.startMillis = 0;
@@ -221,11 +226,16 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
     this.endNano = 0;
   }
 
-  private void queryHasStarted() {
+  private void bindOnFirstAdvance() {
     if (hasStarted) {
       return;
     }
     hasStarted = true;
+    var settings = ytdbTx.monitoringSettings();
+    listener = settings.queryDispatch();
+    if (listener != QueryMetricsListener.NO_OP) {
+      trackingId = ytdbTx.activeQueryTrackingId(settings.getExplicitTrackingId());
+    }
 
     if (isLightweight) {
       this.startMillis = ticker.approximateCurrentTimeMillis();

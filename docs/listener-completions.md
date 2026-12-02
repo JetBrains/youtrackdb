@@ -36,6 +36,57 @@ Listeners must handle concurrent calls from different sessions.
 Synchronous callbacks run on the calling thread.
 Registration does not allow concurrent use of one transaction.
 
+## Embedded Gremlin transaction settings
+
+Use `withQueryListener` and `withTransactionListener` on the Gremlin transaction to add listeners.
+These methods have the same support level as the internal listener interfaces.
+Each kind of listener runs in insertion order.
+Adding the same object again leaves its position unchanged.
+Two distinct objects stay in the list even when they compare equal.
+An exception from one listener can stop delivery to later listeners.
+
+Configure the Gremlin transaction before open or while it is open.
+The frontend transaction is the underlying session transaction.
+It exposes the settings until it closes, then returns shared empty settings.
+A Gremlin status callback can read the completed settings from the Gremlin transaction object.
+That object retains them through status notification and teardown.
+A status callback that opens a transaction starts with fresh settings.
+
+The guarantee covers transactions that the object from `g.tx()` opens and completes.
+A transaction started directly on the session starts with shared empty settings.
+For example, a script passed to `g.yql()` can roll back and start a replacement.
+The script uses YouTrackDB Query Language (YQL).
+The replacement receives the settings when the Gremlin transaction object next configures it,
+reads its monitoring settings, or completes it.
+
+`withTrackingId` stores an explicit tracking identifier.
+Query and commit details report the effective identifier through `getTransactionTrackingId()`.
+The effective identifier is the explicit value if set.
+Otherwise it is the frontend transaction's numeric identifier.
+
+Traversal strategies install a metrics step when the transaction has a query listener.
+Adding the first listener after the traversal has applied its strategies does not add that step.
+Without the step, the traversal reports no query completion.
+The metrics step selects listeners and the effective identifier at its first advance.
+If a frontend transaction is active, the step uses its listeners and identifier.
+Otherwise, it uses the listeners visible on the Gremlin transaction object.
+The identifier is then `null`.
+
+A rollback directly on the session can leave no active transaction when a query starts.
+A query can also start in a Gremlin commit or rollback status callback before a new transaction opens.
+A transaction that the query opens later does not change the selection or identifier.
+
+A monitored commit selects its listeners and identifier at commit start.
+Set the tracking identifier before the first operation if query and commit details must agree.
+
+`withSlowQueryThresholdOverride` stores a nonnegative `Duration`.
+An unset threshold is absent. Zero is a valid threshold, not a way to leave it unset.
+The setting does not change query execution or listener delivery.
+
+Query and commit details both return `null` from `getExplicitTrackingId()`.
+Query details also return `null` from `getSlowQueryThresholdOverrideNanos()`.
+Commit details do not expose a threshold.
+
 ## Values and lifetime
 
 `QueryDetails` and `TransactionDetails` are callback-scoped views.
@@ -57,7 +108,7 @@ Start and finish are real epoch timestamps in nanoseconds.
 They differ from EXACT active execution duration, which excludes consumer pauses.
 The callback parameters continue to carry the measured duration.
 
-A query without a transaction has a `null` transaction tracking identifier.
+A query that starts without a transaction has a `null` transaction tracking identifier.
 The explicit tracking identifier is also absent.
 Do not use `0`, an empty string or another placeholder.
 With a transaction, the tracking identifier can use its numeric fallback.

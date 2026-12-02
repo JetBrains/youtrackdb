@@ -27,6 +27,7 @@ import com.jetbrains.youtrackdb.internal.common.profiler.Ticker;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.GlobalMetricsListeners;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMetricsListener;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.record.RecordOperation;
@@ -127,6 +128,7 @@ public class FrontendTransactionImpl implements
   private final boolean readOnly;
   // Null means no outer begin has completed, even if the registry itself is empty.
   private @Nullable GlobalMetricsListeners.Snapshot globalListenerSnapshot;
+  private TransactionMonitoringSettings monitoring = TransactionMonitoringSettings.EMPTY;
 
   // Monotonic mutation counter. Incremented on every addRecordOperation call (new record or
   // collapse-update of an existing op), so it advances even when the collapse path leaves
@@ -291,6 +293,22 @@ public class FrontendTransactionImpl implements
   @Nonnull
   public GlobalMetricsListeners.Snapshot globalListenerSnapshot() {
     return globalListenerSnapshot == null ? GlobalMetricsListeners.EMPTY : globalListenerSnapshot;
+  }
+
+  @Override
+  public TransactionMonitoringSettings monitoringSettings() {
+    return monitoring;
+  }
+
+  /// Attaches the wrapper's settings to this open frontend until frontend close.
+  /// The wrapper retains its completed settings through Gremlin status notification and teardown.
+  public void setMonitoringSettings(TransactionMonitoringSettings settings) {
+    monitoring = settings;
+  }
+
+  @Override
+  public String getFallbackTrackingId() {
+    return Long.toString(id);
   }
 
   @Override
@@ -1160,6 +1178,7 @@ public class FrontendTransactionImpl implements
       throw failure;
     } finally {
       globalListenerSnapshot = null;
+      monitoring = TransactionMonitoringSettings.EMPTY;
       // A later cleanup failure must not leave a bulk failure for a subsequent close.
       queryCloseFailure = null;
     }

@@ -12,6 +12,7 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 import static org.objectweb.asm.Opcodes.ANEWARRAY;
+import static org.objectweb.asm.Opcodes.INVOKEDYNAMIC;
 import static org.objectweb.asm.Opcodes.MULTIANEWARRAY;
 import static org.objectweb.asm.Opcodes.NEW;
 import static org.objectweb.asm.Opcodes.NEWARRAY;
@@ -23,8 +24,10 @@ import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.GlobalMetric
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMetricsListener;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMetricsListener;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.exception.TransactionException;
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import java.io.IOException;
@@ -158,9 +161,13 @@ public class GlobalListenerSelectionTest extends DbTestBase {
     assertTrue(empty.queryListeners().isEmpty());
     assertTrue(empty.transactionListeners().isEmpty());
 
-    var first = session.begin().globalListenerSnapshot();
+    var firstTx = session.begin();
+    var first = firstTx.globalListenerSnapshot();
+    assertSame(TransactionMonitoringSettings.EMPTY, firstTx.monitoringSettings());
     session.rollback();
-    var second = session.begin().globalListenerSnapshot();
+    var secondTx = session.begin();
+    var second = secondTx.globalListenerSnapshot();
+    assertSame(TransactionMonitoringSettings.EMPTY, secondTx.monitoringSettings());
 
     assertSame(empty, first);
     assertSame(empty, second);
@@ -246,6 +253,33 @@ public class GlobalListenerSelectionTest extends DbTestBase {
             throw new AssertionError("beginInternal allocates an array");
         default -> {
           // Allocation-free instruction.
+        }
+      }
+    }
+  }
+
+  @Test
+  public void gremlinOpenAndItsSettingsHelpersAllocateNoMonitoringState() throws IOException {
+    assertNoAllocationInstructions(YTDBTransaction.class,
+        Set.of("doOpen", "detachCompletedMonitoring", "resetMonitoring"));
+    assertNoAllocationInstructions(FrontendTransactionImpl.class, Set.of("setMonitoringSettings"));
+  }
+
+  private static void assertNoAllocationInstructions(Class<?> owner, Set<String> names)
+      throws IOException {
+    var type = new ClassNode();
+    try (var bytes = owner.getResourceAsStream(owner.getSimpleName() + ".class")) {
+      new ClassReader(bytes).accept(type, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+    }
+    for (var name : names) {
+      var method = type.methods.stream().filter(m -> m.name.equals(name)).findFirst().orElseThrow();
+      for (var instruction : method.instructions) {
+        switch (instruction.getOpcode()) {
+          case NEW, ANEWARRAY, NEWARRAY, MULTIANEWARRAY, INVOKEDYNAMIC ->
+              throw new AssertionError(name + " contains an allocation instruction");
+          default -> {
+            // The open path only transfers the existing settings reference.
+          }
         }
       }
     }
