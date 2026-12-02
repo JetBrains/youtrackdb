@@ -117,13 +117,13 @@ public class YouTrackDBDiskUsageTest {
 
   /** A real selected-layout birth exposes the markers used by startup and public listing. */
   @Test
-  public void layout28BirthDiscoveryMarkers() throws Exception {
-    var root = temporaryFolder.newFolder("layout28-markers").toPath();
+  public void layout30BirthDiscoveryMarkers() throws Exception {
+    var root = temporaryFolder.newFolder("layout30-markers").toPath();
     try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
       try (var selection =
           StorageBirthTestSupport
               .selectBirthFormat(manager, "selected",
-                  StorageFormat.LAYOUT_28)) {
+                  StorageFormat.LAYOUT_30)) {
         manager.create("selected", DatabaseType.DISK, new String[0]);
       }
       var identity =

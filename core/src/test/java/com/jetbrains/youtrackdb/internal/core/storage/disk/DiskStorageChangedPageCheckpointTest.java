@@ -1514,7 +1514,7 @@ public class DiskStorageChangedPageCheckpointTest {
       assertTrue(Files.exists(path));
       long id = cache.bookFileId("late.bin");
       Files.write(cache.getRootDirectory().resolve("late_" + cache.internalFileId(id) + ".bin"),
-          new byte[com.jetbrains.youtrackdb.internal.core.storage.fs.File.HEADER_SIZE]);
+          new byte[0]);
       assertEquals(id, cache.loadFile("late.bin"));
       assertTrue(!Files.exists(path) || Files.size(path) == 0);
       assertFalse(selected.isTrusted());

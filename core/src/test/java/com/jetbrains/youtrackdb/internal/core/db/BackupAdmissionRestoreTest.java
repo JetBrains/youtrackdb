@@ -666,7 +666,7 @@ public class BackupAdmissionRestoreTest {
   }
 
   /**
-   * One path restore refuses a chain of unsupported storage layout 29.
+   * One path restore refuses a chain of unsupported storage layout 31.
    *
    * <p>A storage layout version names the on-disk layout of one database. The expected outcome has
    * two parts. The restore names the foreign layout version and gives newer-version guidance.
@@ -675,7 +675,7 @@ public class BackupAdmissionRestoreTest {
   @Test
   public void pathRestoreRefusesAnIncompatibleStorageLayoutChain() throws Exception {
     writeSyntheticUnit(0, true, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
-        BackupUnitFiles.supportedFeatureFormat(), 29,
+        BackupUnitFiles.supportedFeatureFormat(), 31,
         BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
 
     try (var youTrackDB = openManager()) {
@@ -687,7 +687,7 @@ public class BackupAdmissionRestoreTest {
 
       assertTrue(
           "the refusal must name the foreign layout version, saw: " + refusal.getMessage(),
-          refusal.getMessage().contains("storage layout version: 29"));
+          refusal.getMessage().contains("storage layout version: 31"));
       assertTrue(refusal.getMessage(), refusal.getMessage().contains(
           "A newer YouTrackDB version created this database. Open it with that version."));
       assertNoTargetExists(youTrackDB);
@@ -697,7 +697,7 @@ public class BackupAdmissionRestoreTest {
   /** Old-layout units give export/import guidance, keep their bytes and create no target. */
   @Test
   public void oldLayoutBackupAdmissionLeavesSourceUnchanged() throws Exception {
-    for (var layout : new int[] {25, 26}) {
+    for (var layout : new int[] {25, 26, 27, 28}) {
       writeSyntheticUnit(0, true, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
           BackupUnitFiles.supportedFeatureFormat(), layout,
           BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
@@ -2276,20 +2276,20 @@ public class BackupAdmissionRestoreTest {
     }
   }
 
-  /** Mixed layouts refuse before manager target birth. Homogeneous layout 28 prepares normally. */
+  /** Mixed layouts refuse before manager target birth. Homogeneous layout 30 prepares normally. */
   @Test
   public void preparationRequiresOneLayoutBeforeTargetBirth() throws Exception {
-    for (var firstLayout : new int[] {25, 26, 27, 28}) {
+    for (var firstLayout : new int[] {25, 26, 27, 28, 29, 30}) {
       var full = writeSyntheticUnit(0, true, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
           BackupUnitFiles.supportedFeatureFormat(),
           firstLayout, BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
       var increment = writeSyntheticUnit(1, false, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
           BackupUnitFiles.supportedFeatureFormat(),
-          firstLayout == 27 ? 28 : 27, BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
+          firstLayout == 29 ? 30 : 29, BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
       try (var manager = openManager()) {
         var refusal = assertThrows(UnsupportedBackupException.class,
             () -> internalOf(manager).restore(TARGET, syntheticBackupPath.toString(), null, null));
-        if (firstLayout == 27 || firstLayout == 28) {
+        if (firstLayout == 29 || firstLayout == 30) {
           assertTrue(refusal.getMessage().contains("different storage layout versions"));
         } else {
           try {
@@ -2305,9 +2305,9 @@ public class BackupAdmissionRestoreTest {
       Files.delete(syntheticBackupPath.resolve(full));
       Files.delete(syntheticBackupPath.resolve(increment));
     }
-    writeSyntheticUnit(0, true, 5, BackupUnitFiles.supportedFeatureFormat(), 28,
+    writeSyntheticUnit(0, true, 5, BackupUnitFiles.supportedFeatureFormat(), 30,
         BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
-    writeSyntheticUnit(1, false, 5, BackupUnitFiles.supportedFeatureFormat(), 28,
+    writeSyntheticUnit(1, false, 5, BackupUnitFiles.supportedFeatureFormat(), 30,
         BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
     if (com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize
         .kibibytes() != 8) {
@@ -2320,7 +2320,7 @@ public class BackupAdmissionRestoreTest {
     try (var prepared = com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage
         .prepareBackupChain(TARGET, syntheticBackupPath, syntheticDatabaseId.toString())) {
       try (var copies = Files.list(prepared.temporaryDirectory())) {
-        assertEquals("both layout-28 units must reach prepared copies", 2, copies.count());
+        assertEquals("both layout-30 units must reach prepared copies", 2, copies.count());
       }
     }
   }

@@ -123,8 +123,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     if (identity == null) {
       return;
     }
-    if (storage.getStorageFormat() != StorageFormat.LAYOUT_28) {
-      throw new StorageException(storage.getName(), "Page-file identities require layout 28");
+    if (storage.getStorageFormat() != StorageFormat.LAYOUT_30) {
+      throw new StorageException(storage.getName(), "Page-file identities require layout 30");
     }
     if (!extension.equals(identity.role().layout27Extension())
         || !java.util.List.of(allowedRoles).contains(identity.role())) {

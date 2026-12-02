@@ -63,7 +63,7 @@ public final class BTreeMultiValueIndexEngine
 
   /**
    * The engine's stable, never-reused file base id. All storage-component names derive from it
-   * through role identities on layout 28 and {@code ie_<fileBaseId>} stems on layout 27.
+   * through role identities on layout 30 and {@code ie_<fileBaseId>} stems on layout 29.
    * The logical index name ({@link #name}) never touches a file.
    * A drop-and-recreate of a same-named index gets fresh
    * files, and a rename never moves any.
@@ -107,7 +107,7 @@ public final class BTreeMultiValueIndexEngine
     if (version == 1 || version == 2 || version == 3) {
       throw new IllegalArgumentException("Unsupported version of index : " + version);
     } else if (version == 4) {
-      final boolean roleAware = storage.getStorageFormat() == StorageFormat.LAYOUT_28;
+      final boolean roleAware = storage.getStorageFormat() == StorageFormat.LAYOUT_30;
       svTree = roleAware
           ? new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
               storage.getComponentsFactory().binarySerializerFactory,

@@ -307,7 +307,7 @@ public class StorageBackupMTRestoreIT {
    * carries an identical per-file physical-page footprint.
    *
    * <p>The source-side capture is the strengthening lever: the prior
-   * {@code onDiskBytes == HEADER + physical * pageSize} shape was tautological because
+   * {@code onDiskBytes == physical * pageSize} shape was tautological because
    * both sides traced back to the target's on-disk file size. By comparing against the
    * source's pre-close {@link WOWCache#physicalSizeForBackupSnapshot} (read on the
    * open source, before the backup loop closes), a regression that left orphan pages
@@ -430,14 +430,11 @@ public class StorageBackupMTRestoreIT {
         var physicalPages = wowCache.physicalSizeForBackupSnapshot(fileId);
         var nativeFileName = wowCache.nativeFileNameById(fileId);
         var onDiskBytes = storagePath.resolve(nativeFileName).toFile().length();
-        // First: page-alignment + header-size accounting check on the target's own
-        // file (catches a non-page-aligned partial write during restore).
-        var expectedOnDiskBytes =
-            (long) com.jetbrains.youtrackdb.internal.core.storage.fs.File.HEADER_SIZE
-                + (long) physicalPages * pageSize;
+        // Check for a non-page-aligned partial write on the restored file.
+        var expectedOnDiskBytes = (long) physicalPages * pageSize;
         assertThat(onDiskBytes)
             .as("post-restore .pcl file %s on-disk size must match"
-                + " HEADER_SIZE + physicalPages * pageSize; a mismatch would"
+                + " physicalPages * pageSize. A mismatch would"
                 + " indicate a non-page-aligned write reached disk during the"
                 + " restore loop",
                 fileName, physicalPages, expectedOnDiskBytes)

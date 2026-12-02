@@ -73,7 +73,7 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
     fileIdBTreeMap.clear();
     createdOwners.clear();
     ridBagIdCounter.set(0);
-    if (storage.getStorageFormat() == StorageFormat.LAYOUT_28) {
+    if (storage.getStorageFormat() == StorageFormat.LAYOUT_30) {
       for (final var entry : storage.readCollectionOwners(atomicOperation)) {
         if (entry.getComponentId() == null) {
           throw new StorageException(storage.getName(),
@@ -175,7 +175,7 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
 
   public CollectionOwner captureOwner(int collectionId, Integer componentId,
       AtomicOperation operation) {
-    final var name = storage.getStorageFormat() == StorageFormat.LAYOUT_28
+    final var name = storage.getStorageFormat() == StorageFormat.LAYOUT_30
         ? PageFileNames.layout28(treeFileIdentity(componentId)) : generateLockName(collectionId);
     final var fileId = operation == null
         ? storage.getWriteCache().fileIdByName(name) : operation.fileIdByName(name);
@@ -258,15 +258,15 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
 
   /**
    * Re-registers the id-named link-bag component of {@code collectionId} into the in-memory
-   * {@code fileIdBTreeMap} after layout 27 tree deletion for failed-schema-commit undo or
+   * {@code fileIdBTreeMap} after layout 29 tree deletion for failed-schema-commit undo or
    * confirmed public-drop rollback. The delete removes the map entry eagerly (the map is not
    * rollback-aware) while merely buffering the file delete on the atomic operation, so when that
    * operation rolls back the durable {@code .grb} file survives but the map entry is gone — and
    * every link-bag access resolves through the map with no reload branch, so the restored
    * collection's first link-bag operation would fail until a reopen rebuilds the map. No-op when
-   * the component file is absent (a collection that never allocated a link bag). Layout 27 can
-   * replace a loaded entry left by slot-reuse cleanup. Layout 28 cleanup removes the failed
-   * owner's loaded entry before restoration. Layout 27 restoration loads a fresh tree handle.
+   * the component file is absent (a collection that never allocated a link bag). Layout 29 can
+   * replace a loaded entry left by slot-reuse cleanup. Layout 30 cleanup removes the failed
+   * owner's loaded entry before restoration. Layout 29 restoration loads a fresh tree handle.
    */
   public void restoreComponentByCollectionId(
       final AtomicOperation atomicOperation, final int collectionId) {
@@ -307,9 +307,9 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
 
   private IsolatedLinkBagBTreeImpl doCreateRidBag(AtomicOperation atomicOperation,
       int collectionId) {
-    // Layout 28 requires its configured tree and never lazily creates a replacement.
-    // Layout 27 retains collection-id lookup and lazy creation below.
-    final var owner = storage.getStorageFormat() == StorageFormat.LAYOUT_28
+    // Layout 30 requires its configured tree and never lazily creates a replacement.
+    // Layout 29 retains collection-id lookup and lazy creation below.
+    final var owner = storage.getStorageFormat() == StorageFormat.LAYOUT_30
         ? resolveOwner(collectionId, atomicOperation) : null;
     if (owner != null) {
       final var tree = requireComponent(owner, atomicOperation);
@@ -371,7 +371,7 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
       LinkBagPointer collectionPointer) {
     final var intFileId = AbstractWriteCache.extractFileId(collectionPointer.fileId());
     final var bTree = fileIdBTreeMap.get(intFileId);
-    if (bTree == null && storage.getStorageFormat() == StorageFormat.LAYOUT_28) {
+    if (bTree == null && storage.getStorageFormat() == StorageFormat.LAYOUT_30) {
       throw new StorageException(storage.getName(),
           "Missing loaded link-bag tree for pointer " + collectionPointer);
     }

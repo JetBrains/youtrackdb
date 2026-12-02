@@ -311,7 +311,7 @@ public class BTreeVerifyAndTruncateOrphansTest {
   public void propertyBootstrapUsesBothRoleIdentitiesInCreateAndLoad() throws IOException {
     var data = new PageFileIdentity(PageFileRole.PROPERTY_DATA, 0);
     var nullBucket = new PageFileIdentity(PageFileRole.PROPERTY_NULL_BUCKET, 0);
-    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_28);
+    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
     when(mockWriteCache.getId()).thenReturn(17);
     for (var identity : new PageFileIdentity[] {data, nullBucket}) {
       var name = PageFileNames.layout28(identity);

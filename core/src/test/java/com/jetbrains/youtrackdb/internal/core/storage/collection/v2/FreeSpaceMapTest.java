@@ -34,25 +34,25 @@ public class FreeSpaceMapTest {
 
   @Parameterized.Parameters(name = "layout={0}")
   public static Object[] layouts() {
-    return new Object[] {StorageFormat.LAYOUT_27, StorageFormat.LAYOUT_28};
+    return new Object[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30};
   }
 
   @Parameterized.Parameter
   public StorageFormat format;
 
   private PageFileIdentity identity(PageFileRole role, int componentId) {
-    return format == StorageFormat.LAYOUT_28 ? new PageFileIdentity(role, componentId) : null;
+    return format == StorageFormat.LAYOUT_30 ? new PageFileIdentity(role, componentId) : null;
   }
 
   private String mapFileName() {
-    return format == StorageFormat.LAYOUT_28
+    return format == StorageFormat.LAYOUT_30
         ? PageFileNames.layout28(identity(PageFileRole.FREE_SPACE_MAP, 9000)) : "map.fsm";
   }
 
   private PaginatedCollectionV2 collection(String name) throws IOException {
     var result = new PaginatedCollectionV2(name, ".pcl", ".cpm", ".fsm", ".dpb", storage,
         identity(PageFileRole.RECORD_DATA, 9001));
-    result.configure(55, name, format == StorageFormat.LAYOUT_28 ? 9001 : null);
+    result.configure(55, name, format == StorageFormat.LAYOUT_30 ? 9001 : null);
     return result;
   }
 
@@ -382,7 +382,7 @@ public class FreeSpaceMapTest {
     withCreationLock(collection::create);
     var rebuiltMap = new FreeSpaceMap(storage, "rebuildlimit", ".fsm", "rebuildlimit",
         identity(PageFileRole.FREE_SPACE_MAP, 9001));
-    var rebuiltName = format == StorageFormat.LAYOUT_28
+    var rebuiltName = format == StorageFormat.LAYOUT_30
         ? PageFileNames.layout28(identity(PageFileRole.FREE_SPACE_MAP, 9001)) : "rebuildlimit.fsm";
     var dirtyIdentity = identity(PageFileRole.DIRTY_PAGE_BIT_SET, 9001);
     var dirtyName = dirtyIdentity == null
