@@ -20,16 +20,26 @@
 
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated;
 
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkBagPointer;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.function.Predicate;
+
 /**
  * Accumulates record serialization operations and executes them within an atomic operation.
  *
  * @since 11/26/13
  */
 public class RecordSerializationContext {
+  @FunctionalInterface
+  public interface TreeWriteObserver {
+
+    void observe(LinkBagPointer pointer, RID primary, RID secondary, int count, boolean inserted);
+  }
+
   private final Deque<RecordSerializationOperation> operations = new ArrayDeque<>();
 
   public void push(RecordSerializationOperation operation) {
@@ -41,8 +51,30 @@ public class RecordSerializationContext {
     for (var operation : operations) {
       operation.execute(atomicOperation, storage);
     }
+    operations.clear();
+  }
+
+  /** Returns false if an operation can have effects that the observer cannot account for. */
+  public boolean executeOperations(AtomicOperation atomicOperation, AbstractStorage storage,
+      Predicate<LinkBagPointer> watch, TreeWriteObserver observer) {
+    boolean allEffectsKnown = true;
+    for (var operation : operations) {
+      if (operation.getClass() == LinkBagUpdateSerializationOperation.class) {
+        var update = (LinkBagUpdateSerializationOperation) operation;
+        update.execute(atomicOperation, storage, watch.test(update.pointer()) ? observer : null);
+      } else {
+        if (operation.getClass() == LinkBagDeleteSerializationOperation.class) {
+          observer.observe(((LinkBagDeleteSerializationOperation) operation).pointer(),
+              null, null, 0, false);
+        } else {
+          allEffectsKnown = false;
+        }
+        operation.execute(atomicOperation, storage);
+      }
+    }
 
     operations.clear();
+    return allEffectsKnown;
   }
 
   public void clear() {

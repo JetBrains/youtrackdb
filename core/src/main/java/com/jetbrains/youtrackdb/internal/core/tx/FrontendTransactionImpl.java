@@ -1611,6 +1611,10 @@ public class FrontendTransactionImpl implements
     return recordOperations.values();
   }
 
+  boolean hasTrackedIndexWrites(RID rid) {
+    return recordIndexOperations.containsKey(rid);
+  }
+
   @Override
   public RecordOperation getRecordEntry(RID rid) {
     assert rid instanceof RecordIdInternal;

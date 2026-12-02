@@ -106,8 +106,11 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeIntern
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.TxSchemaState;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.impl.index.CompositeKeySerializer;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.record.RecordSerializer;
+import com.jetbrains.youtrackdb.internal.core.serialization.serializer.record.binary.RecordSerializerBinary;
+import com.jetbrains.youtrackdb.internal.core.serialization.serializer.record.binary.RecordSerializerBinaryV1;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.stream.StreamSerializerRID;
 import com.jetbrains.youtrackdb.internal.core.storage.IdentifiableStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.PhysicalPosition;
@@ -176,6 +179,7 @@ import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransaction;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionIndexChanges;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionIndexChangesPerKey;
+import com.jetbrains.youtrackdb.internal.core.tx.PureAdditionCandidate;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -3230,12 +3234,15 @@ public abstract class AbstractStorage
    * @param collectionsToLock collection id to its storage collection, for every touched collection.
    * @param newRecords the created-record subset, in the commit comparator's order.
    * @param collectionOverrides per-operation collection-id override from the default-collection fix.
+   * @param writeInputs optional per-operation input: a candidate for an update or a position
+   *     for a create. The apply loop needs only one lookup per operation.
    */
   private record CommitWorkingSet(
       Iterable<RecordOperation> recordOperations,
       TreeMap<Integer, StorageCollection> collectionsToLock,
       Set<RecordOperation> newRecords,
-      Map<RecordOperation, Integer> collectionOverrides) {
+      Map<RecordOperation, Integer> collectionOverrides,
+      Map<RecordOperation, Object> writeInputs) {
 
   }
 
@@ -3267,6 +3274,8 @@ public abstract class AbstractStorage
     final var collectionsToLock = new TreeMap<Integer, StorageCollection>();
     final Map<RecordOperation, Integer> collectionOverrides = new IdentityHashMap<>(8);
     final Set<RecordOperation> newRecords = new TreeSet<>(COMMIT_RECORD_OPERATION_COMPARATOR);
+    final Map<RecordOperation, Object> writeInputs = new IdentityHashMap<>(8);
+    final boolean recordPureAdditions = pureAdditionRanges != null;
 
     for (final var recordOperation : recordOperations) {
       var record = recordOperation.record;
@@ -3286,6 +3295,14 @@ public abstract class AbstractStorage
 
         if (record instanceof EntityImpl entity) {
           entity.validate();
+        }
+        if (recordPureAdditions && recordOperation.type == RecordOperation.UPDATED
+            && record.getIdentity().isPersistent() && record.isDirty()
+            && record instanceof VertexEntityImpl vertex && !vertex.isEmbedded()) {
+          var candidate = selectPureAddition(frontendTransaction, vertex);
+          if (candidate != null) {
+            writeInputs.put(recordOperation, candidate);
+          }
         }
       }
 
@@ -3316,7 +3333,19 @@ public abstract class AbstractStorage
     }
 
     return new CommitWorkingSet(recordOperations, collectionsToLock, newRecords,
-        collectionOverrides);
+        collectionOverrides, writeInputs);
+  }
+
+  @Nullable private PureAdditionCandidate selectPureAddition(FrontendTransactionImpl transaction,
+      VertexEntityImpl vertex) {
+    try {
+      return PureAdditionCandidate.select(transaction, vertex);
+    } catch (RuntimeException | AssertionError e) {
+      // Inspecting transaction state is optional. The ordinary commit still validates and writes.
+      LogManager.instance().warn(this,
+          "Could not select a pure edge addition for " + vertex.getIdentity(), e);
+      return null;
+    }
   }
 
   /**
@@ -3587,18 +3616,20 @@ public abstract class AbstractStorage
 
         // Gather the working set after any schema serialization so the new schema records join it.
         final var workingSet = computeCommitWorkingSet(frontendTransaction, session);
+        final var writeInputs = workingSet.writeInputs();
+        // Only candidates have been enrolled so far. Creation positions join after locking.
+        final var proof = writeInputs.isEmpty() ? null : new PureAdditionCommit();
 
         lockCollections(workingSet.collectionsToLock(), atomicOperation);
         lockLinkBags(workingSet.collectionsToLock(), atomicOperation);
         lockIndexes(indexOperations, atomicOperation);
 
-        final Map<RecordOperation, PhysicalPosition> positions = new IdentityHashMap<>(8);
         for (final var recordOperation : workingSet.newRecords()) {
           final var rec = recordOperation.record;
 
           if (allocated) {
             if (rec.getIdentity().isPersistent()) {
-              positions.put(
+              writeInputs.put(
                   recordOperation,
                   new PhysicalPosition(rec.getIdentity().getCollectionPosition()));
             } else {
@@ -3640,7 +3671,7 @@ public abstract class AbstractStorage
                         physicalPosition.collectionPosition));
               }
             }
-            positions.put(recordOperation, physicalPosition);
+            writeInputs.put(recordOperation, physicalPosition);
 
             if (rid instanceof ChangeableRecordId changeableRecordId) {
               changeableRecordId.setCollectionAndPosition(collection.getId(),
@@ -3664,19 +3695,26 @@ public abstract class AbstractStorage
         createTopLevelIndexLifecycles(
             frontendTransaction, atomicOperation, topLevelIndexLifecycles);
 
+        // The live transaction map has one operation per final RID. Identity changes re-key it
+        // during allocation. The separate write-input map follows each operation by identity.
         for (final var recordOperation : workingSet.recordOperations()) {
           commitEntry(
               frontendTransaction,
               atomicOperation,
               recordOperation,
-              positions.get(recordOperation),
-              session.getSerializer());
+              writeInputs.get(recordOperation),
+              session.getSerializer(), proof);
           result.add(recordOperation);
         }
 
         //update of b-tree based link bags
         var recordSerializationContext = frontendTransaction.getRecordSerializationContext();
-        recordSerializationContext.executeOperations(atomicOperation, this);
+        if (proof == null) {
+          recordSerializationContext.executeOperations(atomicOperation, this);
+        } else if (recordSerializationContext.executeOperations(atomicOperation, this,
+            proof::watches, proof::observe)) {
+          proof.stage(this, atomicOperation);
+        }
 
         commitIndexes(frontendTransaction.getDatabaseSession(), atomicOperation,
             indexOperations);
@@ -8822,6 +8860,14 @@ public abstract class AbstractStorage
       final long version,
       final byte recordType,
       final StorageCollection collection) {
+    return doUpdateRecord(atomicOperation, rid, updateContent, content, version, recordType,
+        collection, null);
+  }
+
+  private long doUpdateRecord(
+      AtomicOperation atomicOperation, RecordIdInternal rid, boolean updateContent,
+      byte[] content, long version, byte recordType, StorageCollection collection,
+      @Nullable Consumer<RawBuffer> confirmAddition) {
 
     collection.meters().update().record();
     try {
@@ -8836,6 +8882,17 @@ public abstract class AbstractStorage
       }
 
       final var newRecordVersion = atomicOperation.getCommitTs();
+      if (confirmAddition != null && updateContent && newRecordVersion > version
+          && collection instanceof PaginatedCollectionV2 paginated) {
+        try {
+          confirmAddition.accept(paginated.readCurrentRecord(rid.getCollectionPosition(),
+              atomicOperation));
+        } catch (IOException | RuntimeException | AssertionError e) {
+          // Only the optional proof read and comparison can fail here. Run the ordinary write
+          // outside this catch so it still reports its own errors.
+          LogManager.instance().warn(this, "Could not confirm a pure edge addition for " + rid, e);
+        }
+      }
       ppos.recordVersion = newRecordVersion;
       if (updateContent) {
         collection.updateRecord(
@@ -9604,8 +9661,9 @@ public abstract class AbstractStorage
       FrontendTransactionImpl frontendTransaction,
       final AtomicOperation atomicOperation,
       final RecordOperation txEntry,
-      final PhysicalPosition allocated,
-      final RecordSerializer serializer) {
+      @Nullable Object writeInput,
+      final RecordSerializer serializer,
+      @Nullable PureAdditionCommit proof) {
     final var rec = txEntry.record;
     if (txEntry.type != RecordOperation.DELETED && !rec.isDirty())
     // NO OPERATION
@@ -9638,7 +9696,7 @@ public abstract class AbstractStorage
                   "Error During Record Serialization"),
               e, name);
         }
-        if (allocated != null) {
+        if (writeInput instanceof PhysicalPosition allocated) {
           final PhysicalPosition ppos;
           final var recordType = rec.getRecordType();
           final var recordVersion = rec.getVersion() > -1 ? atomicOperation.getCommitTs() : 0;
@@ -9675,15 +9733,30 @@ public abstract class AbstractStorage
               e, name);
         }
 
+        var replacedVersion = rec.getVersion();
+        Consumer<RawBuffer> confirm = null;
+        if (writeInput instanceof PureAdditionCandidate candidate
+            && stream != null && stream.length > 1
+            && serializer instanceof RecordSerializerBinary binary
+            && binary.getCurrentSerializer() instanceof RecordSerializerBinaryV1) {
+          confirm = before -> {
+            if (before != null && before.version() == replacedVersion
+                && before.recordType() == rec.getRecordType()
+                && before.buffer() != null && before.buffer().length > 1
+                && before.buffer()[0] == stream[0]) {
+              proof.confirmRecord(rid, replacedVersion, candidate, before.buffer(), stream);
+            }
+          };
+        }
         final var version =
             doUpdateRecord(
                 atomicOperation,
                 rid,
                 rec.isContentChanged(),
                 stream,
-                rec.getVersion(),
+                replacedVersion,
                 rec.getRecordType(),
-                collection);
+                collection, confirm);
         rec.setVersion(version);
       }
       case RecordOperation.DELETED -> {
