@@ -147,11 +147,13 @@ public final class YTDBTransaction extends AbstractTransaction {
     if (isOpen()) {
       return;
     }
+    // The read-write callback can apply strategies to another traversal before opening.
+    var previousInspection = strategyInspection;
     strategyInspection = true;
     try {
       readWrite();
     } finally {
-      strategyInspection = false;
+      strategyInspection = previousInspection;
     }
   }
 
@@ -421,11 +423,9 @@ public final class YTDBTransaction extends AbstractTransaction {
     return current;
   }
 
-  /// Returns the first-advance identifier only if a frontend is active.
-  @Nullable public String activeQueryTrackingId(@Nullable String explicitId) {
-    var frontend = activeSession == null ? null : activeSession.getActiveTransactionOrNull();
-    return frontend == null ? null
-        : explicitId != null ? explicitId : frontend.getFallbackTrackingId();
+  /// Returns the active session transaction without opening a transaction.
+  @Nullable public FrontendTransactionImpl activeFrontendForQuery() {
+    return activeSession == null ? null : activeSession.getActiveTransactionOrNull();
   }
 
   private TransactionMonitoringSettings monitoringForConfiguration() {
@@ -466,20 +466,26 @@ public final class YTDBTransaction extends AbstractTransaction {
     return this;
   }
 
-  /// Adds a query metrics listener in embedded mode. Listeners run in insertion order.
+  /// Adds a query metrics listener in embedded mode.
+  /// Query completion calls process-wide listeners first, then these listeners in insertion order.
   /// This method has the same support level as [QueryMetricsListener].
   /// Adding the same object again leaves its position unchanged.
   /// Distinct objects stay registered even if they compare equal.
   /// This setting applies to the active transaction or the next transaction to open.
   /// It does not carry over after completion.
+  /// Query completion fixes its selection and transaction values at the first advance.
+  /// See [com.jetbrains.youtrackdb.api.YourTracks#registerGlobalQueryListener] for delivery rules.
   public YTDBTransaction withQueryListener(@Nonnull QueryMetricsListener listener) {
     Objects.requireNonNull(listener);
     monitoringForConfiguration().addQueryListener(listener);
     return this;
   }
 
+  /// Returns whether configured query listeners enable monitoring on their own.
   public boolean isQueryMetricsEnabled() {
-    return getQueryMetricsListener() != QueryMetricsListener.NO_OP;
+    var listeners = monitoring.queryListeners();
+    return !listeners.isEmpty()
+        && (listeners.size() != 1 || listeners.getFirst() != QueryMetricsListener.NO_OP);
   }
 
   public @Nonnull QueryMonitoringMode getQueryMonitoringMode() {
@@ -535,6 +541,8 @@ public final class YTDBTransaction extends AbstractTransaction {
   }
 
   /// Stores a slow-query threshold for the active transaction or the next transaction to open.
+  /// Query completion captures the threshold at first advance and reports it in nanoseconds.
+  /// A value above the range of a long reports [Long#MAX_VALUE].
   /// An unset threshold is absent. Zero is a valid threshold. This method does not compare times.
   /// @throws NullPointerException if the threshold is null
   /// @throws IllegalArgumentException if the threshold is negative

@@ -11,9 +11,10 @@ Trusted code can register query and write-commit listeners through `YourTracks`.
 The registration and removal methods take the internal listener types.
 These methods have the same support level as those interfaces.
 
-Registration controls selection. It does not yet enable global callback delivery.
+Process-wide query listeners receive embedded Gremlin query completions.
+Process-wide write-commit registration controls selection but does not enable delivery.
 Selection does not filter by database or user.
-When delivery is available, a global listener can observe every database and user in the process.
+A process-wide query listener can observe every database and user in the process.
 
 The registry keeps listeners in registration order.
 It compares objects by identity, not by equality.
@@ -43,7 +44,7 @@ These methods have the same support level as the internal listener interfaces.
 Each kind of listener runs in insertion order.
 Adding the same object again leaves its position unchanged.
 Two distinct objects stay in the list even when they compare equal.
-An exception from one listener can stop delivery to later listeners.
+A write-commit listener exception can stop delivery to later write-commit listeners.
 
 Configure the Gremlin transaction before open or while it is open.
 The frontend transaction is the underlying session transaction.
@@ -55,7 +56,7 @@ A status callback that opens a transaction starts with fresh settings.
 The guarantee covers transactions that the object from `g.tx()` opens and completes.
 A transaction started directly on the session starts with shared empty settings.
 For example, a script passed to `g.yql()` can roll back and start a replacement.
-The script uses YouTrackDB Query Language (YQL).
+Put the YouTrackDB Query Language (YQL) transaction statements inside a block such as `IF`.
 The replacement receives the settings when the Gremlin transaction object next configures it,
 reads its monitoring settings, or completes it.
 
@@ -64,17 +65,41 @@ Query and commit details report the effective identifier through `getTransaction
 The effective identifier is the explicit value if set.
 Otherwise it is the frontend transaction's numeric identifier.
 
-Traversal strategies install a metrics step when the transaction has a query listener.
-Adding the first listener after the traversal has applied its strategies does not add that step.
-Without the step, the traversal reports no query completion.
-The metrics step selects listeners and the effective identifier at its first advance.
-If a frontend transaction is active, the step uses its listeners and identifier.
-Otherwise, it uses the listeners visible on the Gremlin transaction object.
-The identifier is then `null`.
+The metrics strategy checks for query listeners before installing a step.
+It checks the captured registry and configured listeners when a transaction is open.
+Before open, it checks the live registry and listeners configured for the next transaction.
+A sole transaction listener of `QueryMetricsListener.NO_OP` does not enable monitoring.
+If monitoring is enabled, the metrics strategy uses the same inspection open as other
+traversal strategies. It calls the configured read-write behavior if the transaction is closed.
+If that behavior leaves the transaction closed, the strategy still installs the step.
+If the behavior throws, strategy application stops.
+
+Outside a transaction helper, an inspection open does not mark the transaction as caller-active.
+A standalone schema command commits an open inspection transaction first.
+Commit status callbacks run before the schema command executes.
+Inside a helper such as `computeInTx`, a strategy open creates a caller transaction.
+A later schema command joins that caller session.
+Adding the first listener after strategy application does not add a metrics step.
+
+At first advance, the step selects the active transaction's captured process-wide listeners
+in registration order, followed by its configured listeners in insertion order.
+Registration through `YourTracks` and `withQueryListener` is independent, so registering the same
+object in both scopes yields two calls.
+Without an active transaction, the step selects process-wide listeners from one live registry read.
+It then selects the listeners visible on the Gremlin transaction object.
+In that case, the effective identifier is `null`.
 
 A rollback directly on the session can leave no active transaction when a query starts.
 A query can also start in a Gremlin commit or rollback status callback before a new transaction opens.
-A transaction that the query opens later does not change the selection or identifier.
+A later begin does not change the selection or identifier.
+An empty selection does not start timing. A replay after reset selects listeners again.
+
+Close calls each selected query listener once with the same details.
+An exception, linkage error or assertion error from one listener does not stop later listeners.
+Other errors propagate. The log record names the listener class and failure class.
+It includes no query text, parameters, exception message or cause chain.
+A logging failure does not stop delivery unless it is a `VirtualMachineError` or `ThreadDeath`.
+Those errors propagate.
 
 A monitored commit selects its listeners and identifier at commit start.
 Set the tracking identifier before the first operation if query and commit details must agree.
@@ -83,9 +108,15 @@ Set the tracking identifier before the first operation if query and commit detai
 An unset threshold is absent. Zero is a valid threshold, not a way to leave it unset.
 The setting does not change query execution or listener delivery.
 
-Query and commit details both return `null` from `getExplicitTrackingId()`.
-Query details also return `null` from `getSlowQueryThresholdOverrideNanos()`.
-Commit details do not expose a threshold.
+At first advance, the query fixes both tracking identifiers and the threshold override.
+Transaction replacement or completion does not change these values.
+`getExplicitTrackingId()` returns null when unset or when no transaction is active.
+
+`getSlowQueryThresholdOverrideNanos()` reports the configured override in nanoseconds.
+An override above the range of a signed 64-bit integer reports the largest representable value.
+The query also reports the caller summary if supplied.
+
+Commit details return `null` from `getExplicitTrackingId()` and do not expose a threshold.
 
 ## Values and lifetime
 

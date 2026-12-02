@@ -15,8 +15,16 @@ public final class YourTracks {
   private YourTracks() {
   }
 
-  /// Register a query listener for process-wide selection without database or user filters.
-  /// Registration controls selection. It does not yet enable global callback delivery.
+  /// Register a process-wide listener for embedded Gremlin query completion.
+  /// A traversal reports only if its strategies installed the metrics step.
+  /// An outer begin captures registry membership. Later changes do not affect that transaction.
+  /// A query without an active transaction at first advance reads the live registry once.
+  /// Process-wide listeners run in registration order before transaction listeners.
+  /// The metrics strategy can open a transaction for inspection without claiming it for the caller.
+  /// At first advance, the step fixes the selection, tracking identifiers and threshold override.
+  /// Without an active transaction, both identifiers are absent.
+  /// Listener exceptions, linkage errors and assertion errors do not stop later callbacks.
+  /// The error log receives only the listener and failure class names as diagnostic data.
   /// Register listeners only from trusted code. The same listener can serve concurrent sessions.
   /// This method has the same support level as the internal [QueryMetricsListener] type.
   ///

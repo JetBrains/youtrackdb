@@ -51,6 +51,7 @@ public interface FrontendTransaction extends Transaction {
   /// The guarantee covers transactions that the object from `g.tx()` opens and completes.
   /// A transaction started directly on the session starts with shared empty settings.
   /// For example, a YouTrackDB Query Language (YQL) script can start one through `g.yql()`.
+  /// Put the transaction statements inside a block such as `IF`.
   /// The Gremlin object attaches its settings when it next configures, reads settings from,
   /// or completes that active session transaction.
   default TransactionMonitoringSettings monitoringSettings() {

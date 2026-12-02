@@ -13,24 +13,31 @@ import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
+import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.exception.ConcurrentModificationException;
+import com.jetbrains.youtrackdb.api.gremlin.tokens.YTDBQueryConfigParam;
+import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.common.profiler.Ticker;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMetricsListener;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMetricsListener;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.YTDBQueryMetricsStep;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.YTDBQueryMetricsStrategy;
+import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.SessionListener;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -40,6 +47,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversalStrategies;
 import org.apache.tinkerpop.gremlin.structure.Transaction;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 
 /**
  * Targets the {@link YTDBTransaction} listener / monitoring API surface that is otherwise
@@ -365,18 +373,291 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
   }
 
   @Test
+  @Category(SequentialTest.class)
   public void firstQueryPullAfterDirectRollbackDoesNotReportClosedId() throws Exception {
     assertFirstPullAfterDirectRollback(false, false);
   }
 
   @Test
+  @Category(SequentialTest.class)
   public void firstQueryPullAfterDirectRollbackReportsNullEvenIfItOpens() throws Exception {
     assertFirstPullAfterDirectRollback(true, false);
   }
 
   @Test
+  @Category(SequentialTest.class)
   public void firstQueryPullReportsNullEvenIfItOpensAndCommits() throws Exception {
     assertFirstPullAfterDirectRollback(true, true);
+  }
+
+  private record QueryValues(String effective, String explicit, Long threshold, String summary) {
+  }
+
+  @Test
+  public void queryCapturesValuesOnceEvenAcrossRollbackAndReplacement() throws Exception {
+    var tx = ytdbTx();
+    var values = new ArrayList<QueryValues>();
+    QueryMetricsListener listener = (details, start,
+        duration) -> values.add(new QueryValues(details.getTransactionTrackingId(),
+            details.getExplicitTrackingId(), details.getSlowQueryThresholdOverrideNanos(),
+            details.getQuerySummary()));
+    tx.withTrackingId("original").withSlowQueryThresholdOverride(Duration.ZERO)
+        .withQueryListener(listener);
+    var query =
+        graph.traversal().with(YTDBQueryConfigParam.querySummary, "caller summary").inject(1);
+    assertTrue(query.hasNext());
+    tx.withTrackingId("edited").withSlowQueryThresholdOverride(Duration.ofNanos(12));
+    tx.rollback();
+    tx.withQueryListener(listener).open();
+    var replacementId = tx.getTrackingId();
+    query.close();
+    graph.traversal().inject(1).toList();
+
+    tx.withSlowQueryThresholdOverride(Duration.ofSeconds(Long.MAX_VALUE));
+    graph.traversal().inject(1).toList();
+    assertEquals(List.of(new QueryValues("original", "original", 0L, "caller summary"),
+        new QueryValues(replacementId, null, null, null),
+        new QueryValues(replacementId, null, Long.MAX_VALUE, null)), values);
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void soleNoOpQueryListenerSkipsStepAndReadWriteBehavior() {
+    var tx = ytdbTx();
+    tx.withQueryListener(QueryMetricsListener.NO_OP);
+    tx.onReadWrite(ignored -> {
+      throw new AssertionError("A sole NO_OP must not trigger read-write");
+    });
+    try {
+      var query = injectedQuery(ignored -> {
+      });
+      query.applyStrategies();
+      assertFalse(query.getEndStep() instanceof YTDBQueryMetricsStep);
+      assertFalse(tx.isOpen());
+    } finally {
+      tx.onReadWrite(Transaction.READ_WRITE_BEHAVIOR.AUTO);
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void nestedMetricsInspectionKeepsTheOuterOpenInspectionOnly() {
+    var tx = ytdbTx();
+    var readWrites = new ArrayList<String>();
+    tx.onReadWrite(transaction -> {
+      readWrites.add("ordinary");
+      transaction.open();
+    });
+    var global = recordQuery(new ArrayList<>(), "global");
+    try {
+      var unmonitored = injectedQuery(ignored -> {
+      });
+      unmonitored.applyStrategies();
+      assertFalse(unmonitored.getEndStep() instanceof YTDBQueryMetricsStep);
+      assertTrue(readWrites.isEmpty());
+      assertFalse(tx.isOpen());
+
+      assertTrue(YourTracks.registerGlobalQueryListener(global));
+      installedQuery(ignored -> {
+      });
+      assertEquals(List.of("ordinary"), readWrites);
+      assertTrue(tx.isOpen());
+      assertFalse(tx.hasCallerTransaction());
+      tx.onReadWrite(Transaction.READ_WRITE_BEHAVIOR.AUTO);
+      tx.rollback();
+
+      tx.onReadWrite(transaction -> {
+        if (readWrites.size() == 1) {
+          readWrites.add("outer");
+          installedQuery(ignored -> {
+          });
+        } else {
+          assertEquals(List.of("ordinary", "outer"), readWrites);
+          readWrites.add("inner");
+          transaction.open();
+        }
+      });
+      installedQuery(ignored -> {
+      });
+      assertEquals(List.of("ordinary", "outer", "inner"), readWrites);
+      assertTrue(tx.isOpen());
+      assertFalse("Nested inspection must not promote the outer transaction",
+          tx.hasCallerTransaction());
+    } finally {
+      tx.onReadWrite(Transaction.READ_WRITE_BEHAVIOR.AUTO);
+      YourTracks.removeGlobalQueryListener(global);
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void globalMetricsInspectionMatchesDefaultStrategyInspectionForDdl()
+      throws Exception {
+    var tx = ytdbTx();
+    var calls = new ArrayList<QueryCall>();
+    var global = recordQuery(calls, "global");
+    var statuses = new ArrayList<Transaction.Status>();
+    tx.addTransactionListener(statuses::add);
+    try {
+      var unmonitored = graph.traversal().inject(1).asAdmin();
+      unmonitored.applyStrategies();
+      assertFalse(unmonitored.getEndStep() instanceof YTDBQueryMetricsStep);
+      assertTrue(tx.isOpen());
+      assertFalse(tx.hasCallerTransaction());
+      assertTrue(statuses.isEmpty());
+      ((YTDBGraphInternal) graph).executeCommand("create class WithoutMonitor extends V", Map.of());
+      assertEquals(List.of(Transaction.Status.COMMIT), statuses);
+      assertFalse(tx.isOpen());
+
+      statuses.clear();
+      assertTrue(YourTracks.registerGlobalQueryListener(global));
+      assertFalse(unmonitored.getEndStep() instanceof YTDBQueryMetricsStep);
+      var monitored = installedQuery(ignored -> {
+      });
+      assertTrue(tx.isOpen());
+      assertFalse(tx.hasCallerTransaction());
+      var id = tx.getTrackingId();
+      assertEquals(Integer.valueOf(1), monitored.next());
+      monitored.close();
+      assertEquals(List.of(new QueryCall("global", id)), calls);
+      assertTrue(statuses.isEmpty());
+      ((YTDBGraphInternal) graph).executeCommand("create class WithMonitor extends V", Map.of());
+      assertEquals(List.of(Transaction.Status.COMMIT), statuses);
+      assertFalse(tx.isOpen());
+    } finally {
+      YourTracks.removeGlobalQueryListener(global);
+      tx.clearTransactionListeners();
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void globalMetricsInspectionInsideHelperMakesDdlJoinCallerSession() {
+    var tx = ytdbTx();
+    var global = recordQuery(new ArrayList<>(), "global");
+    var statuses = new ArrayList<Transaction.Status>();
+    tx.addTransactionListener(statuses::add);
+    try {
+      for (boolean monitored : new boolean[] {false, true}) {
+        if (monitored) {
+          assertTrue(YourTracks.registerGlobalQueryListener(global));
+        }
+        graph.computeInTx(source -> {
+          assertFalse(tx.isOpen());
+          if (monitored) {
+            installedQuery(ignored -> {
+            });
+          } else {
+            source.inject(1).asAdmin().applyStrategies();
+          }
+          assertTrue(tx.hasCallerTransaction());
+          var session = tx.getDatabaseSession();
+          var name = monitored ? "HelperWithMonitor" : "HelperWithoutMonitor";
+          ((YTDBGraphInternal) graph).executeCommand("create class " + name + " extends V",
+              Map.of());
+          assertTrue(tx.hasCallerTransaction());
+          assertSame(session, tx.getDatabaseSession());
+          assertTrue(statuses.isEmpty());
+          return null;
+        });
+        assertEquals(List.of(Transaction.Status.COMMIT), statuses);
+        assertFalse(tx.isOpen());
+        statuses.clear();
+      }
+    } finally {
+      YourTracks.removeGlobalQueryListener(global);
+      tx.clearTransactionListeners();
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void capturedGlobalsPrecedeConfiguredListenersDespiteRegistryChanges() throws Exception {
+    var tx = ytdbTx();
+    var calls = new ArrayList<QueryCall>();
+    var first = recordQuery(calls, "G1");
+    var second = recordQuery(calls, "G2");
+    var late = recordQuery(calls, "G3");
+    try {
+      assertTrue(YourTracks.registerGlobalQueryListener(first));
+      assertTrue(YourTracks.registerGlobalQueryListener(second));
+      tx.withTrackingId("one").withQueryListener(recordQuery(calls, "T1"))
+          .withQueryListener(recordQuery(calls, "T2")).open();
+      assertTrue(YourTracks.removeGlobalQueryListener(first));
+      assertTrue(YourTracks.registerGlobalQueryListener(late));
+
+      var query = installedQuery(ignored -> {
+      });
+      assertTrue(query.hasNext());
+      query.close();
+      query.close();
+      tx.rollback();
+
+      var next = installedQuery(ignored -> {
+      });
+      var nextId = tx.getTrackingId();
+      assertTrue(next.hasNext());
+      next.close();
+      assertEquals(List.of(new QueryCall("G1", "one"), new QueryCall("G2", "one"),
+          new QueryCall("T1", "one"), new QueryCall("T2", "one"),
+          new QueryCall("G2", nextId), new QueryCall("G3", nextId)), calls);
+    } finally {
+      YourTracks.removeGlobalQueryListener(first);
+      YourTracks.removeGlobalQueryListener(second);
+      YourTracks.removeGlobalQueryListener(late);
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void removedGlobalBetweenPresenceAndBeginDoesNotReceiveCompletion() throws Exception {
+    var tx = ytdbTx();
+    var calls = new ArrayList<QueryCall>();
+    var global = recordQuery(calls, "removed");
+    var ticker = mock(Ticker.class, ignored -> {
+      throw new AssertionError("Empty selection must not read the ticker");
+    });
+    var tickerSource = mock(YouTrackDBEnginesManager.class);
+    when(tickerSource.getTicker()).thenReturn(ticker);
+    try (var engine = mockStatic(YouTrackDBEnginesManager.class, CALLS_REAL_METHODS)) {
+      assertTrue(YourTracks.registerGlobalQueryListener(global));
+      tx.onReadWrite(transaction -> {
+        assertTrue(YourTracks.removeGlobalQueryListener(global));
+        transaction.open();
+        // Use the test ticker only after the real frontend captured the empty membership.
+        engine.when(YouTrackDBEnginesManager::instance).thenReturn(tickerSource);
+      });
+      var query = installedQuery(ignored -> {
+      });
+      assertTrue(tx.isOpen());
+      assertTrue(tx.getDatabaseSession().getActiveTransaction()
+          .globalListenerSnapshot().queryListeners().isEmpty());
+      assertTrue(query.hasNext());
+      query.close();
+      assertTrue(calls.isEmpty());
+    } finally {
+      tx.onReadWrite(Transaction.READ_WRITE_BEHAVIOR.AUTO);
+      YourTracks.removeGlobalQueryListener(global);
+    }
+  }
+
+  @Test
+  public void throwingReadWriteBehaviorSurfacesFromMetricsInspection() {
+    var tx = ytdbTx();
+    tx.withQueryListener((details, start, duration) -> {
+    });
+    var failure = new IllegalStateException("read-write rejected");
+    tx.onReadWrite(ignored -> {
+      throw failure;
+    });
+    try {
+      var query = injectedQuery(ignored -> {
+      });
+      assertSame(failure, assertThrows(IllegalStateException.class, query::hasNext));
+      assertFalse(tx.isOpen());
+    } finally {
+      tx.onReadWrite(Transaction.READ_WRITE_BEHAVIOR.AUTO);
+    }
   }
 
   private void assertFirstPullAfterDirectRollback(boolean opensTransaction, boolean commits)
@@ -393,20 +674,27 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
       }
     });
 
+    var global = recordQuery(calls, "live");
     tx.getDatabaseSession().rollback();
-    assertTrue(query.hasNext());
-    assertEquals(opensTransaction && !commits, tx.isOpen());
-    query.close();
-
-    assertEquals(List.of(new QueryCall("A", null)), calls);
+    assertTrue(YourTracks.registerGlobalQueryListener(global));
+    try {
+      assertTrue(query.hasNext());
+      assertEquals(opensTransaction && !commits, tx.isOpen());
+      query.close();
+      assertEquals(List.of(new QueryCall("live", null), new QueryCall("A", null)), calls);
+    } finally {
+      YourTracks.removeGlobalQueryListener(global);
+    }
   }
 
   @Test
+  @Category(SequentialTest.class)
   public void firstPullInCommitStatusCallbackBindsListenerButNoId() {
     assertFirstPullInStatusCallbackBindsListenerButNoId(Transaction.Status.COMMIT);
   }
 
   @Test
+  @Category(SequentialTest.class)
   public void firstPullInRollbackStatusCallbackBindsListenerButNoId() {
     assertFirstPullInStatusCallbackBindsListenerButNoId(Transaction.Status.ROLLBACK);
   }
@@ -421,8 +709,10 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
       assertSame(TransactionMonitoringSettings.EMPTY, tx.monitoringSettings());
       tx.withTrackingId("replacement").withQueryListener(next);
     });
+    var global = recordQuery(calls, "live");
     Consumer<Transaction.Status> callback = status -> {
       if (status == expected) {
+        assertTrue(YourTracks.registerGlobalQueryListener(global));
         assertFalse(tx.isOpen());
         assertTrue(query.hasNext());
         assertEquals("replacement", tx.getTrackingId());
@@ -439,9 +729,10 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
       }
     } finally {
       tx.removeTransactionListener(callback);
+      YourTracks.removeGlobalQueryListener(global);
     }
 
-    assertEquals(List.of(new QueryCall("A", null)), calls);
+    assertEquals(List.of(new QueryCall("live", null), new QueryCall("A", null)), calls);
   }
 
   @Test
@@ -451,12 +742,20 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     var first = recordQuery(calls, "A");
     var next = recordQuery(calls, "N");
     tx.withQueryListener(first);
-    var query = installedQuery(ignored -> {
-      tx.withTrackingId("first-B").withQueryListener(next).open();
-    });
+    var inspectionCalls = new AtomicBoolean();
+    tx.onReadWrite(ignored -> inspectionCalls.set(true));
+    Traversal.Admin<Integer, Integer> query;
+    try {
+      query = installedQuery(ignored -> {
+        tx.withTrackingId("first-B").withQueryListener(next).open();
+      });
+    } finally {
+      tx.onReadWrite(Transaction.READ_WRITE_BEHAVIOR.AUTO);
+    }
+    assertTrue(inspectionCalls.get());
 
     assertFalse(tx.isOpen());
-    assertTrue(query.hasNext());
+    assertEquals(Integer.valueOf(1), query.next());
     query.close();
 
     assertEquals(List.of(new QueryCall("A", null)), calls);
@@ -506,7 +805,39 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     assertEquals(List.of(new QueryCall("A", "first"), new QueryCall("B", "second")), calls);
   }
 
+  @Test
+  public void replayAfterRollbackIntoListenerFreeTransactionDoesNotReadClock() throws Exception {
+    var tx = ytdbTx();
+    var calls = new ArrayList<QueryCall>();
+    tx.withTrackingId("first").withQueryListener(recordQuery(calls, "A")).open();
+    var ticker = mock(Ticker.class);
+    var query = __.inject(1).asAdmin();
+    query.addStep(new YTDBQueryMetricsStep<Integer>(query, tx, null, ticker));
+    assertTrue(query.hasNext());
+    query.close();
+    tx.rollback();
+
+    tx.open();
+    var forbidden = new AssertionError("Listener-free replay must not read the ticker");
+    doThrow(forbidden).when(ticker).approximateCurrentTimeMillis();
+    doThrow(forbidden).when(ticker).approximateNanoTime();
+    query.reset();
+    query.addStart(query.getTraverserGenerator().generate(1, query.getStartStep(), 1));
+    assertTrue(query.hasNext());
+    assertEquals(Integer.valueOf(1), query.next());
+    query.close();
+    assertEquals(List.of(new QueryCall("A", "first")), calls);
+  }
+
   private Traversal.Admin<Integer, Integer> installedQuery(
+      Consumer<Traversal.Admin<Integer, Integer>> firstPull) {
+    var query = injectedQuery(firstPull);
+    query.applyStrategies();
+    assertTrue(query.getEndStep() instanceof YTDBQueryMetricsStep);
+    return query;
+  }
+
+  private Traversal.Admin<Integer, Integer> injectedQuery(
       Consumer<Traversal.Admin<Integer, Integer>> firstPull) {
     var traversal = __.inject(1);
     var query = traversal.asAdmin();
@@ -515,8 +846,6 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     // The default strategies may open a transaction before the metrics step runs.
     query.setStrategies(new DefaultTraversalStrategies()
         .addStrategies(YTDBQueryMetricsStrategy.instance()));
-    query.applyStrategies();
-    assertTrue(query.getEndStep() instanceof YTDBQueryMetricsStep);
     return query;
   }
 
@@ -572,8 +901,15 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     }
     var calls = new ArrayList<QueryCall>();
     tx.withQueryListener(recordQuery(calls, "A"));
-    var query = installedQuery(ignored -> {
+    tx.onReadWrite(ignored -> {
     });
+    Traversal.Admin<Integer, Integer> query;
+    try {
+      query = installedQuery(ignored -> {
+      });
+    } finally {
+      tx.onReadWrite(Transaction.READ_WRITE_BEHAVIOR.AUTO);
+    }
 
     assertTrue(query.hasNext());
     assertFalse(tx.isOpen());

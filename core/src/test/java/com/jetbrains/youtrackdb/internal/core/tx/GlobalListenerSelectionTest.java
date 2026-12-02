@@ -20,11 +20,14 @@ import static org.objectweb.asm.Opcodes.NEWARRAY;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.common.profiler.Ticker;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.GlobalMetricsListeners;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMetricsListener;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMetricsListener;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.YTDBQueryMetricsStep;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.YTDBQueryMetricsStrategy;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.exception.TransactionException;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
@@ -42,6 +45,7 @@ import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 
 @Category(SequentialTest.class)
@@ -265,6 +269,22 @@ public class GlobalListenerSelectionTest extends DbTestBase {
     assertNoAllocationInstructions(FrontendTransactionImpl.class, Set.of("setMonitoringSettings"));
   }
 
+  @Test
+  public void listenerFreeQueryPathsDoNotAllocateReadClocksOrAccessContext() throws IOException {
+    // Installation and timing live in helpers behind positive membership gates. Check
+    // the dispatchers, selection and accessors without inspecting the timed helpers.
+    assertNoAllocationInstructions(YTDBQueryMetricsStrategy.class, Set.of("apply", "hasListeners"));
+    assertNoAllocationInstructions(YTDBQueryMetricsStep.class,
+        Set.of("hasNext", "next", "bindOnFirstAdvance"));
+    assertNoAllocationInstructions(YTDBTransaction.class, Set.of(
+        "activeFrontendForQuery", "isQueryMetricsEnabled", "monitoringSettings",
+        "followActiveFrontend"));
+    assertNoAllocationInstructions(GlobalMetricsListeners.class, Set.of("snapshot"));
+    assertNoAllocationInstructions(FrontendTransactionImpl.class,
+        Set.of("globalListenerSnapshot", "monitoringSettings"));
+    assertNoAllocationInstructions(TransactionMonitoringSettings.class, Set.of("queryListeners"));
+  }
+
   private static void assertNoAllocationInstructions(Class<?> owner, Set<String> names)
       throws IOException {
     var type = new ClassNode();
@@ -278,11 +298,22 @@ public class GlobalListenerSelectionTest extends DbTestBase {
           case NEW, ANEWARRAY, NEWARRAY, MULTIANEWARRAY, INVOKEDYNAMIC ->
               throw new AssertionError(name + " contains an allocation instruction");
           default -> {
-            // The open path only transfers the existing settings reference.
+            if (instruction instanceof MethodInsnNode call) {
+              assertNoClockOrContextCall(owner.getSimpleName() + "." + name, call);
+            }
           }
         }
       }
     }
+  }
+
+  private static void assertNoClockOrContextCall(String caller, MethodInsnNode call) {
+    var systemClock = call.owner.equals("java/lang/System")
+        && (call.name.equals("nanoTime") || call.name.equals("currentTimeMillis"));
+    var ticker = call.owner.equals(Ticker.class.getName().replace('.', '/'));
+    var context = call.owner.startsWith("io/opentelemetry/context/");
+    assertFalse(caller + " calls " + call.owner + "." + call.name,
+        systemClock || ticker || context);
   }
 
   private void readUsingImplicitBegin() {
