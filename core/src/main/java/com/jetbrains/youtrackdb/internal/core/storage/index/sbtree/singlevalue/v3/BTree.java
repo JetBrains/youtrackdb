@@ -48,6 +48,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.CellBTreeSingleValue;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates.State;
+import com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryOnlyDiskCache;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -277,37 +278,27 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
                 addFile(atomicOperation, getName() + nullFileExtension, nullIdentity);
             bindFileStates();
 
-            // Fresh file: entry point lives at the well-known ENTRY_POINT_INDEX (0).
-            try (final var entryPointCacheEntry =
-                allocatePageForWrite(atomicOperation, fileId, ENTRY_POINT_INDEX)) {
-              final var entryPoint =
-                  new CellBTreeSingleValueEntryPointV3<K>(entryPointCacheEntry);
-              entryPoint.init();
-            }
-
-            // Fresh file: root bucket lives at the well-known ROOT_INDEX (1),
-            // immediately after the entry point page.
-            try (final var rootCacheEntry =
-                allocatePageForWrite(atomicOperation, fileId, ROOT_INDEX)) {
-              @SuppressWarnings("unused")
-              final var rootBucket =
-                  new CellBTreeSingleValueBucketV3<K>(rootCacheEntry);
-              rootBucket.init(true);
-            }
-
-            // Null-bucket file is its own fresh file; the null bucket page lives at
-            // pageIndex 0.
-            try (final var nullCacheEntry =
-                allocatePageForWrite(atomicOperation, nullBucketFileId, 0)) {
-              @SuppressWarnings("unused")
-              final var nullBucket =
-                  new CellBTreeSingleValueV3NullBucket(nullCacheEntry);
-              nullBucket.init();
-            }
+            initializeDataFile(atomicOperation);
+            initializeNullBucketFile(atomicOperation);
           } finally {
             releaseExclusiveLock();
           }
         });
+  }
+
+  private void initializeDataFile(AtomicOperation operation) throws IOException {
+    try (var entry = allocatePageForWrite(operation, fileId, ENTRY_POINT_INDEX)) {
+      new CellBTreeSingleValueEntryPointV3<K>(entry).init();
+    }
+    try (var entry = allocatePageForWrite(operation, fileId, ROOT_INDEX)) {
+      new CellBTreeSingleValueBucketV3<K>(entry).init(true);
+    }
+  }
+
+  private void initializeNullBucketFile(AtomicOperation operation) throws IOException {
+    try (var entry = allocatePageForWrite(operation, nullBucketFileId, 0)) {
+      new CellBTreeSingleValueV3NullBucket(entry).init();
+    }
   }
 
   @Override
@@ -838,6 +829,11 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
                         + maxKeySize,
                     getDisplayName());
               }
+              var claim = claimFirstWrite(atomicOperation, false);
+              if (claim != null) {
+                return putFirstDataEntry(atomicOperation, claim, key, serializedKey, value,
+                    validator);
+              }
               var bucketSearchResult =
                   findBucketForUpdate(key, serializedKey, atomicOperation);
 
@@ -887,12 +883,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
                 }
               }
 
-              final var serializedValue =
-                  new byte[ShortSerializer.SHORT_SIZE + LongSerializer.LONG_SIZE];
-              ShortSerializer.INSTANCE.serializeNative(
-                  (short) value.getCollectionId(), serializedValue, 0);
-              LongSerializer.serializeNative(
-                  value.getCollectionPosition(), serializedValue, ShortSerializer.SHORT_SIZE);
+              final var serializedValue = serializeValue(value);
 
               int insertionIndex;
               final int sizeDiff;
@@ -972,6 +963,10 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
               // sizeDiff == 0 means a value was updated (remove + re-insert).
               return sizeDiff;
             } else {
+              var claim = claimFirstWrite(atomicOperation, true);
+              if (claim != null) {
+                return putFirstNullEntry(atomicOperation, claim, value, validator);
+              }
               var sizeDiff = 0;
               final RID oldValue;
               try (final var cacheEntry =
@@ -1001,6 +996,153 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
             releaseExclusiveLock();
           }
         });
+  }
+
+  private static byte[] serializeValue(RID value) {
+    var bytes = new byte[ShortSerializer.SHORT_SIZE + LongSerializer.LONG_SIZE];
+    ShortSerializer.INSTANCE.serializeNative((short) value.getCollectionId(), bytes, 0);
+    LongSerializer.serializeNative(value.getCollectionPosition(), bytes,
+        ShortSerializer.SHORT_SIZE);
+    return bytes;
+  }
+
+  private @Nullable BTreeFileStates.Claim claimFirstWrite(AtomicOperation operation,
+      boolean rawNull) {
+    if (formatPolicy != FormatPolicy.LAZY_PAGES || fileStates == null) {
+      return null;
+    }
+
+    var files = fileStates;
+    var snapshot = rawNull ? files.snapshot() : null;
+    var data = rawNull ? snapshot.state(files.data()) : files.data().state();
+    var bucket = rawNull ? snapshot.state(files.nullBucket()) : null;
+    rejectInDoubt(data, false);
+    rejectInDoubt(bucket, true);
+    boolean checkData = mayInitialize(operation, files.data(), data);
+    boolean checkBucket = mayInitialize(operation, files.nullBucket(), bucket);
+    if (!checkData && !checkBucket) {
+      return null;
+    }
+
+    synchronized (files.data().pair()) {
+      snapshot = files.snapshot();
+      data = snapshot.state(files.data());
+      bucket = rawNull ? snapshot.state(files.nullBucket()) : null;
+      rejectInDoubt(data, false);
+      rejectInDoubt(bucket, true);
+      boolean initializeData = checkData && needsInitialization(files.data(), data);
+      boolean initializeBucket = checkBucket && needsInitialization(files.nullBucket(), bucket);
+      return initializeData || initializeBucket
+          ? files.claimInitialization(operation, initializeData, initializeBucket) : null;
+    }
+  }
+
+  private static boolean mayInitialize(AtomicOperation operation, BTreeFileStates.File file,
+      @Nullable State state) {
+    return (state == State.UNKNOWN || state == State.UNINITIALISED) && operation.isActive()
+        && !operation.hasChangesForPage(file.id(), ENTRY_POINT_INDEX);
+  }
+
+  private boolean needsInitialization(BTreeFileStates.File file, @Nullable State state) {
+    if (state == State.UNKNOWN) {
+      state = discoverFileState(file);
+      file.remember(state);
+    }
+    if (state != State.UNINITIALISED) {
+      return false;
+    }
+    if (file.isClaimed()) {
+      throw new CellBTreeSingleValueV3Exception(
+          "B-tree file already has a first writer: " + physicalFileName(file.bucket()), this);
+    }
+    return true;
+  }
+
+  private void probeFirstWrite(BTreeFileStates.Claim claim) {
+    // Memory storage can reuse the blank frames that remain after a rollback.
+    if (!(writeCache instanceof DirectMemoryOnlyDiskCache)) {
+      if (claim.initializesData()) {
+        rejectCommittedFirstPage(fileId, false);
+      }
+      if (claim.initializesBucket()) {
+        rejectCommittedFirstPage(nullBucketFileId, true);
+      }
+    }
+  }
+
+  private void rejectCommittedFirstPage(long id, boolean bucket) {
+    // The atomic operation's extent can hide committed pages after a same-name re-add.
+    var page = readCache.silentLoadForRead(id, ENTRY_POINT_INDEX, writeCache, true);
+    if (page != null) {
+      readCache.releaseFromRead(page);
+      throw new CellBTreeSingleValueV3Exception(
+          "Uninitialised B-tree file already has a committed page: " + physicalFileName(bucket),
+          this);
+    }
+  }
+
+  private int putFirstDataEntry(AtomicOperation operation, BTreeFileStates.Claim claim,
+      K key, byte[] serializedKey, RID value, @Nullable IndexEngineValidator<K, RID> validator)
+      throws IOException {
+    try (claim) {
+      probeFirstWrite(claim);
+      if (validator != null) {
+        var result = validator.validate(key, null, value);
+        if (result == IndexEngineValidator.IGNORE) {
+          return -1;
+        }
+        value = (RID) result;
+      }
+      var serializedValue = serializeValue(value);
+      claim.register();
+      try {
+        initializeDataFile(operation);
+        try (var root = loadPageForWrite(operation, fileId, ROOT_INDEX, true)) {
+          // The root is a new empty leaf. There is nothing to search or redistribute.
+          var bucket = new CellBTreeSingleValueBucketV3<K>(root);
+          if (!bucket.addLeafEntry(0, serializedKey, serializedValue)) {
+            throw new CellBTreeSingleValueV3Exception(
+                "First entry does not fit in the root of B-tree file: " + getFullName(), this);
+          }
+        }
+        updateSize(1, operation);
+        return 1;
+      } catch (Throwable failure) {
+        operation.rollbackInProgress();
+        throw failure;
+      }
+    }
+  }
+
+  private int putFirstNullEntry(AtomicOperation operation, BTreeFileStates.Claim claim,
+      RID value, @Nullable IndexEngineValidator<K, RID> validator) throws IOException {
+    try (claim) {
+      probeFirstWrite(claim);
+      // In a mixed pair the live bucket supplies the old value without taking a write overlay.
+      var oldValue = claim.initializesBucket() ? null : getNullKeyPinned(operation);
+      if (validator != null
+          && validator.validate(null, oldValue, value) == IndexEngineValidator.IGNORE) {
+        return -1;
+      }
+      claim.register();
+      try {
+        if (claim.initializesData()) {
+          initializeDataFile(operation);
+        }
+        if (claim.initializesBucket()) {
+          initializeNullBucketFile(operation);
+        }
+        try (var entry = loadPageForWrite(operation, nullBucketFileId, 0, true)) {
+          new CellBTreeSingleValueV3NullBucket(entry).setValue(value);
+        }
+        int sizeDiff = oldValue == null ? 1 : 0;
+        updateSize(sizeDiff, operation);
+        return sizeDiff;
+      } catch (Throwable failure) {
+        operation.rollbackInProgress();
+        throw failure;
+      }
+    }
   }
 
   @Override
@@ -1109,6 +1251,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
     var file = fileStates.file(bucket);
     var state = file.state();
+    rejectInDoubt(state, file.bucket());
     if (state == State.UNKNOWN) {
       if (!operation.isActive() || operation.hasChangesForPage(file.id(), ENTRY_POINT_INDEX)) {
         return false;
@@ -1117,6 +1260,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
       try {
         synchronized (file.pair()) {
           state = file.state();
+          rejectInDoubt(state, file.bucket());
           if (state == State.UNKNOWN) {
             state = discoverFileState(file);
             file.remember(state);
@@ -1129,6 +1273,21 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     }
     return state == State.UNINITIALISED && operation.isActive()
         && !operation.hasChangesForPage(file.id(), 0);
+  }
+
+  private void rejectInDoubt(@Nullable State state, boolean bucket) {
+    if (state == State.IN_DOUBT) {
+      throw new CellBTreeSingleValueV3Exception(
+          "B-tree file is in doubt: " + physicalFileName(bucket), this);
+    }
+  }
+
+  private String physicalFileName(boolean bucket) {
+    if (!bucket) {
+      return dataIdentity == null ? getFullName() : PageFileNames.layout28(dataIdentity);
+    }
+    return nullIdentity == null ? getName() + nullFileExtension
+        : PageFileNames.layout28(nullIdentity);
   }
 
   private State discoverFileState(BTreeFileStates.File file) {
@@ -1329,8 +1488,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
               return removedValue;
             } else {
-              return isUninitialised(atomicOperation, true) ? null
-                  : removeNullBucket(atomicOperation);
+              return removeNullKey(atomicOperation);
             }
           } finally {
             releaseExclusiveLock();
@@ -1763,23 +1921,80 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     }
   }
 
-  private RID removeNullBucket(final AtomicOperation atomicOperation) throws IOException {
-    RID removedValue;
+  private RID removeNullKey(AtomicOperation operation) throws IOException {
+    var files = fileStates;
+    if (formatPolicy != FormatPolicy.LAZY_PAGES || files == null) {
+      var removedValue = removeNullBucket(operation);
+      if (removedValue != null) {
+        updateSize(-1, operation);
+      }
+      return removedValue;
+    }
+
+    var snapshot = files.snapshot();
+    var data = snapshot.state(files.data());
+    var bucket = snapshot.state(files.nullBucket());
+    rejectInDoubt(data, false);
+    rejectInDoubt(bucket, true);
+    boolean coldBucket = bucket == State.UNKNOWN;
+    if (coldBucket) {
+      synchronized (files.nullBucket().pair()) {
+        bucket = files.snapshot().state(files.nullBucket());
+        rejectInDoubt(bucket, true);
+        if (isEmptyForNullRemoval(operation, files.nullBucket(), bucket)) {
+          return null;
+        }
+      }
+    } else if (isEmptyForNullRemoval(operation, files.nullBucket(), bucket)) {
+      return null;
+    }
+
+    var removedValue = removeNullBucket(operation);
+    if (removedValue == null) {
+      return null;
+    }
+    // The caller holds the component and tree locks. Resolve cold data only after the
+    // bucket page has been released so the pair monitor never nests inside its page lock.
+    boolean emptyData;
+    if (coldBucket || data == State.UNKNOWN) {
+      synchronized (files.data().pair()) {
+        data = files.snapshot().state(files.data());
+        rejectInDoubt(data, false);
+        emptyData = isEmptyForNullRemoval(operation, files.data(), data);
+      }
+    } else {
+      emptyData = isEmptyForNullRemoval(operation, files.data(), data);
+    }
+    if (!emptyData) {
+      updateSize(-1, operation);
+    }
+    return removedValue;
+  }
+
+  private boolean isEmptyForNullRemoval(AtomicOperation operation, BTreeFileStates.File file,
+      @Nullable State state) {
+    if ((state != State.UNKNOWN && state != State.UNINITIALISED) || !operation.isActive()
+        || operation.hasChangesForPage(file.id(), ENTRY_POINT_INDEX)) {
+      return false;
+    }
+    if (state == State.UNKNOWN) {
+      state = discoverFileState(file);
+      file.remember(state);
+    }
+    return state == State.UNINITIALISED;
+  }
+
+  private RID removeNullBucket(AtomicOperation atomicOperation) throws IOException {
     try (final var nullCacheEntry =
         loadPageForWrite(atomicOperation, nullBucketFileId, 0, true)) {
       final var nullBucket =
           new CellBTreeSingleValueV3NullBucket(nullCacheEntry);
-      removedValue = nullBucket.getValue();
-
+      var removedValue = nullBucket.getValue();
       if (removedValue != null) {
         nullBucket.removeValue();
       }
+      return removedValue;
     }
-
-    if (removedValue != null) {
-      updateSize(-1, atomicOperation);
-    }
-    return removedValue;
   }
 
   @Override

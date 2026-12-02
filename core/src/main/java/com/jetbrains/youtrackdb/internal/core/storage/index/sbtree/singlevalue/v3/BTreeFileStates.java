@@ -22,6 +22,8 @@ package com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.
 
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation.CommitResult;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation.CommitResultCallback;
 import com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryOnlyDiskCache;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -44,13 +46,39 @@ public final class BTreeFileStates {
     File file(boolean bucket) {
       return bucket ? nullBucket : data;
     }
+
+    Snapshot snapshot() {
+      return data.pair.snapshot;
+    }
+
+    Claim claimInitialization(AtomicOperation operation, boolean initializeData,
+        boolean initializeBucket) {
+      var pair = data.pair;
+      assert Thread.holdsLock(pair);
+      var current = pair.snapshot;
+      var dataSlot = initializeData ? current.uninitialisedSlot(data) : null;
+      var bucketSlot = initializeBucket ? current.uninitialisedSlot(nullBucket) : null;
+      var ticket = current.ownedInitialization(data, operation);
+      if (ticket == null) {
+        ticket = current.ownedInitialization(nullBucket, operation);
+      }
+      if (ticket == null) {
+        ticket = pair.new Initialization(operation);
+      }
+      return pair.new Claim(ticket, dataSlot, bucketSlot);
+    }
   }
 
   record File(long id, BTreeFileStates pair, boolean bucket) {
 
     @Nullable State state() {
-      var current = pair.snapshot.slot(bucket);
-      return current != null && current.file == this ? current.state : null;
+      return pair.snapshot.state(this);
+    }
+
+    boolean isClaimed() {
+      assert Thread.holdsLock(pair);
+      var slot = pair.snapshot.slot(this);
+      return slot != null && slot.owner != null;
     }
 
     void remember(State state) {
@@ -60,18 +88,28 @@ public final class BTreeFileStates {
     }
   }
 
-  private record Slot(File file, State state) {
+  private static final class Slot {
 
+    private final File file;
+    private final State state;
+    // Only accessed under the pair monitor. Readers use only the immutable state.
+    private @Nullable Initialization owner;
+
+    private Slot(File file, State state) {
+      this.file = file;
+      this.state = state;
+    }
   }
 
-  private static final class Snapshot {
+  static final class Snapshot {
 
     private static final Snapshot EMPTY = new Snapshot(null, null, null, null);
 
-    private final @Nullable Slot data;
-    private final @Nullable Slot nullBucket;
-    private final @Nullable Snapshot dataOnly;
-    private final @Nullable Snapshot bucketOnly;
+    // Set before publication only. A result reserves its combined snapshot before applying pages.
+    private @Nullable Slot data;
+    private @Nullable Slot nullBucket;
+    private @Nullable Snapshot dataOnly;
+    private @Nullable Snapshot bucketOnly;
 
     private Snapshot(@Nullable Slot data, @Nullable Slot nullBucket,
         @Nullable Snapshot dataOnly, @Nullable Snapshot bucketOnly) {
@@ -81,8 +119,28 @@ public final class BTreeFileStates {
       this.bucketOnly = bucketOnly;
     }
 
-    @Nullable Slot slot(boolean bucket) {
-      return bucket ? nullBucket : data;
+    @Nullable State state(File file) {
+      var slot = slot(file);
+      return slot == null ? null : slot.state;
+    }
+
+    private @Nullable Slot slot(File file) {
+      var slot = file.bucket ? nullBucket : data;
+      return slot != null && slot.file == file ? slot : null;
+    }
+
+    private @Nullable Initialization ownedInitialization(File file, AtomicOperation operation) {
+      var slot = slot(file);
+      var owner = slot == null ? null : slot.owner;
+      return owner != null && owner.operation == operation && owner.isEnrolled(slot) ? owner : null;
+    }
+
+    private Slot uninitialisedSlot(File file) {
+      var slot = slot(file);
+      if (slot == null || slot.state != State.UNINITIALISED || slot.owner != null) {
+        throw new IllegalStateException("B-tree file is not bound and uninitialised: " + file.id);
+      }
+      return slot;
     }
 
     Snapshot with(boolean bucket, Slot slot) {
@@ -107,6 +165,143 @@ public final class BTreeFileStates {
   }
 
   private volatile Snapshot snapshot = Snapshot.EMPTY;
+
+  /** Tentative slots selected by one put. Registration transfers them to the result ticket. */
+  final class Claim implements AutoCloseable {
+
+    private final Initialization ticket;
+    private final @Nullable Participant data;
+    private final @Nullable Participant bucket;
+
+    private Claim(Initialization ticket, @Nullable Slot data, @Nullable Slot bucket) {
+      this.ticket = ticket;
+      this.data = data == null ? null : new Participant(data);
+      this.bucket = bucket == null ? null : new Participant(bucket);
+      // Prepare every result view before reserving any slot or registering any callback.
+      if (data != null) {
+        data.owner = ticket;
+      }
+      if (bucket != null) {
+        bucket.owner = ticket;
+      }
+    }
+
+    boolean initializesData() {
+      return data != null;
+    }
+
+    boolean initializesBucket() {
+      return bucket != null;
+    }
+
+    void register() {
+      synchronized (BTreeFileStates.this) {
+        if (data != null) {
+          ticket.operation.registerCommitResult(data.slot.file.id, ticket);
+          ticket.data = data;
+        }
+        if (bucket != null) {
+          try {
+            ticket.operation.registerCommitResult(bucket.slot.file.id, ticket);
+            ticket.bucket = bucket;
+          } catch (Throwable failure) {
+            if (data != null) {
+              // The data callback cannot be withdrawn. Prevent publication without its pages.
+              ticket.operation.rollbackInProgress();
+            }
+            throw failure;
+          }
+        }
+      }
+    }
+
+    @Override
+    public void close() {
+      synchronized (BTreeFileStates.this) {
+        releaseIfTentative(data);
+        releaseIfTentative(bucket);
+      }
+    }
+
+    private void releaseIfTentative(@Nullable Participant participant) {
+      if (participant != null && participant.slot.owner == ticket
+          && !ticket.isEnrolled(participant.slot)) {
+        participant.slot.owner = null;
+      }
+    }
+  }
+
+  private record Participant(Slot slot, Snapshot applied, Snapshot inDoubt) {
+
+    private Participant(Slot slot) {
+      this(slot,
+          Snapshot.EMPTY.with(slot.file.bucket, new Slot(slot.file, State.INITIALISED)),
+          Snapshot.EMPTY.with(slot.file.bucket, new Slot(slot.file, State.IN_DOUBT)));
+    }
+
+    Snapshot resultView(CommitResult result) {
+      return result == CommitResult.APPLIED ? applied : inDoubt;
+    }
+  }
+
+  /** Prepared result for one operation. Several file registrations may share it. */
+  private final class Initialization implements CommitResultCallback {
+
+    private final AtomicOperation operation;
+    private final Snapshot combined = new Snapshot(null, null, null, null);
+    private @Nullable Participant data;
+    private @Nullable Participant bucket;
+    private boolean settled;
+
+    private Initialization(AtomicOperation operation) {
+      this.operation = operation;
+    }
+
+    private boolean isEnrolled(Slot slot) {
+      return (data != null && data.slot == slot) || (bucket != null && bucket.slot == slot);
+    }
+
+    @Override
+    public void accept(long fileId, CommitResult result) {
+      synchronized (BTreeFileStates.this) {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (data != null) {
+          data.slot.owner = null;
+        }
+        if (bucket != null) {
+          bucket.slot.owner = null;
+        }
+        if (result != CommitResult.ROLLED_BACK) {
+          var current = snapshot;
+          boolean replaceData = data != null && current.data == data.slot;
+          boolean replaceBucket = bucket != null && current.nullBucket == bucket.slot;
+          if (replaceData || replaceBucket) {
+            // Keep the live sibling view. It may have changed since registration.
+            var dataView = replaceData ? data.resultView(result) : current.without(true);
+            var bucketView = replaceBucket ? bucket.resultView(result) : current.without(false);
+            snapshot = merge(dataView, bucketView);
+          }
+        }
+      }
+    }
+
+    private Snapshot merge(Snapshot dataView, Snapshot bucketView) {
+      if (dataView == Snapshot.EMPTY) {
+        return bucketView;
+      }
+      if (bucketView == Snapshot.EMPTY) {
+        return dataView;
+      }
+      combined.data = dataView.data;
+      combined.nullBucket = bucketView.nullBucket;
+      combined.dataOnly = dataView;
+      combined.bucketOnly = bucketView;
+      return combined;
+    }
+  }
 
   private synchronized void attach(File file) {
     snapshot = snapshot.with(file.bucket, new Slot(file, State.UNKNOWN));

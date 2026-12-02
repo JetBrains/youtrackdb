@@ -1,9 +1,21 @@
 package com.jetbrains.youtrackdb.internal.core.index.engine.v1;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 
+import com.jetbrains.youtrackdb.api.DatabaseType;
+import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 /**
  * Tests for {@link BTreeIndexEngine#persistCountDelta(AtomicOperation, long, long)}.
@@ -13,6 +25,69 @@ import org.junit.Test;
  * (non-null entries) and nullTree (null entries).
  */
 public class BTreeEnginePersistCountDeltaTest {
+
+  @Rule
+  public final TemporaryFolder directory = new TemporaryFolder();
+
+  @Test
+  public void loadedPageFreeEngineFindsACursorMissAndPersistsFirstPutCountInHookA()
+      throws Exception {
+    String database = "firstEngineWrite";
+    String indexName = "FirstWriteItem.name";
+    try (var db = (YouTrackDBImpl) YourTracks.instance(directory.newFolder().getPath())) {
+      try (var layout =
+          StorageBirthTestSupport.selectBirthFormat(db, database, StorageFormat.LAYOUT_27)) {
+        db.create(database, DatabaseType.DISK, "admin", "admin", "admin");
+      }
+      try (var session = db.open(database, "admin", "admin")) {
+        session.execute("create class FirstWriteItem").close();
+        session.execute("create property FirstWriteItem.name STRING").close();
+        session.execute("create index " + indexName + " on FirstWriteItem (name) UNIQUE").close();
+        var storage = session.getStorage();
+        var index = session.getSharedContext().getIndexManager().getIndex(indexName);
+        var engine = (BTreeSingleValueIndexEngine) storage.getIndexEngine(index.getIndexId());
+        var manager = storage.getAtomicOperationsManager();
+        var configField = AbstractStorage.class.getDeclaredField("configuration");
+        configField.setAccessible(true);
+        var config = (CollectionBasedStorageConfiguration) configField.get(storage);
+        var treeField = BTreeSingleValueIndexEngine.class.getDeclaredField("sbTree");
+        treeField.setAccessible(true);
+        var tree = (BTree<?>) treeField.get(engine);
+        assertThat(tree.getFormatPolicy()).isEqualTo(BTree.FormatPolicy.LAZY_PAGES);
+        var stem = AbstractStorage.indexEngineFileStem(engine.getFileBaseId());
+        manager.executeInsideAtomicOperation(tree::delete);
+        manager.executeInsideAtomicOperation(op -> {
+          op.addFile(stem + ".cbt");
+          op.addFile(stem + ".nbt");
+        });
+        manager.executeInsideAtomicOperation(
+            op -> engine.load(config.getIndexEngine(indexName, -1, op), op));
+        var rid = new RecordId(7, 11);
+        var writer = manager.startAtomicOperation();
+        manager.startToApplyOperations(writer);
+        try {
+          assertThat(tree.size(writer)).isZero();
+          assertThat(engine.validatedPut(writer, "new", rid, (key, old, value) -> {
+            throw new AssertionError("Unique engine validates only a cursor hit");
+          })).isTrue();
+          assertThat(tree.getApproximateEntriesCount(writer)).isZero();
+          assertThat(writer.getIndexCountDeltas().isPersisted()).isFalse();
+        } catch (Throwable failure) {
+          manager.endAtomicOperation(writer, failure);
+          throw failure;
+        }
+        var deltas = writer.getIndexCountDeltas();
+        manager.endAtomicOperation(writer, null);
+        assertThat(deltas.isPersisted()).isTrue();
+        manager.executeInsideAtomicOperation(op -> {
+          assertThat(tree.getApproximateEntriesCount(op)).isOne();
+          try (var entries = engine.get("new", op)) {
+            assertThat(entries.toList()).containsExactly(rid);
+          }
+        });
+      }
+    }
+  }
 
   // ═══════════════════════════════════════════════════════════════════════
   // Single-value engine
