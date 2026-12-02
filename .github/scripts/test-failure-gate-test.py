@@ -361,6 +361,23 @@ def test_failsafe_recognised_source_names_create_expectations():
             check(f"{name} creates an expectation", f"missing-{index}" in result.stdout)
 
 
+def test_failsafe_source_names_are_case_sensitive():
+    """Case variants of the IT patterns do not require reports from built modules."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        names = ("IteratorUtilsTest.java", "Suffixit.java", "SuffixITcase.java",
+                 "ExampleIntegratetest.java", "ExampleIT.JAVA")
+        for index, name in enumerate(names):
+            module = f"case-variant-{index}"
+            write_it_source(root, module, name=name)
+            mark_module_built(root, module)
+        write_it_source(root, "reporting")
+        write_report(root, "failsafe", module_path="reporting")
+        result = run_gate(root, "--require", "failsafe")
+        check("case variants do not create expectations", result.returncode == 0)
+        check("case variants do not emit an error", "::error::" not in result.stdout)
+
+
 def test_integrate_test_only_module_reports():
     """An IntegrateTest-only module needs its own report and cannot hide a failure."""
     with tempfile.TemporaryDirectory() as directory:
@@ -613,6 +630,59 @@ def test_selected_modules_invalid_arguments():
         check("reject override without failsafe", result.returncode != 0)
         result = run_gate(root, "--require", "failsafe", "--expected-modules")
         check("reject missing override value", result.returncode != 0)
+
+
+def test_required_failsafe_classes_must_each_execute():
+    """A peer, a namesake, Surefire, or a skipped report cannot satisfy class selection."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory) / "workspace with spaces"
+        edge = "edge.BTreeTestIT"
+        single = "single.BTreeTestIT"
+        args = ("--require", "failsafe", "--expected-modules", "core",
+                "--require-failsafe-classes", f"{edge},{single}")
+        write_it_source(root, "dependency/module")
+        mark_module_built(root, "dependency/module")
+        write_report(root, "failsafe", name=edge, module_path="core")
+        write_report(root, "surefire", name=single, module_path="core")
+        result = run_gate(root, *args)
+        check("wrong runner or namesake does not count", result.returncode == 1)
+        check("missing class is named", f"required class(es): {single}." in result.stdout)
+        write_report(root, "failsafe", name=single, skipped=1, module_path="core")
+        result = run_gate(root, *args)
+        check("all-skipped selected class fails", result.returncode == 1)
+        check("skipped class is named", f"required class(es): {single}." in result.stdout)
+        write_report(root, "failsafe", name=single, tests=2, skipped=1, module_path="core")
+        check("both classes ran and dependency reports are not required",
+              run_gate(root, *args).returncode == 0)
+
+
+def test_required_failsafe_classes_do_not_mask_suite_failure():
+    """The gate still reports a failed suite when both required classes ran."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        edge = "edge.BTreeTestIT"
+        single = "single.BTreeTestIT"
+        write_report(root, "failsafe", name=edge, failures=1, module_path="core")
+        write_report(root, "failsafe", name=single, module_path="core")
+        result = run_gate(root, "--require", "failsafe", "--expected-modules", "core",
+                          "--require-failsafe-classes", f"{edge},{single}")
+        check("executed required class failure exits one", result.returncode == 1)
+        check("executed required class failure emits a suite annotation",
+              f"::error::Suite {edge} in " in result.stdout
+              and "reported 1 failure(s) and 0 error(s)." in result.stdout)
+        check("failed required class counts as executed", "required class(es)" not in result.stdout)
+
+
+def test_required_failsafe_classes_reject_invalid_arguments():
+    """The gate rejects an empty or unqualified list and requires Failsafe."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        for kinds, classes in (("failsafe", ""), ("failsafe", "BTreeTestIT"),
+                               ("failsafe", "edge.BTreeTestIT,"),
+                               ("surefire", "edge.BTreeTestIT")):
+            result = run_gate(root, "--require", kinds, "--require-failsafe-classes", classes)
+            check(f"reject {kinds} class list {classes!r}",
+                  result.returncode == 2 and "--require-failsafe-classes" in result.stderr)
 
 
 def main():
