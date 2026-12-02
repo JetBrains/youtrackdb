@@ -6,8 +6,8 @@ This document carries YTDB-specific workflow rules. Draft pull request publishin
 ## Base branch
 
 The default development branch is `develop`, not `main`.
-The `main` branch delivers artifacts. It receives nightly automatic merges from `develop`
-after all unit and integration tests pass.
+The `main` branch delivers artifacts. Only a scheduled nightly run that passes every test job
+merges `develop` into `main`.
 
 ## Branch, title, and template conventions
 
@@ -141,7 +141,7 @@ The pull request build owns those tests.
 The continuous integration (CI) unit test pipeline runs the full disk-mode unit suite for
 every pull request push with build-relevant changes, including drafts. It runs unit tests only
 on Linux x86 with Java Development Kit (JDK) versions 21 and 25. These jobs use temporary
-self-hosted Hetzner servers. The nightly pipeline covers Linux Arm and Windows.
+self-hosted Hetzner servers.
 A new push cancels the older running pipeline for the same pull request.
 
 The ready-for-review flip starts a new run, including the full unit suite.
@@ -261,6 +261,17 @@ Read the current Reactor Build Order from Maven when checking build dependencies
 The compile gate builds all modules in that order. Reactor order does not select test-gate
 modules. Select them from the changed-file paths.
 
+### Workflow job time limits
+
+Jobs on Hetzner servers in the pull request workflow have a limit of at most 480 minutes.
+Other jobs covered by the runner migration contract test have a limit of at most 360 minutes.
+The contract test accepts a positive integer or the form
+`${{ github.event_name == 'push' && N || M }}` with positive integers for `N` and `M`.
+It checks both branches against the job limit.
+Each Linux x86 test job on a `develop` push has 480 minutes. Its unit and integration steps
+have 160 and 290 minutes, respectively. The other steps share the remaining job time.
+On other events, the job and the unit step each have a 360-minute limit.
+
 ### End-of-track gate
 
 At the end of each code track's implementation, and **before** its agent code review, the
@@ -274,7 +285,7 @@ full verification runs:
    The Failsafe report gate requires each expected module to execute at least one non-skipped
    test. Individual skipped tests are allowed when that module also executes tests.
 
-   Develop runs the full suite after merge. A developer machine never runs an integration test.
+   A developer machine never runs an integration test.
    If the integration-gate set remains uncertain, record the searches and results in the thread report. The
    orchestrator then chooses the verification path.
 3. **The coverage gate** over the changed lines, at the thresholds owned by
@@ -293,15 +304,25 @@ with both a changed `.java` file and integration test sources. It does not add d
 
 A Java path outside the reactor selects no module. Other file types do not start the pull request
 integration job. If the changed-file list is unknown, the pull request runs the full suite.
-Manual runs stay full. Develop runs the full suite after merge.
+Manual runs run the full integration suite.
+
+After a build-relevant push to `develop`, the pull request workflow runs unit tests before
+integration tests. The integration phase runs the integration tests of all modules.
+Both phases run on Linux x86 with JDK 21 and 25 on Hetzner servers.
+The nightly build runs on the schedule or on a manual start. It runs unit tests and
+integration tests on Linux x86, Linux Arm and Windows for both JDK versions.
+A scheduled run skips tests if an earlier scheduled run passed for the same commit.
+Every nightly test job uses disk storage.
 
 The Maven Failsafe plugin runs integration tests in Java virtual machines (JVMs).
 The Maven property `it.storage.callFsync` controls storage file synchronization (fsync) in
 these JVMs. It defaults to `true`, so local builds keep fsync enabled.
-GitHub integration test runs pass `-Dit.storage.callFsync=false` to disable it.
-The small-cache integration job uses the same flag. The WAL retention test enables fsync in
-its own database configuration. This property does not change unit tests or Docker-based tests.
-Production keeps fsync enabled by default.
+The nightly Linux x86 jobs, pull request integration runs, `develop` push integration phase
+and small-cache job pass `-Dit.storage.callFsync=false`. This flag only changes Failsafe
+processes. The nightly Linux Arm and Windows jobs pass `-Dyoutrackdb.storage.callFsync=false`
+to disable fsync by default for both unit tests and integration tests. The write-ahead log (WAL)
+retention test enables fsync in its own database configuration. Production keeps fsync enabled
+by default.
 
 Integration tests do not run for a draft pull request or when every changed file is a Markdown
 file. A merge queue orders approved pull requests for merging. A merge group temporarily
@@ -309,8 +330,7 @@ combines changes for GitHub to test before the queue writes them to the target b
 A merge group runs the Linux x86 unit tests when it has build-relevant changes. It measures no
 coverage and runs neither the coverage gate nor the test count gate. It does not rerun
 integration tests because the pull request ran them for its changed modules.
-The nightly pipeline runs the full integration suite after merge. Draft CI provides
-full-unit feedback while worker threads implement the change.
+Draft CI reports the full unit suite results while worker threads implement the change.
 
 The exact lowercase marker `[no-it-tests]` skips integration tests when it appears in the first
 line of the head commit message. The marker comparison respects letter case and works only for a

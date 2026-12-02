@@ -247,15 +247,22 @@ reports remain. Investigate a surplus as well as a deficit.
 ## Local runs versus CI
 
 The continuous integration (CI) unit test pipeline runs unit tests only on Linux x86. It uses
-Java Development Kit (JDK) versions 21 and 25 on temporary self-hosted Hetzner servers. The
-nightly pipeline covers Linux Arm and Windows. A merge group measures no coverage and runs
-neither the coverage gate nor the test count gate.
+Java Development Kit (JDK) versions 21 and 25 on temporary self-hosted Hetzner servers.
+A merge group measures no coverage and runs neither the coverage gate nor the test count gate.
+
+After a build-relevant push to `develop`, the pull request workflow runs unit tests before
+integration tests. The integration phase runs the integration tests of all modules.
+Both phases run on Linux x86 with JDK 21 and 25 on Hetzner servers.
+The nightly build runs on the schedule or on a manual start. It runs unit tests and
+integration tests on Linux x86, Linux Arm and Windows for both JDK versions.
+A scheduled run skips tests if an earlier scheduled run passed for the same commit.
 
 Outside the merge queue, both `test-linux` legs run the full reactor with
 `./mvnw clean package -P docker-images,coverage` and
 `-Dmaven.test.failure.ignore=true -Dyoutrackdb.test.env=ci`. Only the JDK 21 leg uploads
-coverage reports. For pull requests that build, including drafts, both gates run only after
-both Linux x86 unit test legs succeed. The coverage gate compares the reports against the pull
+coverage reports. On a push to `develop`, the JDK 21 leg uploads unit coverage and test counts
+before integration tests start. For pull requests that build, including drafts, both gates wait
+for both Linux x86 unit test jobs to succeed. The coverage gate compares the reports against the pull
 request base branch on `origin`. `CI Status` requires both gates to succeed and fails if either
 unit test leg fails.
 CI measures modules outside the local coverage set.

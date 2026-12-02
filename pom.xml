@@ -65,6 +65,7 @@
     <module>docker-tests</module>
     <module>jmh-ldbc</module>
     <module>jmh-manual</module>
+    <module>jmh-telemetry</module>
   </modules>
 
   <scm>
@@ -877,6 +878,37 @@
             </executions>
           </plugin>
         </plugins>
+      </build>
+    </profile>
+
+    <!-- Keep skipTests available to both test plugins. This profile skips only unit runners. -->
+    <profile>
+      <id>skip-unit-tests</id>
+      <activation>
+        <property>
+          <name>skipUnitTests</name>
+          <value>true</value>
+        </property>
+      </activation>
+      <build>
+        <pluginManagement>
+          <plugins>
+            <plugin>
+              <groupId>org.apache.maven.plugins</groupId>
+              <artifactId>maven-surefire-plugin</artifactId>
+              <configuration>
+                <skipTests>true</skipTests>
+              </configuration>
+            </plugin>
+            <plugin>
+              <groupId>com.vmlens</groupId>
+              <artifactId>vmlens-maven-plugin</artifactId>
+              <configuration>
+                <skipTests>true</skipTests>
+              </configuration>
+            </plugin>
+          </plugins>
+        </pluginManagement>
       </build>
     </profile>
 

@@ -29,7 +29,6 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionV2;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
-import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
@@ -1061,9 +1060,8 @@ public class TruncateOrphansAfterRecoveryIT {
    * reads, so the recovery pass's downstream loads (if any) under any checksum mode
    * would not trip on a corruption check.
    *
-   * <p>The file layout is: {@link File#HEADER_SIZE} bytes of header, then {@code N} data
-   * pages of {@code pageSize} bytes each. The fabrication appends to the end of the file
-   * with a fresh {@link RandomAccessFile} write.
+   * <p>The file consists of data pages of {@code pageSize} bytes each. The fabrication
+   * appends to the end of the file with a fresh {@link RandomAccessFile} write.
    */
   private static OrphanFabricator magicStampedOrphanFabricator() {
     return (file, pageSize, orphanPages) -> {
@@ -1355,10 +1353,8 @@ public class TruncateOrphansAfterRecoveryIT {
       // the doomed TX. The rollback restores the logical horizon but does not physically
       // truncate an already-flushed page (a tolerated physical orphan; see
       // cleanReopenDoesNotRepairPreExistingPhysicalOrphan). File.length() after the rollback
-      // therefore depends on background-flush timing, not on the rollback outcome, so it
-      // raced the old assertion on macOS arm / JDK 21 (observed 9216 vs the 1024 baseline).
-      // The logical row count is the deterministic invariant the rollback actually
-      // guarantees.
+      // depends on background-flush timing, not on the rollback outcome. The logical row
+      // count is the deterministic invariant.
       try {
         session.executeInTx(transaction -> {
           insertGrowthWorkload(transaction, "RolledBack");

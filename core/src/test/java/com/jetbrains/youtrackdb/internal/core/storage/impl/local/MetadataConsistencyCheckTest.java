@@ -154,34 +154,34 @@ public class MetadataConsistencyCheckTest {
     assertFalse("the loud drop must still delete the image", youTrackDB.exists(oldLayout));
   }
 
-  /** Both storage kinds persist the production default in configuration without a selection. */
+  /** Both storage kinds persist layout 29 when no test selects a layout. */
   @Test
-  public void ordinaryBirthsUseLayout27() throws Exception {
+  public void ordinaryBirthsUseLayout29() throws Exception {
     for (var type : DatabaseType.values()) {
       var name = "ordinary" + type;
       youTrackDB.create(name, type, ADMIN, PASSWORD, ADMIN);
-      assertLayout(name, type, 27);
+      assertLayout(name, type, 29);
     }
   }
 
-  /** A selected disk birth persists 28 and open cannot replace it with an active selection. */
+  /** A disk birth with layout 30 keeps that layout on reopen, regardless of selection. */
   @Test
   public void selectedDiskBirthReopensWithoutSelectionAndIgnoresSelectionOnOpen() throws Exception {
     assertTrue("the new layout must differ from the production layout",
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_28
-            .layoutVersion() != 27);
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_30
+            .layoutVersion() != 29);
     var name = "selectedDisk";
     try (var scope = StorageBirthTestSupport.selectBirthFormat(youTrackDB, name,
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_28)) {
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_30)) {
       youTrackDB.create(name, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
     }
-    assertLayout(name, DatabaseType.DISK, 28);
+    assertLayout(name, DatabaseType.DISK, 30);
     reopenContext();
-    assertLayout(name, DatabaseType.DISK, 28);
+    assertLayout(name, DatabaseType.DISK, 30);
     reopenContext();
     try (var scope = StorageBirthTestSupport.selectBirthFormat(youTrackDB, name,
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27)) {
-      assertLayout(name, DatabaseType.DISK, 28);
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29)) {
+      assertLayout(name, DatabaseType.DISK, 30);
     }
   }
 
@@ -189,38 +189,38 @@ public class MetadataConsistencyCheckTest {
   @Test
   public void birthSelectionIsBoundedAndIsolated() throws Exception {
     var format =
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_28;
-    assertTrue("the selected value must differ from 27", format.layoutVersion() != 27);
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_30;
+    assertTrue("the selected value must differ from 29", format.layoutVersion() != 29);
     var name = "selectedMemory";
     try (var scope = StorageBirthTestSupport.selectBirthFormat(youTrackDB, name, format)) {
       youTrackDB.create("otherName", DatabaseType.MEMORY, ADMIN, PASSWORD, ADMIN);
-      assertLayout("otherName", DatabaseType.MEMORY, 27);
+      assertLayout("otherName", DatabaseType.MEMORY, 29);
       try (var other = (YouTrackDBImpl) YourTracks.instance(
           Files.createDirectories(root.resolve("otherManager")).toString())) {
         other.create(name, DatabaseType.MEMORY, ADMIN, PASSWORD, ADMIN);
         try (var session = (DatabaseSessionEmbedded) other.open(name, ADMIN, PASSWORD)) {
           var storage = (AbstractStorage) session.getStorage();
-          assertEquals(27, storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
+          assertEquals(29, storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
               storage.configuration::getVersion).intValue());
         }
       }
       java.util.concurrent.CompletableFuture.runAsync(() -> {
         youTrackDB.create(name, DatabaseType.MEMORY, ADMIN, PASSWORD, ADMIN);
-        assertLayout(name, DatabaseType.MEMORY, 27);
+        assertLayout(name, DatabaseType.MEMORY, 29);
         youTrackDB.drop(name);
       }).get(60, java.util.concurrent.TimeUnit.SECONDS);
       youTrackDB.create(name, DatabaseType.MEMORY, ADMIN, PASSWORD, ADMIN);
-      assertLayout(name, DatabaseType.MEMORY, 28);
+      assertLayout(name, DatabaseType.MEMORY, 30);
       youTrackDB.drop(name);
       youTrackDB.create(name, DatabaseType.MEMORY, ADMIN, PASSWORD, ADMIN);
-      assertLayout(name, DatabaseType.MEMORY, 27);
+      assertLayout(name, DatabaseType.MEMORY, 29);
       youTrackDB.drop(name);
     }
     try (var unused = StorageBirthTestSupport.selectBirthFormat(youTrackDB, name, format)) {
       // Closing an unused scope must also clear it.
     }
     youTrackDB.create(name, DatabaseType.MEMORY, ADMIN, PASSWORD, ADMIN);
-    assertLayout(name, DatabaseType.MEMORY, 27);
+    assertLayout(name, DatabaseType.MEMORY, 29);
   }
 
   /** Supported and unsupported disagreements and missing versions fail without repairing values. */
@@ -229,7 +229,7 @@ public class MetadataConsistencyCheckTest {
     var formats =
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.values();
     for (var format : formats) {
-      Integer[] versions = {25, 26, 29, 24, format.layoutVersion() == 27 ? 28 : 27, null};
+      Integer[] versions = {24, 25, 26, 27, 28, 31, format.layoutVersion() == 29 ? 30 : 29, null};
       for (var version : versions) {
         var name = "mismatch" + format.layoutVersion() + "_" + version;
         try (var scope = StorageBirthTestSupport.selectBirthFormat(youTrackDB, name, format)) {
@@ -272,7 +272,7 @@ public class MetadataConsistencyCheckTest {
    */
   @Test
   public void oldLayoutOpenPreservesEveryFileExceptMissingEmptyLock() throws Exception {
-    for (var layout : new int[] {25, 26}) {
+    for (var layout : new int[] {25, 26, 27, 28}) {
       for (var missingLock : new boolean[] {false, true}) {
         var name = "old" + layout + missingLock;
         youTrackDB.create(name, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
@@ -285,6 +285,16 @@ public class MetadataConsistencyCheckTest {
             net.jpountz.xxhash.XXHashFactory.fastestInstance().hash64()
                 .hash(bytes, 0, 72, 0x648B7A2195D3L));
         Files.write(authority, bytes);
+        // Give a real data file the old layout before taking the refusal snapshot.
+        try (var dataFiles = Files.list(directory)) {
+          var dataFile = dataFiles.filter(path -> path.toString().endsWith(".pcl"))
+              .filter(path -> path.toFile().length() > 0).findFirst().orElseThrow();
+          var pages = Files.readAllBytes(dataFile);
+          var legacyHeaderSize = 1024;
+          var legacyFile = new byte[legacyHeaderSize + pages.length];
+          System.arraycopy(pages, 0, legacyFile, legacyHeaderSize, pages.length);
+          Files.write(dataFile, legacyFile);
+        }
         Files.write(directory.resolve("storage-bootstrap-2.bsm.tmp"), new byte[] {7, 8});
         var lock = directory.resolve("storage-bootstrap.bsml");
         if (missingLock) {
@@ -306,6 +316,8 @@ public class MetadataConsistencyCheckTest {
           throw new AssertionError("old layout accepted");
         } catch (IllegalArgumentException refusal) {
           guidance = refusal.getMessage();
+          assertTrue(guidance.contains("Export the database with the older YouTrackDB version."
+              + " Import that export with the new YouTrackDB version."));
         }
         for (var attempt = 0; attempt < 2; attempt++) {
           assertTrue(messageChainOf(openAndExpectFailure(name)).contains(guidance));

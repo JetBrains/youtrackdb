@@ -9,8 +9,6 @@ import java.util.List;
 
 public interface File extends ClosableItem {
 
-  int HEADER_SIZE = 1024;
-
   long allocateSpace(int size) throws IOException;
 
   void shrink(long size) throws IOException;

@@ -29,11 +29,11 @@ import org.junit.Test;
  */
 public class BTreeEngineConstructorValidationTest {
 
-  // Explicit layout 28 gives each tree its data-role lock, for both accepted single versions.
+  // Explicit layout 30 gives each tree its data-role lock, for both accepted single versions.
   @Test
-  public void layout28EnginesUseSeparateRoleLockDomains() throws Exception {
+  public void layout30EnginesUseSeparateRoleLockDomains() throws Exception {
     var storage = BTreeEngineTestFixtures.createMockStorage();
-    when(storage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_28);
+    when(storage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
     for (int version : new int[] {3, 4}) {
       var single = new BTreeSingleValueIndexEngine(1, 123, "logical", storage, version);
       assertEquals("ytdb-p28-index-123-tree-data.cbt", tree(single, "sbTree").getLockName());
@@ -46,10 +46,10 @@ public class BTreeEngineConstructorValidationTest {
     assertNotEquals(regular.getLockName(), nullKeys.getLockName());
   }
 
-  // Layout 27 and an unstubbed layout both retain the legacy constructor and lock spelling.
+  // Layout 29 and an unstubbed layout both retain the legacy constructor and lock spelling.
   @Test
   public void legacyAndUnstubbedLayoutsKeepLegacyTreeDomains() throws Exception {
-    for (var format : new StorageFormat[] {null, StorageFormat.LAYOUT_27}) {
+    for (var format : new StorageFormat[] {null, StorageFormat.LAYOUT_29}) {
       var storage = BTreeEngineTestFixtures.createMockStorage();
       if (format != null) {
         when(storage.getStorageFormat()).thenReturn(format);

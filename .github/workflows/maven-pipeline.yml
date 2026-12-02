@@ -247,6 +247,11 @@ jobs:
     needs: [ detect-changes ]
     if: needs.detect-changes.outputs.should_build == 'true'
     runs-on: [ self-hosted, type-cpx42, image-x86-system-ubuntu-24.04, in-nbg1-fsn1-hel1 ]
+    timeout-minutes: ${{ github.event_name == 'push' && 480 || 360 }}
+    # Each matrix leg sets only its own output.
+    outputs:
+      unit-jdk-21: ${{ matrix.java == '21' && steps.unit-phase.outputs.passed || '' }}
+      unit-jdk-25: ${{ matrix.java == '25' && steps.unit-phase.outputs.passed || '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -270,7 +275,10 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.11'
+      # The two Maven limits end a hang as a step failure when all other steps
+      # take their usual time of up to 30 minutes in total.
       - name: Run Unit Tests
+        timeout-minutes: ${{ github.event_name == 'push' && 160 || 360 }}
         id: tests
         run: >-
           ./mvnw $MAVEN_SETTINGS clean package -B -Dmaven.test.failure.ignore=true
@@ -327,23 +335,12 @@ jobs:
       #      placed before the heavy publish action (which parses every report XML and calls the
       #      checks API) rather than behind it. This is best-effort inside a time box, not a
       #      guarantee. Nothing depends on the publish step's outputs, so the order is free.
-      #   3. A step-level timeout, where one is in range, REMOVES the time box: it fails the step
-      #      instead of cancelling the job, so the later steps run on the normal job budget. Only
-      #      the small-cache job below has one; see the note there for why the nightly
-      #      integration job cannot.
-      # So: with (1) and (2) the upload is best-effort within about five minutes; with (3) it is
-      # unconstrained.
+      #   3. A Maven step timeout fails the step without cancelling the job.
+      #      The diagnostics upload can then use the remaining job time.
       - name: Upload Test Diagnostics
         uses: actions/upload-artifact@v7
-        # always(), NOT !cancelled(): this job declares no timeout-minutes, so GitHub's
-        # default 360-minute job limit is what fires, and a job killed by any timeout is
-        # reported as cancelled — so !cancelled() skipped the upload in exactly the case the
-        # dumps are the only evidence of what hung.
-        #
-        # The failsafe globs are deliberate future-proofing and match nothing today: this leg
-        # runs `clean package`, which never reaches failsafe's integration-test phase. They
-        # are kept so the step needs no edit if a verify phase is ever added, and
-        # if-no-files-found: ignore makes a non-matching glob free.
+        # The unit phase runs through the Maven package phase. The Failsafe globs
+        # cover integration reports if present.
         #
         # run_attempt is in the artifact name because upload-artifact v4+ rejects a duplicate
         # name within a run: on a job re-run the previous attempt's artifact still exists, so
@@ -403,6 +400,51 @@ jobs:
           path: /tmp/test-counts.json
           retention-days: 1
           if-no-files-found: error
+      # Record unit success before integration can change the job result.
+      - name: Record Push Unit Success
+        id: unit-phase
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/develop'
+        run: printf 'passed=true\n' >> "$GITHUB_OUTPUT"
+      # Run verify without clean to keep unit reports and diagnostics.
+      - name: Run Push Integration Tests
+        id: push-integration
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/develop'
+        timeout-minutes: 290
+        run: >-
+          ./mvnw -s .github/workflows/settings.xml verify -B -Dmaven.test.failure.ignore=true
+          -DskipUnitTests -Dyoutrackdb.test.env=ci -Dit.storage.callFsync=false -P ci-integration-tests
+        env:
+          MAVEN_MIRROR_USERNAME: ${{ secrets.MAVEN_MIRROR_USERNAME }}
+          MAVEN_MIRROR_PASSWORD: ${{ secrets.MAVEN_MIRROR_PASSWORD }}
+      - name: Gate Push Integration Test Results
+        if: success() && steps.push-integration.outcome == 'success'
+        shell: bash
+        run: >-
+          "${{ steps.python.outputs.python-path }}" .github/scripts/test-failure-gate.py
+          --root '${{ github.workspace }}' --require failsafe
+      - name: Upload Push Integration Diagnostics
+        uses: actions/upload-artifact@v7
+        if: always() && steps.push-integration.outcome && steps.push-integration.outcome != 'skipped'
+        with:
+          name: integration-diagnostics-linux-${{ matrix.arch }}-jdk${{ matrix.java }}-${{ matrix.distribution }}-attempt${{ github.run_attempt }}
+          path: |
+            **/target/deadlock-report.txt
+            **/target/failsafe-reports/*.dumpstream
+            **/target/failsafe-reports/*.dump
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Publish Push Integration Test Results
+        uses: EnricoMi/publish-unit-test-result-action@7622c5bf3d112a72ab4fa3951c2aa5723d8ab92d # v2.25.0
+        if: always() && steps.push-integration.outcome && steps.push-integration.outcome != 'skipped'
+        continue-on-error: true
+        with:
+          files: '**/target/failsafe-reports/TEST-*.xml'
+          action_fail: true
+          large_files: true
+          comment_mode: off
+          compare_to_earlier_commit: false
+          check_run_annotations: none
+          check_name: Integration Test Results (Linux ${{ matrix.arch }}, JDK ${{ matrix.java }} - ${{ matrix.distribution }})
   integration-tests:
     needs: detect-changes
     if: needs.detect-changes.outputs.run_integration_tests == 'true'
@@ -928,10 +970,14 @@ jobs:
   save-test-counts:
     name: Save Test Count Baseline
     needs: [ detect-changes, test-linux ]
+    # Save the baseline after both unit phases pass, even if integration fails.
     if: >-
+      always() && !cancelled() &&
       github.event_name == 'push' &&
       github.ref == 'refs/heads/develop' &&
-      needs.detect-changes.outputs.should_build == 'true'
+      needs.detect-changes.outputs.should_build == 'true' &&
+      needs.test-linux.outputs.unit-jdk-21 == 'true' &&
+      needs.test-linux.outputs.unit-jdk-25 == 'true'
     runs-on: ubuntu-latest-8-cores-x64-public
     permissions:
       contents: write

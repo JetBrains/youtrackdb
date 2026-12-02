@@ -19,6 +19,22 @@ ARM = "ubuntu-24.04-8-cores-arm64-public"
 WINDOWS = "windows-latest-8-cores-x64-public"
 ALLOWED_RUNNERS = {X64, ARM, WINDOWS}
 PIPELINE = "maven-pipeline.yml"
+NIGHTLY = "maven-integration-tests-pipeline.yml"
+PUSH_EVENT = "github.event_name == 'push'"
+PUSH_TIMEOUT = "${{ " + PUSH_EVENT + " && 480 || 360 }}"
+PUSH_LIMIT = re.compile(
+    r"\$\{\{\s*" + re.escape(PUSH_EVENT) + r"\s*&&\s*([1-9][0-9]*)"
+    r"\s*\|\|\s*([1-9][0-9]*)\s*\}\}",
+)
+UNIT_SUCCESS = "Record Push Unit Success"
+UNIT_OUTPUTS = {
+    f"unit-jdk-{java}": "${{ matrix.java == '" + java + "' && steps.unit-phase.outputs.passed || '' }}"
+    for java in ("21", "25")
+}
+PUSH_IT_GUARD = "success() && " + PUSH_EVENT + " && github.ref == 'refs/heads/develop'"
+PUSH_IT_GATE = "success() && steps.push-integration.outcome == 'success'"
+PUSH_IT = "Run Push Integration Tests"
+PUSH_GATE = "Gate Push Integration Test Results"
 HETZNER = ["self-hosted", "type-cpx42", "image-x86-system-ubuntu-24.04", "in-nbg1-fsn1-hel1"]
 HETZNER_JOBS = {"test-linux", "integration-tests", "test-small-cache-linux"}
 COVERAGE_PROFILE = "${{ github.event_name != 'merge_group' && ',coverage' || '' }}"
@@ -32,6 +48,13 @@ DEVELOP_PUSH = (
     "github.event_name == 'push' && github.ref == 'refs/heads/develop' && "
     "needs.detect-changes.outputs.should_build == 'true'"
 )
+SAVE_COUNTS_IF = (
+    "always() && !cancelled() && " + DEVELOP_PUSH + " && "
+    "needs.test-linux.outputs.unit-jdk-21 == 'true' && "
+    "needs.test-linux.outputs.unit-jdk-25 == 'true'"
+)
+MERGE_NEEDS = {"test-linux", "test-windows", "integration-arm-windows"}
+MERGE_IF = "success() && github.event_name != 'workflow_dispatch'"
 CI_NEEDS = ["detect-changes", "integration-tests", "test-linux", "coverage-gate", "test-count-gate"]
 EXCLUDED_WORKFLOWS = {
     "jmh-alerter-tests.yml",
@@ -225,7 +248,7 @@ def check_artifact_readers(jobs, linux):
         ("coverage-gate", "coverage-data", "Coverage Data", ".coverage/reports/", PR_ONLY, ["test-linux"]),
         ("test-count-gate", "test-counts", "Test Counts", "/tmp/test-counts.json", PR_ONLY, ["test-linux"]),
         ("save-test-counts", "test-counts", "Test Counts", "/tmp/test-counts.json",
-         DEVELOP_PUSH, ["detect-changes", "test-linux"]),
+         SAVE_COUNTS_IF, ["detect-changes", "test-linux"]),
     ):
         job = jobs[job_name]
         assert_true(job["if"] == condition and job["needs"] == needs
@@ -355,6 +378,7 @@ def check_unit_pipeline(pipeline):
                 "python3 .github/scripts/collect-test-counts.py --output /tmp/test-counts.json",
                 "test count producer must write the uploaded file")
 
+    check_push_integration(linux, test, gate)
     check_artifact_readers(jobs, linux)
     notification_tail = ("github.event_name == 'push' && "
                          "contains(fromJSON(vars.MAIN_BRANCHES), github.ref_name)")
@@ -374,6 +398,69 @@ def check_unit_pipeline(pipeline):
                 "steps.previous_run.outputs.previous_conclusion == 'failure'",
                 "notify-fixed must report recovery from a failed run")
     check_ci_status(jobs["ci-status"])
+
+
+def check_push_integration(linux, unit, unit_gate):
+    assert_true(linux.get("timeout-minutes") == PUSH_TIMEOUT,
+                "test-linux must allow 480 minutes on pushes and 360 on other events")
+    test = named_step(linux, PUSH_IT)
+    gate = named_step(linux, PUSH_GATE)
+    assert_true(test.get("if") == PUSH_IT_GUARD and not test.get("continue-on-error")
+                and test.get("id") == "push-integration",
+                "push integration tests must run only on successful develop pushes and fail on error")
+    steps = linux["steps"]
+    for name in (unit_gate["name"], "Upload Coverage Data", "Collect Test Counts", "Upload Test Counts"):
+        assert_true(steps.index(named_step(linux, name)) < steps.index(test),
+                    f"push integration tests must follow {name}")
+    assert_true(test.get("run", "").strip() ==
+                "./mvnw -s .github/workflows/settings.xml verify -B "
+                "-Dmaven.test.failure.ignore=true -DskipUnitTests -Dyoutrackdb.test.env=ci "
+                "-Dit.storage.callFsync=false -P ci-integration-tests",
+                "push integration command must keep unit reports and run only Failsafe tests")
+    assert_true(steps.index(test) < steps.index(gate) and gate.get("if") == PUSH_IT_GATE
+                and not gate.get("continue-on-error")
+                and shlex.split(gate.get("run", "")) == [
+                    "${{ steps.python.outputs.python-path }}", ".github/scripts/test-failure-gate.py",
+                    "--root", "${{ github.workspace }}", "--require", "failsafe",
+                ], "push integration gate must require Failsafe reports after Maven succeeds")
+
+    marker = named_step(linux, UNIT_SUCCESS)
+    assert_true(steps.index(marker) + 1 == steps.index(test)
+                and steps.index(marker) > steps.index(named_step(linux, "Upload Test Counts"))
+                and marker.get("if") == PUSH_IT_GUARD and marker.get("id") == "unit-phase"
+                and not marker.get("continue-on-error")
+                and marker.get("run") == "printf 'passed=true\\n' >> \"$GITHUB_OUTPUT\"",
+                "unit marker must record success immediately before push integration")
+    assert_true(linux.get("outputs") == UNIT_OUTPUTS,
+                "test-linux must expose a distinct unit success output for each JDK")
+    assert_true(linux["strategy"].get("fail-fast") is False,
+                "an integration failure must not cancel another unit phase")
+
+    unit_limit = PUSH_LIMIT.fullmatch(str(unit.get("timeout-minutes", "")))
+    assert_true(unit_limit is not None and unit_limit[2] == "360",
+                "unit Maven step needs a push limit and a 360-minute fallback")
+    integration_limit = test.get("timeout-minutes")
+    assert_true(type(integration_limit) is int and integration_limit > 0,
+                "push integration Maven step needs a positive limit")
+    job_limit = int(PUSH_LIMIT.fullmatch(linux["timeout-minutes"])[1])
+    assert_true(int(unit_limit[1]) + integration_limit + 30 <= job_limit,
+                "push Maven limits must leave at least 30 minutes in the job")
+    assert_true(all("timeout-minutes" not in step for step in steps
+                    if step is not unit and step is not test),
+                "only Maven steps may set a timeout in test-linux")
+
+
+def check_job_timeout(job, cap, label):
+    timeout = job.get("timeout-minutes", 360)
+    if isinstance(timeout, str):
+        # Accept only a numeric conditional with known outcomes. Reject unknown expressions.
+        match = PUSH_LIMIT.fullmatch(timeout)
+        assert_true(match is not None, f"unsupported job timeout expression: {label}")
+        limits = tuple(map(int, match.groups()))
+    else:
+        assert_true(type(timeout) is int and timeout > 0, f"invalid job timeout: {label}")
+        limits = (timeout,)
+    assert_true(max(limits) <= cap, f"job timeout exceeds {cap} minutes: {label}")
 
 
 def check_normal(root=ROOT):
@@ -411,13 +498,19 @@ def check_normal(root=ROOT):
                                 f"unapproved runner in {name}:{job_name}: {runner}")
                     assert_true(name != PIPELINE or runner == X64,
                                 f"{name}:{job_name} must use the hosted Linux x64 runner")
-            timeout = job.get("timeout-minutes")
-            if isinstance(timeout, int):
-                assert_true(timeout <= 360, f"timeout exceeds hosted cap: {name}:{job_name}")
+            check_job_timeout(job, 480 if required_runner else 360, f"{name}:{job_name}")
 
     pipeline = load_workflow(root, PIPELINE)
     check_unit_pipeline(pipeline)
-    integration = load_workflow(root, "maven-integration-tests-pipeline.yml")
+    integration = load_workflow(root, NIGHTLY)
+    assert_true(integration[True] == {
+        "workflow_dispatch": None, "schedule": [{"cron": "0 1 * * *"}],
+    }, "nightly workflow must run only on schedule or manual start")
+    merge = integration["jobs"]["merge-to-main"]
+    assert_true(set(merge.get("needs", [])) == MERGE_NEEDS,
+                "nightly merge must wait for all three test jobs")
+    assert_true(merge.get("if") == MERGE_IF,
+                "nightly merge requires success and excludes manual starts")
     assert_true(integration["permissions"]["actions"] == "read",
                 "integration actions read permission missing")
     check_run = next(
@@ -781,6 +874,9 @@ def check_negative_controls():
          "", "notification job must not inherit workflow token permissions"),
     ]
     mutations.extend([
+        ("nightly push trigger restored", NIGHTLY, "  workflow_dispatch:\n",
+         "  workflow_dispatch:\n  push:\n    branches: [develop]\n",
+         "nightly workflow must run only on schedule or manual start"),
         ("schedule lookup replaced by dispatch", "maven-integration-tests-pipeline.yml",
          "--event schedule", "--event workflow_dispatch",
          "last success lookup must filter schedule on the server"),
@@ -801,6 +897,18 @@ def check_negative_controls():
          "github.event_name == 'push' &&",
          "YouTrack updates require a successful push or schedule and a nonempty range"),
     ])
+    merge_needs = "    needs: [ test-linux, test-windows, integration-arm-windows ]\n"
+    merge_guard = f"    if: {MERGE_IF}\n"
+    merge_anchor = "  merge-to-main:\n    name: Merge develop into main\n"
+    for dependency in sorted(MERGE_NEEDS):
+        reduced = merge_needs.replace(f"{dependency}, ", "").replace(f", {dependency}", "")
+        mutations.append((f"nightly merge does not wait for {dependency}", NIGHTLY,
+                          merge_anchor + merge_needs, merge_anchor + reduced,
+                          "nightly merge must wait for all three test jobs"))
+    mutations.append(("nightly merge allows manual starts", NIGHTLY,
+                      merge_anchor + merge_needs + merge_guard,
+                      merge_anchor + merge_needs + "    if: success()\n",
+                      "nightly merge requires success and excludes manual starts"))
     for description, name, old, new, reason in mutations:
         temporary, root = mutate_copy(
             lambda fixture, n=name, before=old, after=new: replace_once(
@@ -959,6 +1067,79 @@ def check_review_negative_controls():
     def unit(edit):
         return mutate_step("test-linux", "Run Unit Tests", edit)
 
+    def linux_step(name, edit):
+        return mutate_step("test-linux", name, edit)
+
+    for name in (PUSH_IT, PUSH_GATE):
+        def remove(jobs):
+            linux = jobs["test-linux"]
+            linux["steps"].remove(named_step(linux, name))
+
+        check(f"missing {name}", f"expected one step named {name}", remove)
+
+    check("push integration runs on any push", "push integration tests must run only",
+          linux_step(PUSH_IT, lambda step: step.update({"if": "success() && " + PUSH_EVENT})))
+    check("push integration runs on any event", "push integration tests must run only",
+          linux_step(PUSH_IT, lambda step: step.update({"if": "success()"})))
+    check("push integration runs after unit failure", "push integration tests must run only",
+          linux_step(PUSH_IT, lambda step: step.update({"if": PUSH_IT_GUARD.replace(
+              "success()", "!cancelled()")})))
+    for before in ("Gate Unit Test Results", "Upload Coverage Data", "Collect Test Counts",
+                   "Upload Test Counts"):
+        def reorder(jobs):
+            linux = jobs["test-linux"]
+            steps = linux["steps"]
+            integration = named_step(linux, PUSH_IT)
+            steps.remove(integration)
+            steps.insert(steps.index(named_step(linux, before)), integration)
+
+        check(f"push integration precedes {before}",
+              f"push integration tests must follow {before}", reorder)
+
+    for description, old, new in (
+        ("repeats unit tests", "-DskipUnitTests ", ""),
+        ("cleans unit reports", " verify ", " clean verify "),
+        ("keeps fsync on", "-Dit.storage.callFsync=false", "-Dit.storage.callFsync=true"),
+        ("adds coverage and Docker builds", "-P ci-integration-tests", "-P coverage,docker-images"),
+    ):
+        check(f"push integration {description}", "push integration command must keep unit reports",
+              linux_step(PUSH_IT, lambda step: step.update(run=step["run"].replace(old, new))))
+    check("push gate does not require Failsafe", "push integration gate must require Failsafe",
+          linux_step(PUSH_GATE, lambda step: step.update(
+              run=step["run"].replace("--require failsafe", "--require surefire"))))
+    def gate_before_maven(jobs):
+        linux = jobs["test-linux"]
+        steps = linux["steps"]
+        gate = named_step(linux, PUSH_GATE)
+        steps.remove(gate)
+        steps.insert(steps.index(named_step(linux, PUSH_IT)), gate)
+
+    check("push gate precedes Maven", "push integration gate must require Failsafe", gate_before_maven)
+    check("push gate ignores integration outcome", "push integration gate must require Failsafe",
+          linux_step(PUSH_GATE, lambda step: step.update({"if": "success()"})))
+    check("push gate ignores failure", "push integration gate must require Failsafe",
+          linux_step(PUSH_GATE, lambda step: step.update({"continue-on-error": True})))
+    check("push command ignores failure", "push integration tests must run only",
+          linux_step(PUSH_IT, lambda step: step.update({"continue-on-error": True})))
+
+    check("missing unit Maven limit", "unit Maven step needs a push limit",
+          unit(lambda step: step.pop("timeout-minutes")))
+    check("missing integration Maven limit", "push integration Maven step needs a positive limit",
+          linux_step(PUSH_IT, lambda step: step.pop("timeout-minutes")))
+    check("Maven limits leave less than 30 minutes", "push Maven limits must leave at least 30 minutes",
+          linux_step(PUSH_IT, lambda step: step.update({"timeout-minutes": 291})))
+
+    for job, cap in (("test-linux", 480), ("detect-changes", 360)):
+        first = "${{ " + PUSH_EVENT + f" && {cap + 1} || {cap} }}}}"
+        second = "${{ " + PUSH_EVENT + f" && {cap} || {cap + 1} }}}}"
+        for timeout in (cap + 1, first, second):
+            check(f"{job} exceeds timeout cap with {timeout}", f"job timeout exceeds {cap} minutes",
+                  lambda jobs: jobs[job].update({"timeout-minutes": timeout}))
+    check("unknown job timeout expression", "unsupported job timeout expression",
+          lambda jobs: jobs["detect-changes"].update({"timeout-minutes": "${{ vars.TIMEOUT }}"}))
+    check("non-push test-linux timeout extended", "test-linux must allow 480 minutes on pushes",
+          lambda jobs: jobs["test-linux"].update({"timeout-minutes": 480}))
+
     for result, binding, source in (
         ("COVERAGE_RESULT", "success", "coverage-gate"),
         ("COVERAGE_RESULT", "${{ needs.test-count-gate.result }}", "coverage-gate"),
@@ -995,6 +1176,18 @@ def check_review_negative_controls():
           reorder_upload)
     check("coverage upload action removed", "Upload Coverage Data must use the upload-artifact action",
           mutate_step("test-linux", "Upload Coverage Data", lambda step: step.pop("uses")))
+    for conjunct in SAVE_COUNTS_IF.split(" && "):
+        guard = " && ".join(part for part in SAVE_COUNTS_IF.split(" && ") if part != conjunct)
+        check(f"baseline guard omits {conjunct}",
+              "save-test-counts must run only when its artifact is produced",
+              lambda jobs: jobs["save-test-counts"].update({"if": guard}))
+    for output in UNIT_OUTPUTS:
+        check(f"missing success output {output}", "distinct unit success output for each JDK",
+              lambda jobs: jobs["test-linux"]["outputs"].pop(output))
+    check("unit marker ignores unit failure", "unit marker must record success",
+          linux_step(UNIT_SUCCESS, lambda step: step.update({"if": "always()"})))
+    check("failed matrix leg cancels the other", "an integration failure must not cancel",
+          lambda jobs: jobs["test-linux"]["strategy"].update({"fail-fast": True}))
     check("disabled baseline download", "save-test-counts must download test-counts after",
           mutate_step("save-test-counts", "Download Test Counts",
                       lambda step: step.update({"if": "${{ false }}"})))

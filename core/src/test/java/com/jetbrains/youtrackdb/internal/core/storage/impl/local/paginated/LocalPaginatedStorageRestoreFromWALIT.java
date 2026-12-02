@@ -250,8 +250,7 @@ public class LocalPaginatedStorageRestoreFromWALIT {
       }
     }
     try (var file = new RandomAccessFile(copyPath.resolve(nativeName[0]).toFile(), "rw")) {
-      var offset = com.jetbrains.youtrackdb.internal.core.storage.fs.File.HEADER_SIZE
-          + pageIndex[0] * pageSize;
+      var offset = pageIndex[0] * pageSize;
       if (file.length() < offset + pageSize) {
         file.setLength(offset + pageSize);
       }

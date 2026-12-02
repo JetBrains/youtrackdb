@@ -16,9 +16,9 @@ public final class PageFileNames {
   /** Suffix appended to legacy index-engine stems for null-key trees. */
   public static final String NULL_TREE_SUFFIX = "$null";
 
-  // This is the layout 27 fallback policy, not the set of all page-file extensions.
+  // This is the layout 29 fallback policy, not the set of all page-file extensions.
   // Keep the legacy and control entries. The omitted .dpb, .fcm and .dcm are intentional.
-  public static final List<String> LAYOUT_27_FALLBACK_EXTENSIONS = List.of(
+  public static final List<String> LAYOUT_29_FALLBACK_EXTENSIONS = List.of(
       ".cm", ".ocf", ".pls", ".pcl", ".oda", ".odh", ".otx", ".ocs", ".oef", ".oem",
       ".oet", ".fl", ".flb", ".iv", ".wal", ".wmr", ".cpm", ".grb", ".ccm", ".cd",
       ".bd", ".nd", ".cbt", ".nbt", ".mbt", ".ixs", ".dwl", ".fsm", ".bsm",
@@ -34,7 +34,7 @@ public final class PageFileNames {
   private PageFileNames() {
   }
 
-  /** A layout 27 name retains its stem because a collection's display name is not an identity. */
+  /** A layout 29 name retains its stem because a collection's display name is not an identity. */
   public record Layout27Name(PageFileRole role, String stem) {
   }
 
@@ -74,8 +74,8 @@ public final class PageFileNames {
    * Digits must be ASCII. Leading zeros are allowed. Shape and extension are checked before
    * numeric bounds, so unrelated names return {@code -1} even if they contain large numbers.
    *
-   * <p>Layout 27 accepts ids in {@code (0, Integer.MAX_VALUE]} and returns {@code -1} for
-   * other values, including long overflow. With {@code layout28Evidence}, numeric evidence
+   * <p>Layout 29 accepts ids in {@code (0, Integer.MAX_VALUE]} and returns {@code -1} for
+   * other values, including long overflow. With {@code layout30Evidence}, numeric evidence
    * above {@link PageFileIdentity#MAX_COMPONENT_ID} throws {@link StorageException},
    * including long overflow. Zero returns {@code -1} in both layouts.
    *
@@ -83,13 +83,13 @@ public final class PageFileNames {
    * from colliding with its registered files. This is not canonical page-role parsing.
    *
    * @param fileName the registered logical file name
-   * @param layout28Evidence whether to enforce the layout 28 evidence bound
+   * @param layout30Evidence whether to enforce the layout 30 evidence bound
    * @return the positive file base id, or {@code -1} for a nonmatch
-   * @throws StorageException if layout 28 numeric evidence exceeds its bound
+   * @throws StorageException if layout 30 numeric evidence exceeds its bound
    * @throws NullPointerException if {@code fileName} is null
    */
   public static long parseLegacyIndexEngineFileBaseIdEvidence(
-      final String fileName, final boolean layout28Evidence) {
+      final String fileName, final boolean layout30Evidence) {
     final var extensionStart = fileName.lastIndexOf('.');
     if (extensionStart <= 0) {
       return -1;
@@ -119,16 +119,16 @@ public final class PageFileNames {
     try {
       parsed = Long.parseLong(digits);
     } catch (final NumberFormatException ignore) {
-      if (layout28Evidence) {
+      if (layout30Evidence) {
         throw new StorageException(null,
             "Component id " + digits + " in registered file '" + fileName
-                + "' exceeds the layout 28 bound " + PageFileIdentity.MAX_COMPONENT_ID);
+                + "' exceeds the layout 30 bound " + PageFileIdentity.MAX_COMPONENT_ID);
       }
-      // More digits than a long can carry — certainly not an allocated layout 27 id.
+      // More digits than a long can carry — certainly not an allocated layout 29 id.
       return -1;
     }
     // Validate numeric evidence before the legacy int ceiling can turn it into a nonmatch.
-    if (layout28Evidence) {
+    if (layout30Evidence) {
       validateLayout28ComponentIdEvidence(parsed, "registered file '" + fileName + "'");
     }
     if (parsed <= 0 || parsed > Integer.MAX_VALUE) {
@@ -149,21 +149,21 @@ public final class PageFileNames {
   }
 
   /**
-   * Validates numeric component-id evidence against the layout 28 range.
+   * Validates numeric component-id evidence against the layout 30 range.
    *
    * @param componentId the id from persisted evidence
    * @param entry the evidence description included verbatim in the error message
-   * @throws StorageException if the id is outside the layout 28 range
+   * @throws StorageException if the id is outside the layout 30 range
    */
   public static void validateLayout28ComponentIdEvidence(long componentId, String entry) {
     if (componentId < 0 || componentId > PageFileIdentity.MAX_COMPONENT_ID) {
       throw new StorageException(null,
           "Component id " + componentId + " in " + entry
-              + " is outside the layout 28 range 0.." + PageFileIdentity.MAX_COMPONENT_ID);
+              + " is outside the layout 30 range 0.." + PageFileIdentity.MAX_COMPONENT_ID);
     }
   }
 
-  /** Parses logical names only. Layout 27 component ids retain their existing allocation bounds. */
+  /** Parses logical names only. Layout 29 component ids retain their existing allocation bounds. */
   public static Optional<Layout27Name> parseLayout27(String name) {
     if (name == null || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) {
       return Optional.empty();
@@ -205,7 +205,7 @@ public final class PageFileNames {
     return Optional.empty();
   }
 
-  // The prefix separates fixed layout 27 families. A collection display name can share it.
+  // The prefix separates fixed layout 29 families. A collection display name can share it.
   public static String layout28(PageFileIdentity identity) {
     return "ytdb-p28-" + identity.kind().label() + "-" + identity.componentId() + "-"
         + identity.role().label() + identity.role().layout27Extension();

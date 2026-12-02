@@ -2,6 +2,7 @@
 """Fail a workflow when required Maven test reports are missing or unsuccessful."""
 
 import argparse
+from fnmatch import fnmatchcase
 import pathlib
 import sys
 import xml.etree.ElementTree as ET
@@ -66,23 +67,26 @@ def expected_modules(root, kind):
     if patterns is None:
         return set()
 
+    # Failsafe matches class names case-sensitively even when Windows globbing does not.
+    names = tuple(pattern.rsplit("/", 1)[-1] for pattern in patterns)
     modules = set()
-    for pattern in patterns:
-        for test_source in root.glob(pattern):
-            if not test_source.is_file():
-                continue
-            relative = test_source.relative_to(root)
-            parts = relative.parts
-            if "target" in parts:
-                continue
-            for index in range(len(parts) - 2):
-                if parts[index : index + 3] == ("src", "test", "java"):
-                    module_dir = root.joinpath(*parts[:index])
-                    # A stale target from an earlier local build can create a false expectation.
-                    # Continuous integration checkout removes untracked directories before each run.
-                    if module_dir.joinpath("target").is_dir():
-                        modules.add(module_identity(module_dir, root))
-                    break
+    for test_source in root.glob("**/src/test/java/**/*"):
+        if not any(fnmatchcase(test_source.name, name) for name in names):
+            continue
+        if not test_source.is_file():
+            continue
+        relative = test_source.relative_to(root)
+        parts = relative.parts
+        if "target" in parts:
+            continue
+        for index in range(len(parts) - 2):
+            if parts[index : index + 3] == ("src", "test", "java"):
+                module_dir = root.joinpath(*parts[:index])
+                # A stale target from an earlier local build can create a false expectation.
+                # Continuous integration checkout removes untracked directories before each run.
+                if module_dir.joinpath("target").is_dir():
+                    modules.add(module_identity(module_dir, root))
+                break
     return modules
 
 
@@ -145,6 +149,11 @@ def main(argv=None):
         help="Comma-separated required Failsafe modules instead of inferred built modules.",
     )
     parser.add_argument(
+        "--require-failsafe-classes",
+        metavar="CLASSES",
+        help="Require a non-skipped Failsafe test in each comma-separated qualified class.",
+    )
+    parser.add_argument(
         "--allow-missing-module",
         action="append",
         default=[],
@@ -169,6 +178,16 @@ def main(argv=None):
             parser.error("--expected-modules requires nonempty module names")
         if len(selected) != len(set(selected)):
             parser.error("--expected-modules contains duplicate module names")
+
+    missing_classes = None
+    if args.require_failsafe_classes is not None:
+        if "failsafe" not in kinds:
+            parser.error("--require-failsafe-classes requires failsafe")
+        classes = args.require_failsafe_classes.split(",")
+        if any(not all(part.isidentifier() for part in name.split(".")) or "." not in name
+               for name in classes):
+            parser.error("--require-failsafe-classes requires qualified class names")
+        missing_classes = set(classes)
 
     totals = {attribute: 0 for attribute in COUNT_ATTRIBUTES}
     report_total = 0
@@ -210,9 +229,10 @@ def main(argv=None):
                     module = report_module(path, root)
                     # Count executions across all suites in one module, not across peers.
                     # Failures and errors are executions. Only skipped tests are excluded.
-                    executed_by_module[module] = executed_by_module.get(module, 0) + max(
-                        0, counts["tests"] - counts["skipped"]
-                    )
+                    executed = max(0, counts["tests"] - counts["skipped"])
+                    executed_by_module[module] = executed_by_module.get(module, 0) + executed
+                    if executed and missing_classes:
+                        missing_classes.discard(suite_name)
                 for attribute, value in counts.items():
                     totals[attribute] += value
                 if counts["failures"] > 0 or counts["errors"] > 0:
@@ -259,6 +279,13 @@ def main(argv=None):
                     f"expected module(s): {', '.join(idle_modules)}."
                 )
                 failed = True
+
+    if missing_classes:
+        workflow_error(
+            f"No non-skipped Failsafe tests ran in required class(es): "
+            f"{', '.join(sorted(missing_classes))}."
+        )
+        failed = True
 
     if failing_suites:
         failed = True

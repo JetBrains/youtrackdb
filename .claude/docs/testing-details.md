@@ -20,10 +20,19 @@ The pull request build runs the whole unit suite. Follow
   It runs tests in Java virtual machines (JVMs).
 - The Maven property `it.storage.callFsync` controls storage file synchronization (fsync) in
   these JVMs. It defaults to `true`.
-- GitHub integration test runs pass `-Dit.storage.callFsync=false`. The small-cache job uses
-  the same flag. Local builds and production keep fsync enabled by default.
+- After a build-relevant push to `develop`, the pull request workflow runs the Linux x86 unit
+  tests and then the integration tests of all modules. It uses Java Development Kit (JDK)
+  versions 21 and 25 on Hetzner servers.
+- The nightly build runs on the schedule or on a manual start. It runs disk-mode unit tests and
+  integration tests on Linux x86, Linux Arm and Windows for both JDK versions.
+  A scheduled run skips tests if an earlier scheduled run passed for the same commit.
+- The nightly Linux x86 jobs, pull request integration runs, `develop` push integration phase
+  and small-cache job pass `-Dit.storage.callFsync=false`. The flag only changes Failsafe
+  processes.
+- The nightly Linux Arm and Windows jobs pass `-Dyoutrackdb.storage.callFsync=false`. The flag
+  disables fsync by default for unit tests and integration tests.
 - The write-ahead log (WAL) retention test enables fsync in its own database configuration.
-  The Maven property does not change unit tests or Docker-based tests.
+  Local builds and production keep fsync enabled by default.
 
 ## TinkerPop Cucumber Feature Tests
 
