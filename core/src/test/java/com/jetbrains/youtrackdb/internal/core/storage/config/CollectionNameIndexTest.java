@@ -40,6 +40,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
@@ -821,11 +822,20 @@ public class CollectionNameIndexTest {
     for (var type : DatabaseType.values()) {
       try (var db = database(type, StorageFormat.LAYOUT_28)) {
         db.session.addCollection("lookupowner");
+        var testThread = Thread.currentThread();
+        var testThreadReadLocks = new AtomicInteger();
         // Delegate instead of copying this lock. Its inner locks must share owner fields.
         var originalState = field(db.storage(), "stateLock");
+        var delegate = org.mockito.AdditionalAnswers.delegatesTo(originalState);
         var state = org.mockito.Mockito.mock(
             com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock.class,
-            org.mockito.AdditionalAnswers.delegatesTo(originalState));
+            call -> {
+              if (Thread.currentThread() == testThread
+                  && call.getMethod().getName().equals("readLock")) {
+                testThreadReadLocks.incrementAndGet();
+              }
+              return delegate.answer(call);
+            });
         setField(db.storage(), "stateLock", state);
         var config = spy(db.config());
         setField(db.storage(), "configuration", config);
@@ -854,7 +864,7 @@ public class CollectionNameIndexTest {
                 held.lock();
               }
               try {
-                clearInvocations(state);
+                testThreadReadLocks.set(0);
                 fail.set(failure);
                 if (failure) {
                   assertThrows(IllegalStateException.class,
@@ -863,7 +873,7 @@ public class CollectionNameIndexTest {
                   assertTrue(db.storage().isCollectionNameStored("lookupowner", null));
                 }
                 assertFalse(operationActive(observed.get()));
-                assertEquals(mode.equals("unprotected") ? 2 : 0, calls(state, "readLock"));
+                assertEquals(mode.equals("unprotected") ? 2 : 0, testThreadReadLocks.get());
                 assertEquals(mode.equals("read"), state.isReadLockedByCurrentThread());
                 assertEquals(mode.equals("write"), state.isWriteLockedByCurrentThread());
               } finally {
