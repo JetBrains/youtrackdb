@@ -124,6 +124,7 @@ public class FrontendTransactionImpl implements
 
   protected int txStartCounter;
   private final boolean readOnly;
+  private boolean recordLevelSecurityConditionRan;
 
   // Monotonic mutation counter. Incremented on every addRecordOperation call (new record or
   // collapse-update of an existing op), so it advances even when the collapse path leaves
@@ -232,6 +233,7 @@ public class FrontendTransactionImpl implements
     }
 
     if (txStartCounter == 0) {
+      recordLevelSecurityConditionRan = false;
       status = TXSTATUS.BEGUN;
 
       session.transactionMeters()
@@ -1628,6 +1630,14 @@ public class FrontendTransactionImpl implements
     }
 
     return operation;
+  }
+
+  public void markRecordLevelSecurityCondition() {
+    recordLevelSecurityConditionRan = true;
+  }
+
+  public boolean hasRunRecordLevelSecurityCondition() {
+    return recordLevelSecurityConditionRan;
   }
 
   public int getTxStartCounter() {
