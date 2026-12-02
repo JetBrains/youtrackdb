@@ -213,6 +213,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -521,6 +522,9 @@ public abstract class AbstractStorage
   // Uses identity equality (MapMaker.weakKeys() default), matching TsMinHolder's inherited
   // Object.equals/hashCode.
   protected final Set<TsMinHolder> tsMins = newTsMinsSet();
+
+  @Nullable private volatile PureAdditionRanges pureAdditionRanges;
+  @Nullable private ScheduledFuture<?> pureAdditionCleanup;
 
   // Commit-window re-entry counter, per thread. A schema-carrying commit takes
   // stateLock.writeLock() from the start and then, while still holding it,
@@ -1083,6 +1087,7 @@ public abstract class AbstractStorage
           }
 
           atomicOperationsManager.executeInsideAtomicOperation(this::checkRidBagsPresence);
+          openPureAdditionRanges(contextConfiguration);
           status = STATUS.OPEN;
           startStaleTransactionMonitor();
           migration.countDown();
@@ -1124,6 +1129,7 @@ public abstract class AbstractStorage
           }
         }
 
+        closePureAdditionRanges();
         status = STATUS.CLOSED;
         throw e;
       }
@@ -1735,6 +1741,7 @@ public abstract class AbstractStorage
 
           linkCollectionsBTreeManager.load(atomicOperation);
 
+          openPureAdditionRanges(contextConfiguration);
           status = STATUS.OPEN;
           startStaleTransactionMonitor();
 
@@ -8431,9 +8438,35 @@ public abstract class AbstractStorage
   public AtomicOperation startStorageTx() {
     checkOpennessAndMigration();
 
-    var atomicOperation = atomicOperationsManager.startAtomicOperation();
+    var ranges = pureAdditionRanges;
+    if (ranges == null) {
+      return registerSnapshot(atomicOperationsManager.startAtomicOperation(),
+          tsMinThreadLocal.get());
+    }
 
     var holder = tsMinThreadLocal.get();
+    registerSnapshotHolder(holder);
+    long previous = holder.rangeMin;
+    // Publish a safe floor before taking a snapshot. Only this thread writes its holder.
+    holder.rangeMin = Math.min(previous, ranges.captureFloor);
+    try {
+      var operation = atomicOperationsManager.startAtomicOperation();
+      if (afterStorageSnapshotForTesting != null) {
+        afterStorageSnapshotForTesting.run();
+      }
+      registerSnapshot(operation, holder);
+      holder.rangeMin = Math.min(previous,
+          operation.getAtomicOperationsSnapshot().firstPossiblyInvisibleTimestamp());
+      return operation;
+    } catch (RuntimeException | Error failure) {
+      holder.rangeMin = previous;
+      throw failure;
+    }
+  }
+
+  Runnable afterStorageSnapshotForTesting;
+
+  private AtomicOperation registerSnapshot(AtomicOperation atomicOperation, TsMinHolder holder) {
     assert holder.activeTxCount >= 0 : "activeTxCount is negative: " + holder.activeTxCount;
 
     // Capture diagnostic metadata before the volatile tsMin write, so the monitor never
@@ -8449,17 +8482,20 @@ public abstract class AbstractStorage
           captureStackTrace);
     }
 
-    long snapshotMin = atomicOperation.getAtomicOperationsSnapshot().minActiveOperationTs();
+    var snapshot = atomicOperation.getAtomicOperationsSnapshot();
     // Use min to preserve the oldest snapshot when multiple txs overlap on this thread.
     // GC may retain entries slightly longer than necessary, but correctness is preserved.
-    holder.tsMin = Math.min(holder.tsMin, snapshotMin);
+    holder.tsMin = Math.min(holder.tsMin, snapshot.minActiveOperationTs());
     holder.activeTxCount++;
+    registerSnapshotHolder(holder);
+    return atomicOperation;
+  }
+
+  private void registerSnapshotHolder(TsMinHolder holder) {
     if (!holder.registeredInTsMins) {
       tsMins.add(holder);
       holder.registeredInTsMins = true;
     }
-
-    return atomicOperation;
   }
 
   /**
@@ -8496,6 +8532,9 @@ public abstract class AbstractStorage
       // could see stale tsMin but cleared txStartTimeNanos.
       holder.clearDiagnostics();
       holder.setTsMinOpaque(Long.MAX_VALUE);
+      if (pureAdditionRanges != null) {
+        holder.rangeMin = Long.MAX_VALUE;
+      }
       try {
         cleanupSnapshotIndex();
       } catch (final RuntimeException e) {
@@ -9323,6 +9362,7 @@ public abstract class AbstractStorage
       }
 
       stopStaleTransactionMonitor();
+      closePureAdditionRanges();
       preCloseSteps();
 
       if (!isInError()) {
@@ -9439,6 +9479,7 @@ public abstract class AbstractStorage
     }
 
     stopStaleTransactionMonitor();
+    closePureAdditionRanges();
 
     if (status != STATUS.OPEN && !isInError()) {
       throw BaseException.wrapException(
@@ -11336,6 +11377,69 @@ public abstract class AbstractStorage
       monitor.stop();
       staleTransactionMonitor = null;
     }
+  }
+
+  @Nullable public PureAdditionRanges getPureAdditionRanges() {
+    return pureAdditionRanges;
+  }
+
+  /** Stages a pure addition while the operation holds the record's commit locks. */
+  public void stagePureAddition(AtomicOperation operation, RID rid, long replacedVersion,
+      long commitTimestamp) {
+    if (pureAdditionRanges != null) {
+      operation.stagePureAddition(new PureAdditionRanges.Addition(
+          rid, replacedVersion, commitTimestamp));
+    }
+  }
+
+  private void openPureAdditionRanges(ContextConfiguration context) {
+    if (context.getValueAsBoolean(GlobalConfiguration.STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS)) {
+      int interval = Math.max(1, configuration.getContextConfiguration()
+          .getValueAsInteger(GlobalConfiguration.STORAGE_COLLECTION_GC_PAUSE_INTERVAL));
+      pureAdditionRanges = new PureAdditionRanges();
+      pureAdditionCleanup = YouTrackDBEnginesManager.instance().getScheduledPool()
+          .scheduleWithFixedDelay(this::cleanupPureAdditionRanges, interval, interval,
+              TimeUnit.SECONDS);
+    }
+  }
+
+  void cleanupPureAdditionRanges() {
+    if (!stateLock.readLock().tryLock()) {
+      return;
+    }
+    try {
+      var ranges = pureAdditionRanges;
+      if (status != STATUS.OPEN || ranges == null || ranges.isEmpty()) {
+        return;
+      }
+      long boundary = atomicOperationsManager.captureSnapshot().firstPossiblyInvisibleTimestamp();
+      ranges.captureFloor = boundary;
+      // A capture missed by this scan takes its snapshot after the table sample.
+      for (var holder : tsMins) {
+        boundary = Math.min(boundary, holder.rangeMin);
+      }
+      ranges.evictBefore(boundary);
+    } catch (RuntimeException e) {
+      LogManager.instance().warn(this, "Pure addition range cleanup failed", e);
+    } finally {
+      stateLock.readLock().unlock();
+    }
+  }
+
+  protected final void clearPureAdditionRanges() {
+    var ranges = pureAdditionRanges;
+    if (ranges != null) {
+      ranges.clear();
+    }
+  }
+
+  protected final void closePureAdditionRanges() {
+    if (pureAdditionCleanup != null) {
+      pureAdditionCleanup.cancel(false);
+      pureAdditionCleanup = null;
+    }
+    clearPureAdditionRanges();
+    pureAdditionRanges = null;
   }
 
   public IndexesSnapshot subIndexSnapshot(long historyFileBaseId) {
