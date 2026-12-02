@@ -16,7 +16,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 final class PrivatePrefixDiscovery {
 
   enum Reason {
-    DECLARED_SHAPE, DECLARED_DOMAIN, DECLARED_COMPLETION, SELECTED, DISABLED, MISSING_SAFETY, SAFETY_VETO, FULL_SUPPORTED, COMPLETE_NATIVE, CAPABILITY_DECLINE, REPEAT, SOURCE_STATE, CUT_ADMISSION, FOLD_CUT, ORDER_CUT, MULTI_PLAN, RECORD_IDENTIFIERS, PLAIN, PLAN_BUILD_FAILURE
+    DECLARED_SHAPE, DECLARED_DOMAIN, DECLARED_COMPLETION, SELECTED, DISABLED, MISSING_SAFETY, SAFETY_VETO, FULL_SUPPORTED, COMPLETE_NATIVE, CAPABILITY_DECLINE, REPEAT, SOURCE_STATE, CUT_ADMISSION, FOLD_CUT, ORDER_CUT, MULTI_PLAN, RECORD_IDENTIFIERS, PLAIN, PLAN_BUILD_FAILURE, LABEL_SCOPE, SUFFIX_PATH, SUFFIX_STATE, RUNTIME_KEY, SUFFIX_MATCH, SUFFIX_ORDER, OPAQUE_SUFFIX, PREFIX_SORT, PREFIX_POSITION, LOST_EQUALITY_STATE, OPTIONAL_REDUCTION, OPAQUE_VALUE_BYPASS, NATIVE_MAP_SCOPE, PROPERTY_OUTPUT, MAP_OUTPUT, UNSUPPORTED_OUTPUT
   }
 
   record Outcome(Reason reason, int cut,
@@ -78,12 +78,13 @@ final class PrivatePrefixDiscovery {
 
   Outcome discover(Traversal.Admin<?, ?> traversal, @Nullable IntPredicate admittedCut,
       DatabaseSessionEmbedded session, GremlinStepWalker.WalkInputs inputs, boolean prepareFull) {
-    return discover(traversal, admittedCut, session, inputs, prepareFull, null);
+    return discover(traversal, admittedCut, session, inputs, prepareFull, null,
+        new SuffixAdmissionFacts(traversal));
   }
 
   Outcome discover(Traversal.Admin<?, ?> traversal, @Nullable IntPredicate admittedCut,
       DatabaseSessionEmbedded session, GremlinStepWalker.WalkInputs inputs, boolean prepareFull,
-      @Nullable Integer declaredCut) {
+      @Nullable Integer declaredCut, SuffixAdmissionFacts admission) {
     if (PrivatePreparationSchemaScope.schemaFor(session) != inputs.schema()
         || !PrivatePreparationSchemaScope.isActive(session)) {
       throw new IllegalStateException("Captured inputs require their private schema scope");
@@ -99,7 +100,7 @@ final class PrivatePrefixDiscovery {
       return refused(Reason.REPEAT);
     }
     if (declaredCut != null) {
-      return exact(traversal, session, inputs, completions, declaredCut);
+      return exact(traversal, session, inputs, completions, declaredCut, admission);
     }
     if (full != null && traversal.getSteps().stream().allMatch(RootStepAdmission::admits)) {
       if (!prepareFull) {
@@ -124,6 +125,7 @@ final class PrivatePrefixDiscovery {
     boolean identifiersAtEveryCompletion = earliest != null
         && earliest < traversal.getSteps().size() && rules.hasIdentifiers(earliest);
     Reason reason = Reason.CAPABILITY_DECLINE;
+    Reason suffixRefusal = null;
     for (int cut : completions.descendingSet()) {
       if (cut <= 0 || cut >= traversal.getSteps().size()) {
         continue;
@@ -147,6 +149,13 @@ final class PrivatePrefixDiscovery {
       if (identifiersAtEveryCompletion) {
         return refused(Reason.RECORD_IDENTIFIERS);
       }
+      var structural = admission.reason(cut);
+      if (structural != null) {
+        if (suffixRefusal == null) {
+          suffixRefusal = structural;
+        }
+        continue;
+      }
       var prefix = traversal.clone();
       while (prefix.getSteps().size() > cut) {
         prefix.removeStep(prefix.getSteps().size() - 1);
@@ -163,9 +172,14 @@ final class PrivatePrefixDiscovery {
       if (candidate.isMultiPlan()) {
         return refused(Reason.MULTI_PLAN);
       }
+      var outputRefusal = SuffixAdmission.output(candidate.outputType(), candidate.shaping());
+      if (outputRefusal != null) {
+        // An unpredicted output refusal may cost one clone and walk, never one per cut.
+        return refused(suffixRefusal != null ? suffixRefusal : outputRefusal);
+      }
       return build(session, candidate, cut, Reason.SELECTED, inputs);
     }
-    return refused(reason);
+    return refused(suffixRefusal != null ? suffixRefusal : reason);
   }
 
   /**
@@ -174,7 +188,8 @@ final class PrivatePrefixDiscovery {
    * checks remain mandatory. A refusal is terminal, with no alternate cut or full substitution.
    */
   private Outcome exact(Traversal.Admin<?, ?> traversal, DatabaseSessionEmbedded session,
-      GremlinStepWalker.WalkInputs inputs, TreeSet<Integer> completions, int cut) {
+      GremlinStepWalker.WalkInputs inputs, TreeSet<Integer> completions, int cut,
+      SuffixAdmissionFacts admission) {
     if (cut < 1 || cut >= traversal.getSteps().size()) {
       return refused(Reason.DECLARED_DOMAIN);
     }
@@ -195,6 +210,10 @@ final class PrivatePrefixDiscovery {
     if (rules.hasIdentifiers(cut)) {
       return refused(Reason.RECORD_IDENTIFIERS);
     }
+    var structural = admission.reason(cut);
+    if (structural != null) {
+      return refused(structural);
+    }
     if (!completions.contains(cut)) {
       return refused(Reason.DECLARED_COMPLETION);
     }
@@ -209,7 +228,9 @@ final class PrivatePrefixDiscovery {
     if (candidate.isMultiPlan()) {
       return refused(Reason.MULTI_PLAN);
     }
-    return build(session, candidate, cut, Reason.SELECTED, inputs, true);
+    var outputRefusal = SuffixAdmission.output(candidate.outputType(), candidate.shaping());
+    return outputRefusal == null ? build(session, candidate, cut, Reason.SELECTED, inputs, true)
+        : refused(outputRefusal);
   }
 
   private Outcome build(DatabaseSessionEmbedded session,

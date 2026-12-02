@@ -27,9 +27,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
+import org.apache.tinkerpop.gremlin.process.traversal.Pop;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
+import org.apache.tinkerpop.gremlin.process.traversal.lambda.ValueTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.step.ByModulating;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.junit.Before;
 import org.junit.Test;
@@ -67,25 +70,30 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
     return new PrivateCandidatePreparation.Declaration(root, shape, cut);
   }
 
+  private Traversal.Admin<?, ?> declaredCountRoot() {
+    return graph.traversal().V().hasLabel("CandidatePerson")
+        .out("candidateKnows").count().asAdmin();
+  }
+
   /** Exact forcing overrides a real plain decision, even on a fully supported longer root. */
   @Test
   public void declaredFullSupportedRootSelectsExactPlainPrefix() {
-    var root = declaredRoot();
-    assertThat(partialExtraction(root).key().toString()).isEqualTo(DECLARED_FULL);
+    var root = declaredCountRoot();
+    var shape = partialExtraction(root).key().toString();
     var preparation = preparation(false);
     try (var normal = preparation.prepare(root, policy)) {
       assertThat(normal.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.FULL_SUPPORTED);
       assertThat(normal.extent()).isEqualTo(4);
     }
     try (var plain = preparation.prepare(graph.traversal().V().hasLabel("CandidatePerson")
-        .optional(__.identity()).asAdmin(), policy)) {
+        .optional(__.out("unused")).asAdmin(), policy)) {
       assertThat(plain.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.PLAIN);
       assertThat(plain.plan()).isNull();
     }
     walks.set(0);
     builds.set(0);
     try (var selected = preparation.prepare(root, policy,
-        declaration(root, DECLARED_FULL, 2))) {
+        declaration(root, shape, 2))) {
       assertThat(selected.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
       assertThat(selected.extent()).isEqualTo(2);
       assertThat(selected.cacheHit()).isFalse();
@@ -107,7 +115,7 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
       var excluding = new PrivateCandidatePreparation.Policy(cuts);
       // The native optional suffix prevents full-query support from masking cut admission.
       var root = graph.traversal().V().out("candidateKnows")
-          .optional(__.identity()).asAdmin();
+          .optional(__.out("unused")).asAdmin();
       assertThat(root.getSteps()).hasSize(3);
       var declared = declaration(root, partialExtraction(root).key().toString(), 2);
       try (var probe = new PublicationProbe()) {
@@ -156,7 +164,7 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
     for (var cuts : List.of(Set.<Integer>of(), Set.of(3))) {
       var excluding = new PrivateCandidatePreparation.Policy(cuts);
       var root = graph.traversal().withBulk(false).V().out("candidateKnows")
-          .optional(__.identity()).asAdmin();
+          .optional(__.out("unused")).asAdmin();
       var declared = declaration(root, partialExtraction(root).key().toString(), 2);
       var prepare = preparation(false);
       for (boolean forced : List.of(false, true)) {
@@ -170,7 +178,7 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
         assertThat(builds).hasValue(before);
       }
       var normal = graph.traversal().V().out("candidateKnows")
-          .optional(__.identity()).asAdmin();
+          .optional(__.out("unused")).asAdmin();
       try (var selected = prepare.prepare(normal, excluding,
           declaration(normal, partialExtraction(normal).key().toString(), 2))) {
         assertThat(selected.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
@@ -234,8 +242,8 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
   /** Source-only forcing counts the source and still leaves one outer step. */
   @Test
   public void declaredSourceOnlyCutAndLostCompletionHaveDistinctOutcomes() {
-    var root = graph.traversal().V().out("candidateKnows").limit(2).asAdmin();
-    var shape = DECLARED_HEADER + "3" + DECLARED_SOURCE + DECLARED_HOP + DECLARED_LIMIT;
+    var root = graph.traversal().V().out("candidateKnows").optional(__.out("unused")).asAdmin();
+    var shape = partialExtraction(root).key().toString();
     try (var result = preparation(false).prepare(root, policy, declaration(root, shape, 1))) {
       assertThat(result.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
       assertThat(result.extent()).isEqualTo(1);
@@ -249,12 +257,9 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
   @Test
   public void declaredTransparentAndMultiStepUnitsResolveLiteralRootPositions() {
     var transparent = graph.traversal().V().hasLabel("CandidatePerson").barrier()
-        .out("candidateKnows").limit(2).asAdmin();
+        .out("candidateKnows").optional(__.out("unused")).asAdmin();
     assertThat(transparent.getSteps()).hasSize(5);
-    var shape = DECLARED_HEADER + "4" + DECLARED_SOURCE + DECLARED_LABEL
-        + "TB:71:org.apache.tinkerpop.gremlin.process.traversal.step.map.NoOpBarrierStep"
-        + "TW:10:2147483647L:0:"
-        + DECLARED_HOP + DECLARED_LIMIT;
+    var shape = partialExtraction(transparent).key().toString();
     try (var selected = preparation(false).prepare(transparent, policy,
         declaration(transparent, shape, 4))) {
       assertThat(selected.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
@@ -268,6 +273,611 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
         declaration(multi, partialExtraction(multi).key().toString(), 4))) {
       assertThat(selected.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
       assertThat(selected.extent()).isEqualTo(4);
+    }
+  }
+
+  /** A matching declaration and warm preparation cannot bypass structural refusals. */
+  @Test
+  public void structuralAdmissionAgreesAcrossPrivatePaths() {
+    assertPrivatePathsRefuse(() -> graph.traversal().V().out("candidateKnows")
+        .order().by("age").optional(__.out("unused")).asAdmin(), 3,
+        PrivatePrefixDiscovery.Reason.PREFIX_SORT);
+    assertPrivatePathsRefuse(() -> graph.traversal().V().limit(2)
+        .optional(__.out("unused")).asAdmin(), 2, PrivatePrefixDiscovery.Reason.PREFIX_POSITION);
+    assertPrivatePathsRefuse(() -> graph.traversal().V().out("candidateKnows")
+        .optional(__.identity()).asAdmin(), 2, PrivatePrefixDiscovery.Reason.OPAQUE_SUFFIX);
+    assertPrivatePathsRefuse(() -> mapThenSelect("origin"), 5,
+        PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE);
+    assertPrivatePathsRefuse(() -> mapThenSelect("age"), 5,
+        PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE);
+  }
+
+  /** The real walker refuses before the sliced union reports its completion. */
+  @Test
+  public void slicedUnionRefusesWithoutCompleteExtractionOrReuse() {
+    var policy = new PrivateCandidatePreparation.Policy(Set.of(3));
+    var prepare = preparation(false);
+    var first = slicedUnionRoot();
+    var second = slicedUnionRoot();
+    var exact = slicedUnionRoot();
+    for (var root : List.of(first, second, exact)) {
+      assertThat(partialExtraction(root).complete()).isFalse();
+    }
+    try (var ordinary = prepare.prepare(first, policy);
+        var again = prepare.prepare(second, policy);
+        var declared = prepare.prepare(exact, policy,
+            declaration(exact, partialExtraction(exact).key().toString(), 3))) {
+      assertThat(ordinary.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.FOLD_CUT);
+      assertThat(again.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.FOLD_CUT);
+      assertThat(declared.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.MULTI_PLAN);
+      for (var outcome : List.of(ordinary, again, declared)) {
+        assertThat(outcome.cacheHit()).isFalse();
+        assertThat(outcome.plan()).isNull();
+      }
+    }
+    assertThat(builds).hasValue(0);
+  }
+
+  /** A supplied completion cannot bypass the independent multi-plan guards. */
+  @Test
+  public void slicedUnionCutLoopGuardsMultiPlanWithSuppliedCompletion() {
+    try (var probe = new PublicationProbe()) {
+      var policy = new PrivateCandidatePreparation.Policy(Set.of(3));
+      var prepare = probe.prepare((traversal, inputs, observer) -> {
+        assertThat(observer).isNotNull();
+        observer.accept(3);
+        return null;
+      });
+      var exact = slicedUnionRoot();
+      try (var first = prepare.prepare(slicedUnionRoot(), policy);
+          var second = prepare.prepare(slicedUnionRoot(), policy);
+          var declared = prepare.prepare(exact, policy,
+              declaration(exact, partialExtraction(exact).key().toString(), 3))) {
+        for (var outcome : List.of(first, second, declared)) {
+          assertThat(outcome.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.MULTI_PLAN);
+          assertThat(outcome.plan()).isNull();
+        }
+      }
+      assertThat(probe.originals).isEmpty();
+    }
+  }
+
+  private Traversal.Admin<?, ?> slicedUnionRoot() {
+    return graph.traversal().V().hasLabel("CandidatePerson")
+        .union(__.values("age").limit(1), __.values("age").limit(1))
+        .optional(__.is(P.eq("unused"))).asAdmin();
+  }
+
+  /** A non-root traversal cannot consume a resident with identical extracted structure. */
+  @Test
+  public void childWithRootShapeCannotReuseCandidate() {
+    var root = declaredCountRoot();
+    var child = declaredCountRoot();
+    var parent = graph.traversal().V().optional(__.out("candidateKnows")).asAdmin();
+    QuerySafetyAdmission.prepare(parent);
+    child.setParent(
+        (org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent) parent.getEndStep());
+    assertThat(child.isRoot()).isFalse();
+    assertThat(partialExtraction(child).key()).isEqualTo(partialExtraction(root).key());
+    var prepare = preparation(false);
+    try (var seeded = prepare.prepare(root, policy)) {
+      assertThat(seeded.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.FULL_SUPPORTED);
+      assertThat(seeded.plan()).isNotNull();
+    }
+    try (var refused = prepare.prepare(child, policy)) {
+      assertThat(List.of(refused.reason(), refused.cacheHit(), refused.plan() != null))
+          .containsExactly(PrivatePrefixDiscovery.Reason.COMPLETE_NATIVE, false, false);
+    }
+    assertThat(builds).hasValue(1);
+  }
+
+  /** Native select resolves a property map key before the identically named path label. */
+  @Test
+  public void propertyValueMapScopeRefusesEveryPreparation() {
+    graph.traversal().V().has("age", 40).next().property("payload", Map.of("origin", "native"));
+    var config = graphSession().getConfiguration();
+    config.setValue(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED, false);
+    try {
+      assertThat(propertyValueMapSelect().toList()).isEqualTo(List.of("native"));
+    } finally {
+      config.setValue(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED, true);
+    }
+    assertPathsAndReportWork(() -> propertyValueMapSelect().asAdmin(), 5,
+        PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE);
+    assertElementPrefixMatchesNative(() -> graph.traversal().V()
+        .hasLabel("CandidatePerson").as("origin").out("candidateKnows")
+        .select(Pop.last, "origin"), 4);
+
+  }
+
+  @Test
+  public void prefixChildProducersRefuseMapScopeInChildrenAndModulators() {
+    graph.traversal().V().has("age", 40).next().property("payload", Map.of("origin", "native"));
+    var direct = graph.traversal().V().hasLabel("CandidatePerson").as("origin")
+        .out("candidateKnows").filter(__.values("payload").select(Pop.last, "origin"))
+        .optional(__.is("unused")).asAdmin();
+    var nested = graph.traversal().V().hasLabel("CandidatePerson").as("origin")
+        .out("candidateKnows").filter(__.filter(__.values("payload").select(Pop.last, "origin")))
+        .optional(__.is("unused")).asAdmin();
+    var modulated = graph.traversal().V().hasLabel("CandidatePerson").as("origin")
+        .out("candidateKnows").project("result").by(__.values("payload").select(Pop.last, "origin"))
+        .optional(__.is("unused")).asAdmin();
+    var element = graph.traversal().V().hasLabel("CandidatePerson").as("origin")
+        .out("candidateKnows").filter(__.out("candidateKnows").select(Pop.last, "origin"))
+        .optional(__.is("unused")).asAdmin();
+    assertThat(List.of(direct, nested, modulated, element))
+        .extracting(root -> new SuffixAdmissionFacts(root).reason(4))
+        .containsExactly(PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE,
+            PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE,
+            PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE, null);
+  }
+
+  /** Non-element child values do not enter a sibling or replace the parent's element. */
+  @Test
+  public void childProofDoesNotLeakAcrossSequences() {
+    var overlap = graph.traversal().V().as("origin")
+        .filter(__.valueMap("origin").select(Pop.last, "origin"))
+        .optional(__.is("unused")).asAdmin();
+    var disjoint = graph.traversal().V().as("origin")
+        .filter(__.valueMap("other").select(Pop.last, "origin"))
+        .optional(__.is("unused")).asAdmin();
+    var sibling = graph.traversal().V().as("origin")
+        .and(__.valueMap("origin"), __.select(Pop.last, "origin"))
+        .optional(__.is("unused")).asAdmin();
+    var outer = graph.traversal().V().as("origin").filter(__.valueMap("origin"))
+        .select(Pop.last, "origin").optional(__.is("unused")).asAdmin();
+    assertThat(new SuffixAdmissionFacts(overlap).reason(2))
+        .isEqualTo(PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE);
+    assertThat(new SuffixAdmissionFacts(disjoint).reason(2))
+        .isEqualTo(PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE);
+    assertThat(new SuffixAdmissionFacts(sibling).reason(2)).isNull();
+    assertThat(new SuffixAdmissionFacts(outer).reason(3)).isNull();
+  }
+
+  /** A map can invalidate the proof even if it has no key matching the where label. */
+  @Test
+  public void disjointMapBeforePredicateWhereRefusesEveryPreparation() {
+    var g = graph.traversal();
+    assertPathsAndReportWork(() -> g.V().hasLabel("CandidatePerson").as("origin")
+        .filter(__.valueMap("age").where(P.eq("origin")))
+        .optional(__.is("unused")).asAdmin(), 3,
+        PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE);
+  }
+
+  /** Audit unsupported readers and child slots even when other guards decline earlier. */
+  @Test
+  public void nativeScopeInventoryRefusesWithoutElementProof() {
+    var g = graph.traversal();
+    g.E().next().property("payload", Map.of("origin", "native"));
+    var mapScope = PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE;
+    var safety = PrivatePrefixDiscovery.Reason.SAFETY_VETO;
+    var incomplete = PrivatePrefixDiscovery.Reason.CUT_ADMISSION;
+    assertScopeRefused(() -> g.V().as("origin")
+        .filter(__.valueMap("origin").select(Pop.last, "origin"))
+        .optional(__.is("unused")).asAdmin(), 2, incomplete, mapScope);
+    assertScopeRefused(() -> g.E().as("origin")
+        .filter(__.valueMap("payload").by(__.select(Pop.last, "origin")))
+        .optional(__.is("unused")).asAdmin(), 2,
+        PrivatePrefixDiscovery.Reason.CAPABILITY_DECLINE, mapScope);
+    assertScopeRefused(() -> g.V().as("origin")
+        .filter(__.select(Pop.last, "origin").by(__.select(Pop.last, "origin")))
+        .optional(__.is("unused")).asAdmin(), 2, incomplete, mapScope);
+    assertScopeRefused(() -> g.V().as("origin").out("candidateKnows").as("target")
+        .valueMap("origin").select(Pop.last, "target").select(Pop.last, "origin")
+        .optional(__.is("unused")).asAdmin(), 5, mapScope, mapScope);
+    assertScopeRefused(() -> g.V().as("origin", "other").valueMap("age")
+        .select(Pop.last, "origin", "other").optional(__.is("unused")).asAdmin(),
+        3, mapScope, mapScope);
+    assertScopeRefused(() -> g.V().as("origin").valueMap("age")
+        .where(__.as("origin").identity().as("origin")).optional(__.is("unused")).asAdmin(),
+        3, safety, safety);
+    assertScopeRefused(() -> g.V().as("origin").valueMap("age")
+        .dedup("origin").optional(__.is("unused")).asAdmin(), 3, incomplete, mapScope);
+    assertScopeRefused(() -> g.V().as("origin").valueMap("age")
+        .math("origin + 1").optional(__.is("unused")).asAdmin(), 3, safety, safety);
+    assertScopeRefused(() -> g.V().as("origin").valueMap("age")
+        .format("%{origin}").optional(__.is("unused")).asAdmin(), 3, safety, safety);
+    assertScopeRefused(() -> g.V().as("origin").valueMap("origin")
+        .select(__.<org.apache.tinkerpop.gremlin.structure.Vertex>start().constant("origin"))
+        .optional(__.is("unused")).asAdmin(), 3, safety, safety);
+  }
+
+  private void assertScopeRefused(Supplier<Traversal.Admin<?, ?>> root, int cut,
+      PrivatePrefixDiscovery.Reason ordinaryReason, PrivatePrefixDiscovery.Reason exactReason) {
+    assertThat(new SuffixAdmissionFacts(root.get()).reason(cut))
+        .isEqualTo(PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE);
+    var cutPolicy = new PrivateCandidatePreparation.Policy(Set.of(cut));
+    var prepare = preparation(false);
+    var exact = root.get();
+    int before = builds.get();
+    try (var cold = prepare.prepare(root.get(), cutPolicy);
+        var warm = prepare.prepare(root.get(), cutPolicy);
+        var declared = prepare.prepare(exact, cutPolicy,
+            declaration(exact, partialExtraction(exact).key().toString(), cut))) {
+      assertThat(List.of(cold, warm, declared))
+          .extracting(PrivateCandidatePreparation.Prepared::reason)
+          .containsExactly(ordinaryReason, ordinaryReason, exactReason);
+      assertThat(List.of(cold, warm, declared))
+          .allSatisfy(outcome -> assertThat(outcome.plan()).isNull());
+    }
+    assertThat(builds).hasValue(before);
+  }
+
+  /** Native execution of a second traversal can change either label of a shared predicate. */
+  @Test
+  public void sharedWherePredicateCannotSwitchFromOtherVertexToCurrentVertex() {
+    assertChangedWhereRefuses(null, "b", "a", true);
+  }
+
+  @Test
+  public void sharedWherePredicateCannotSwitchFromCurrentVertexToOtherVertex() {
+    assertChangedWhereRefuses(null, "a", "b", true);
+  }
+
+  /** An explicit operand change cannot redirect a scope read, even to an already bound label. */
+  @Test
+  public void changedWherePredicateCannotReadAnotherBoundLabel() {
+    assertChangedWhereRefuses(null, "b", "a", false);
+  }
+
+  @Test
+  public void changedWherePredicateCannotReplaceLabelWithNonString() {
+    assertChangedWhereRefuses(null, "a", 30, false);
+  }
+
+  /** Sharing the start key does not make a changed right-hand key equivalent. */
+  @Test
+  public void changedWherePredicateCannotUseStartKeyInPlaceOfSavedOperand() {
+    assertChangedWhereRefuses("a", "b", "a", false);
+  }
+
+  /** Fresh predicates agree with native results with and without an explicit left-hand label. */
+  @Test
+  public void unchangedWherePredicatesKeepTheNativeVertex() {
+    assertElementPrefixMatchesNative(() -> wherePrefix(null, P.eq("a")), 5);
+    assertElementPrefixMatchesNative(() -> wherePrefix("b", P.eq("b")), 5);
+  }
+
+  private GraphTraversal<?, ?> wherePrefix(String start, P<String> predicate) {
+    var path = graph.traversal().V().hasLabel("CandidatePerson").as("a")
+        .out("candidateKnows").as("b").in("candidateKnows");
+    return start == null ? path.where(predicate) : path.where(start, predicate);
+  }
+
+  private Traversal.Admin<?, ?> whereRoot(String start, P<String> predicate) {
+    return wherePrefix(start, predicate).optional(__.out("unused")).asAdmin();
+  }
+
+  @SuppressWarnings("unchecked")
+  private Traversal.Admin<?, ?> changedWhereRoot(
+      String start, String saved, Object current, boolean shared) {
+    var p = P.eq(saved);
+    var root = whereRoot(start, p);
+    if (shared) {
+      graph.traversal().inject(current).as(saved).where(p).toList();
+    } else {
+      ((P<Object>) (P<?>) p).setValue(current);
+    }
+    assertThat(((P<?>) p).getValue()).isEqualTo(current);
+    return root;
+  }
+
+  private void assertChangedWhereRefuses(String start, String saved, Object current,
+      boolean shared) {
+    int cut = 5;
+    var cutPolicy = new PrivateCandidatePreparation.Policy(Set.of(cut));
+    var prepare = preparation(false);
+    var cache = GremlinPlanCache.instance(graphSession());
+    var cold = changedWhereRoot(start, saved, current, shared);
+    var facts = new SuffixAdmissionFacts(cold);
+    var scopeRefusal = PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE;
+    assertThat(facts.reason(cut)).isEqualTo(scopeRefusal);
+    // Without a completed where unit, ordinary discovery never asks for this cut's facts.
+    var ordinary =
+        current instanceof String ? scopeRefusal : PrivatePrefixDiscovery.Reason.FOLD_CUT;
+    assertWhereRefusal(prepare, cutPolicy, cold, null, ordinary);
+
+    cache.invalidate();
+    // For a string operand, the resident has the same extracted shape as the changed root.
+    var seed = whereRoot(start, P.eq(current instanceof String key ? key : saved));
+    var changed = changedWhereRoot(start, saved, current, shared);
+    if (current instanceof String) {
+      assertThat(partialExtraction(changed).key()).isEqualTo(partialExtraction(seed).key());
+      assertThat(facts.signature()).isNotEqualTo(new SuffixAdmissionFacts(seed).signature());
+    }
+    try (var selected = prepare.prepare(seed, cutPolicy)) {
+      assertThat(selected.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
+      assertThat(selected.cacheHit()).isFalse();
+    }
+    try (var resident = prepare.prepare(seed, cutPolicy)) {
+      assertThat(resident.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
+      assertThat(resident.cacheHit()).isTrue();
+    }
+    assertWhereRefusal(prepare, cutPolicy, changed, null, ordinary);
+
+    var exact = changedWhereRoot(start, saved, current, shared);
+    assertWhereRefusal(prepare, cutPolicy, exact,
+        declaration(exact, partialExtraction(exact).key().toString(), cut), scopeRefusal);
+  }
+
+  private void assertWhereRefusal(PrivateCandidatePreparation prepare,
+      PrivateCandidatePreparation.Policy cutPolicy, Traversal.Admin<?, ?> root,
+      PrivateCandidatePreparation.Declaration declared, PrivatePrefixDiscovery.Reason reason) {
+    int before = builds.get();
+    try (var outcome = prepare.prepare(root, cutPolicy, declared)) {
+      assertThat(outcome.reason()).isEqualTo(reason);
+      assertThat(outcome.extent()).isEqualTo(-1);
+      assertThat(outcome.cacheHit()).isFalse();
+      assertThat(outcome.plan()).isNull();
+    }
+    assertThat(builds).hasValue(before);
+  }
+
+  /** The mutual-friend catalogue cut keeps every closing path to the start vertex. */
+  @Test
+  public void mutualFriendCycleClosesOnTheNativeElement() {
+    var g = graph.traversal();
+    var first = g.V().has("age", 30).next();
+    var second = g.V().has("age", 40).next();
+    second.addEdge("candidateKnows", first);
+    first.addEdge("candidateKnows", first);
+    assertElementPrefixMatchesNative(() -> g.V().hasLabel("CandidatePerson").has("age", 30)
+        .as("start").out("candidateKnows").out("candidateKnows").out("candidateKnows")
+        .where(P.eq("start")), 6);
+  }
+
+  /** The proof follows an edge endpoint, a built-in barrier and value-preserving filters. */
+  @Test
+  public void auditedHopsBarrierAndFiltersKeepTheNativeElement() {
+    var g = graph.traversal();
+    assertElementPrefixMatchesNative(() -> g.V().hasLabel("CandidatePerson").as("origin")
+        .outE("candidateKnows").inV().barrier().select(Pop.last, "origin"), 6);
+    assertElementPrefixMatchesNative(() -> g.V().hasLabel("CandidatePerson").as("origin")
+        .filter(__.has("age", P.gt(0)))
+        .and(__.has("age", P.gt(0)), __.has("age", P.lt(100)))
+        .or(__.has("age", 30), __.has("age", -1))
+        .not(__.has("age", -1))
+        .out("candidateKnows").select(Pop.last, "origin"), 8);
+  }
+
+  private void assertElementPrefixMatchesNative(Supplier<GraphTraversal<?, ?>> prefix, int cut) {
+    var config = graphSession().getConfiguration();
+    List<Object> nativeIds;
+    config.setValue(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED, false);
+    try {
+      nativeIds = prefix.get().toList().stream()
+          .map(element -> ((org.apache.tinkerpop.gremlin.structure.Element) element).id())
+          .toList();
+    } finally {
+      config.setValue(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED, true);
+    }
+    assertThat(nativeIds).isNotEmpty();
+    Supplier<Traversal.Admin<?, ?>> root =
+        () -> prefix.get().optional(__.out("unused")).asAdmin();
+    var cutPolicy = new PrivateCandidatePreparation.Policy(Set.of(cut));
+    var prepare = preparation(false);
+    var exact = root.get();
+    assertThat(exact.getSteps()).hasSize(cut + 1);
+    assertThat(new SuffixAdmissionFacts(exact).reason(cut)).isNull();
+    try (var cold = prepare.prepare(root.get(), cutPolicy);
+        var warm = prepare.prepare(root.get(), cutPolicy);
+        var declared = prepare.prepare(exact, cutPolicy,
+            declaration(exact, partialExtraction(exact).key().toString(), cut))) {
+      assertThat(warm.cacheHit()).isTrue();
+      for (var outcome : List.of(cold, warm, declared)) {
+        assertThat(outcome.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
+        assertThat(outcome.extent()).isEqualTo(cut);
+        assertThat(outcome.plan()).isNotNull();
+        assertThat(consumePrefix(outcome.plan())).containsExactlyInAnyOrderElementsOf(nativeIds);
+      }
+    }
+  }
+
+  private List<Object> consumePrefix(InternalExecutionPlan plan) {
+    var context = plan.getContext();
+    var stream = plan.start();
+    var rows = new ArrayList<>();
+    try {
+      while (stream.hasNext(context)) {
+        var row = stream.next(context);
+        assertThat(row.getPropertyNames()).hasSize(1);
+        var vertex = row.getVertex(row.getPropertyNames().iterator().next());
+        assertThat(vertex).isNotNull();
+        rows.add(vertex.getIdentity());
+      }
+    } finally {
+      stream.close(context);
+    }
+    return rows;
+  }
+
+  private GraphTraversal<?, ?> propertyValueMapSelect() {
+    return graph.traversal().V().hasLabel("CandidatePerson").as("origin").out("candidateKnows")
+        .values("payload").select(Pop.last, "origin").optional(__.is(P.eq("unused")));
+  }
+
+  /** A token bypass is executable and must not be hidden by the modulator's token shape. */
+  @Test
+  public void tokenBypassInPrefixRefusesEveryPreparation() {
+    var control = tokenModulatorRoot(false);
+    var bypass = tokenModulatorRoot(true);
+    var shape = partialExtraction(control);
+    assertThat(shape.complete()).isTrue();
+    assertThat(partialExtraction(bypass).complete()).isTrue();
+    assertThat(partialExtraction(bypass).key()).isEqualTo(shape.key());
+    assertPathsAndReportWork(() -> tokenModulatorRoot(false), 5,
+        PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE);
+    assertPathsAndReportWork(() -> tokenModulatorRoot(true), 5,
+        PrivatePrefixDiscovery.Reason.OPAQUE_VALUE_BYPASS);
+  }
+
+  private Traversal.Admin<?, ?> tokenModulatorRoot(boolean bypass) {
+    var query = graph.traversal().V().hasLabel("CandidatePerson").as("origin")
+        .out("candidateKnows").project("other");
+    var token = new org.apache.tinkerpop.gremlin.process.traversal.lambda.TokenTraversal<
+        org.apache.tinkerpop.gremlin.structure.Vertex, Object>(T.label);
+    if (bypass) {
+      token.setBypassTraversal(
+          __.<org.apache.tinkerpop.gremlin.structure.Vertex, Object>values("absent").asAdmin());
+    }
+    ((ByModulating) query.asAdmin().getEndStep()).modulateBy(token);
+    return query.select(Pop.last, "origin").optional(__.is(P.eq("unused"))).asAdmin();
+  }
+
+  private void assertPathsAndReportWork(Supplier<Traversal.Admin<?, ?>> root, int cut,
+      PrivatePrefixDiscovery.Reason reason) {
+    var prepare = preparation(false);
+    var policy = new PrivateCandidatePreparation.Policy(Set.of(cut));
+    var exact = root.get();
+    int before = builds.get();
+    try (var first = prepare.prepare(root.get(), policy);
+        var second = prepare.prepare(root.get(), policy);
+        var declared = prepare.prepare(exact, policy,
+            declaration(exact, partialExtraction(exact).key().toString(), cut))) {
+      assertThat(List.of(first, second, declared))
+          .extracting(outcome -> List.of(outcome.reason(), outcome.plan() != null))
+          .as("ordinary, second, exact. Builds: %s", builds.get() - before)
+          .containsExactly(List.of(reason, false), List.of(reason, false), List.of(reason, false));
+    }
+    assertThat(builds).hasValue(before);
+  }
+
+  /** A root made to look like a plain hop by unrolling cannot use its resident. */
+  @Test
+  public void repeatVetoPrecedesWarmReuseOfPlainHop() {
+    var plain = graph.traversal().V().hasLabel("CandidatePerson").out("candidateKnows")
+        .barrier(2500).optional(__.out("candidateKnows")).asAdmin();
+    var repeated = graph.traversal().V().hasLabel("CandidatePerson")
+        .repeat(__.out("candidateKnows")).times(1).optional(__.out("candidateKnows")).asAdmin();
+    RepeatDeclineStrategy.instance().apply(repeated);
+    org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.RepeatUnrollStrategy
+        .instance().apply(repeated);
+    assertThat(PartialSourceState.repeat(repeated)).isTrue();
+    assertThat(partialExtraction(repeated).key()).isEqualTo(partialExtraction(plain).key());
+    var prepare = preparation(false);
+    try (var seeded = prepare.prepare(plain, policy)) {
+      assertThat(seeded.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
+      assertThat(seeded.cacheHit()).isFalse();
+    }
+    try (var second = prepare.prepare(repeated, policy)) {
+      GremlinPlanCache.instance(graphSession()).invalidate();
+      try (var cold = prepare.prepare(repeated, policy)) {
+        assertThat(cold.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.REPEAT);
+        assertThat(cold.plan()).isNull();
+        assertThat(cold.cacheHit()).isFalse();
+        assertThat(List.of(second.reason(), second.cacheHit(), second.plan() != null))
+            .containsExactly(PrivatePrefixDiscovery.Reason.REPEAT, false, false);
+      }
+    }
+    assertThat(builds).hasValue(1);
+  }
+
+  @Test
+  public void reservedLabelDoesNotPreemptExactShapeDomainMultiPlanOrRepeatRefusals() {
+    var root = graph.traversal().V().as("$reserved").out("candidateKnows")
+        .optional(__.is("unused")).asAdmin();
+    var shape = partialExtraction(root).key().toString();
+    var union = slicedUnionRoot();
+    union.getStartStep().addLabel("$reserved");
+    var incomplete = graph.traversal().V().as("$reserved").out("candidateKnows")
+        .path().asAdmin();
+    assertThat(partialExtraction(incomplete).complete()).isFalse();
+
+    var repeated = graph.traversal().V().as("$reserved").repeat(__.out("candidateKnows"))
+        .times(1).optional(__.is("unused")).asAdmin();
+    var prepare = preparation(false);
+    assertThat(List.of(
+        exactResult(prepare, root, "wrong", 2),
+        exactResult(prepare, root, shape, 0),
+        exactResult(prepare, union, partialExtraction(union).key().toString(), 3),
+        exactResult(prepare, incomplete, partialExtraction(incomplete).key().toString(), 2),
+        exactResult(prepare, repeated, "wrong", 2)))
+        .containsExactly(PrivatePrefixDiscovery.Reason.DECLARED_SHAPE,
+            PrivatePrefixDiscovery.Reason.DECLARED_DOMAIN, PrivatePrefixDiscovery.Reason.MULTI_PLAN,
+            PrivatePrefixDiscovery.Reason.DECLARED_SHAPE, PrivatePrefixDiscovery.Reason.REPEAT);
+    assertThatThrownBy(() -> prepare.prepare(root, policy))
+        .isInstanceOf(ReservedAliasException.class);
+    assertThatThrownBy(() -> prepare.prepare(root, policy, declaration(root, shape, 2)))
+        .isInstanceOf(ReservedAliasException.class);
+    assertThat(builds).hasValue(0);
+  }
+
+  private Object exactResult(PrivateCandidatePreparation prepare, Traversal.Admin<?, ?> root,
+      String shape, int cut) {
+    try (var outcome = prepare.prepare(root, policy, declaration(root, shape, cut))) {
+      assertThat(outcome.plan()).isNull();
+      assertThat(outcome.cacheHit()).isFalse();
+      return outcome.reason();
+    } catch (ReservedAliasException failure) {
+      return failure.getClass().getSimpleName();
+    }
+  }
+
+  @Test
+  public void missingCapturedSettingsPreemptReservedAliasForOrdinaryAndExact() {
+    var root = graph.traversal().V().as("$reserved").out("candidateKnows")
+        .optional(__.is("unused")).asAdmin();
+    var prepare = preparation(false);
+    for (boolean missingPolymorphic : List.of(false, true)) {
+      try (var settings = mockStatic(YTDBStrategyUtil.class, CALLS_REAL_METHODS)) {
+        if (missingPolymorphic) {
+          settings.when(() -> YTDBStrategyUtil.isPolymorphic(root)).thenReturn(null);
+        } else {
+          settings.when(() -> YTDBStrategyUtil.orderByNullsPlacements(root)).thenReturn(null);
+        }
+        assertThat(exactResult(prepare, root, "wrong", 2))
+            .isEqualTo(PrivatePrefixDiscovery.Reason.COMPLETE_NATIVE);
+        try (var outcome = prepare.prepare(root, policy)) {
+          assertThat(outcome.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.COMPLETE_NATIVE);
+          assertThat(outcome.plan()).isNull();
+          assertThat(outcome.cacheHit()).isFalse();
+        }
+      }
+    }
+    assertThat(walks).hasValue(0);
+    assertThat(builds).hasValue(0);
+  }
+
+  @Test
+  public void coldOrdinaryRepeatRetainsInitialWalkButDoesNotBuild() {
+    var root = graph.traversal().V().repeat(__.out("candidateKnows")).times(1)
+        .optional(__.is("unused")).asAdmin();
+    var prepare = preparation(false);
+    try (var outcome = prepare.prepare(root, policy)) {
+      assertThat(outcome.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.REPEAT);
+      assertThat(outcome.plan()).isNull();
+      assertThat(outcome.cacheHit()).isFalse();
+    }
+    assertThat(walks).hasValue(1);
+    assertThat(builds).hasValue(0);
+  }
+
+  private Traversal.Admin<?, ?> mapThenSelect(String key) {
+    return graph.traversal().V().hasLabel("CandidatePerson").as(key)
+        .out("candidateKnows").valueMap("origin").select(Pop.last, key)
+        .optional(__.is(P.eq("unused"))).asAdmin();
+  }
+
+  private void assertPrivatePathsRefuse(Supplier<Traversal.Admin<?, ?>> root, int cut,
+      PrivatePrefixDiscovery.Reason reason) {
+    try (var probe = new PublicationProbe()) {
+      var prepare = probe.prepare();
+      var policy = new PrivateCandidatePreparation.Policy(Set.of(cut));
+      int before = probe.originals.size();
+      try (var cold = prepare.prepare(root.get(), policy);
+          var warm = prepare.prepare(root.get(), policy)) {
+        assertThat(cold.reason()).isEqualTo(reason);
+        assertThat(warm.reason()).isEqualTo(reason);
+        assertThat(warm.plan()).isNull();
+        assertThat(cold.plan()).isNull();
+      }
+      var exact = root.get();
+      try (var declared = prepare.prepare(exact, policy,
+          declaration(exact, partialExtraction(exact).key().toString(), cut))) {
+        assertThat(declared.reason()).isEqualTo(reason);
+        assertThat(declared.plan()).isNull();
+      }
+      assertThat(probe.originals).hasSize(before);
     }
   }
 
@@ -330,8 +940,9 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
       long hits = probe.cache.getTranslationHits();
       long misses = probe.cache.getTranslationMisses();
       org.mockito.Mockito.clearInvocations(probe.cache);
-      var root = declaredRoot();
-      try (var forced = preparation.prepare(root, policy, declaration(root, DECLARED_FULL, 2))) {
+      var root = declaredCountRoot();
+      var shape = partialExtraction(root).key().toString();
+      try (var forced = preparation.prepare(root, policy, declaration(root, shape, 2))) {
         assertThat(forced.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
       }
       verify(probe.cache, never()).getTranslationEntry(any(Object.class), any());
@@ -367,8 +978,9 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
   public void declaredDelayedPreparationAndNestedExitsDoNotLeak() {
     try (var probe = new PublicationProbe()) {
       var preparation = probe.prepare();
-      var root = declaredRoot();
-      var declaration = declaration(root, DECLARED_FULL, 2);
+      var root = declaredCountRoot();
+      var shape = partialExtraction(root).key().toString();
+      var declaration = declaration(root, shape, 2);
       Supplier<PrivateCandidatePreparation.Prepared> delayed =
           () -> preparation.prepare(root, policy, declaration);
       probe.duringWalk = () -> {
@@ -379,7 +991,7 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
           assertThat(same.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.FULL_SUPPORTED);
         }
         try (var invalid = preparation.prepare(root, policy,
-            declaration(root, DECLARED_FULL, 4))) {
+            declaration(root, shape, 4))) {
           assertThat(invalid.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.DECLARED_DOMAIN);
         }
       };
@@ -476,8 +1088,8 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
   public void declaredPlanOwnershipAndFailures() {
     try (var probe = new PublicationProbe()) {
       var preparation = probe.prepare();
-      var root = declaredRoot();
-      var declaration = declaration(root, DECLARED_FULL, 2);
+      var root = declaredCountRoot();
+      var declaration = declaration(root, partialExtraction(root).key().toString(), 2);
       try (var first = preparation.prepare(root, policy, declaration);
           var second = preparation.prepare(root, policy, declaration)) {
         assertThat(first.plan()).isNotSameAs(second.plan());
@@ -1094,6 +1706,50 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
     assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
   }
 
+  /** Equal extraction keys cannot reuse an admitted template across a value bypass. */
+  @Test
+  public void valueBypassChangesAdmissionWithoutChangingTheShapeKey() {
+    try (var probe = new PublicationProbe()) {
+      var ordinary = valueModulatorRoot(new ValueTraversal<>("age"));
+      var bypass = valueModulatorRoot(new ValueTraversal<>("age", __.values("age").asAdmin()));
+      var ordinaryShape = partialExtraction(ordinary);
+      var bypassShape = partialExtraction(bypass);
+      assertThat(ordinaryShape.complete()).isTrue();
+      assertThat(bypassShape.complete()).isTrue();
+      assertThat(bypassShape.key()).isEqualTo(ordinaryShape.key());
+      assertThat(new SuffixAdmissionFacts(ordinary).reason(3)).isNull();
+
+      var prepare = probe.prepare();
+      try (var cold = prepare.prepare(ordinary, policy)) {
+        assertThat(cold.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
+        assertThat(cold.extent()).isEqualTo(3);
+        assertThat(cold.cacheHit()).isFalse();
+      }
+      var admittedKey = probe.key;
+      var admitted = probe.resident();
+      assertThat(admitted).isNotNull();
+      assertThat(probe.originals).hasSize(1);
+      probe.duringBuild = () -> {
+        throw new AssertionError("A bypass must not build");
+      };
+      try (var refused = prepare.prepare(bypass, policy)) {
+        assertThat(refused.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.OPAQUE_VALUE_BYPASS);
+        assertThat(refused.plan()).isNull();
+        assertThat(refused.cacheHit()).isFalse();
+      }
+      assertThat(probe.key).isNotEqualTo(admittedKey);
+      assertThat(probe.cache.getTranslationEntry(admittedKey, probe.session)).isSameAs(admitted);
+      assertThat(probe.originals).hasSize(1);
+    }
+  }
+
+  private Traversal.Admin<?, ?> valueModulatorRoot(ValueTraversal<?, ?> modulator) {
+    var root = graph.traversal().V().has("age", 30).out("candidateKnows")
+        .valueMap("age").asAdmin();
+    ((ByModulating) root.getEndStep()).modulateBy(modulator);
+    return root;
+  }
+
   /** The admission contract is part of every identity, including completed native decisions. */
   @Test
   public void deterministicRefusalIsRetainedButDoesNotPoisonAnotherPolicy() {
@@ -1150,14 +1806,14 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
     assertThat(builds.get()).isEqualTo(2);
   }
 
-  /** Suffix ordered operands must not invalidate an independent prefix binding agreement. */
+  /** Changed suffix operands must not invalidate an independent prefix binding agreement. */
   @Test
   public void suffixOnlyOrderedOperandsDoNotEnterThePrefix() {
     var prepare = preparation(false);
     for (int invocation = 0; invocation < 2; invocation++) {
       var traversal = graph.traversal().V().hasLabel("CandidatePerson").has("age", 30)
-          .out("candidateKnows").optional(__.identity()).order().by("age")
-          .out("candidateKnows").has("age", 40 + invocation).limit(2).asAdmin();
+          .out("candidateKnows").optional(__.out("candidateKnows").has("age", 40 + invocation))
+          .asAdmin();
       try (var candidate = prepare.prepare(traversal, policy)) {
         assertThat(candidate.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
         assertThat(candidate.extent()).isEqualTo(3);
@@ -1167,6 +1823,26 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
     }
     assertThat(walks.get()).isEqualTo(2);
     assertThat(builds.get()).isEqualTo(1);
+  }
+
+  /** Earlier scalar and sorted fixtures refuse the old proper cuts before a build. */
+  @Test
+  public void incompatiblePrivateFixturesKeepStructuralRefusalWitnesses() {
+    assertDeclaredRefusal(declaredRoot(), 2, PrivatePrefixDiscovery.Reason.SUFFIX_ORDER);
+    var source = graph.traversal();
+    var scalar = source.V().hasLabel("CandidatePerson").count().is(P.gt(0L)).asAdmin();
+    var ordered = source.V().hasLabel("CandidatePerson").has("age", 30).out("candidateKnows")
+        .optional(__.out("unused")).order().by("age").out("candidateKnows").has("age", 40)
+        .limit(2).asAdmin();
+    var cuts = new PrivateCandidatePreparation.Policy(Set.of(3));
+    try (var count = preparation(false).prepare(scalar, cuts);
+        var sort = preparation(false).prepare(ordered, cuts)) {
+      assertThat(count.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+      assertThat(sort.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SUFFIX_ORDER);
+      assertThat(count.plan()).isNull();
+      assertThat(sort.plan()).isNull();
+    }
+    assertThat(builds).hasValue(0);
   }
 
   /** Inputs on safe but unclassified steps bypass the shared cache rather than class-collide. */
@@ -1187,7 +1863,7 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
       }
     }
     // Every stateless native encoder is explicitly tied to the closed safety list.
-    for (var step : graph.traversal().V().optional(__.identity()).asAdmin().getSteps()) {
+    for (var step : graph.traversal().V().optional(__.out("unused")).asAdmin().getSteps()) {
       if (QuerySafetyAdmission.STRUCTURAL_NATIVE.contains(step.getClass())) {
         assertThat(QuerySafetyAdmission.nativeShapeComplete(step, new GremlinShapeEncoder(null)))
             .isTrue();
@@ -1451,8 +2127,8 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
   }
 
   /**
-   * Ordinary permission-sensitive count shortcuts stay uncacheable. Private partial count copies
-   * defer permission checks until execution and obey each user's policy after a real warm hit.
+   * Ordinary count shortcuts stay uncacheable. Private full count copies defer permission checks
+   * until execution and obey each user's policy after a real warm hit.
    */
   @Test
   public void ordinaryUncacheableCountAndPrivateCrossPolicyCountHaveIndependentControls() {
@@ -1483,8 +2159,7 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
       ordinary.close();
     }
     try (var reader = youTrackDB.cachedPool(databaseName, readerUser, readerPassword).asGraph()) {
-      var readerQuery = reader.traversal().V().hasLabel("CandidatePerson").count()
-          .is(org.apache.tinkerpop.gremlin.process.traversal.P.gt(0L)).asAdmin();
+      var readerQuery = reader.traversal().V().hasLabel("CandidatePerson").count().asAdmin();
       var readerDb = YTDBStrategyUtil.resolveYtdbSession(readerQuery);
       assertThat(readerDb.getCurrentUser().getName(readerDb)).isEqualTo(readerUser);
       var security = readerDb.getSharedContext().getSecurity();
@@ -1508,13 +2183,13 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
       var cuts = new PrivateCandidatePreparation.Policy(Set.of(3));
       var prepare = preparation(false);
       try (var cold = prepare.prepare(graph.traversal().V().hasLabel("CandidatePerson").count()
-          .is(org.apache.tinkerpop.gremlin.process.traversal.P.gt(1L)).asAdmin(), cuts);
+          .asAdmin(), cuts);
           var warm = prepare.prepare(readerQuery, cuts)) {
-        assertThat(cold.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
-        assertThat(warm.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
+        assertThat(cold.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.FULL_SUPPORTED);
+        assertThat(warm.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.FULL_SUPPORTED);
         assertThat(cold.extent()).isEqualTo(3);
         assertThat(warm.extent()).isEqualTo(3);
-        assertThat(readerQuery.getSteps()).hasSize(4);
+        assertThat(readerQuery.getSteps()).hasSize(3);
         assertThat(cold.cacheHit()).isFalse();
         assertThat(warm.cacheHit()).isTrue();
         assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
@@ -1531,7 +2206,7 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
             .isActive(adminDb)).isFalse();
         assertThat(com.jetbrains.youtrackdb.internal.core.metadata.PrivatePreparationSchemaScope
             .isActive(readerDb)).isFalse();
-        // Execute only the standalone count prefix. Neither IsStep suffix runs here.
+        // Execute the standalone count under each invocation's session.
         assertThat(executeScalar(cold.plan())).isEqualTo(2L);
         assertThat(executeScalar(warm.plan())).isEqualTo(1L);
         try (var oracle = readerDb.query("SELECT FROM CandidatePerson")) {
@@ -1541,8 +2216,83 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
           assertThat(oracle.stream().count()).isEqualTo(2L);
         }
       }
+      assertThat(walks).hasValue(1);
+      assertThat(builds).hasValue(1);
+    }
+  }
+
+  /** A proper cut shares a template, not read permissions or live plans across sessions. */
+  @Test
+  public void privateProperCutDefersCrossPolicyReadsToEachSession() {
+    var visible = graph.traversal().V().has("age", 40).next();
+    visible.addEdge("candidateKnows", visible);
+    graph.tx().commit();
+    try (var writer = youTrackDB.open(databaseName, adminUser, adminPassword)) {
+      writer.begin();
+      var security = writer.getSharedContext().getSecurity();
+      var restriction = security.createSecurityPolicy(writer, "candidateReaderAge");
+      restriction.setActive(true);
+      restriction.setReadRule("age = 40");
+      security.saveSecurityPolicy(writer, restriction);
+      security.setSecurityPolicy(writer, writer.getMetadata().getSecurity().getRole("reader"),
+          "database.class.CandidatePerson", restriction);
+      writer.commit();
+    }
+    try (var reader = youTrackDB.cachedPool(databaseName, readerUser, readerPassword).asGraph()) {
+      var adminRoot = graph.traversal().V().hasLabel("CandidatePerson").out("candidateKnows")
+          .optional(__.has("age", 40)).asAdmin();
+      var readerRoot = reader.traversal().V().hasLabel("CandidatePerson").out("candidateKnows")
+          .optional(__.has("age", 40)).asAdmin();
+      var adminDb = YTDBStrategyUtil.resolveYtdbSession(adminRoot);
+      var readerDb = YTDBStrategyUtil.resolveYtdbSession(readerRoot);
+      assertThat(readerDb).isNotSameAs(adminDb);
+      assertThat(readerDb.getCurrentUser().getName(readerDb)).isEqualTo(readerUser);
+      var security = readerDb.getSharedContext().getSecurity();
+      var restriction = security.getSecurityPolicy(readerDb,
+          readerDb.getMetadata().getSecurity().getRole("reader"), "database.class.CandidatePerson");
+      assertThat(restriction.isActive()).isTrue();
+      assertThat(restriction.getReadRule()).isEqualTo("age = 40");
+      var cache = GremlinPlanCache.instance(adminDb);
+      assertThat(GremlinPlanCache.instance(readerDb)).isSameAs(cache);
+      long hits = cache.getTranslationHits();
+      var prepare = preparation(false);
+      var cuts = new PrivateCandidatePreparation.Policy(Set.of(3));
+      try (var cold = prepare.prepare(adminRoot, cuts);
+          var warm = prepare.prepare(readerRoot, cuts)) {
+        assertThat(adminRoot.getSteps()).hasSize(4);
+        assertThat(readerRoot.getSteps()).hasSize(4);
+        for (var invocation : List.of(cold, warm)) {
+          assertThat(invocation.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
+          assertThat(invocation.extent()).isEqualTo(3);
+          assertThat(invocation.bindings()).isEmpty();
+        }
+        assertThat(cold.cacheHit()).isFalse();
+        assertThat(warm.cacheHit()).isTrue();
+        assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+        assertThat(warm.plan()).isNotSameAs(cold.plan());
+        assertThat(warm.plan().getContext()).isNotSameAs(cold.plan().getContext());
+        assertThat(cold.plan().getContext().getDatabaseSession()).isSameAs(adminDb);
+        assertThat(warm.plan().getContext().getDatabaseSession()).isSameAs(readerDb);
+        assertThat(countPlanRows(cold.plan())).isEqualTo(2);
+        assertThat(countPlanRows(warm.plan())).isEqualTo(1);
+      }
       assertThat(walks).hasValue(2);
       assertThat(builds).hasValue(1);
+    }
+  }
+
+  private static int countPlanRows(InternalExecutionPlan plan) {
+    var context = plan.getContext();
+    var stream = plan.start();
+    try {
+      int count = 0;
+      while (stream.hasNext(context)) {
+        stream.next(context);
+        count++;
+      }
+      return count;
+    } finally {
+      stream.close(context);
     }
   }
 
@@ -1689,11 +2439,15 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
       probe.duringBuild = () -> {
         throw new AssertionError("warm candidate must not build");
       };
-      try (var warm = prepare.prepare(query(40, 30), policy)) {
+      var root = query(40, 30);
+      var facts = new SuffixAdmissionFacts(root);
+      assertThat(facts.reason(3)).isNull();
+      try (var warm = prepare.prepare(root, policy)) {
         assertThat(warm.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
         assertThat(warm.extent()).isEqualTo(3);
         assertThat(warm.cacheHit()).isTrue();
         assertThat(warm.bindings()).containsExactlyEntriesOf(Map.of(0, 40));
+        assertThat(warm.admissionVisits()).isEqualTo(facts.visits());
       }
       assertThat(decisions).hasSize(1);
     }
@@ -1860,7 +2614,7 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
         .optional(__.has("age", 40)).asAdmin(), false, true);
     assertCandidatePair(() -> query(30, 40), () -> graph.traversal().V()
         .hasLabel("CandidatePerson").has("age", 30).out("candidateKnows").fold()
-        .optional(__.identity()).asAdmin(), false, true);
+        .optional(__.is(P.eq("unused"))).asAdmin(), false, true);
     assertCandidatePair(() -> query(30, 40), () -> graph.traversal().V()
         .hasLabel("CandidatePerson").has("age", 30).out("candidateKnows").path()
         .asAdmin(), false, false);
@@ -2373,13 +3127,17 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
     }
 
     PrivateCandidatePreparation prepare() {
+      return prepare(GremlinStepWalker.production()::walkObserved);
+    }
+
+    PrivateCandidatePreparation prepare(PrivatePrefixDiscovery.Recognition recognition) {
       return new PrivateCandidatePreparation(
           new PrivatePrefixDiscovery((traversal, inputs, obs) -> {
             var callback = duringWalk;
             duringWalk = () -> {
             };
             callback.run();
-            var translation = GremlinStepWalker.production().walkObserved(traversal, inputs, obs);
+            var translation = recognition.walk(traversal, inputs, obs);
             if (translation != null && !translationCacheable) {
               translation = spy(translation);
               doReturn(false).when(translation).cacheEligible();

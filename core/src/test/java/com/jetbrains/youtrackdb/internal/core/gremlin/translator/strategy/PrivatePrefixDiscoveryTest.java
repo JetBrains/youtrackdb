@@ -11,16 +11,22 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.step.sideeffect.YTDBGraphStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphStepStrategy;
+import com.jetbrains.youtrackdb.internal.core.metadata.PrivatePreparationSchemaScope;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntPredicate;
+import org.apache.tinkerpop.gremlin.process.traversal.P;
+import org.apache.tinkerpop.gremlin.process.traversal.Pop;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
+import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.decoration.RequirementsStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.RepeatUnrollStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.assertj.core.api.SoftAssertions;
 import org.junit.Before;
 import org.junit.Test;
 
@@ -95,7 +101,7 @@ public class PrivatePrefixDiscoveryTest extends GraphBaseTest {
       strategy.when(() -> GremlinToMatchStrategy.resolveSessionIfEnabled(
           org.mockito.ArgumentMatchers.any())).thenReturn(db);
       org.assertj.core.api.Assertions.assertThatThrownBy(() -> run(discovery(),
-          graph.traversal().V().out("knows").optional(__.identity()).asAdmin(), cut -> true))
+          graph.traversal().V().out("knows").optional(__.out("unused")).asAdmin(), cut -> true))
           .isSameAs(primary).hasSuppressedException(cleanup);
       verify(plan).close();
       assertThat(metadata.getThreadLocalSchemaSnapshotPinCount()).isZero();
@@ -107,8 +113,8 @@ public class PrivatePrefixDiscoveryTest extends GraphBaseTest {
   /** Latest completed unit wins, owns one private plan, and leaves original steps unchanged. */
   @Test
   public void longestCutUsesOneFreshRecognitionAndOneBuild() {
-    var traversal = graph.traversal().V().out("knows").values("name")
-        .optional(__.identity()).asAdmin();
+    var traversal = graph.traversal().V().out("knows").out("created")
+        .optional(__.out("unused")).asAdmin();
     var steps = List.copyOf(traversal.getSteps());
     try (var outcome = run(discovery(), traversal, cut -> true)) {
       assertThat(outcome.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
@@ -126,8 +132,8 @@ public class PrivatePrefixDiscoveryTest extends GraphBaseTest {
   public void failedCandidateAndNextInvocationHaveFreshState() {
     var discovery = discovery(3, false);
     for (int invocation = 0; invocation < 2; invocation++) {
-      var traversal = graph.traversal().V().out("knows").values("name")
-          .optional(__.identity()).asAdmin();
+      var traversal = graph.traversal().V().out("knows").out("created")
+          .optional(__.out("unused")).asAdmin();
       try (var outcome = run(discovery, traversal, cut -> true)) {
         assertThat(outcome.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
         assertThat(outcome.cut()).isEqualTo(2);
@@ -144,8 +150,8 @@ public class PrivatePrefixDiscoveryTest extends GraphBaseTest {
     var shapes = List.of(
         graph.traversal().V().outE("knows").inV().optional(__.out()),
         graph.traversal().V().barrier().out("knows").optional(__.out()),
-        graph.traversal().V().order().by("name").out("knows").limit(1)
-            .values("name").optional(__.identity()));
+        graph.traversal().V().barrier().outE("knows").inV()
+            .out("created").optional(__.out("unused")));
     var cuts = List.of(3, 3, 5);
     for (int i = 0; i < shapes.size(); i++) {
       try (var outcome = run(discovery(), shapes.get(i).asAdmin(), cut -> true)) {
@@ -157,21 +163,189 @@ public class PrivatePrefixDiscoveryTest extends GraphBaseTest {
     assertThat(builds.get()).isEqualTo(3);
   }
 
-  /** A missing recogniser does not flush a deferred hop. A recognised successor can settle it. */
+  /** Observed completions settle a deferred hop, but neither sorted prefix reaches a build. */
   @Test
   public void deferredHopLimitIsOverReportedCompletions() {
     var shapes = List.of(
         graph.traversal().V().order().by("name").out("knows").optional(__.out()),
         graph.traversal().V().order().by("name").out("knows").values("name")
-            .optional(__.identity()));
-    var cuts = List.of(2, 4);
+            .optional(__.is(P.eq("unused"))));
+    var lastCompletions = List.of(2, 4);
     for (int i = 0; i < shapes.size(); i++) {
-      try (var outcome = run(discovery(), shapes.get(i).asAdmin(), cut -> true)) {
-        assertThat(outcome.cut()).isEqualTo(cuts.get(i));
+      var root = shapes.get(i).asAdmin();
+      var completions = new ArrayList<Integer>();
+      GremlinStepWalker.production().walkObserved(root, GremlinStepWalker.WalkInputs.capture(root),
+          completions::add);
+      assertThat(completions.getLast()).isEqualTo(lastCompletions.get(i));
+      try (var outcome = run(discovery(), root, cut -> true)) {
+        assertThat(outcome.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.PREFIX_SORT);
       }
     }
-    assertThat(recognitions).containsExactly(2, 4);
-    assertThat(builds.get()).isEqualTo(2);
+    assertThat(recognitions).isEmpty();
+    assertThat(builds.get()).isZero();
+  }
+
+  /** Replaced scalar and positional fixtures cannot build a plan at their previous cuts. */
+  @Test
+  public void oldScalarAndPositionFixturesRefuseBeforeBuilding() {
+    var scalar = graph.traversal().V().out("knows").values("name")
+        .optional(__.is(P.eq("unused"))).asAdmin();
+    var position = graph.traversal().V().limit(10).optional(__.out()).asAdmin();
+    assertThat(run(discovery(), scalar, cut -> cut == 3).reason())
+        .isEqualTo(PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+    assertThat(run(discovery(), position, cut -> cut == 2).reason())
+        .isEqualTo(PrivatePrefixDiscovery.Reason.PREFIX_POSITION);
+    assertThat(recognitions).isEmpty();
+    assertThat(builds.get()).isZero();
+  }
+
+  /** Increasing runs of non-element cuts require no fresh recognition of any prefix. */
+  @Test
+  public void nonElementCutSearchDoesNotRecognizeEachPrefix() {
+    var work = new ArrayList<List<?>>();
+    for (String kind : List.of("count", "valueMap", "values")) {
+      var reason = kind.equals("valueMap") ? PrivatePrefixDiscovery.Reason.MAP_OUTPUT
+          : PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT;
+      for (int size : List.of(24, 48)) {
+        var root = nonElementCuts(kind, size);
+        try (var refused = run(discovery(), root, cut -> cut > 1)) {
+          assertThat(refused.reason()).isEqualTo(reason);
+          assertThat(refused.plan()).isNull();
+        }
+        work.add(List.of(kind, size, recognitions.size(),
+            recognitions.stream().mapToInt(Integer::intValue).sum()));
+        recognitions.clear();
+      }
+    }
+    assertThat(builds).hasValue(0);
+    assertThat(work).containsExactly(
+        List.of("count", 24, 0, 0), List.of("count", 48, 0, 0),
+        List.of("valueMap", 24, 0, 0), List.of("valueMap", 48, 0, 0),
+        List.of("values", 24, 0, 0), List.of("values", 48, 0, 0));
+  }
+
+  /** A refused longer count cut does not hide the eligible element cut at V(). */
+  @Test
+  public void structurallyRefusedCountDoesNotHideShorterElementCut() {
+    try (var selected = run(discovery(), nonElementCuts("count", 4), cut -> true)) {
+      assertThat(selected.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
+      assertThat(selected.cut()).isEqualTo(1);
+      assertThat(selected.plan()).isNotNull();
+    }
+    assertThat(builds).hasValue(1);
+    assertThat(recognitions).containsExactly(1);
+  }
+
+  /** An unknown structural output may trigger one effective refusal, not a retry at every cut. */
+  @Test
+  public void effectiveOutputRefusalTerminatesCutSearch() {
+    var root = graph.traversal().V().unfold().optional(__.is(P.eq("unused"))).asAdmin();
+    assertThat(new SuffixAdmissionFacts(root).reason(2)).isNull();
+    try (var refused = run(discovery(), root, cut -> true)) {
+      assertThat(refused.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+      assertThat(refused.plan()).isNull();
+    }
+    assertThat(recognitions).containsExactly(2);
+    assertThat(builds).hasValue(0);
+  }
+
+  @Test
+  public void structuralOutputFactsAgreeWithEffectiveWalkerOutput() {
+    var session = YTDBStrategyUtil.resolveYtdbSession(graph.traversal().V().asAdmin());
+    var person = session.createVertexClass("CandidatePerson");
+    person.createProperty("age", PropertyType.INTEGER);
+    person.createProperty("name", PropertyType.STRING);
+    session.createEdgeClass("knows");
+    SoftAssertions.assertSoftly(softly -> {
+      for (boolean hop : List.of(false, true)) {
+        checkOutput(softly, outputContext(hop).valueMap("name"), true,
+            PrivatePrefixDiscovery.Reason.MAP_OUTPUT);
+        checkOutput(softly, outputContext(hop).elementMap("name"), true,
+            PrivatePrefixDiscovery.Reason.MAP_OUTPUT);
+        checkOutput(softly, outputContext(hop).project("name").by("name"), true,
+            PrivatePrefixDiscovery.Reason.MAP_OUTPUT);
+        checkOutput(softly, outputContext(hop).select(Pop.last, "origin", "target"), true,
+            PrivatePrefixDiscovery.Reason.MAP_OUTPUT,
+            PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE);
+        checkOutput(softly, outputContext(hop).select(Pop.last, "origin").by("name"), true,
+            PrivatePrefixDiscovery.Reason.MAP_OUTPUT,
+            PrivatePrefixDiscovery.Reason.NATIVE_MAP_SCOPE);
+        checkOutput(softly, outputContext(hop).group().by("name").by(__.count()), true,
+            PrivatePrefixDiscovery.Reason.MAP_OUTPUT);
+        checkOutput(softly, outputContext(hop).groupCount().by("name"), true,
+            PrivatePrefixDiscovery.Reason.MAP_OUTPUT);
+        checkOutput(softly, outputContext(hop).count(), true,
+            PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+        checkOutput(softly, outputContext(hop).values("age"), true,
+            PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+        checkOutput(softly, outputContext(hop).values("age", "name"), true,
+            PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+        checkOutput(softly, outputContext(hop).values("age").sum(), true,
+            PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+        checkOutput(softly, outputContext(hop).values("age").min(), true,
+            PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+        checkOutput(softly, outputContext(hop).values("age").max(), true,
+            PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+        checkOutput(softly, outputContext(hop).values("age").mean(), true,
+            PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+        checkOutput(softly, outputContext(hop).valueMap("name").barrier(), true,
+            PrivatePrefixDiscovery.Reason.MAP_OUTPUT);
+        checkOutput(softly, outputContext(hop).count().barrier(), true,
+            PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+      }
+      checkOutput(softly, graph.traversal().V().hasLabel("CandidatePerson").as("origin")
+          .select(Pop.last, "origin").fold(), false, PrivatePrefixDiscovery.Reason.MAP_OUTPUT);
+      checkOutput(softly, graph.traversal().V().out("knows").fold(), false,
+          PrivatePrefixDiscovery.Reason.UNSUPPORTED_OUTPUT);
+    });
+  }
+
+  private GraphTraversal<?, ?> outputContext(boolean hop) {
+    var source = graph.traversal().V().as("origin").hasLabel("CandidatePerson");
+    return (hop ? source.out("knows") : source.has("age", 29)).as("target");
+  }
+
+  private static void checkOutput(SoftAssertions softly, GraphTraversal<?, ?> prefix,
+      boolean predicted, PrivatePrefixDiscovery.Reason expected) {
+    checkOutput(softly, prefix, predicted, expected, predicted ? expected : null);
+  }
+
+  private static void checkOutput(SoftAssertions softly, GraphTraversal<?, ?> prefix,
+      boolean predicted, PrivatePrefixDiscovery.Reason expected,
+      PrivatePrefixDiscovery.Reason structural) {
+    String description = prefix.toString();
+    var traversal = prefix.asAdmin();
+    var session = YTDBStrategyUtil.resolveYtdbSession(traversal);
+    try (var scope = PrivatePreparationSchemaScope.open(session)) {
+      var inputs = GremlinStepWalker.WalkInputs.capture(traversal);
+      var translation = GremlinStepWalker.production().walkObserved(traversal, inputs, null);
+      softly.assertThat(translation).as(description).isNotNull();
+      if (translation == null) {
+        return;
+      }
+      var effective = SuffixAdmission.output(translation.outputType(), translation.shaping());
+      softly.assertThat(effective).as("effective %s", description).isEqualTo(expected);
+      int cut = traversal.getSteps().size();
+      prefix.optional(__.is("unused"));
+      var facts = new SuffixAdmissionFacts(traversal);
+      softly.assertThat(facts.predictedOutputRefusal(cut))
+          .as("predicted output %s, effective %s", description, effective)
+          .isEqualTo(predicted ? effective : null);
+      softly.assertThat(facts.reason(cut)).as("structural %s", description).isEqualTo(structural);
+    }
+  }
+
+  private Traversal.Admin<?, ?> nonElementCuts(String kind, int size) {
+    org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal<?, ?> query =
+        graph.traversal().V();
+    for (int i = 0; i < size; i++) {
+      query = switch (kind) {
+        case "count" -> query.count();
+        case "valueMap" -> query.valueMap("age");
+        default -> query.values("next");
+      };
+    }
+    return query.optional(__.is(P.eq("unused"))).asAdmin();
   }
 
   /** Every filter in an open native source run folds, but a transparent barrier closes it. */
@@ -389,7 +563,9 @@ public class PrivatePrefixDiscoveryTest extends GraphBaseTest {
       return GremlinPlanCache.Entry.owned(plan, scope.generation);
     });
     var admissions = new ArrayList<Integer>();
-    var traversal = graph.traversal().V().limit(10).optional(__.out()).asAdmin();
+    ModernGraphFixture.seed(graph,
+        YTDBStrategyUtil.resolveYtdbSession(graph.traversal().V().asAdmin()));
+    var traversal = graph.traversal().V().hasLabel("Person").optional(__.out()).asAdmin();
     var completions = new ArrayList<Integer>();
     GremlinStepWalker.production().walkObserved(traversal,
         GremlinStepWalker.WalkInputs.capture(traversal), completions::add);
@@ -508,7 +684,7 @@ public class PrivatePrefixDiscoveryTest extends GraphBaseTest {
       }, (session, translation, scope) -> {
         throw new AssertionError("structural refusal built a plan");
       });
-      var traversal = shapes.get(i).optional(__.identity()).asAdmin();
+      var traversal = shapes.get(i).optional(__.out("unused")).asAdmin();
       assertThat(run(discovery, traversal, cut -> true).reason()).isEqualTo(reasons.get(i));
     }
     assertThat(recognitions).isEmpty();

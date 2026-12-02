@@ -44,7 +44,7 @@ final class PrivateCandidatePreparation {
 
   record Prepared(PrivatePrefixDiscovery.Reason reason, int extent, boolean cacheHit,
       Map<Object, Object> bindings, @Nullable ResultShaping shaping,
-      @Nullable InternalExecutionPlan plan) implements AutoCloseable {
+      @Nullable InternalExecutionPlan plan, int admissionVisits) implements AutoCloseable {
     @Override
     public void close() {
       if (plan != null) {
@@ -118,17 +118,22 @@ final class PrivateCandidatePreparation {
         return refusal(reason, false);
       }
     }
-    var key = new CandidateKey("private-candidate-v1", policy, safety.oneBulk(),
+    var admission = new SuffixAdmissionFacts(traversal);
+    var key = new CandidateKey("private-candidate-v2:" + admission.signature(), policy,
+        safety.oneBulk(),
         PartialSourceState.configured(traversal), inputs.commandTimeout(), extraction.key());
+    // Parent and repeat markers are not in the key. Skip reuse and publication for them,
+    // but let cold discovery apply its checks in recognition order.
     boolean eligible =
-        declaration == null && session.getTxSchemaState() == null && cache.isEnabled()
-            && extraction.complete();
+        declaration == null && traversal.isRoot() && !PartialSourceState.repeat(traversal)
+            && session.getTxSchemaState() == null && cache.isEnabled() && extraction.complete();
     GremlinPlanCache.Entry<GremlinTranslationTemplate> rejected = null;
     if (eligible) {
+      GremlinStepWalker.rejectReservedPrefixLabels(traversal.getSteps());
       var resident = cache.getTranslationEntry(key, session);
       if (resident != null && cache.getGeneration() == generation
           && resident.value instanceof GremlinTranslationTemplate.Candidate candidate) {
-        var reused = reuse(traversal, session, extraction, candidate, inputs);
+        var reused = reuse(traversal, session, extraction, candidate, inputs, admission);
         if (reused != null) {
           if (cache.getGeneration() == generation) {
             return reused;
@@ -139,14 +144,14 @@ final class PrivateCandidatePreparation {
       }
     }
     var outcome = discovery.discover(traversal, policy.cuts()::contains, session, inputs, true,
-        declaration == null ? null : declaration.cut());
+        declaration == null ? null : declaration.cut(), admission);
     if (outcome.plan() == null) {
       if (eligible && outcome.reason() != PrivatePrefixDiscovery.Reason.PLAN_BUILD_FAILURE) {
         GremlinPlanCache.putTranslation(key,
             new GremlinTranslationTemplate.Candidate(-1, outcome.reason(), null),
             session, generation, rejected);
       }
-      return refusal(outcome.reason(), false);
+      return refusal(outcome.reason(), false, admission.visits());
     }
     Prepared invocation = null;
     GremlinTranslationTemplate.Candidate publication = null;
@@ -179,7 +184,8 @@ final class PrivateCandidatePreparation {
         context.setInputParameters(translation.inputParameters());
         invocation =
             new Prepared(outcome.reason(), outcome.cut(), false, translation.inputParameters(),
-                OrderedFilterBinding.fresh(translation.shaping()), outcome.plan().copy(context));
+                OrderedFilterBinding.fresh(translation.shaping()), outcome.plan().copy(context),
+                admission.visits());
       }
       // Original cleanup and every initialized copy precede cold publication.
       if (publication != null) {
@@ -196,10 +202,11 @@ final class PrivateCandidatePreparation {
 
   @Nullable private static Prepared reuse(Traversal.Admin<?, ?> traversal,
       DatabaseSessionEmbedded session, GremlinShapeExtractor.Extraction extraction,
-      GremlinTranslationTemplate.Candidate candidate, GremlinStepWalker.WalkInputs inputs) {
+      GremlinTranslationTemplate.Candidate candidate, GremlinStepWalker.WalkInputs inputs,
+      SuffixAdmissionFacts admission) {
     var translate = candidate.translation();
     if (translate == null) {
-      return refusal(candidate.reason(), true);
+      return refusal(candidate.reason(), true, admission.visits());
     }
     int extent = candidate.extent();
     if (extent <= 0 || extent > traversal.getSteps().size()) {
@@ -208,6 +215,11 @@ final class PrivateCandidatePreparation {
     var rules = new PartialCutRules(traversal.getSteps());
     if (rules.splitsFold(extent) || rules.splitsOrder(extent) || rules.hasIdentifiers(extent)
         || rules.multiPlan(extent)) {
+      return null;
+    }
+    if (extent < traversal.getSteps().size()
+        && (admission.reason(extent) != null
+            || SuffixAdmission.output(translate.outputType(), translate.shaping()) != null)) {
       return null;
     }
     var prefix = prefix(traversal, extraction, extent, inputs);
@@ -225,7 +237,7 @@ final class PrivateCandidatePreparation {
     var context = new BasicCommandContext(session);
     context.setInputParameters(prefix.bindings());
     return new Prepared(candidate.reason(), extent, true, prefix.bindings(), shaping,
-        translate.planTemplate().copy(context));
+        translate.planTemplate().copy(context), admission.visits());
   }
 
   private static GremlinShapeExtractor.Extraction prefix(Traversal.Admin<?, ?> traversal,
@@ -242,6 +254,11 @@ final class PrivateCandidatePreparation {
   }
 
   private static Prepared refusal(PrivatePrefixDiscovery.Reason reason, boolean cacheHit) {
-    return new Prepared(reason, -1, cacheHit, Map.of(), null, null);
+    return refusal(reason, cacheHit, 0);
+  }
+
+  private static Prepared refusal(PrivatePrefixDiscovery.Reason reason, boolean cacheHit,
+      int admissionVisits) {
+    return new Prepared(reason, -1, cacheHit, Map.of(), null, null, admissionVisits);
   }
 }
