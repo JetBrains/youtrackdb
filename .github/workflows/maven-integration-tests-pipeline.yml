@@ -1,20 +1,12 @@
 name: Java CI/CD Integration Tests Pipeline
 on:
   workflow_dispatch:
-  push:
-    branches: [ "develop" ]
   schedule:
     # Run at 2 AM CET (1 AM UTC)
     - cron: '0 1 * * *'
 
-# Concurrency policy is trigger-dependent:
-#   - push / schedule: cancel-in-progress=false. A new run does NOT kill the
-#     running build; it becomes "pending" and starts only after the current
-#     build finishes. GitHub keeps at most one pending run per group, so a
-#     burst of pushes collapses to the latest commit — the queued run checks
-#     out the develop tip, so it always tests the last change.
-#   - workflow_dispatch: cancel-in-progress=true. A manual trigger cancels the
-#     in-progress (and any pending) run and starts immediately.
+# A scheduled run waits for the current run. GitHub queues at most one run per group.
+# A manual start cancels the current and queued runs in its group.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
@@ -58,9 +50,8 @@ jobs:
           # 2. Get the current commit SHA (on develop)
           CURRENT_SHA=$(git rev-parse HEAD)
 
-          # 3. Find the latest successful push or scheduled run on develop. Both
-          # tested and deployed; a manual dispatch can succeed without notifying
-          # YouTrack, so it must not become the skip or notification boundary.
+          # 3. Find the latest successful scheduled run or historical push run on develop.
+          # Manual runs never set the starting point for skipping tests or updating YouTrack.
           # Filter by event on the server: --limit applies before client-side jq.
           PUSH_SUCCESS=$(gh run list --branch develop \
             --workflow "Java CI/CD Integration Tests Pipeline" \
@@ -148,11 +139,8 @@ jobs:
         # the test-linux diagnostics upload in maven-pipeline.yml): always() still makes the
         # upload ELIGIBLE after the job timeout, and the upload is ordered before the heavy
         # publish step so it is LIKELY to finish — but on this job that remains best-effort
-        # inside GitHub's roughly five minutes of forced-termination time, because only a
-        # step-level timeout removes that time box. That is the trade accepted here: a
-        # best-effort upload on a 600-minute nightly, versus a step cap that could kill runs
-        # which legitimately need more than 360 minutes. The small-cache job in
-        # maven-pipeline.yml keeps its step timeout because 105 is comfortably in range.
+        # within GitHub's roughly five minutes of forced termination after the 360-minute
+        # job limit. The small-cache job in maven-pipeline.yml has a 105-minute step limit.
         run: ./mvnw -s .github/workflows/settings.xml ${{ matrix.maven_goals }} -B ${{ matrix.mvn_opts }}
         env:
           MAVEN_MIRROR_USERNAME: ${{ secrets.MAVEN_MIRROR_USERNAME }}
@@ -528,10 +516,8 @@ jobs:
 
   # ------------------------------------------------------------------
   # JOB: DEPLOY
-  # Publishes artifacts to Maven Central, gated on the integration
-  # tests passing. Runs on develop pushes, the nightly schedule, and
-  # manual dispatch. Runs alongside merge-to-main after all test jobs pass.
-  # Uses JDK 21.
+  # Publishes artifacts to Maven Central after every test job passes.
+  # Runs on the nightly schedule and on manual starts. Uses JDK 21.
   # ------------------------------------------------------------------
   deploy:
     name: Deploy Artifacts
@@ -598,8 +584,8 @@ jobs:
   # Fixed state. Issues already in a resolved state are skipped, so a
   # Verified/Closed issue is never re-opened and re-runs are idempotent.
   #
-  # Push and schedule only: a manual workflow_dispatch may test an arbitrary
-  # branch while publishing develop, so it must not mutate the issue tracker.
+  # Scheduled runs update issues. Manual runs can test another branch while
+  # publishing develop, so they must not update issues.
   # Skipped entirely when no prior successful push or scheduled run exists,
   # and when the current commit equals that last successful run's SHA.
   #
@@ -689,8 +675,7 @@ jobs:
     # transition rejected — not a code/test regression, so we page at low
     # severity (:warning:) and never dispatch the CI Fix Agent. always()
     # is required so this job still runs after its dependency failed;
-    # update-youtrack only runs on push or schedule, so its result is
-    # 'skipped' on dispatch (or when the range guard excludes the job).
+    # update-youtrack skips manual runs and runs without a new commit range.
     if: always() && needs.update-youtrack.result == 'failure'
     runs-on: ubuntu-latest-8-cores-x64-public
     permissions: {}
