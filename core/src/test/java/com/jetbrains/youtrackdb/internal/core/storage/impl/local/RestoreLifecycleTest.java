@@ -38,6 +38,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Featu
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBootstrapMetadata;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
@@ -1472,10 +1473,10 @@ public class RestoreLifecycleTest {
         try (var units = Files.list(backup)) {
           for (var unit : units.toList()) {
             var bytes = Files.readAllBytes(unit);
-            var tail = bytes.length - 122;
+            var tail = bytes.length - 126;
             java.nio.ByteBuffer.wrap(bytes).putInt(bytes.length - 16, 25);
             java.nio.ByteBuffer.wrap(bytes).putLong(tail,
-                DiskStorage.XX_HASH_64.hash(bytes, tail + 8, 106, 0x4D45544144415441L));
+                DiskStorage.XX_HASH_64.hash(bytes, tail + 8, 110, 0x4D45544144415441L));
             java.nio.ByteBuffer.wrap(bytes).putLong(bytes.length - 8,
                 DiskStorage.XX_HASH_64.hash(bytes, 0, bytes.length - 8, DiskStorage.XX_HASH_SEED));
             Files.write(unit, bytes);
@@ -1954,6 +1955,7 @@ public class RestoreLifecycleTest {
       throws Exception {
     var process = new ProcessBuilder(
         Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+        "-Dyoutrackdb.storage.diskCache.pageSize=" + ProcessPageSize.kibibytes(),
         "-cp",
         System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
         RestoreLifecycleTest.class.getName(), databasesPath.toString(),
