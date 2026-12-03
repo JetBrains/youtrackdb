@@ -10160,9 +10160,11 @@ public abstract class AbstractStorage
               writeCache.internalFileId(fileDeletedWALRecord.getFileId()))) {
             continue;
           }
-          if (writeCache.supportsIdentityRecovery()
-              || writeCache.exists(fileDeletedWALRecord.getFileId())) {
-            readCache.deleteFile(fileDeletedWALRecord.getFileId(), writeCache);
+          final long fileId = fileDeletedWALRecord.getFileId();
+          if (writeCache.supportsIdentityRecovery()) {
+            readCache.deleteFileForReplay(fileId, writeCache);
+          } else if (writeCache.exists(fileId)) {
+            readCache.deleteFile(fileId, writeCache);
           }
         }
         case FileCreatedWALRecord fileCreatedCreatedWALRecord -> {

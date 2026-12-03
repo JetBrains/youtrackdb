@@ -463,6 +463,14 @@ public interface WriteCache {
 
   void deleteFile(long fileId) throws IOException;
 
+  /**
+   * Redoes a committed drop in an identity-based layout. The default calls the ordinary delete.
+   * A normal return does not guarantee that the cache physically removed the file.
+   */
+  default void deleteFileForReplay(long fileId) throws IOException {
+    deleteFile(fileId);
+  }
+
   /** Whether a commit-time drop with an end record position hides a file instead of unlinking it. */
   default boolean supportsCommitDropHide() {
     return false;

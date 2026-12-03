@@ -1062,6 +1062,14 @@ public final class LockFreeReadCache implements ReadCache {
   }
 
   @Override
+  public void deleteFileForReplay(long fileId, WriteCache writeCache) throws IOException {
+    fileId = AbstractWriteCache.checkFileIdCompatibility(writeCache.getId(), fileId);
+
+    clearFile(fileId, writeCache);
+    writeCache.deleteFileForReplay(fileId);
+  }
+
+  @Override
   public void deleteFile(long fileId, WriteCache writeCache, LogSequenceNumber dropEndLsn)
       throws IOException {
     fileId = AbstractWriteCache.checkFileIdCompatibility(writeCache.getId(), fileId);

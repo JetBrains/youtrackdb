@@ -2960,15 +2960,28 @@ public final class WOWCache extends AbstractWriteCache
     return loadOrAddGapFillBranchInvocations.sum();
   }
 
+  private enum DeletePolicy {
+    LIVE, REPLAY, TASK
+  }
+
   @Override
   public void deleteFile(final long fileId) throws IOException {
+    deleteFile(fileId, DeletePolicy.LIVE);
+  }
+
+  @Override
+  public void deleteFileForReplay(long fileId) throws IOException {
+    deleteFile(fileId, DeletePolicy.REPLAY);
+  }
+
+  private void deleteFile(long fileId, DeletePolicy policy) throws IOException {
     final var intFileId = extractFileId(fileId);
     if (intFileId <= 0) {
       throw new IllegalArgumentException("Internal file identifier must be positive");
     }
 
     if (logicalFiles != null) {
-      orderedDeleteFile(fileId, intFileId);
+      orderedDeleteFile(fileId, intFileId, policy);
       return;
     }
 
@@ -3049,7 +3062,8 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
-  private void orderedDeleteFile(long fileId, int intFileId) throws IOException {
+  private void orderedDeleteFile(long fileId, int intFileId, DeletePolicy policy)
+      throws IOException {
     FileLifecycleStep.requireCaller(commitExecutor());
     try (var step = new FileLifecycleStep(storageName, "File data removal")) {
       filesLock.acquireWriteLock();
@@ -3058,7 +3072,9 @@ public final class WOWCache extends AbstractWriteCache
         if (isCommitDroppedFile(intFileId)) {
           return;
         }
-        final var future = submitDeleteStep(fileId);
+        final var future = policy == DeletePolicy.REPLAY
+            ? commitExecutor().submit(() -> executeDeleteFile(fileId, policy))
+            : submitDeleteStep(fileId);
         final RawPair<String, String> file;
         try {
           file = step.awaitCompletion(future);
@@ -3083,7 +3099,7 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   Future<RawPair<String, String>> submitDeleteStep(long fileId) {
-    return commitExecutor().submit(() -> executeDeleteFile(fileId, true));
+    return commitExecutor().submit(() -> executeDeleteFile(fileId, DeletePolicy.LIVE));
   }
 
   private void finishDeleteFile(int intFileId, @Nullable RawPair<String, String> file)
@@ -7458,11 +7474,11 @@ public final class WOWCache extends AbstractWriteCache
 
   @Nullable public RawPair<String, String> executeDeleteFile(long externalFileId)
       throws IOException, java.lang.InterruptedException {
-    return executeDeleteFile(externalFileId, false);
+    return executeDeleteFile(externalFileId, DeletePolicy.TASK);
   }
 
   @Nullable private RawPair<String, String> executeDeleteFile(long externalFileId,
-      boolean repairUnlinkFailure) throws IOException, InterruptedException {
+      DeletePolicy policy) throws IOException, InterruptedException {
     final var internalFileId = extractFileId(externalFileId);
     final var fileId = composeFileId(id, internalFileId);
     if (isCommitDroppedFile(internalFileId)) {
@@ -7489,18 +7505,24 @@ public final class WOWCache extends AbstractWriteCache
       final var removed = files.remove(fileId);
       final var owner = pendingCreationHandles.remove(internalFileId);
       final var file = removed != null ? removed : createFileHandle(name, internalFileId);
+      final Exception refusal;
       try {
-        file.delete();
-      } catch (NoSuchFileException missingFile) {
-        // A missing path still needs logical deletion.
-      } catch (IOException | RuntimeException | Error unlinkFailure) {
-        if (repairUnlinkFailure && removed != null) {
-          repairFailedUnlink(fileId, internalFileId, removed, owner, unlinkFailure);
+        refusal = unlinkPageFile(file, policy);
+      } catch (IOException | RuntimeException | Error failure) {
+        if (policy != DeletePolicy.TASK && removed != null) {
+          repairFailedUnlink(fileId, internalFileId, removed, owner, failure);
         }
-        throw unlinkFailure;
+        throw failure;
       }
-      pageRetentionState.discardAfterRemoval(fileId, 0);
+      if (refusal == null) {
+        pageRetentionState.discardAfterRemoval(fileId, 0);
+      }
       logicalFiles.delete(name, internalFileId);
+      if (refusal != null) {
+        LogManager.instance().warn(this,
+            "%s: cannot unlink dropped page file %s (file id %d)", refusal,
+            storageName, storagePath.resolve(file.getName()), fileId);
+      }
       // Preserve the removed-handle result for whole-database deletion inventory.
       // Layout 28 records deletion only in the logical table, never in the legacy map.
       return registered == null ? null : new RawPair<>(file.getName(), name);
@@ -7527,6 +7549,20 @@ public final class WOWCache extends AbstractWriteCache
       return new RawPair<>(fileClassic.getName(), name);
     }
 
+    return null;
+  }
+
+  @Nullable private static Exception unlinkPageFile(File file, DeletePolicy policy)
+      throws IOException, InterruptedException {
+    try {
+      if (policy == DeletePolicy.REPLAY) {
+        // Layout 28 admits only canonical AsyncFile handles.
+        return ((AsyncFile) file).deleteForReplay();
+      }
+      file.delete();
+    } catch (NoSuchFileException missing) {
+      // A missing path still needs logical deletion, even if close reports it.
+    }
     return null;
   }
 
