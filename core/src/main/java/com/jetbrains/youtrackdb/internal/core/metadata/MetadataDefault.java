@@ -152,6 +152,11 @@ public class MetadataDefault implements MetadataInternal {
     this.immutableSchema = schema.makeSnapshot();
   }
 
+  /** Returns the pinned view without falling back to snapshot creation. */
+  @Nullable public ImmutableSchema getPinnedSchemaSnapshot() {
+    return immutableSchema;
+  }
+
   @Nullable public ImmutableSchema getImmutableSchemaSnapshot() {
     if (immutableSchema == null) {
       if (schema == null) {

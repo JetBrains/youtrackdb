@@ -12,6 +12,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStr
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphCountStrategy;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphMatchStepStrategy;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphStepStrategy;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ViewIdentity;
 import com.jetbrains.youtrackdb.internal.core.sql.ResolvedOrderByNullsPlacement;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.NativeStartEvidence;
@@ -487,6 +488,7 @@ public final class GremlinToMatchStrategy
     var runtimeStart = runtimeStartEnabled && evaluateRuntimeStart
         ? RuntimeRidStartEligibility.evaluate(traversal, true) : null;
     var eligible = session.getTxSchemaState() == null && cache.isEnabled();
+    var cacheScope = new CacheScope(generation, eligible, session);
     // Resolve all order settings once for this compilation. The shape key below and the walk
     // further down both read these values. Two independent reads could straddle a runtime flip
     // and file a plan built under one setting under the other setting's key, in a cache that is
@@ -531,11 +533,11 @@ public final class GremlinToMatchStrategy
       if (populateTranslationCache && eligible
           && (emitted == null ? extraction.complete() : emitted.complete())) {
         var lookupKey = emitted == null ? extraction.lookupKey() : emitted.lookupKey();
-        var cached = cache.getTranslationInternal(lookupKey, session, generation);
+        var cached = cache.getTranslationInternal(lookupKey, session, cacheScope);
         if (cached != null && lookupKey instanceof GremlinShapeBuffer) {
           GremlinShapeBuffer.count(counters -> counters.hits++);
         }
-        if (cache.getGeneration() != generation) {
+        if (!cache.canUse(session, cacheScope)) {
           cached = null;
         }
         if (cached instanceof GremlinTranslationTemplate.Decline) {
@@ -545,7 +547,7 @@ public final class GremlinToMatchStrategy
         if (cached instanceof GremlinTranslationTemplate.Translate translate) {
           // Complete structural identity needs no MATCH bindings for a resident native decision.
           if (translate.decision().plain() && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())
-              && cache.getGeneration() == generation) {
+              && cache.canUse(session, cacheScope)) {
             metrics.recordRuleNative();
             return;
           }
@@ -556,12 +558,12 @@ public final class GremlinToMatchStrategy
               && extraction.propertyMapBulkingCapacity()
                   == translate.shaping().propertyMapBulkingCapacity()
                       ? OrderedFilterBinding.fromExtraction(translate.shaping(), extraction) : null;
-          if (boundShaping != null && cache.getGeneration() == generation) {
+          if (boundShaping != null && cache.canUse(session, cacheScope)) {
             spliceFromTranslationCache(traversal, translate, extraction.bindings(), boundShaping);
             metrics.recordSuccess();
             return;
           }
-          // Invalidation can race binding harvest. Stale generations are ordinary misses.
+          // Metadata can change during binding harvest. A stale stamp is an ordinary miss.
           if (boundShaping == null) {
             reportAgreementFailure("Translation cache binding agreement failed", session);
           }
@@ -574,12 +576,11 @@ public final class GremlinToMatchStrategy
       if (translation == null) {
         if (populateTranslationCache && eligible && extraction.complete()) {
           GremlinPlanCache.putTranslation(
-              extraction.key(), new GremlinTranslationTemplate.Decline(), session, generation);
+              extraction.key(), new GremlinTranslationTemplate.Decline(), session, cacheScope);
         }
         metrics.recordDeclineTraversal(traversal);
         return;
       }
-      var cacheScope = new CacheScope(generation, eligible);
       if (applyTranslation(traversal, session, translation, cacheScope, extraction, polymorphic)) {
         metrics.recordSuccess();
       } else {
@@ -792,7 +793,7 @@ public final class GremlinToMatchStrategy
         reportAgreementFailure("Ordered expand contradicts extraction absence", session);
       }
       boolean retentionEligible = populateTranslationCache && cacheScope.eligible
-          && planned.generation == cacheScope.generation
+          && planned.generation == cacheScope.generation && planned.view == cacheScope.view
           && copyOnOpen && extraction.complete() && absenceAgrees;
       boolean bindingsAgree = false;
       if (retentionEligible) {
@@ -810,7 +811,7 @@ public final class GremlinToMatchStrategy
       // The structural pass traverses the whole plan before optional native planning.
       boolean proofEligible = retentionEligible && bindingsAgree
           && translation.cacheEligible() && polymorphic
-          && GremlinPlanCache.instance(session).getGeneration() == cacheScope.generation;
+          && GremlinPlanCache.instance(session).canUse(session, cacheScope);
       if (proofEligible && !decision.plain()) {
         var candidate = PlainBoundaryClassifier.classify(plan, translation, null, null, true);
         if (candidate.plain()
@@ -854,7 +855,7 @@ public final class GremlinToMatchStrategy
                 translation.inputParameters().size(),
                 translation.hasContributions(),
                 decision, extraction.runtimeRidSlot()),
-            session, cacheScope.generation);
+            session, cacheScope);
         if (resident instanceof GremlinTranslationTemplate.Translate winner) {
           decision = winner.decision();
           retainedDecision = true;
@@ -892,14 +893,31 @@ public final class GremlinToMatchStrategy
     }
   }
 
-  /** Immutable cache permission and generation captured before extraction. */
+  /** Cache permission and metadata stamp captured before extraction. */
   static final class CacheScope {
     final long generation;
     final boolean eligible;
+    @Nullable final ViewIdentity view;
 
-    CacheScope(long generation, boolean eligible) {
+    CacheScope(long generation, boolean eligible, DatabaseSessionEmbedded session) {
       this.generation = generation;
       this.eligible = eligible;
+      this.view = eligible && session.getTxSchemaState() == null ? readView(session) : null;
+    }
+
+    private static ViewIdentity readView(DatabaseSessionEmbedded session) {
+      var metadata = session.getMetadata();
+      var pinned = metadata.getPinnedSchemaSnapshot();
+      return pinned == null ? metadata.getSchema().committedViewIdentity() : pinned.viewIdentity();
+    }
+
+    boolean currentView(DatabaseSessionEmbedded session) {
+      if (view == null || session.getTxSchemaState() != null) {
+        return false;
+      }
+      var pinned = session.getMetadata().getPinnedSchemaSnapshot();
+      return (pinned == null || pinned.viewIdentity() == view)
+          && view == session.getSharedContext().getSchema().currentViewIdentity();
     }
   }
 
@@ -931,16 +949,15 @@ public final class GremlinToMatchStrategy
     var inputs = requireInputs(translation);
     var fingerprint = GremlinPlanFingerprint.fingerprint(inputs, translation.shaping());
     var cache = GremlinPlanCache.instance(session);
-    var cached = cache.planEntry(fingerprint, session, generation);
+    var cached = cache.planEntry(fingerprint, session, cacheScope);
     if (cached != null) {
       return cached;
     }
     var plan = buildPlanUncached(session, inputs, translation.inputParameters());
     if (cache.getInvalidationCounter() == generation) {
-      cache.putInternal(fingerprint, plan, session, generation);
+      cache.putInternal(fingerprint, plan, session, cacheScope);
     }
-    var stored =
-        session.getTxSchemaState() == null ? cache.peekEntry(fingerprint, generation) : null;
+    var stored = cache.peekEntry(fingerprint, session, cacheScope);
     if (stored != null) {
       plan.close();
       return stored;
