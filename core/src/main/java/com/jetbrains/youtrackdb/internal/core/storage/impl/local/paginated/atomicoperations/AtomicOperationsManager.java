@@ -104,6 +104,29 @@ public class AtomicOperationsManager {
 
   private final AtomicOperationIdGen idGen;
   private final ScalableRWLock segmentLock = new ScalableRWLock();
+  private final RegistrationCutoffSource registrationCutoffSource = new RegistrationCutoffSource();
+
+  // Only the manager can create a cutoff source. It always samples the same lock and ID
+  // generator that the manager uses to allocate and register operations.
+  final class RegistrationCutoffSource {
+
+    private RegistrationCutoffSource() {
+    }
+
+    long sampleFor(AtomicOperationsTable destination) {
+      if (destination != atomicOperationsTable) {
+        throw new IllegalArgumentException("Cutoff source belongs to a different operation table");
+      }
+      // Once sampled, every allocated ID through this cutoff has registered or failed
+      // registration. Release the lock before the table scans so writers can register again.
+      segmentLock.sharedLock();
+      try {
+        return idGen.getLastId();
+      } finally {
+        segmentLock.sharedUnlock();
+      }
+    }
+  }
 
   private final OperationsFreezer writeOperationsFreezer = new OperationsFreezer();
   private final AtomicOperationsTable atomicOperationsTable;
@@ -135,22 +158,7 @@ public class AtomicOperationsManager {
   }
 
   public AtomicOperation startAtomicOperation() {
-    // Read lastId under segmentLock to guarantee that all operations with
-    // commitTs <= lastId have already been registered in the operations table
-    // (via startOperation). Without this lock, a concurrent writer thread could
-    // have called idGen.nextId() (volatile write) but not yet called
-    // startOperation(), causing the snapshot scan to miss the in-progress
-    // operation. The reader would then treat the writer's commitTs as visible
-    // (below the snapshot boundary), violating snapshot isolation when the
-    // writer commits between two reads within the same transaction.
-    final long lastId;
-    segmentLock.sharedLock();
-    try {
-      lastId = idGen.getLastId();
-    } finally {
-      segmentLock.sharedUnlock();
-    }
-    var snapshot = atomicOperationsTable.snapshotAtomicOperationTableState(lastId);
+    var snapshot = atomicOperationsTable.snapshotWithRegistrationCutoff(registrationCutoffSource);
     return new AtomicOperationBinaryTracking(storage, readCache, writeCache, writeAheadLog,
         storage.getId(),
         snapshot, storage.getSharedSnapshotIndex(), storage.getVisibilityIndex(),
