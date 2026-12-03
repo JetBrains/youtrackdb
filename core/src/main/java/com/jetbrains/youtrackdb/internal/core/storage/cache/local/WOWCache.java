@@ -2119,14 +2119,16 @@ public final class WOWCache extends AbstractWriteCache
 
   private void doPutInCache(final CachePointer dataPointer, final PageKey pageKey,
       @Nullable LogicalPageFileTable.State state) {
-    final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
-    try {
+    if (state == null) {
       writeCachePages.put(pageKey, dataPointer);
-      if (state != null) {
+    } else {
+      final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
+      try {
+        writeCachePages.put(pageKey, dataPointer);
         cachedPageCoverage.add(pageKey.fileId, pageKey.pageIndex, state.extents());
+      } finally {
+        coverageLock.unlock();
       }
-    } finally {
-      coverageLock.unlock();
     }
 
     writeCacheSize.incrementAndGet();
@@ -5289,12 +5291,16 @@ public final class WOWCache extends AbstractWriteCache
           // modifications to this page key.
           pagePointer.decrementWritersReferrer();
 
-          final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
-          try {
+          if (logicalFiles == null) {
             entryIterator.remove();
-            cachedPageCoverage.remove(pageKey.fileId, pageKey.pageIndex);
-          } finally {
-            coverageLock.unlock();
+          } else {
+            final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
+            try {
+              entryIterator.remove();
+              cachedPageCoverage.remove(pageKey.fileId, pageKey.pageIndex);
+            } finally {
+              coverageLock.unlock();
+            }
           }
         } finally {
           groupLock.unlock();
@@ -5523,6 +5529,8 @@ public final class WOWCache extends AbstractWriteCache
     // Copying removes dirty entries, but images stay cached until the final write. Exclude
     // those images from later segment passes that probe cached publication barriers.
     final var selectedPages = new HashSet<PageKey>();
+    // Share the allowance across plans, including visits to pages copied by earlier plans.
+    long coverageBudget = pagesFlushLimit;
 
     var chunks = new ArrayList<ArrayList<WritePageContainer>>(16);
     var chunk = new ArrayList<WritePageContainer>(16);
@@ -5535,7 +5543,7 @@ public final class WOWCache extends AbstractWriteCache
     fileIdSizeMap.defaultReturnValue(-1);
 
     LogSequenceNumber maxFullLogLSN = null;
-    flushCycle : while (chunksSize < pagesFlushLimit) {
+    flushCycle : while (chunksSize < pagesFlushLimit && coverageBudget > 0) {
       final var segmentPages = localDirtyPagesBySegment.get(currentSegment);
 
       if (segmentPages == null) {
@@ -5607,10 +5615,11 @@ public final class WOWCache extends AbstractWriteCache
       long lastFileId = -1;
 
       if (logicalFiles != null) {
-        final var protectedKeys =
-            precedingCachedPages(pageKeysToFlush, pagesFlushLimit - chunksSize, selectedPages);
+        final var plan = precedingCachedPages(
+            pageKeysToFlush, pagesFlushLimit - chunksSize, coverageBudget, selectedPages);
+        coverageBudget = plan.remainingVisits();
         pageKeysToFlush.clear();
-        for (final var protectedKeysIterator = protectedKeys.iterator();
+        for (final var protectedKeysIterator = plan.keys().iterator();
             protectedKeysIterator.hasNext()
                 && pageKeysToFlush.size() < pagesFlushLimit - chunksSize;) {
           pageKeysToFlush.add(protectedKeysIterator.next());
@@ -6159,12 +6168,16 @@ public final class WOWCache extends AbstractWriteCache
             if (pageFrame != null && pageFrame.validate(chunkPage.pageStamp)
                 && isPagePublished(pointer)) {
               final CachePointer removed;
-              final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
-              try {
+              if (logicalFiles == null) {
                 removed = writeCachePages.remove(pageKey);
-                cachedPageCoverage.remove(pageKey.fileId, pageKey.pageIndex);
-              } finally {
-                coverageLock.unlock();
+              } else {
+                final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
+                try {
+                  removed = writeCachePages.remove(pageKey);
+                  cachedPageCoverage.remove(pageKey.fileId, pageKey.pageIndex);
+                } finally {
+                  coverageLock.unlock();
+                }
               }
               if (removed == null) {
                 throw new IllegalStateException("Page is not found in write cache");
@@ -6580,32 +6593,49 @@ public final class WOWCache extends AbstractWriteCache
       int internalFileId, LogicalPageFileTable.Extents token, long completedPrefix) {
   }
 
+  private record SelectionPlan(TreeSet<PageKey> keys, long remainingVisits) {
+  }
+
   /**
-   * Includes cached publication barriers in the protected copy phase, even when the read cache
-   * still owns them or their WAL segment is newer than the selected upper page.
+   * Keeps dirty seeds and includes their cached predecessors, even when the read cache still
+   * owns a predecessor or its WAL segment is newer. Every copy lookup is for a seed or a
+   * visited coverage entry.
    */
-  private TreeSet<PageKey> precedingCachedPages(Iterable<PageKey> selected, long limit,
-      Set<PageKey> alreadySelected) {
+  private SelectionPlan precedingCachedPages(Iterable<PageKey> selected, long seedLimit,
+      long remainingVisits, Set<PageKey> alreadySelected) {
     final var result = new TreeSet<PageKey>();
-    final var upperByFile = new Int2LongOpenHashMap();
+    final var upperByFile = new TreeMap<Integer, Long>();
     for (final var key : selected) {
-      result.add(key);
-      upperByFile.merge(key.fileId, key.pageIndex, Math::max);
-      if (result.size() >= limit) {
+      if (result.size() >= seedLimit) {
         break;
       }
+      result.add(key);
+      upperByFile.merge(key.fileId, key.pageIndex, Math::max);
     }
-    // Probe only unpublished positions below this bounded selection, not unrelated cached pages.
-    for (final var entry : upperByFile.int2LongEntrySet()) {
-      final int fileId = entry.getIntKey();
-      for (long page = logicalState(fileId).diskExtent(); page < entry.getLongValue(); page++) {
+    for (final var entry : upperByFile.entrySet()) {
+      final int fileId = entry.getKey();
+      final long upper = entry.getValue();
+      final var state = logicalState(fileId);
+      if (state == null || state.diskExtent() >= upper) {
+        continue;
+      }
+      final var pages = cachedPageCoverage.scanThrough(
+          fileId, state.extents(), state.diskExtent(), upper, remainingVisits);
+      for (final long page : pages) {
         final var key = new PageKey(fileId, page);
-        if (!alreadySelected.contains(key) && writeCachePages.containsKey(key)) {
+        if (page < upper && !alreadySelected.contains(key)) {
           result.add(key);
         }
       }
+      remainingVisits -= pages.size();
+      if (remainingVisits == 0) {
+        // Only the prefix up to the last visited entry (or upper seed) is proven.
+        final long last = Math.min(upper, pages.getLast());
+        result.tailSet(new PageKey(fileId, last), false).clear();
+        break;
+      }
     }
-    return result;
+    return new SelectionPlan(result, remainingVisits);
   }
 
   private void flushExclusiveWriteCache(final CountDownLatch latch, long pagesToFlushLimit)
@@ -6658,8 +6688,12 @@ public final class WOWCache extends AbstractWriteCache
     long lastFileId = -1;
     long lastPageIndex = -1;
 
+    // Reserve visits for the exclusive seeds and for read-cache-owned predecessors. The
+    // exclusive count bounds the seeds, but does not include those predecessors.
     var iterator = (logicalFiles == null ? exclusiveWritePages
-        : precedingCachedPages(exclusiveWritePages, pagesToFlushLimit, Set.of())).iterator();
+        : precedingCachedPages(exclusiveWritePages, pagesToFlushLimit,
+            2 * Math.min(pagesToFlushLimit, Long.MAX_VALUE / 2), Set.of()).keys())
+        .iterator();
     flushCycle : while (flushedPages < pagesToFlushLimit) {
       // if nothing to flush we should add the last gathered chunk and stop cycle.
       if (!iterator.hasNext()) {
