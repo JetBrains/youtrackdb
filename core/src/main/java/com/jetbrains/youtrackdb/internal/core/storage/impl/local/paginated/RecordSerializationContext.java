@@ -26,7 +26,8 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkBagPointer;
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.function.Predicate;
+import java.util.function.BiFunction;
+import java.util.function.Consumer;
 
 /**
  * Accumulates record serialization operations and executes them within an atomic operation.
@@ -36,6 +37,9 @@ import java.util.function.Predicate;
 public class RecordSerializationContext {
   @FunctionalInterface
   public interface TreeWriteObserver {
+
+    default void beforeWrite(LinkBagPointer pointer, RID primary, RID secondary, int count) {
+    }
 
     void observe(LinkBagPointer pointer, RID primary, RID secondary, int count, boolean inserted);
   }
@@ -54,19 +58,37 @@ public class RecordSerializationContext {
     operations.clear();
   }
 
+  public int checkpoint() {
+    return operations.size();
+  }
+
+  public void forEachSince(int checkpoint, Consumer<RecordSerializationOperation> consumer) {
+    int added = operations.size() - checkpoint;
+    var iterator = operations.iterator();
+    for (int i = 0; i < added; i++) {
+      consumer.accept(iterator.next());
+    }
+  }
+
   /** Returns false if an operation can have effects that the observer cannot account for. */
   public boolean executeOperations(AtomicOperation atomicOperation, AbstractStorage storage,
-      Predicate<LinkBagPointer> watch, TreeWriteObserver observer) {
+      BiFunction<RecordSerializationOperation, LinkBagPointer, TreeWriteObserver> observers,
+      Runnable onUnknownOperation) {
     boolean allEffectsKnown = true;
     for (var operation : operations) {
       if (operation.getClass() == LinkBagUpdateSerializationOperation.class) {
         var update = (LinkBagUpdateSerializationOperation) operation;
-        update.execute(atomicOperation, storage, watch.test(update.pointer()) ? observer : null);
+        update.execute(atomicOperation, storage, observers.apply(update, update.pointer()));
       } else {
         if (operation.getClass() == LinkBagDeleteSerializationOperation.class) {
-          observer.observe(((LinkBagDeleteSerializationOperation) operation).pointer(),
-              null, null, 0, false);
+          var pointer = ((LinkBagDeleteSerializationOperation) operation).pointer();
+          var observer = observers.apply(operation, pointer);
+          if (observer != null) {
+            observer.beforeWrite(pointer, null, null, 0);
+            observer.observe(pointer, null, null, 0, false);
+          }
         } else {
+          onUnknownOperation.run();
           allEffectsKnown = false;
         }
         operation.execute(atomicOperation, storage);

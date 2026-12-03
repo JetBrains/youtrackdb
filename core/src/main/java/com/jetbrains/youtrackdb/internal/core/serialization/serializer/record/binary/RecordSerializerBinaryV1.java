@@ -513,6 +513,51 @@ public class RecordSerializerBinaryV1 implements EntitySerializer {
     return valueOffset == record.length ? fields : null;
   }
 
+  /** Rewrites external bag sizes without materializing values or queuing tree writes. */
+  public static byte[] rewriteBagSizes(byte[] record, Map<String, FieldSlice> fields,
+      Map<String, Integer> sizes) {
+    var input = new BytesContainer(record).skip(1);
+    VarIntSerializer.readAsInteger(input);
+    var header = new BytesContainer();
+    var values = new BytesContainer();
+    for (var field : fields.entrySet()) {
+      var slice = field.getValue();
+      int nameStart = input.offset;
+      int token = VarIntSerializer.readAsInteger(input);
+      if (token > 0) {
+        input.skip(token);
+      }
+      copyBytes(header, record, nameStart, input.offset - nameStart);
+      VarIntSerializer.readAsInteger(input);
+
+      int start = values.offset;
+      var size = sizes.get(field.getKey());
+      if (size == null) {
+        copyBytes(values, record, slice.offset(), slice.length());
+      } else {
+        var pointer = new BytesContainer(record).skip(slice.offset() + 1);
+        VarIntSerializer.readAsInteger(pointer);
+        HelperClasses.writeByte(values, record[slice.offset()]);
+        VarIntSerializer.write(values, size);
+        copyBytes(values, record, pointer.offset, slice.offset() + slice.length() - pointer.offset);
+      }
+      VarIntSerializer.write(header, values.offset - start);
+      if (token > 0) {
+        HelperClasses.writeByte(header, record[input.offset++]);
+      }
+    }
+    var output = new BytesContainer();
+    HelperClasses.writeByte(output, record[0]);
+    VarIntSerializer.write(output, header.offset);
+    merge(output, header, values);
+    return output.fitBytes();
+  }
+
+  private static void copyBytes(BytesContainer output, byte[] input, int offset, int length) {
+    int destination = output.alloc(length);
+    System.arraycopy(input, offset, output.bytes, destination, length);
+  }
+
   private void serializeValues(
       DatabaseSessionEmbedded session, final BytesContainer headerBuffer,
       final BytesContainer valuesBuffer,

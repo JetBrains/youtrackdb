@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
@@ -11,13 +12,14 @@ import com.jetbrains.youtrackdb.api.YouTrackDB.LocalUserCredential;
 import com.jetbrains.youtrackdb.api.YouTrackDB.PredefinedLocalRole;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
-import com.jetbrains.youtrackdb.api.exception.ConcurrentModificationException;
 import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException;
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.db.SessionListener;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag;
 import com.jetbrains.youtrackdb.internal.core.exception.SecurityException;
@@ -31,10 +33,15 @@ import com.jetbrains.youtrackdb.internal.core.serialization.serializer.record.bi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.LinkBagUpdateSerializationOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.AbsoluteChange;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkBagPointer;
+import com.jetbrains.youtrackdb.internal.core.tx.Transaction;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 import org.junit.After;
@@ -750,25 +757,248 @@ public class PureAdditionCommitTest {
   }
 
   @Test
-  public void staleAdditionStillConflictsAndLeavesTheWinningRangesUnchanged() {
+  public void staleOutgoingAdditionMergesAndExtendsTheWinningRange() {
+    seed(-1, 1);
+    assertMerge(from, false, Direction.OUT);
+  }
+
+  @Test
+  public void staleIncomingAdditionMergesAndExtendsTheWinningRange() {
+    seed(-1, 1);
+    assertMerge(to, false, Direction.IN);
+  }
+
+  @Test
+  public void staleIncomingAndOutgoingAdditionsMergeTogether() {
     seed(-1, 1);
     session.begin();
-    var staleSource = load(from);
-    var staleTarget = load(to);
-    long fromStart = staleSource.getVersion();
-    long toStart = staleTarget.getVersion();
-    staleSource.addEdge(staleTarget);
-    long winningVersion;
+    load(to).addEdge(load(from));
+    session.commit();
+    assertMerge(from, false, Direction.IN, Direction.OUT);
+  }
+
+  @Test
+  public void staleSelfLoopMergesBothEntriesIntoTheSameVertex() {
+    seed(-1, 1);
+    session.begin();
+    load(from).addEdge(load(from));
+    session.commit();
+    assertMerge(from, true, Direction.IN, Direction.OUT);
+  }
+
+  @Test
+  public void mergedSizeVarintGrowsWithoutChangingTheLaterBinaryField() {
+    seed(-1, 62);
+    session.begin();
+    var before = storedFieldSlices();
+    assertTrue(before.get("binary").offset() > before.get("out_").offset());
+    session.commit();
+
+    assertMerge(from, false, Direction.OUT);
+    session.begin();
+    var after = storedFieldSlices();
+    assertEquals(before.get("out_").length() + 1, after.get("out_").length());
+    assertEquals(before.get("binary").offset() + 1, after.get("binary").offset());
+    assertTrue(Arrays.equals(new byte[] {1}, load(from).getProperty("binary")));
+    session.commit();
+  }
+
+  @Test
+  public void mergedVertexKeepsItsReadVersionInListenerAndReloadsAtCommitVersion() {
+    seed(-1, 1);
+    session.begin();
+    var held = load(from);
+    long readVersion = held.getVersion();
+    assertBag(held, Direction.OUT, Set.of(edge));
+    var added = (EdgeEntityImpl) held.addEdge(session.newVertex());
+
+    long winnerVersion;
+    RID winningEdge;
     try (var other = engine.openNoAuthorization("vertices")) {
       other.begin();
       var winner = (VertexEntityImpl) other.load(from);
-      winner.addEdge((VertexEntityImpl) other.load(to));
+      winningEdge = winner.addEdge(other.newVertex()).getIdentity();
       other.commit();
-      winningVersion = winner.getVersion();
+      winnerVersion = winner.getVersion();
+      assertTrue(winnerVersion > readVersion);
+      assertEquals(new PureAdditionRanges.Range(readVersion, winnerVersion), ranges().get(from));
     }
+
     session.activateOnCurrentThread();
-    assertThrows(ConcurrentModificationException.class, session::commit);
-    assertEquals(new PureAdditionRanges.Range(fromStart, winningVersion), ranges().get(from));
-    assertEquals(new PureAdditionRanges.Range(toStart, winningVersion), ranges().get(to));
+    commitCheckingListenerViews(held, added, readVersion, winnerVersion);
+    long mergeVersion = added.getVersionNoLoad();
+    assertEquals(new PureAdditionRanges.Range(readVersion, mergeVersion), ranges().get(from));
+    // Close unloads the old view without stamping it with the merged record's version.
+    assertTrue(held.isUnloaded());
+    assertEquals(readVersion, held.getVersionNoLoad());
+
+    session.begin();
+    var reloaded = load(from);
+    assertEquals(mergeVersion, reloaded.getVersion());
+    assertEquals(mergeVersion, session.load(added.getIdentity()).getVersion());
+    assertBag(reloaded, Direction.OUT, Set.of(edge, added.getIdentity(), winningEdge));
+    session.commit();
+  }
+
+  @Test
+  public void ordinaryEdgeAdditionShowsTheNewVersionInAllListenerViews() {
+    seed(-1, 1);
+    session.begin();
+    var held = load(from);
+    long readVersion = held.getVersion();
+    assertBag(held, Direction.OUT, Set.of(edge));
+    var added = (EdgeEntityImpl) held.addEdge(session.newVertex());
+
+    commitCheckingListenerViews(held, added, null, readVersion);
+  }
+
+  private void commitCheckingListenerViews(VertexEntityImpl held, EdgeEntityImpl added,
+      Long expectedReadVersion, long previousCommittedVersion) {
+    var called = new AtomicBoolean();
+    var listener = new SessionListener() {
+      @Override
+      public void onAfterTxCommit(Transaction tx, Map<RID, RID> mapping) {
+        long commitVersion = added.getVersion();
+        assertTrue("The created edge receives the commit version",
+            commitVersion > previousCommittedVersion);
+        long expectedVersion = expectedReadVersion == null ? commitVersion : expectedReadVersion;
+        assertListenerView("held vertex", held, expectedVersion);
+        assertListenerView("RID load", load(from), expectedVersion);
+        try (var rows = session.query("select from " + from)) {
+          var row = rows.next();
+          assertArrayEquals(new byte[] {1}, row.getProperty("binary"));
+          assertListenerView("query row", (VertexEntityImpl) row.asEntity(), expectedVersion);
+          assertFalse(rows.hasNext());
+        }
+        called.set(true);
+      }
+    };
+    session.registerListener(listener);
+    try {
+      session.commit();
+      assertTrue("The listener checked all three views", called.get());
+    } finally {
+      session.unregisterListener(listener);
+    }
+  }
+
+  private static void assertListenerView(String label, VertexEntityImpl vertex, long version) {
+    assertEquals(label, version, vertex.getVersion());
+    assertArrayEquals(label, new byte[] {1}, vertex.getProperty("binary"));
+    // The bag size lives in the vertex record and does not need a tree page read.
+    assertEquals(label, 2, ((LinkBag) vertex.getPropertyInternal("out_")).size());
+  }
+
+  private void assertMerge(RID hub, boolean loop, Direction... directions) {
+    session.activateOnCurrentThread();
+    session.begin();
+    var stale = load(hub);
+    long start = stale.getVersion();
+    var expected = new EnumMap<Direction, Set<RID>>(Direction.class);
+    for (var direction : directions) {
+      expected.put(direction, new HashSet<>(bagEntries(stale, direction)));
+    }
+    var staleEntries = addEdges(session, stale, loop, directions);
+    long winnerVersion;
+    try (var other = engine.openNoAuthorization("vertices")) {
+      other.begin();
+      var winner = (VertexEntityImpl) other.load(hub);
+      var winnerEntries = addEdges(other, winner, loop, directions);
+      other.commit();
+      winnerVersion = winner.getVersion();
+      assertEquals(new PureAdditionRanges.Range(start, winnerVersion), ranges().get(hub));
+      winnerEntries.forEach((direction, rid) -> expected.get(direction).add(rid));
+    }
+
+    session.activateOnCurrentThread();
+    session.commit();
+    session.begin();
+    var stored = load(hub);
+    long mergingTimestamp = session.load(staleEntries.get(directions[0])).getVersion();
+    assertTrue(mergingTimestamp > winnerVersion);
+    assertEquals(mergingTimestamp, stored.getVersion());
+    assertEquals(new PureAdditionRanges.Range(start, mergingTimestamp), ranges().get(hub));
+    staleEntries.forEach((direction, rid) -> expected.get(direction).add(rid));
+    expected.forEach((direction, entries) -> assertBag(stored, direction, entries));
+    session.commit();
+  }
+
+  private static Map<Direction, RID> addEdges(DatabaseSessionEmbedded db, VertexEntityImpl hub,
+      boolean loop, Direction... directions) {
+    var added = new EnumMap<Direction, RID>(Direction.class);
+    if (loop) {
+      var id = hub.addEdge(hub).getIdentity();
+      added.put(Direction.IN, id);
+      added.put(Direction.OUT, id);
+    } else {
+      for (var direction : directions) {
+        var other = db.newVertex();
+        var edge = direction == Direction.OUT ? hub.addEdge(other) : other.addEdge(hub);
+        added.put(direction, edge.getIdentity());
+      }
+    }
+    return added;
+  }
+
+  private static List<RID> bagEntries(VertexEntityImpl vertex, Direction direction) {
+    var entries = new ArrayList<RID>();
+    vertex.getEdges(direction).forEach(edge -> entries.add(edge.getIdentity()));
+    return entries;
+  }
+
+  private static void assertBag(VertexEntityImpl vertex, Direction direction, Set<RID> expected) {
+    var bagName = direction == Direction.OUT ? "out_" : "in_";
+    assertEquals(expected.size(), ((LinkBag) vertex.getPropertyInternal(bagName)).size());
+    var actual = bagEntries(vertex, direction);
+    assertEquals(expected.size(), actual.size());
+    assertEquals(expected, new HashSet<>(actual));
+  }
+
+  @Test
+  public void snapshotReadersSeeFortyThenFortyOneThenFortyTwoEntriesAcrossAMerge() {
+    seed(-1, 40);
+    try (var before = engine.openNoAuthorization("vertices");
+        var unread = engine.openNoAuthorization("vertices");
+        var between = engine.openNoAuthorization("vertices");
+        var winner = engine.openNoAuthorization("vertices")) {
+      before.activateOnCurrentThread();
+      before.begin();
+      var initial = Set.copyOf(bagEntries(before.load(from), Direction.OUT));
+      assertEquals(40, initial.size());
+      unread.activateOnCurrentThread();
+      unread.begin();
+
+      session.activateOnCurrentThread();
+      session.begin();
+      var stale = addEdges(session, load(from), false, Direction.OUT).get(Direction.OUT);
+
+      winner.activateOnCurrentThread();
+      winner.begin();
+      var winning = addEdges(winner, winner.load(from), false, Direction.OUT).get(Direction.OUT);
+      winner.commit();
+
+      between.activateOnCurrentThread();
+      between.begin();
+      var intermediate = new HashSet<>(initial);
+      intermediate.add(winning);
+
+      session.activateOnCurrentThread();
+      session.commit();
+      session.begin();
+      var end = new HashSet<>(intermediate);
+      end.add(stale);
+      assertBag(load(from), Direction.OUT, end);
+      session.commit();
+
+      unread.activateOnCurrentThread();
+      assertBag(unread.load(from), Direction.OUT, initial);
+      unread.commit();
+      between.activateOnCurrentThread();
+      assertBag(between.load(from), Direction.OUT, intermediate);
+      between.commit();
+      before.activateOnCurrentThread();
+      assertBag(before.load(from), Direction.OUT, initial);
+      before.commit();
+    }
   }
 }

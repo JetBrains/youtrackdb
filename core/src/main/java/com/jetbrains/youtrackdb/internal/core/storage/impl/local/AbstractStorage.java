@@ -225,8 +225,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -249,6 +251,7 @@ public abstract class AbstractStorage
     PageIsBrokenListener {
 
   private static final Logger logger = LoggerFactory.getLogger(AbstractStorage.class);
+  private static final long KEEP_SESSION_VERSION = -1;
   private final AtomicReference<Consumer<AbstractStorage>> checkpointFloorTestAction =
       new AtomicReference<>();
   private final AtomicReference<Consumer<AbstractStorage>> afterCloseAtomicTestAction =
@@ -3614,6 +3617,11 @@ public abstract class AbstractStorage
           }
         }
 
+        final var timestampHook = afterCommitTimestampTestHook;
+        if (timestampHook != null) {
+          timestampHook.accept(atomicOperation.getCommitTs());
+        }
+
         // Gather the working set after any schema serialization so the new schema records join it.
         final var workingSet = computeCommitWorkingSet(frontendTransaction, session);
         final var writeInputs = workingSet.writeInputs();
@@ -3712,8 +3720,8 @@ public abstract class AbstractStorage
         if (proof == null) {
           recordSerializationContext.executeOperations(atomicOperation, this);
         } else if (recordSerializationContext.executeOperations(atomicOperation, this,
-            proof::watches, proof::observe)) {
-          proof.stage(this, atomicOperation);
+            proof::observer, proof::rejectUnknownIfMerging)) {
+          proof.finish(this, atomicOperation);
         }
 
         commitIndexes(frontendTransaction.getDatabaseSession(), atomicOperation,
@@ -3738,6 +3746,10 @@ public abstract class AbstractStorage
           if (postBuildHook != null) {
             postBuildHook.run();
           }
+        }
+        // Record preparation, deferred writes and index population can evaluate conditions.
+        if (proof != null) {
+          proof.rejectSecurityConditionIfMerging(frontendTransaction);
         }
       } catch (final IOException | RuntimeException | AssertionError e) {
         // AssertionError is caught so a persisted-side underflow from
@@ -8609,6 +8621,13 @@ public abstract class AbstractStorage
     }
   }
 
+  private volatile LongConsumer afterCommitTimestampTestHook;
+
+  /** Installs a test-only hook before collection locking. Pass null to clear it. */
+  void setAfterCommitTimestampTestHook(@Nullable LongConsumer hook) {
+    afterCommitTimestampTestHook = hook;
+  }
+
   private void startTxCommit(AtomicOperation atomicOperation, final boolean schemaArmed) {
     if (beforeCommitApplyTestAction.get() != null) {
       final var beforeApply = beforeCommitApplyTestAction.getAndSet(null);
@@ -8861,13 +8880,14 @@ public abstract class AbstractStorage
       final byte recordType,
       final StorageCollection collection) {
     return doUpdateRecord(atomicOperation, rid, updateContent, content, version, recordType,
-        collection, null);
+        collection, null, null);
   }
 
   private long doUpdateRecord(
       AtomicOperation atomicOperation, RecordIdInternal rid, boolean updateContent,
       byte[] content, long version, byte recordType, StorageCollection collection,
-      @Nullable Consumer<RawBuffer> confirmAddition) {
+      @Nullable Consumer<RawBuffer> confirmAddition,
+      @Nullable BiPredicate<PaginatedCollectionV2, Long> prepareMerge) {
 
     collection.meters().update().record();
     try {
@@ -8877,6 +8897,12 @@ public abstract class AbstractStorage
 
       if (ppos == null || ppos.recordVersion != version) {
         final var dbVersion = ppos == null ? -1 : ppos.recordVersion;
+        if (prepareMerge != null && updateContent && collection instanceof PaginatedCollectionV2 v2
+            && prepareMerge.test(v2, dbVersion)) {
+          // The proof writes merged bytes after the deferred tree operations confirm the merge.
+          // The session copy keeps its original version because it does not contain those bytes.
+          return KEEP_SESSION_VERSION;
+        }
         throw new ConcurrentModificationException(
             name, rid, dbVersion, version, RecordOperation.UPDATED);
       }
@@ -9723,6 +9749,8 @@ public abstract class AbstractStorage
         }
       }
       case RecordOperation.UPDATED -> {
+        int checkpoint = writeInput instanceof PureAdditionCandidate
+            ? frontendTransaction.getRecordSerializationContext().checkpoint() : 0;
         final byte[] stream;
         try {
           stream = serializer.toStream(frontendTransaction.getDatabaseSession(), rec);
@@ -9735,18 +9763,19 @@ public abstract class AbstractStorage
 
         var replacedVersion = rec.getVersion();
         Consumer<RawBuffer> confirm = null;
+        BiPredicate<PaginatedCollectionV2, Long> merge = null;
         if (writeInput instanceof PureAdditionCandidate candidate
             && stream != null && stream.length > 1
             && serializer instanceof RecordSerializerBinary binary
             && binary.getCurrentSerializer() instanceof RecordSerializerBinaryV1) {
           confirm = before -> {
-            if (before != null && before.version() == replacedVersion
-                && before.recordType() == rec.getRecordType()
-                && before.buffer() != null && before.buffer().length > 1
-                && before.buffer()[0] == stream[0]) {
+            if (matchesAdditionBuffer(before, replacedVersion, rec.getRecordType(), stream)) {
               proof.confirmRecord(rid, replacedVersion, candidate, before.buffer(), stream);
             }
           };
+          merge = (paginated, currentVersion) -> preparePureAdditionMerge(frontendTransaction,
+              atomicOperation, proof, candidate, paginated, rid, replacedVersion, currentVersion,
+              rec.getRecordType(), stream, checkpoint);
         }
         final var version =
             doUpdateRecord(
@@ -9756,8 +9785,10 @@ public abstract class AbstractStorage
                 stream,
                 replacedVersion,
                 rec.getRecordType(),
-                collection, confirm);
-        rec.setVersion(version);
+                collection, confirm, merge);
+        if (version != KEEP_SESSION_VERSION) {
+          rec.setVersion(version);
+        }
       }
       case RecordOperation.DELETED -> {
         if (rec instanceof EntityImpl entity) {
@@ -9775,6 +9806,49 @@ public abstract class AbstractStorage
     }
 
     rec.unsetDirty();
+  }
+
+  private static boolean matchesAdditionBuffer(@Nullable RawBuffer before, long version,
+      byte recordType, byte[] prepared) {
+    return before != null && before.version() == version && before.recordType() == recordType
+        && before.buffer() != null && before.buffer().length > 1
+        && before.buffer()[0] == prepared[0];
+  }
+
+  private boolean preparePureAdditionMerge(FrontendTransactionImpl transaction,
+      AtomicOperation operation, PureAdditionCommit proof, PureAdditionCandidate candidate,
+      PaginatedCollectionV2 collection, RID rid, long readVersion, long currentVersion,
+      byte recordType, byte[] prepared, int checkpoint) {
+    var range = pureAdditionRanges.get(rid);
+    if (range == null) {
+      return false;
+    }
+    if (range.end() != currentVersion) {
+      pureAdditionRanges.discardIfStale(rid, currentVersion);
+      return false;
+    }
+    if (currentVersion <= readVersion || readVersion < range.start()
+        || operation.getCommitTs() <= currentVersion
+        || transaction.hasRunRecordLevelSecurityCondition()) {
+      return false;
+    }
+
+    try {
+      // The exact read version supplies the pre-image. The locked current record supplies the
+      // bytes to update.
+      long position = rid.getCollectionPosition();
+      var before = collection.readHistoricalRecordVersion(position, readVersion, operation);
+      var current = collection.readCurrentRecord(position, operation);
+      return matchesAdditionBuffer(before, readVersion, recordType, prepared)
+          && matchesAdditionBuffer(current, currentVersion, recordType, prepared)
+          && proof.prepareMerge(name, collection, rid, readVersion, currentVersion, recordType,
+              candidate, before.buffer(), prepared, current.buffer(),
+              transaction.getRecordSerializationContext(), checkpoint);
+    } catch (IOException | RuntimeException | AssertionError e) {
+      // A missing or unusable proof preserves the conflict. The actual write is not in this catch.
+      LogManager.instance().warn(this, "Could not confirm a pure edge addition for " + rid, e);
+      return false;
+    }
   }
 
   private void checkCollectionSegmentIndexRange(final int iCollectionId) {

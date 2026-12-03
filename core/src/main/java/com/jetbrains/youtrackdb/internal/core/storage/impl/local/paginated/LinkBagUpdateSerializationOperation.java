@@ -61,6 +61,9 @@ public class LinkBagUpdateSerializationOperation implements RecordSerializationO
 
         var change = entry.second();
         var newCounter = change.getValue();
+        if (observer != null) {
+          observer.beforeWrite(collectionPointer, rid, change.getSecondaryRid(), newCounter);
+        }
 
         if (newCounter > maxCounterValue) {
           throw new DatabaseException(paginatedStorage.getName(),
