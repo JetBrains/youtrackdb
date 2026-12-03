@@ -319,7 +319,7 @@ public class IndexEngineFileBaseIdTest {
 
   private static void assertPageCount(AbstractStorage storage, int baseId, PageFileRole role,
       String suffix, String extension, long expected) {
-    var fileName = storage.getStorageFormat() == StorageFormat.LAYOUT_28
+    var fileName = storage.getStorageFormat() == StorageFormat.LAYOUT_30
         ? PageFileNames.layout28(new PageFileIdentity(role, baseId))
         : AbstractStorage.indexEngineFileStem(baseId) + suffix + extension;
     var cache = storage.getWriteCache();
@@ -674,7 +674,7 @@ public class IndexEngineFileBaseIdTest {
       assertMessageChainContains(e, "The storage configuration reports storage layout version "
           + (StorageConfiguration.CURRENT_VERSION - 1));
       assertMessageChainContains(e,
-          "The bootstrap authority record reports storage layout version 27");
+          "The bootstrap authority record reports storage layout version 29");
       assertMessageChainContains(e, "The stored storage layout versions disagree.");
       assertNoLayoutMigrationAdvice(e);
     }
@@ -700,17 +700,17 @@ public class IndexEngineFileBaseIdTest {
   }
 
   /**
-   * Scenario: a database whose storage configuration carries unsupported layout 29 opens,
+   * Scenario: a database whose storage configuration carries unsupported layout 31 opens,
    * while the bootstrap authority record carries the supported version.
    *
    * <p>Expected outcome: the later layout check reports the named inconsistent-metadata result
    * with both storage layout version values. The message reports a disagreement, without
-   * claiming that a newer build created this admitted layout-27 database.
+   * claiming that a newer build created this admitted layout-29 database.
    */
   @Test
   public void newerConfigurationLayoutIsRejectedAsDisagreement() throws Exception {
     final var dbName = "fbiGateNew";
-    createDbWithTamperedVersion(dbName, 29);
+    createDbWithTamperedVersion(dbName, 31);
 
     try {
       ytdb.open(dbName, ADMIN, PWD);
@@ -718,9 +718,9 @@ public class IndexEngineFileBaseIdTest {
     } catch (final Exception e) {
       assertLayoutVersionInconsistency(e);
       assertMessageChainContains(e, "The storage configuration reports storage layout version "
-          + 29);
+          + 31);
       assertMessageChainContains(e,
-          "The bootstrap authority record reports storage layout version 27");
+          "The bootstrap authority record reports storage layout version 29");
       assertMessageChainContains(e, "The stored storage layout versions disagree.");
       assertNoLayoutMigrationAdvice(e);
     }

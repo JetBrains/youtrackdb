@@ -43,7 +43,7 @@ public class StorageComponentPageFileIdentityTest {
     manager = mock(AtomicOperationsManager.class);
     when(storage.getWriteCache()).thenReturn(cache);
     when(storage.getAtomicOperationsManager()).thenReturn(manager);
-    when(storage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_28);
+    when(storage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
     when(cache.getId()).thenReturn(17);
   }
 
@@ -95,12 +95,12 @@ public class StorageComponentPageFileIdentityTest {
 
   // Null identities preserve all legacy name-based handles without checking the format.
   @Test
-  public void legacyAndLayout27KeepNameBasedHandles() throws IOException {
+  public void legacyAndLayout29KeepNameBasedHandles() throws IOException {
     var legacy = new Component(PageFileRole.CONFIG_DATA);
     when(operation.addFile("unusual.control", false)).thenReturn(23L);
     assertThat(legacy.addFile(operation, "unusual.control")).isEqualTo(23);
     var component = new Component(PageFileRole.CONFIG_DATA);
-    when(storage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_27);
+    when(storage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_29);
     when(operation.addFile("custom.cd", false)).thenReturn(24L);
     when(operation.loadFile("custom.cd")).thenReturn(24L);
     when(operation.isFileExists("custom.cd")).thenReturn(true);
@@ -218,10 +218,10 @@ public class StorageComponentPageFileIdentityTest {
 
   // Every explicit constructor rejects unsupported storage formats. Null ownership stays legacy.
   @Test
-  public void explicitConstructorsRequireLayout28AndLegacyConstructorsDoNotCheckIt() {
+  public void explicitConstructorsRequireLayout30AndLegacyConstructorsDoNotCheckIt() {
     var factory =
         BinarySerializerFactory.create(BinarySerializerFactory.CURRENT_BINARY_FORMAT_VERSION);
-    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_27, null}) {
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, null}) {
       when(storage.getStorageFormat()).thenReturn(format);
       assertThrows(StorageException.class, () -> new CollectionDirtyPageBitSet(
           storage, "bits", ".dpb", "domain", identity(PageFileRole.DIRTY_PAGE_BIT_SET)));
@@ -269,7 +269,7 @@ public class StorageComponentPageFileIdentityTest {
         storage, "bag", ".grb", identity(PageFileRole.RECORD_DATA)));
     assertThrows(IllegalArgumentException.class, () -> new SharedLinkBagBTree(
         storage, "bag", ".sbc", identity(PageFileRole.LINK_BAG_TREE)));
-    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_27, null}) {
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, null}) {
       when(storage.getStorageFormat()).thenReturn(format);
       assertThrows(StorageException.class,
           () -> StorageCollectionFactory.createCollection("records", storage, 0));

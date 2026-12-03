@@ -328,7 +328,7 @@ public class DiskStorage extends AbstractStorage {
   protected static final String IV_NAME = "data" + IV_EXT;
 
   private static final String[] ALL_FILE_EXTENSIONS =
-      PageFileNames.LAYOUT_27_FALLBACK_EXTENSIONS.toArray(String[]::new);
+      PageFileNames.LAYOUT_29_FALLBACK_EXTENSIONS.toArray(String[]::new);
 
   private final int deleteMaxRetries;
   private final int deleteWaitTime;
@@ -1070,8 +1070,8 @@ public class DiskStorage extends AbstractStorage {
             }
             continue;
           }
-          // Canonical layout 28 files in the parent are not ours. Skip them before the
-          // layout 27 extension rule, since both layouts use the same extensions.
+          // Canonical layout 30 files in the parent are not ours. Skip them before the
+          // layout 29 extension rule, since both layouts use the same extensions.
           if (PageFileNames.parseLayout28DiskName(f.getName()).isPresent()) {
             if (usingParentDirectory) {
               continue;

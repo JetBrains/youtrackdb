@@ -28,11 +28,11 @@ import org.junit.Test;
  */
 public class BTreeEngineConstructorValidationTest {
 
-  /** Every layout-28 tree uses its engine format policy and its own role-based lock. */
+  /** Every layout-30 tree uses its engine format policy and its own data-role lock. */
   @Test
-  public void layout28EnginesUseSeparateRoleLockDomains() throws Exception {
+  public void layout30EnginesUseSeparateRoleLockDomains() throws Exception {
     var storage = BTreeEngineTestFixtures.createMockStorage();
-    when(storage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_28);
+    when(storage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
     for (int version : new int[] {3, 4, 5}) {
       var single = new BTreeSingleValueIndexEngine(1, 123, "logical", storage, version);
       assertTree(single, "sbTree", "ytdb-p28-index-123-tree-data.cbt", version);
@@ -46,10 +46,10 @@ public class BTreeEngineConstructorValidationTest {
     }
   }
 
-  /** Every legacy-named tree uses its engine format policy without changing its lock name. */
+  /** Layout 29 and an unstubbed layout use legacy lock names and per-engine format policies. */
   @Test
   public void legacyAndUnstubbedLayoutsKeepLegacyTreeDomains() throws Exception {
-    for (var format : new StorageFormat[] {null, StorageFormat.LAYOUT_27}) {
+    for (var format : new StorageFormat[] {null, StorageFormat.LAYOUT_29}) {
       var storage = BTreeEngineTestFixtures.createMockStorage();
       if (format != null) {
         when(storage.getStorageFormat()).thenReturn(format);

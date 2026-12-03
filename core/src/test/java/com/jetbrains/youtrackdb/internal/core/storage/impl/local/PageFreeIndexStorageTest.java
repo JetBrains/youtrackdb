@@ -37,7 +37,6 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
-import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBootstrapMetadata;
@@ -189,13 +188,13 @@ public class PageFreeIndexStorageTest {
   }
 
   @Test
-  public void cleanOpenRemovesOneAndSeveralBlankPagesInLayout27() throws Exception {
-    assertCleanOpenRemovesBlankPages(StorageFormat.LAYOUT_27);
+  public void cleanOpenRemovesOneAndSeveralBlankPagesInLayout29() throws Exception {
+    assertCleanOpenRemovesBlankPages(StorageFormat.LAYOUT_29);
   }
 
   @Test
-  public void cleanOpenRemovesOneAndSeveralBlankPagesInLayout28() throws Exception {
-    assertCleanOpenRemovesBlankPages(StorageFormat.LAYOUT_28);
+  public void cleanOpenRemovesOneAndSeveralBlankPagesInLayout30() throws Exception {
+    assertCleanOpenRemovesBlankPages(StorageFormat.LAYOUT_30);
   }
 
   private void assertCleanOpenRemovesBlankPages(StorageFormat format) throws Exception {
@@ -213,17 +212,16 @@ public class PageFreeIndexStorageTest {
     for (int pages : new int[] {1, 3}) {
       closeManager();
       for (var file : files) {
-        assertThat(Files.size(file.path())).isEqualTo(File.HEADER_SIZE);
+        assertThat(Files.size(file.path())).isEqualTo(0);
         appendBlankPages(file, pages);
-        assertThat(Files.size(file.path()))
-            .isEqualTo(File.HEADER_SIZE + (long) pages * file.pageSize());
+        assertThat(Files.size(file.path())).isEqualTo((long) pages * file.pageSize());
       }
       openManager();
       try (var warnings = new RepairWarnings(); var session = open(DATABASE)) {
         assertThat(session.getStorage().wereDataRestoredAfterOpen()).isFalse();
         assertThat(dataFiles(session)).isEqualTo(files);
         for (var file : files) {
-          assertThat(Files.size(file.path())).isEqualTo(File.HEADER_SIZE);
+          assertThat(Files.size(file.path())).isEqualTo(0);
         }
         assertThat(warnings.messages()).hasSize(3);
         for (var file : files) {
@@ -310,12 +308,12 @@ public class PageFreeIndexStorageTest {
       nullKey = dataFile(session, MULTI, trees.getLast().getFileId());
     }
     closeManager();
-    assertThat(Files.size(nullKey.path())).isEqualTo(File.HEADER_SIZE);
+    assertThat(Files.size(nullKey.path())).isEqualTo(0);
     appendBlankPages(nullKey, 1);
     openManager();
     try (var session = openWithReadObserver(DATABASE)) {
       assertRepairBeforeCount(session.getStorage(), nullKey.name(), main.name());
-      assertThat(Files.size(nullKey.path())).isEqualTo(File.HEADER_SIZE);
+      assertThat(Files.size(nullKey.path())).isEqualTo(0);
       assertIndex(session, MULTI, 5, "value", List.of(row), 1, 0, 2, 0, 0, 0);
     }
   }
@@ -351,7 +349,7 @@ public class PageFreeIndexStorageTest {
       assertThat(warnings.messages()).isEmpty();
     }
     for (var bucket : buckets) {
-      assertThat(Files.size(bucket.path())).isEqualTo(File.HEADER_SIZE + bucket.pageSize());
+      assertThat(Files.size(bucket.path())).isEqualTo(bucket.pageSize());
     }
   }
 
@@ -491,13 +489,13 @@ public class PageFreeIndexStorageTest {
     }
     var copied = new DataFile(blank.index(), blank.name(), copy.resolve(blank.path().getFileName()),
         blank.pageSize());
-    assertThat(Files.size(copied.path())).isEqualTo(File.HEADER_SIZE);
+    assertThat(Files.size(copied.path())).isEqualTo(0);
     appendBlankPages(copied, 3);
     closeManager();
     openManager();
     try (var warnings = new RepairWarnings(); var session = openWithReadObserver("crashCopy")) {
       assertThat(session.getStorage().wereDataRestoredAfterOpen()).isTrue();
-      assertThat(Files.size(copied.path())).isEqualTo(File.HEADER_SIZE);
+      assertThat(Files.size(copied.path())).isEqualTo(0);
       assertThat(warnings.messages()).singleElement().asString().contains(blank.nativeName(),
           MULTI);
       assertRepairBeforeCount(session.getStorage(), blank.name(), nullKey.name());
@@ -584,7 +582,7 @@ public class PageFreeIndexStorageTest {
           .anySatisfy(message -> assertThat(message).contains(blank.name()));
       assertThat(warnings.messages()).singleElement().asString().contains(blank.nativeName(),
           SINGLE);
-      assertThat(Files.size(blank.path())).isEqualTo(File.HEADER_SIZE);
+      assertThat(Files.size(blank.path())).isEqualTo(0);
       assertThat(pageZeroRequests(storage, blank.name())).containsExactly("silentLoadForRead");
     }
   }
@@ -599,7 +597,7 @@ public class PageFreeIndexStorageTest {
       assertThat(failure).hasStackTraceContaining(blank.name())
           .hasStackTraceContaining("check sum verification failed");
       assertThat(warnings.messages()).isEmpty();
-      assertThat(Files.size(blank.path())).isEqualTo(File.HEADER_SIZE + blank.pageSize());
+      assertThat(Files.size(blank.path())).isEqualTo(blank.pageSize());
     }
   }
 
@@ -649,7 +647,7 @@ public class PageFreeIndexStorageTest {
       assertThat(failure).hasStackTraceContaining(blank.name())
           .hasStackTraceContaining("Internal error happened in storage");
       assertThat(warnings.messages()).as("no removal warning or rebuild advice").isEmpty();
-      assertThat(Files.size(damagedFile.get())).isEqualTo(File.HEADER_SIZE + blank.pageSize());
+      assertThat(Files.size(damagedFile.get())).isEqualTo(blank.pageSize());
       var metadata = new StorageBootstrapMetadata(target, new FeatureFormatIdentity(1));
       var refusal = assertThrows(StorageAdmissionException.class, metadata::readActiveRequired);
       assertThat(refusal.reason()).isEqualTo(StorageAdmissionException.Reason.INTERRUPTED_RESTORE);
@@ -675,7 +673,7 @@ public class PageFreeIndexStorageTest {
           try {
             return call.callRealMethod();
           } catch (StorageException failure) {
-            assertThat(Files.size(blank.path())).isEqualTo(File.HEADER_SIZE);
+            assertThat(Files.size(blank.path())).isEqualTo(0);
             cut.set(true);
             throw failure;
           } finally {
@@ -716,11 +714,11 @@ public class PageFreeIndexStorageTest {
       bucket = dataFile(session, SINGLE, bucketId(tree));
     }
     closeManager();
-    assertThat(Files.size(bucket.path())).isEqualTo(File.HEADER_SIZE);
+    assertThat(Files.size(bucket.path())).isEqualTo(0);
     appendBlankPages(bucket, 1);
     openManager();
     try (var warnings = new RepairWarnings(); var session = open(DATABASE)) {
-      assertThat(Files.size(bucket.path())).isEqualTo(File.HEADER_SIZE + bucket.pageSize());
+      assertThat(Files.size(bucket.path())).isEqualTo(bucket.pageSize());
       var tree = trees(engine(session, SINGLE)).getFirst();
       var storage = session.getStorage();
       storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
@@ -729,7 +727,7 @@ public class PageFreeIndexStorageTest {
       });
       storage.getAtomicOperationsManager()
           .executeInsideAtomicOperation(op -> assertThat(tree.get(null, op)).isEqualTo(KEPT));
-      assertThat(Files.size(bucket.path())).isEqualTo(File.HEADER_SIZE + bucket.pageSize());
+      assertThat(Files.size(bucket.path())).isEqualTo(bucket.pageSize());
       assertThat(warnings.messages()).isEmpty();
     }
   }
@@ -1097,12 +1095,12 @@ public class PageFreeIndexStorageTest {
     offset.setAccessible(true);
     var page = ByteBuffer.allocate(file.pageSize()).order(ByteOrder.nativeOrder());
     try (var disk = new RandomAccessFile(file.path().toFile(), "rw")) {
-      disk.seek(File.HEADER_SIZE);
+      disk.seek(0);
       disk.readFully(page.array());
       assertThat(page.getInt(offset.getInt(null))).isPositive();
       page.putInt(offset.getInt(null), 0);
       stampChecksum(page);
-      disk.seek(File.HEADER_SIZE);
+      disk.seek(0);
       disk.write(page.array());
     }
   }
@@ -1135,7 +1133,7 @@ public class PageFreeIndexStorageTest {
       blank = dataFile(session, SINGLE, trees(engine(session, SINGLE)).getFirst().getFileId());
     }
     closeManager();
-    assertThat(Files.size(blank.path())).isEqualTo(File.HEADER_SIZE);
+    assertThat(Files.size(blank.path())).isEqualTo(0);
     appendBlankPages(blank, 1);
     return blank;
   }
@@ -1155,7 +1153,7 @@ public class PageFreeIndexStorageTest {
 
   private static void corruptChecksum(Path path) throws IOException {
     try (var file = new RandomAccessFile(path.toFile(), "rw")) {
-      var offset = File.HEADER_SIZE + WOWCache.CHECKSUM_OFFSET;
+      var offset = WOWCache.CHECKSUM_OFFSET;
       file.seek(offset);
       var old = file.readByte();
       file.seek(offset);

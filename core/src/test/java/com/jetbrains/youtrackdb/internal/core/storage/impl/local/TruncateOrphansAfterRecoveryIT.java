@@ -31,7 +31,6 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionV2;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
-import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
@@ -630,7 +629,7 @@ public class TruncateOrphansAfterRecoveryIT {
     int id = engine.getFileBaseId();
     var role = nullKeys ? PageFileRole.NULL_KEY_DATA : PageFileRole.INDEX_DATA;
     var suffix = nullKeys ? AbstractStorage.NULL_TREE_SUFFIX : "";
-    var fileName = storage.getStorageFormat() == StorageFormat.LAYOUT_28
+    var fileName = storage.getStorageFormat() == StorageFormat.LAYOUT_30
         ? PageFileNames.layout28(new PageFileIdentity(role, id))
         : AbstractStorage.indexEngineFileStem(id) + suffix + ".cbt";
     var cache = storage.getWriteCache();
@@ -1016,8 +1015,8 @@ public class TruncateOrphansAfterRecoveryIT {
    * is load-bearing for the {@code .pcl} and {@code .cpm} scenarios. At the default count
    * (8) a class is backed by eight collections, and the {@code "default"} collection
    * selection strategy routes every inserted record to {@code collectionIds[0]}, leaving
-   * the other seven {@code .pcl}/{@code .cpm} files empty (state-page {@code fileSize == 0},
-   * one physical page). The scenario helpers select their target file with
+   * the other seven {@code .pcl}/{@code .cpm} files without pages. The scenario helpers
+   * select their target file with
    * {@code files().keySet().stream()...findFirst()}, whose order is the file map's hash
    * order rather than the insertion target, so they could land on an empty cluster. An
    * orphan tail fabricated on a logical-empty file trips the recovery pass's intentional
@@ -1055,9 +1054,8 @@ public class TruncateOrphansAfterRecoveryIT {
    * reads, so the recovery pass's downstream loads (if any) under any checksum mode
    * would not trip on a corruption check.
    *
-   * <p>The file layout is: {@link File#HEADER_SIZE} bytes of header, then {@code N} data
-   * pages of {@code pageSize} bytes each. The fabrication appends to the end of the file
-   * with a fresh {@link RandomAccessFile} write.
+   * <p>The file consists of data pages of {@code pageSize} bytes each. The fabrication
+   * appends to the end of the file with a fresh {@link RandomAccessFile} write.
    */
   private static OrphanFabricator magicStampedOrphanFabricator() {
     return (file, pageSize, orphanPages) -> {
@@ -1349,10 +1347,8 @@ public class TruncateOrphansAfterRecoveryIT {
       // the doomed TX. The rollback restores the logical horizon but does not physically
       // truncate an already-flushed page (a tolerated physical orphan; see
       // cleanReopenDoesNotRepairPreExistingPhysicalOrphan). File.length() after the rollback
-      // therefore depends on background-flush timing, not on the rollback outcome, so it
-      // raced the old assertion on macOS arm / JDK 21 (observed 9216 vs the 1024 baseline).
-      // The logical row count is the deterministic invariant the rollback actually
-      // guarantees.
+      // depends on background-flush timing, not on the rollback outcome. The logical row
+      // count is the deterministic invariant.
       try {
         session.executeInTx(transaction -> {
           insertGrowthWorkload(transaction, "RolledBack");
@@ -1452,7 +1448,7 @@ public class TruncateOrphansAfterRecoveryIT {
 
       // The same growth workload the rolled-back variant uses, but committed: executeInTx
       // returns normally, so the physical-apply path inside commitChanges runs and the
-      // cluster's .pcl grows past its initial page.
+      // cluster's .pcl gets a state page and data pages.
       session.executeInTx(transaction -> insertGrowthWorkload(transaction, "Committed"));
 
       // commitChanges writes the new data pages into the WOWCache but does NOT physically

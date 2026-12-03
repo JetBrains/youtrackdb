@@ -39,7 +39,7 @@ public class BTreeEnginePersistCountDeltaTest {
     String indexName = "FirstWriteItem.name";
     try (var db = (YouTrackDBImpl) YourTracks.instance(directory.newFolder().getPath())) {
       try (var layout =
-          StorageBirthTestSupport.selectBirthFormat(db, database, StorageFormat.LAYOUT_27)) {
+          StorageBirthTestSupport.selectBirthFormat(db, database, StorageFormat.LAYOUT_29)) {
         db.create(database, DatabaseType.DISK, "admin", "admin", "admin");
       }
       try (var session = db.open(database, "admin", "admin")) {

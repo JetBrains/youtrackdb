@@ -119,9 +119,9 @@ public class PageFileNamesTest {
         PageFileNames.layout28DiskName(new PageFileIdentity(PageFileRole.RECORD_DATA, 7)));
   }
 
-  // Layout 27 collection display names may use the prefix and match a layout 28 name.
+  // Layout 29 collection display names may use the prefix and match a layout 30 name.
   @Test
-  public void prefixedLayout27CollectionNameCanAlsoBeACanonicalLayout28Name() {
+  public void prefixedLayout29CollectionNameCanAlsoBeACanonicalLayout30Name() {
     var name = "ytdb-p28-collection-7-record-data.pcl";
     assertEquals(name,
         PageFileNames.layout27Collection("ytdb-p28-collection-7-record-data",
@@ -289,12 +289,12 @@ public class PageFileNamesTest {
   // Each legacy engine extension accepts both suffix forms, including the non-role $null.ixs.
   @Test
   public void legacyIndexEvidenceAcceptsEveryExtensionAndNullSuffixInBothLayouts() {
-    for (var layout28 : new boolean[] {false, true}) {
+    for (var layout30 : new boolean[] {false, true}) {
       for (var name : new String[] {
           "ie_7.cbt", "ie_7.nbt", "ie_7.ixs",
           "ie_7$null.cbt", "ie_7$null.nbt", "ie_7$null.ixs"}) {
         assertEquals(name, 7,
-            PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence(name, layout28));
+            PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence(name, layout30));
       }
     }
   }
@@ -302,20 +302,20 @@ public class PageFileNamesTest {
   // Numeric spelling is not canonicalized. Leading zeros are evidence, but zero burns no id.
   @Test
   public void legacyIndexEvidenceRetainsLeadingZerosAndSharedBoundaries() {
-    for (var layout28 : new boolean[] {false, true}) {
-      assertEquals(1, PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence("ie_1.cbt", layout28));
+    for (var layout30 : new boolean[] {false, true}) {
+      assertEquals(1, PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence("ie_1.cbt", layout30));
       assertEquals(7,
-          PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence("ie_0007$null.ixs", layout28));
+          PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence("ie_0007$null.ixs", layout30));
       assertEquals(1, PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence(
-          "ie_0000000000000000000000000000000000000001.nbt", layout28));
+          "ie_0000000000000000000000000000000000000001.nbt", layout30));
       assertEquals(-1,
-          PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence("ie_0.ixs", layout28));
+          PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence("ie_0.ixs", layout30));
       assertEquals(-1,
-          PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence("ie_000$null.cbt", layout28));
+          PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence("ie_000$null.cbt", layout30));
       assertEquals(-1, PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence(
-          "ie_0000000000000000000000000000000000000000.nbt", layout28));
+          "ie_0000000000000000000000000000000000000000.nbt", layout30));
       assertEquals(33554431,
-          PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence("ie_33554431.cbt", layout28));
+          PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence("ie_33554431.cbt", layout30));
     }
   }
 
@@ -330,19 +330,19 @@ public class PageFileNamesTest {
     var layout27Results = new long[] {33554432, 33554432, 2147483647, -1, -1, -1, -1};
     var messages = new String[] {
         "Component id 33554432 in registered file 'ie_33554432.cbt'"
-            + " is outside the layout 28 range 0..33554431",
+            + " is outside the layout 30 range 0..33554431",
         "Component id 33554432 in registered file 'ie_00033554432$null.nbt'"
-            + " is outside the layout 28 range 0..33554431",
+            + " is outside the layout 30 range 0..33554431",
         "Component id 2147483647 in registered file 'ie_2147483647.ixs'"
-            + " is outside the layout 28 range 0..33554431",
+            + " is outside the layout 30 range 0..33554431",
         "Component id 2147483648 in registered file 'ie_2147483648$null.ixs'"
-            + " is outside the layout 28 range 0..33554431",
+            + " is outside the layout 30 range 0..33554431",
         "Component id 9223372036854775807 in registered file 'ie_9223372036854775807.cbt'"
-            + " is outside the layout 28 range 0..33554431",
+            + " is outside the layout 30 range 0..33554431",
         "Component id 9223372036854775808 in registered file 'ie_9223372036854775808.nbt'"
-            + " exceeds the layout 28 bound 33554431",
+            + " exceeds the layout 30 bound 33554431",
         "Component id 999999999999999999999999 in registered file"
-            + " 'ie_999999999999999999999999$null.ixs' exceeds the layout 28 bound 33554431"
+            + " 'ie_999999999999999999999999$null.ixs' exceeds the layout 30 bound 33554431"
     };
     for (int i = 0; i < names.length; i++) {
       var name = names[i];
@@ -357,7 +357,7 @@ public class PageFileNamesTest {
   // Shape and extension failures return -1 before bounds, even for oversized digit sequences.
   @Test
   public void legacyIndexEvidenceRejectsForeignAndMalformedNamesBeforeBoundsInBothLayouts() {
-    for (var layout28 : new boolean[] {false, true}) {
+    for (var layout30 : new boolean[] {false, true}) {
       for (var name : new String[] {
           "", ".cbt", "ie_7", "ie_7.", "ie_7.pcl", "ie_7.CBT", "ie_7.cbt.tmp",
           "other_7.cbt", "IE_7.cbt", "ie_.cbt", "ie_$null.nbt", "ie_+7.cbt", "ie_-7.nbt",
@@ -368,7 +368,7 @@ public class PageFileNamesTest {
           "ie_999999999999999999999999.pcl", "ie_999999999999999999999999",
           "other_999999999999999999999999.cbt", "ie_999999999999999999999999x.cbt"}) {
         assertEquals(name, -1,
-            PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence(name, layout28));
+            PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence(name, layout30));
       }
     }
   }
@@ -386,7 +386,7 @@ public class PageFileNamesTest {
 
   // Persisted index entries and registered files share bounds and byte-exact range messages.
   @Test
-  public void layout28ComponentIdEvidenceSharesBoundsAndExactMessagesForBothSources() {
+  public void layout30ComponentIdEvidenceSharesBoundsAndExactMessagesForBothSources() {
     PageFileNames.validateLayout28ComponentIdEvidence(0, "index entry 'orders'");
     PageFileNames.validateLayout28ComponentIdEvidence(33554431,
         "registered file 'ie_33554431.cbt'");
@@ -394,24 +394,24 @@ public class PageFileNamesTest {
         () -> PageFileNames.validateLayout28ComponentIdEvidence(
             33554432, "index entry 'orders'"));
     assertEquals("Component id 33554432 in index entry 'orders'"
-        + " is outside the layout 28 range 0..33554431", indexError.getMessage());
+        + " is outside the layout 30 range 0..33554431", indexError.getMessage());
     var fileError = assertThrows(StorageException.class,
         () -> PageFileNames.validateLayout28ComponentIdEvidence(
             33554432, "registered file 'ie_33554432.cbt'"));
     assertEquals("Component id 33554432 in registered file 'ie_33554432.cbt'"
-        + " is outside the layout 28 range 0..33554431", fileError.getMessage());
+        + " is outside the layout 30 range 0..33554431", fileError.getMessage());
     var negativeError = assertThrows(StorageException.class,
         () -> PageFileNames.validateLayout28ComponentIdEvidence(-1, "index entry 'orders'"));
     assertEquals("Component id -1 in index entry 'orders'"
-        + " is outside the layout 28 range 0..33554431", negativeError.getMessage());
+        + " is outside the layout 30 range 0..33554431", negativeError.getMessage());
   }
 
   // Unlike the canonical role parsers, the legacy evidence parser requires a non-null name.
   @Test
   public void legacyIndexEvidenceRetainsNullInputFailureInBothLayouts() {
-    for (var layout28 : new boolean[] {false, true}) {
+    for (var layout30 : new boolean[] {false, true}) {
       assertThrows(NullPointerException.class,
-          () -> PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence(null, layout28));
+          () -> PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence(null, layout30));
     }
   }
 

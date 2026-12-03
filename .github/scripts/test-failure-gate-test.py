@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Stand-alone tests for test-failure-gate.py."""
 
+import io
 import os
 import pathlib
+import runpy
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 
 _DEFAULT_SCRIPT = pathlib.Path(__file__).with_name("test-failure-gate.py")
 _SCRIPT = pathlib.Path(os.environ.get("TEST_FAILURE_GATE_SCRIPT", _DEFAULT_SCRIPT)).resolve()
@@ -56,17 +59,25 @@ def mark_module_built(root, module_path):
     (root / module_path / "target").mkdir(parents=True, exist_ok=True)
 
 
-def run_gate(cwd, *arguments, scan_root=None, include_root=True):
+def run_gate(
+    cwd, *arguments, scan_root=None, include_root=True, summary=None, encoding="utf-8"
+):
     command = [sys.executable, str(_SCRIPT)]
     if include_root:
         command.extend(("--root", str(scan_root or cwd)))
     command.extend(arguments)
+    env = os.environ.copy()
+    env.pop("GITHUB_STEP_SUMMARY", None)
+    if summary is not None:
+        env["GITHUB_STEP_SUMMARY"] = str(summary)
+    env["PYTHONIOENCODING"] = encoding
     return subprocess.run(
         command,
         cwd=cwd,
         capture_output=True,
-        text=True,
+        encoding=encoding,
         check=False,
+        env=env,
     )
 
 
@@ -361,6 +372,23 @@ def test_failsafe_recognised_source_names_create_expectations():
             check(f"{name} creates an expectation", f"missing-{index}" in result.stdout)
 
 
+def test_failsafe_source_names_are_case_sensitive():
+    """Case variants of the IT patterns do not require reports from built modules."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        names = ("IteratorUtilsTest.java", "Suffixit.java", "SuffixITcase.java",
+                 "ExampleIntegratetest.java", "ExampleIT.JAVA")
+        for index, name in enumerate(names):
+            module = f"case-variant-{index}"
+            write_it_source(root, module, name=name)
+            mark_module_built(root, module)
+        write_it_source(root, "reporting")
+        write_report(root, "failsafe", module_path="reporting")
+        result = run_gate(root, "--require", "failsafe")
+        check("case variants do not create expectations", result.returncode == 0)
+        check("case variants do not emit an error", "::error::" not in result.stdout)
+
+
 def test_integrate_test_only_module_reports():
     """An IntegrateTest-only module needs its own report and cannot hide a failure."""
     with tempfile.TemporaryDirectory() as directory:
@@ -613,6 +641,504 @@ def test_selected_modules_invalid_arguments():
         check("reject override without failsafe", result.returncode != 0)
         result = run_gate(root, "--require", "failsafe", "--expected-modules")
         check("reject missing override value", result.returncode != 0)
+
+
+def test_required_failsafe_classes_must_each_execute():
+    """A peer, a namesake, Surefire, or a skipped report cannot satisfy class selection."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory) / "workspace with spaces"
+        edge = "edge.BTreeTestIT"
+        single = "single.BTreeTestIT"
+        args = ("--require", "failsafe", "--expected-modules", "core",
+                "--require-failsafe-classes", f"{edge},{single}")
+        write_it_source(root, "dependency/module")
+        mark_module_built(root, "dependency/module")
+        write_report(root, "failsafe", name=edge, module_path="core")
+        write_report(root, "surefire", name=single, module_path="core")
+        result = run_gate(root, *args)
+        check("wrong runner or namesake does not count", result.returncode == 1)
+        check("missing class is named", f"required class(es): {single}." in result.stdout)
+        write_report(root, "failsafe", name=single, skipped=1, module_path="core")
+        result = run_gate(root, *args)
+        check("all-skipped selected class fails", result.returncode == 1)
+        check("skipped class is named", f"required class(es): {single}." in result.stdout)
+        write_report(root, "failsafe", name=single, tests=2, skipped=1, module_path="core")
+        check("both classes ran and dependency reports are not required",
+              run_gate(root, *args).returncode == 0)
+
+
+def test_required_failsafe_classes_do_not_mask_suite_failure():
+    """The gate still reports a failed suite when both required classes ran."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        edge = "edge.BTreeTestIT"
+        single = "single.BTreeTestIT"
+        write_report(root, "failsafe", name=edge, failures=1, module_path="core")
+        write_report(root, "failsafe", name=single, module_path="core")
+        result = run_gate(root, "--require", "failsafe", "--expected-modules", "core",
+                          "--require-failsafe-classes", f"{edge},{single}")
+        check("executed required class failure exits one", result.returncode == 1)
+        check("executed required class failure emits a suite annotation",
+              f"::error::Suite {edge} in " in result.stdout
+              and "reported 1 failure(s) and 0 error(s)." in result.stdout)
+        check("failed required class counts as executed", "required class(es)" not in result.stdout)
+
+
+def test_required_failsafe_classes_reject_invalid_arguments():
+    """The gate rejects an empty or unqualified list and requires Failsafe."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        for kinds, classes in (("failsafe", ""), ("failsafe", "BTreeTestIT"),
+                               ("failsafe", "edge.BTreeTestIT,"),
+                               ("surefire", "edge.BTreeTestIT")):
+            result = run_gate(root, "--require", kinds, "--require-failsafe-classes", classes)
+            check(f"reject {kinds} class list {classes!r}",
+                  result.returncode == 2 and "--require-failsafe-classes" in result.stderr)
+
+
+def expected_summary(kinds, result, totals, entries, omitted=None):
+    report = f"\n\n### Test failure gate ({kinds})\n\nResult: **{result}**.\n\n{totals}\n\n"
+    if not entries:
+        return report + "No failed tests were identified.\n"
+    report += "Failed tests:\n\n" + "".join(f"    {entry}\n" for entry in entries)
+    if omitted:
+        report += f"\n{omitted}\n"
+    return report
+
+
+def listed_tests(result):
+    return [line for line in result.stdout.splitlines()
+            if line.startswith(("Failed test: ", "Failed tests omitted: "))]
+
+
+def test_lists_counted_cases_from_wrapped_suites():
+    """List each failed or errored method once and name its suite when it differs."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        summary = root / "summary.md"
+        write_report(root, "surefire", name="UnitSuite")
+        write_raw_report(root, "failsafe", """
+            <testsuites>
+              <testsuite name="example.FailureTest" tests="1" failures="1">
+                <testcase name="checksResult" classname="example.FailureTest" time="0.1">
+                  <failure message=" &#13;&#10;  First failure  &#10; next line"
+                           type="AssertionError">
+                    This stack trace must not be used.
+                  </failure>
+                  <failure message="Another failure on the same test case"/>
+                  <rerunFailure message="Second failure" type="AssertionError">
+                    <stackTrace>Second stack trace</stackTrace>
+                  </rerunFailure>
+                </testcase>
+              </testsuite>
+              <testsuite name="example.ErrorSuite" tests="3" errors="1" skipped="1" flakes="1">
+                <testcase name="submitsInSession" classname="example.CaseTest" time="0.1">
+                  <error type="IOException">
+                    File in use
+                    Stack trace on another line
+                  </error>
+                  <rerunError message="Second error" type="IOException">
+                    <stackTrace>Second stack trace</stackTrace>
+                  </rerunError>
+                </testcase>
+                <testcase name="passesOnRetry" classname="example.CaseTest" time="0.1">
+                  <flakyFailure message="Initial failure" type="AssertionError">
+                    <stackTrace>First stack trace</stackTrace>
+                  </flakyFailure>
+                  <flakyError message="Initial error" type="IOException">
+                    <stackTrace>Second stack trace</stackTrace>
+                  </flakyError>
+                </testcase>
+                <testcase name="notRun" classname="example.CaseTest" time="0">
+                  <skipped/>
+                </testcase>
+              </testsuite>
+            </testsuites>
+        """)
+        result = run_gate(root, "--require", "failsafe,surefire", summary=summary)
+        entries = [
+            "[failsafe] example.FailureTest.checksResult: failure: First failure",
+            "[failsafe] example.CaseTest.submitsInSession (suite: example.ErrorSuite): "
+            "error: File in use",
+        ]
+        totals = ("Verified 2 report file(s) and 3 suite(s): 5 test(s), "
+                  "2 failure(s), 1 error(s), and 1 skipped.")
+        check("wrapped reports with counted problems exit one", result.returncode == 1)
+        check("log lists only counted methods and first attempts",
+              listed_tests(result) == [f"Failed test: {entry}" for entry in entries])
+        check("summary distinguishes failure and error and shows totals",
+              summary.read_text(encoding="utf-8") ==
+              expected_summary("failsafe, surefire", "Failed", totals, entries))
+
+
+def test_nested_case_covers_its_parent_without_duplicating_the_entry():
+    """The child owns its case while both suites contribute to the existing totals."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        summary = root / "summary.md"
+        report = write_raw_report(root, "surefire", """
+            <testsuites>
+              <testsuite name="Parent" tests="1">
+                <testsuite name="Child" tests="1">
+                  <testcase classname="Child" name="m"><failure message="x"/></testcase>
+                </testsuite>
+              </testsuite>
+            </testsuites>
+        """)
+        path = str(report.resolve()).replace("%", "%25")
+        result = run_gate(root, "--require", "surefire", summary=summary)
+        entry = "[surefire] Child.m: failure: x"
+        totals = ("Verified 1 report file(s) and 2 suite(s): 2 test(s), "
+                  "2 failure(s), 0 error(s), and 0 skipped.")
+        expected = (
+            "Found 1 surefire report file(s).\n"
+            f"::error::Suite Parent in {path} reported 1 failure(s) and 0 error(s).\n"
+            f"::error::Suite Child in {path} reported 1 failure(s) and 0 error(s).\n"
+            f"{totals}\n"
+            f"Failed test: {entry}\n"
+        )
+        check("nested case has one log entry and unchanged suite annotations and totals",
+              (result.returncode, result.stdout, result.stderr) == (1, expected, ""))
+        check("nested case has one summary entry and no parent fallback",
+              summary.read_text(encoding="utf-8") ==
+              expected_summary("surefire", "Failed", totals, [entry]))
+
+
+def test_distinct_cases_with_identical_labels_are_both_listed():
+    """A different XML suite with the same class and method adds a second entry."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        summary = root / "summary.md"
+        suite = (
+            '<testsuite name="Duplicate" tests="1">'
+            '<testcase classname="Duplicate" name="same"><error message="x"/></testcase>'
+            '</testsuite>'
+        )
+        write_raw_report(root, "surefire", f"<testsuites>{suite}{suite}</testsuites>")
+        result = run_gate(root, "--require", "surefire", summary=summary)
+        entries = ["[surefire] Duplicate.same: error: x"] * 2
+        totals = ("Verified 1 report file(s) and 2 suite(s): 2 test(s), "
+                  "0 failure(s), 2 error(s), and 0 skipped.")
+        check("distinct cases with equal labels give two log entries",
+              result.returncode == 1 and
+              listed_tests(result) == [f"Failed test: {entry}" for entry in entries])
+        check("distinct cases with equal labels give two summary entries",
+              summary.read_text(encoding="utf-8") ==
+              expected_summary("surefire", "Failed", totals, entries))
+
+
+def test_parser_returns_counts_and_bounded_text_without_xml():
+    """Passing and failing reports return only count rows, capped entries, and omissions."""
+    parse_report = runpy.run_path(str(_SCRIPT))["parse_report"]
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        passing = write_report(root, "surefire", name="Passing")
+        failures = '<testcase name="m"><failure message="x"/></testcase>' * 70
+        failing = write_raw_report(
+            root, "surefire",
+            f'<testsuite name="Failing" tests="70">{failures}</testsuite>'
+        )
+
+        def contains_xml(value):
+            if isinstance(value, (tuple, list, dict)):
+                children = value.items() if isinstance(value, dict) else value
+                return any(contains_xml(child) for child in children)
+            return isinstance(value, ET.Element)
+
+        passing_result = parse_report(passing, "surefire", 50)
+        failing_result = parse_report(failing, "surefire", 50)
+        check("parser returns no XML even for a passing report", not contains_xml(passing_result))
+        check("parser returns no XML even for a failing report", not contains_xml(failing_result))
+        check("one large failing suite returns at most 50 entries and the rest as a count",
+              failing_result == (
+                  [("Failing", {"tests": 70, "failures": 70, "errors": 0, "skipped": 0})],
+                  ["[surefire] Failing.m: failure: x"] * 50, 20,
+              ))
+
+
+def test_reports_a_suite_when_no_test_case_can_be_identified():
+    """Attribute-only counts and suite-level errors each get a fallback entry."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        summary = root / "summary.md"
+        write_raw_report(root, "surefire", """
+            <testsuites>
+              <testsuite name="AggregateSuite" tests="2" failures="2">
+                <testcase name="notIdentifiable" classname="example.CaseTest"/>
+              </testsuite>
+              <testsuite name="SetupSuite" tests="1">
+                <error message="Suite setup failed"/>
+              </testsuite>
+            </testsuites>
+        """)
+        result = run_gate(root, "--require", "surefire", summary=summary)
+        entries = [
+            "[surefire] AggregateSuite: failure: The report names no test case.",
+            "[surefire] SetupSuite: error: The report names no test case.",
+        ]
+        totals = ("Verified 1 report file(s) and 2 suite(s): 3 test(s), "
+                  "2 failure(s), 1 error(s), and 0 skipped.")
+        check("suite-level errors and aggregate failures exit one", result.returncode == 1)
+        check("log identifies both suites without inventing methods",
+              listed_tests(result) == [f"Failed test: {entry}" for entry in entries])
+        check("summary identifies both suites without inventing methods",
+              summary.read_text(encoding="utf-8") ==
+              expected_summary("surefire", "Failed", totals, entries))
+
+
+def test_report_caps_entries_only_above_the_limit():
+    """Both outputs list at most 50 methods and report the exact number omitted."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        entries = [
+            f"[surefire] CapSuite.method{i}: failure: mismatch" for i in range(50)
+        ]
+        for count in (50, 51):
+            summary = root / f"summary-{count}.md"
+            cases = "".join(
+                f'<testcase name="method{i}" classname="CapSuite" time="0">'
+                '<failure message="mismatch"/></testcase>' for i in range(count)
+            )
+            write_raw_report(root, "surefire",
+                             f'<testsuite name="CapSuite" tests="{count}">{cases}</testsuite>')
+            result = run_gate(root, "--require", "surefire", summary=summary)
+            omitted = "Failed tests omitted: 1 (limit: 50)." if count == 51 else None
+            expected_log = [f"Failed test: {entry}" for entry in entries]
+            if omitted:
+                expected_log.append(omitted)
+            totals = (f"Verified 1 report file(s) and 1 suite(s): {count} test(s), "
+                      f"{count} failure(s), 0 error(s), and 0 skipped.")
+            check(f"{count} failures exit one", result.returncode == 1)
+            check(f"log list at {count} failures has the exact cutoff and omission",
+                  listed_tests(result) == expected_log)
+            check(f"summary list at {count} failures has the exact cutoff and omission",
+                  summary.read_text(encoding="utf-8") ==
+                  expected_summary("surefire", "Failed", totals, entries, omitted))
+
+
+def test_report_shares_entry_cap_across_suites_and_files():
+    """The cap spans one suite in the first file and two in the second file."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        def suite(name, count):
+            cases = "".join(
+                f'<testcase name="m{i}" classname="{name}"><failure message="x"/></testcase>'
+                for i in range(count)
+            )
+            return f'<testsuite name="{name}" tests="{count}">{cases}</testsuite>'
+
+        write_raw_report(root, "surefire", suite("First", 30), name="A")
+        entries = [
+            f"[surefire] {name}.m{i}: failure: x"
+            for name, count in (("First", 30), ("Second", 10), ("Third", 10))
+            for i in range(count)
+        ]
+        for extra in (0, 1, 3):
+            summary = root / f"summary-{extra}.md"
+            suites = suite("Second", 10) + suite("Third", 10 + extra)
+            write_raw_report(root, "surefire", f"<testsuites>{suites}</testsuites>", name="B")
+            result = run_gate(root, "--require", "surefire", summary=summary)
+            omitted = f"Failed tests omitted: {extra} (limit: 50)." if extra else None
+            expected_log = [f"Failed test: {entry}" for entry in entries]
+            if omitted:
+                expected_log.append(omitted)
+            totals = (f"Verified 2 report file(s) and 3 suite(s): {50 + extra} test(s), "
+                      f"{50 + extra} failure(s), 0 error(s), and 0 skipped.")
+            check(f"log shares the 50-entry cap across suites and files and omits {extra}",
+                  result.returncode == 1 and listed_tests(result) == expected_log)
+            check(f"summary shares the 50-entry cap across suites and files and omits {extra}",
+                  summary.read_text(encoding="utf-8") ==
+                  expected_summary("surefire", "Failed", totals, entries, omitted))
+
+
+def test_missing_required_report_has_failed_summary_without_entries():
+    """A missing report fails the gate and the summary even without test details."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        summary = root / "summary.md"
+        result = run_gate(root, "--require", "surefire", summary=summary)
+        totals = ("Verified 0 report file(s) and 0 suite(s): 0 test(s), "
+                  "0 failure(s), 0 error(s), and 0 skipped.")
+        check("missing report exits one without log entries",
+              (result.returncode, result.stdout, result.stderr) ==
+              (1, f"::error::No surefire test reports were found.\n{totals}\n", ""))
+        check("missing report summary says Failed without listing entries",
+              summary.read_text(encoding="utf-8") ==
+              expected_summary("surefire", "Failed", totals, []))
+
+
+def test_clean_summary_appends_on_each_call():
+    """Two passing calls preserve existing text and each write their required kind."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        summary = root / "summary.md"
+        summary.write_text("Existing summary", encoding="utf-8")
+        write_report(root, "surefire", tests=3, skipped=1)
+        write_report(root, "failsafe", tests=2)
+        totals = ("Verified 2 report file(s) and 2 suite(s): 5 test(s), "
+                  "0 failure(s), 0 error(s), and 1 skipped.")
+        expected = "Existing summary"
+        for kind in ("surefire", "failsafe"):
+            result = run_gate(root, "--require", kind, summary=summary)
+            expected += expected_summary(kind, "Passed", totals, [])
+            check(f"clean {kind} gate passes without a log list",
+                  result.returncode == 0 and listed_tests(result) == [])
+            check(f"clean {kind} report appends the full summary",
+                  summary.read_text(encoding="utf-8") == expected)
+
+
+def test_unset_or_empty_summary_target_emits_no_warning():
+    """Local calls keep the same stdout with an unset or empty summary target."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        write_report(root, "surefire")
+        expected = (
+            "Found 1 surefire report file(s).\n"
+            "Verified 1 report file(s) and 1 suite(s): 1 test(s), 0 failure(s), "
+            "0 error(s), and 0 skipped.\n"
+        )
+        for target in (None, ""):
+            result = run_gate(root, "--require", "surefire", summary=target)
+            check(f"summary target {target!r} needs no file or warning",
+                  (result.returncode, result.stdout, result.stderr) == (0, expected, ""))
+
+
+def test_unwritable_summary_warns_without_changing_exit_status():
+    """A missing parent directory adds one escaped warning for either gate result."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        target = root / "missing%" / "summary.md"
+        try:
+            with target.open("a", encoding="utf-8"):
+                raise AssertionError("missing summary directory unexpectedly exists")
+        except FileNotFoundError as error:
+            warning = "::warning::Unable to write test failure gate report: "
+            warning += str(error).replace("%", "%25") + "\n"
+        for status in (0, 1):
+            write_report(root, "surefire", failures=status)
+            baseline = run_gate(root, "--require", "surefire")
+            result = run_gate(root, "--require", "surefire", summary=target)
+            check(f"unwritable summary preserves exit {status} and adds only one warning",
+                  (result.returncode, result.stdout, result.stderr) ==
+                  (status, baseline.stdout + warning, ""))
+
+
+def test_rejected_report_warning_preserves_gate_result():
+    """A rejected stdout warning goes to stderr without changing the result or the log."""
+    gate_main = runpy.run_path(str(_SCRIPT))["main"]
+
+    class RejectWarning(io.StringIO):
+        def write(self, text):
+            if text.startswith("::warning::"):
+                raise OSError("warning write rejected")
+            return super().write(text)
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        target = root / "missing%" / "summary.md"
+        try:
+            with target.open("a", encoding="utf-8"):
+                raise AssertionError("missing summary directory unexpectedly exists")
+        except FileNotFoundError as error:
+            escaped = str(error).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            warning = ("::warning::Unable to write test failure gate report: "
+                       + escaped.replace("##[", r"##\[") + "\n")
+
+        def invoke(stdout, stderr, summary):
+            original_stdout, original_stderr = sys.stdout, sys.stderr
+            original_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+            try:
+                sys.stdout, sys.stderr = stdout, stderr
+                if summary is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = str(summary)
+                result = gate_main(["--root", str(root), "--require", "surefire"])
+            except OSError as error:
+                result = error
+            finally:
+                sys.stdout, sys.stderr = original_stdout, original_stderr
+                if original_summary is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                else:
+                    os.environ["GITHUB_STEP_SUMMARY"] = original_summary
+            return result, stdout.getvalue(), stderr.getvalue()
+
+        for status in (0, 1):
+            write_report(root, "surefire", failures=status)
+            _, baseline, _ = invoke(io.StringIO(), io.StringIO(), None)
+            check(f"rejected stdout warning preserves exit {status} and log and reaches stderr",
+                  invoke(RejectWarning(), io.StringIO(), target) == (status, baseline, warning))
+        check("rejected warnings on both streams preserve exit 1 and log",
+              invoke(RejectWarning(), RejectWarning(), target) == (1, baseline, ""))
+
+
+def test_summary_preserves_unicode_and_markup_while_log_stays_safe():
+    """The Markdown block preserves literal text and cp1252 logs keep commands inert."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        summary = root / "summary.md"
+        report = write_raw_report(root, "surefire", f"""
+            <testsuite name="MessageSuite" tests="2" errors="2">
+              <testcase name="showsMarkup" classname="MessageSuite" time="0">
+                <error message="  # Ω &#124; &#96;&#96;&#96; &lt;x&gt; *_  "/>
+              </testcase>
+              <testcase name="showsCommand" classname="MessageSuite" time="0">
+                <error message="::error:: ##[error] {'x' * 400}&#13;&#10;::warning:: hidden"/>
+              </testcase>
+            </testsuite>
+        """)
+        result = run_gate(root, "--require", "surefire", summary=summary, encoding="cp1252")
+        entries = [
+            "[surefire] MessageSuite.showsMarkup: error: # Ω | ``` <x> *_",
+            "[surefire] MessageSuite.showsCommand: error: ::error:: ##[error] "
+            + "x" * 377 + "...",
+        ]
+        totals = ("Verified 1 report file(s) and 1 suite(s): 2 test(s), "
+                  "0 failure(s), 2 error(s), and 0 skipped.")
+        check("non-cp1252 diagnostic preserves the failing gate result", result.returncode == 1)
+        check("log keeps a fixed prefix and escapes unsupported characters and legacy commands",
+              listed_tests(result) ==
+              [r"Failed test: [surefire] MessageSuite.showsMarkup: error: # \u03a9 | ``` <x> *_",
+               r"Failed test: [surefire] MessageSuite.showsCommand: error: ::error:: ##\[error] "
+               + "x" * 377 + "..."])
+        check("only the suite annotation is a workflow command",
+              [line for line in result.stdout.splitlines() if line.startswith("::")] ==
+              [f"::error::Suite MessageSuite in {report.resolve()}"
+               " reported 0 failure(s) and 2 error(s)."])
+        check("summary preserves literal markup and Unicode with the same message limit",
+              summary.read_text(encoding="utf-8") ==
+              expected_summary("surefire", "Failed", totals, entries))
+
+
+def test_multiline_test_identity_stays_on_one_line_in_each_destination():
+    """XML line separators in identities never add an unprefixed log or summary line."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        summary = root / "summary.md"
+        report = write_raw_report(root, "surefire", """
+            <testsuite name="Suite" tests="1">
+              <testcase classname="Example&#13;&#10;Test" name="method&#13;&#10;second line">
+                <failure message="Mismatch"/>
+              </testcase>
+            </testsuite>
+        """)
+        path = str(report.resolve()).replace("%", "%25")
+        result = run_gate(root, "--require", "surefire", summary=summary)
+        entry = "[surefire] Example Test.method second line (suite: Suite): failure: Mismatch"
+        totals = ("Verified 1 report file(s) and 1 suite(s): 1 test(s), "
+                  "1 failure(s), 0 error(s), and 0 skipped.")
+        expected = (
+            "Found 1 surefire report file(s).\n"
+            f"::error::Suite Suite in {path} reported 1 failure(s) and 0 error(s).\n"
+            f"{totals}\n"
+            f"Failed test: {entry}\n"
+        )
+        check("complete log keeps multiline identities on the prefixed line",
+              (result.returncode, result.stdout, result.stderr) == (1, expected, ""))
+        check("complete summary keeps multiline identities on the indented line",
+              summary.read_text(encoding="utf-8") ==
+              expected_summary("surefire", "Failed", totals, [entry]))
 
 
 def main():

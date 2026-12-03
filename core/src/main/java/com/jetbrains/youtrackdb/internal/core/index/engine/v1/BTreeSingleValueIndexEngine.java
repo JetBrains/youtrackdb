@@ -52,7 +52,7 @@ public final class BTreeSingleValueIndexEngine
 
   /**
    * The engine's stable, never-reused file base id. All storage-component names derive from it
-   * through role identities on layout 28 and {@code ie_<fileBaseId>} on layout 27.
+   * through role identities on layout 30 and {@code ie_<fileBaseId>} on layout 29.
    * The logical index name ({@link #name}) never touches a file:
    * a drop-and-recreate of a same-named index gets fresh files, and a rename never moves any.
    */
@@ -94,7 +94,7 @@ public final class BTreeSingleValueIndexEngine
       final var formatPolicy = version == LAZY_PAGES_VERSION
           ? BTree.FormatPolicy.LAZY_PAGES : BTree.FormatPolicy.EAGER_PAGES;
       final var stem = AbstractStorage.indexEngineFileStem(fileBaseId);
-      this.sbTree = storage.getStorageFormat() == StorageFormat.LAYOUT_28
+      this.sbTree = storage.getStorageFormat() == StorageFormat.LAYOUT_30
           ? new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
               storage.getComponentsFactory().binarySerializerFactory,
               new PageFileIdentity(PageFileRole.INDEX_DATA, fileBaseId),

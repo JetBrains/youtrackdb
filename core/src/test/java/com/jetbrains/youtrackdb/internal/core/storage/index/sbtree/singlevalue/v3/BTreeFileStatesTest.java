@@ -2407,16 +2407,16 @@ public class BTreeFileStatesTest {
   }
 
   @Test
-  public void layout27FirstWriteDiagnosticsNameTheOpenedDataFile() throws Exception {
-    assertThat(storage.getStorageFormat()).isEqualTo(StorageFormat.LAYOUT_27);
+  public void layout29FirstWriteDiagnosticsNameTheOpenedDataFile() throws Exception {
+    assertThat(storage.getStorageFormat()).isEqualTo(StorageFormat.LAYOUT_29);
     assertFirstWriteDiagnostics(null, null);
   }
 
   @Test
-  public void layout28FirstWriteDiagnosticsNameTheOpenedDataFile() throws Exception {
-    String database = "layout28Diagnostics";
+  public void layout30FirstWriteDiagnosticsNameTheOpenedDataFile() throws Exception {
+    String database = "layout30Diagnostics";
     try (var ignored = StorageBirthTestSupport.selectBirthFormat(
-        db, database, StorageFormat.LAYOUT_28)) {
+        db, database, StorageFormat.LAYOUT_30)) {
       db.create(database, DatabaseType.DISK, "admin", "admin", "admin");
     }
     replaceCache(AtomicOperationsManager.class, operations, originalReads);
@@ -2441,7 +2441,7 @@ public class BTreeFileStatesTest {
         () -> observer.put(op, KEY, VALUE), "committed page", markerName));
 
     operations.executeInsideAtomicOperation(tree::delete);
-    // A new layout-28 owner has a fresh identity.
+    // A new layout-30 owner has a fresh identity.
     var emptyData = data == null ? null : new PageFileIdentity(data.role(), data.componentId() + 1);
     var emptyBucket =
         bucket == null ? null : new PageFileIdentity(bucket.role(), bucket.componentId() + 1);
