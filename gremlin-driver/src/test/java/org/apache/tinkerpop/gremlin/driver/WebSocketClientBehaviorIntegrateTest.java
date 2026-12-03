@@ -22,6 +22,7 @@ package org.apache.tinkerpop.gremlin.driver;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.socket.SocketChannel;
 import nl.altindag.log.LogCaptor;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.tinkerpop.gremlin.socket.server.SimpleSocketServer;
 import org.apache.tinkerpop.gremlin.socket.server.SocketServerSettings;
 import org.apache.tinkerpop.gremlin.socket.server.TestChannelizers;
@@ -43,6 +44,7 @@ import org.apache.tinkerpop.gremlin.util.ExceptionHelper;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -56,6 +58,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public class WebSocketClientBehaviorIntegrateTest {
@@ -478,17 +481,18 @@ public class WebSocketClientBehaviorIntegrateTest {
     }
 
     /**
-     * Tests that if a server throttles new connections (doesn't allow new connections to be made) then any request
-     * that can't find a connection within its maxWaitForConnection will return an informative exception regarding
-     * the inability to open new connections.
+     * Verifies that a borrow timeout reports the failed WebSocket handshake when the server
+     * leaves the first request unanswered and refuses to upgrade new connections.
      */
     @Test
     public void shouldReturnCorrectExceptionIfServerThrottlesNewConnectionsAndMaxWaitExceeded() {
         final Cluster cluster = Cluster.build("localhost").port(settings.PORT)
                 .minConnectionPoolSize(1)
                 .maxConnectionPoolSize(5)
-                .maxWaitForConnection(250) // small value ensures that requests will return TimeoutException.
-                .connectionSetupTimeoutMillis(100)
+                // The expansion start delay plus the setup timeout must fit within the borrow wait.
+                // At inspection, the failure record must be younger than the borrow wait plus 25 ms.
+                .maxWaitForConnection(10000)
+                .connectionSetupTimeoutMillis(5000)
                 .minInProcessPerConnection(0)
                 .maxInProcessPerConnection(1)
                 .minSimultaneousUsagePerConnection(0)
@@ -496,19 +500,35 @@ public class WebSocketClientBehaviorIntegrateTest {
                 .serializer(Serializers.GRAPHSON_V2)
                 .create();
 
-        final Client.ClusteredClient client = cluster.connect();
+        Throwable testFailure = null;
+        try {
+            final Client.ClusteredClient client = cluster.connect();
+            // Use an ID outside the fixture's special cases. The fixture drops nonnumeric scripts.
+            final UUID unansweredRequestId = UUID.fromString("00000000-0000-0000-0000-000000000001");
+            client.submitAsync("unanswered", RequestOptions.build().overrideRequestId(unansweredRequestId).create()).join();
 
-        for (int i = 0; i < 5; i++) {
+            final Exception failure = assertThrows("Expected the second request to fail before submission",
+                    Exception.class, () -> client.submitAsync("0"));
+            final Throwable rootCause = ExceptionHelper.getRootCause(failure);
+            final String causeChain = ExceptionUtils.getThrowableList(failure).toString();
+            assertTrue("Expected a TimeoutException but caught " + causeChain, rootCause instanceof TimeoutException);
+            final String message = rootCause.getMessage();
+            assertTrue("Expected a borrow timeout with the failed handshake but caught " + causeChain,
+                    message != null && message.contains("waiting for connection")
+                            && message.contains("WebSocket handshake not completed"));
+        } catch (RuntimeException | Error failure) {
+            testFailure = failure;
+            throw failure;
+        } finally {
             try {
-                client.submitAsync("3000");
-            } catch (Exception e) {
-                final Throwable rootCause = ExceptionHelper.getRootCause(e);
-                assertTrue(rootCause instanceof TimeoutException);
-                assertTrue(rootCause.getMessage().contains("WebSocket handshake not completed"));
+                cluster.close();
+            } catch (RuntimeException | Error closeFailure) {
+                if (testFailure == null) {
+                    throw closeFailure;
+                }
+                testFailure.addSuppressed(closeFailure);
             }
         }
-
-        cluster.close();
     }
 
     /**
