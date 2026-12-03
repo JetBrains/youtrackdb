@@ -23,14 +23,94 @@ import org.apache.commons.configuration2.Configuration;
 import org.apache.tinkerpop.gremlin.util.ser.GraphSONMessageSerializerV2;
 import org.apache.tinkerpop.gremlin.util.ser.GraphSONMessageSerializerV3;
 import org.apache.tinkerpop.shaded.jackson.core.StreamReadConstraints;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
+import org.yaml.snakeyaml.parser.ParserException;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockStatic;
 
 public class ClusterConfigTest {
+
+    @Rule
+    public final TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+    @Test
+    public void shouldCloseConfigurationStreamAfterSuccessfulBuild() throws IOException {
+        assertConfigurationStreamClosed("hosts: [localhost]", null);
+    }
+
+    @Test
+    public void shouldCloseConfigurationStreamAndPropagateMalformedYamlError() throws IOException {
+        assertConfigurationStreamClosed("hosts: [localhost", ParserException.class);
+    }
+
+    @Test
+    public void shouldThrowFileNotFoundExceptionForMissingConfiguration() {
+        final File file = new File(temporaryFolder.getRoot(), "missing.yaml");
+        assertThrows(FileNotFoundException.class, () -> Cluster.build(file));
+    }
+
+    @Test
+    public void shouldReportConfigurationStreamCloseFailure() throws IOException {
+        final File file = temporaryFolder.newFile("cluster.yaml");
+        final Settings configuration = new Settings();
+        configuration.hosts = Arrays.asList("localhost");
+        final IOException closeFailure = new IOException("close failed");
+        try (final MockedStatic<Settings> settings = mockStatic(Settings.class)) {
+            settings.when(() -> Settings.read(any(InputStream.class))).thenReturn(configuration);
+            try (final MockedConstruction<FileInputStream> streams = mockConstruction(FileInputStream.class,
+                    (stream, context) -> doThrow(closeFailure).when(stream).close())) {
+                final UncheckedIOException error = assertThrows(UncheckedIOException.class, () -> Cluster.build(file));
+                assertSame(closeFailure, error.getCause());
+            }
+        }
+    }
+
+    private void assertConfigurationStreamClosed(final String yaml,
+                                                 final Class<? extends Throwable> parseError) throws IOException {
+        final File file = temporaryFolder.newFile("cluster.yaml");
+        Files.writeString(file.toPath(), yaml);
+        final AtomicReference<InputStream> capturedStream = new AtomicReference<>();
+        try (final MockedStatic<Settings> settings = mockStatic(Settings.class)) {
+            settings.when(() -> Settings.read(any(InputStream.class))).thenAnswer(invocation -> {
+                capturedStream.set(invocation.getArgument(0));
+                return invocation.callRealMethod();
+            });
+            if (parseError == null) {
+                assertNotNull(Cluster.build(file));
+            } else {
+                assertThrows(parseError, () -> Cluster.build(file));
+            }
+            assertNotNull("Settings.read must receive the configuration stream", capturedStream.get());
+            assertThrows("Cluster.build must close the configuration stream", IOException.class,
+                    capturedStream.get()::read);
+        } finally {
+            if (capturedStream.get() != null) {
+                capturedStream.get().close();
+            }
+        }
+    }
 
     @Test
     public void shouldPropagateSerializerConstraintsForGraphSON3() {
