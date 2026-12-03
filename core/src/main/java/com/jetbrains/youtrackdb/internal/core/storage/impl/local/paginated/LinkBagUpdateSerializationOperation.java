@@ -15,6 +15,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.LinkBag
 import java.io.IOException;
 import java.util.stream.Stream;
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 
 /**
  * A serialization operation that applies pending changes to a link bag during record
@@ -40,9 +41,18 @@ public class LinkBagUpdateSerializationOperation implements RecordSerializationO
     this.maxCounterValue = maxCounterValue;
   }
 
+  LinkBagPointer pointer() {
+    return collectionPointer;
+  }
+
   @Override
   public void execute(
       AtomicOperation atomicOperation, AbstractStorage paginatedStorage) {
+    execute(atomicOperation, paginatedStorage, null);
+  }
+
+  void execute(AtomicOperation atomicOperation, AbstractStorage paginatedStorage,
+      @Nullable RecordSerializationContext.TreeWriteObserver observer) {
     var tree = loadTree();
     changedValues.forEach(entry -> {
       try {
@@ -51,6 +61,9 @@ public class LinkBagUpdateSerializationOperation implements RecordSerializationO
 
         var change = entry.second();
         var newCounter = change.getValue();
+        if (observer != null) {
+          observer.beforeWrite(collectionPointer, rid, change.getSecondaryRid(), newCounter);
+        }
 
         if (newCounter > maxCounterValue) {
           throw new DatabaseException(paginatedStorage.getName(),
@@ -66,11 +79,17 @@ public class LinkBagUpdateSerializationOperation implements RecordSerializationO
 
         if (newCounter == 0) {
           tree.remove(atomicOperation, entry.first());
+          if (observer != null) {
+            observer.observe(collectionPointer, rid, null, 0, false);
+          }
         } else {
           var secondaryRid = change.getSecondaryRid();
-          tree.put(atomicOperation, entry.first(),
+          var inserted = tree.put(atomicOperation, entry.first(),
               new LinkBagValue(newCounter, secondaryRid.getCollectionId(),
                   secondaryRid.getCollectionPosition(), false));
+          if (observer != null) {
+            observer.observe(collectionPointer, rid, secondaryRid, newCounter, inserted);
+          }
         }
       } catch (IOException e) {
         throw BaseException.wrapException(

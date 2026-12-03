@@ -255,6 +255,13 @@ public enum GlobalConfiguration {
       Integer.class,
       10_000),
 
+  STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS(
+      "youtrackdb.storage.mergeConcurrentEdgeAdditions",
+      "Allows concurrent transactions to add edges to the same vertex at commit. "
+          + "Each storage reads this setting when it opens. The database does not store it.",
+      Boolean.class,
+      true),
+
   STORAGE_CALL_FSYNC(
       "youtrackdb.storage.callFsync",
       "Call the file synchronization system call in the live storage engine, true by default. "

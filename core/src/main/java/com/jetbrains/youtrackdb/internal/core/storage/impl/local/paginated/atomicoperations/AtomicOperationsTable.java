@@ -73,6 +73,12 @@ public class AtomicOperationsTable {
       LongOpenHashSet inProgressTxs,
       long snapshotTs) {
 
+    public long firstPossiblyInvisibleTimestamp() {
+      // The table scan can observe operations that started after the snapshot timestamp.
+      long next = snapshotTs == Long.MAX_VALUE ? Long.MAX_VALUE : snapshotTs + 1;
+      return Math.min(minActiveOperationTs, next);
+    }
+
     public boolean isEntryVisible(long recordTs) {
       if (recordTs < minActiveOperationTs) {
         return true;

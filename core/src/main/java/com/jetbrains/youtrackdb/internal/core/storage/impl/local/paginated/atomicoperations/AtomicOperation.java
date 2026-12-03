@@ -7,6 +7,8 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPositionMapBucket.PositionEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.SnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.VisibilityKey;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.PureAdditionRanges;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
@@ -278,6 +280,10 @@ public interface AtomicOperation {
    */
   @Nonnull
   HistogramDeltaHolder getOrCreateHistogramDeltas();
+
+  void stagePureAddition(PureAdditionRanges.Addition addition);
+
+  void publishPureAdditions(AbstractStorage storage);
 
   /**
    * Returns the index count delta holder for this transaction, or

@@ -135,6 +135,15 @@ public class AtomicOperationsManager {
   }
 
   public AtomicOperation startAtomicOperation() {
+    return new AtomicOperationBinaryTracking(storage, readCache, writeCache, writeAheadLog,
+        storage.getId(),
+        captureSnapshot(), storage.getSharedSnapshotIndex(), storage.getVisibilityIndex(),
+        storage.getSnapshotIndexSize(),
+        storage.getSharedEdgeSnapshotIndex(), storage.getEdgeVisibilityIndex(),
+        storage.getEdgeSnapshotIndexSize(), null, commitProtocolCounters);
+  }
+
+  public AtomicOperationsTable.AtomicOperationsSnapshot captureSnapshot() {
     // Read lastId under segmentLock to guarantee that all operations with
     // commitTs <= lastId have already been registered in the operations table
     // (via startOperation). Without this lock, a concurrent writer thread could
@@ -150,13 +159,7 @@ public class AtomicOperationsManager {
     } finally {
       segmentLock.sharedUnlock();
     }
-    var snapshot = atomicOperationsTable.snapshotAtomicOperationTableState(lastId);
-    return new AtomicOperationBinaryTracking(storage, readCache, writeCache, writeAheadLog,
-        storage.getId(),
-        snapshot, storage.getSharedSnapshotIndex(), storage.getVisibilityIndex(),
-        storage.getSnapshotIndexSize(),
-        storage.getSharedEdgeSnapshotIndex(), storage.getEdgeVisibilityIndex(),
-        storage.getEdgeSnapshotIndexSize(), null, commitProtocolCounters);
+    return atomicOperationsTable.snapshotAtomicOperationTableState(lastId);
   }
 
   public void startToApplyOperations(AtomicOperation atomicOperation) {
@@ -555,6 +558,12 @@ public class AtomicOperationsManager {
         // symmetric so a future intermediate mutator that flips rollback in
         // place cannot silently bypass the apply gate.
         if (currentError == null && !operation.isRollbackInProgress()) {
+          try {
+            operation.publishPureAdditions(storage);
+          } catch (RuntimeException | AssertionError failure) {
+            LogManager.instance().warn(this, "Pure addition publication failed after commit",
+                failure);
+          }
           var indexHolder = operation.getIndexCountDeltas();
           if (indexHolder != null && !indexHolder.isApplied()) {
             tryApply(() -> storage.applyIndexCountDeltas(operation),

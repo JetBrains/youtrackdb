@@ -303,6 +303,40 @@ isolation by default. Each transaction sees a consistent snapshot of the databas
 as of its start time. Dirty reads, non-repeatable reads, and phantom reads are
 eliminated automatically.
 
+YouTrackDB stores a number called the record version with each record.
+A transaction can fail if it tries to write a record based on an older version than
+the current one. This failure is a version conflict. If the commit throws
+`ConcurrentModificationException`, repeat the work in a new transaction.
+
+With merging enabled, concurrent edge additions to the same existing vertex can merge at commit.
+See the [release notes](release-notes.md#concurrent-edge-additions-merge-by-default)
+for the `youtrackdb.storage.mergeConcurrentEdgeAdditions` setting.
+
+A link bag holds the edges of one class and one direction on a vertex. A small link bag
+stores its entries inside the vertex record. When the bag reaches 40 entries by default,
+YouTrackDB moves the entries to a separate tree.
+
+A merge needs proof about changes to the vertex in this transaction and every commit that wrote it
+since the record version this transaction read. Each must have changed the vertex only by adding
+new edges to link bags that already used trees. For example, creating a link bag or changing how it
+stores its entries prevents a merge. Adding an edge to a small link bag or to a collection that is
+not a link bag also prevents a merge. So does changing a property on this vertex, removing an edge,
+or deleting the vertex. A transaction can also change other records and still merge its edge
+additions to this vertex.
+
+YouTrackDB takes a number called the commit timestamp when a commit starts, before it
+locks the records. A commit uses that number as the new version of each record it creates or updates.
+
+Other conditions can keep the version conflict:
+
+- An index covers a changed link bag.
+- The merged size would violate a schema limit or exceed the largest size a link bag can store.
+- YouTrackDB evaluated a security rule on an individual record during the transaction.
+- The commit timestamp is not higher than the current record version of the vertex.
+
+The merge does not change snapshot isolation. After a merge, the vertex object in the
+committing session still reports the record version that the transaction read.
+
 The `executeInTx()` method starts, commits, and rolls back transactions. Supported schema data
 definition language (DDL) statements include CREATE, ALTER, and DROP for classes and properties,
 plus CREATE and DROP INDEX. These schema changes join the same transaction as data changes. They

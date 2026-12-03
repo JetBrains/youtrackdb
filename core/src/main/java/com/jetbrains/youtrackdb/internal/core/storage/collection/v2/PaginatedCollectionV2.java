@@ -1102,6 +1102,24 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
     }
   }
 
+  /** Reads a known historical version without scanning the snapshot history. */
+  @Nullable public RawBuffer readHistoricalRecordVersion(long collectionPosition, long version,
+      AtomicOperation atomicOperation) throws IOException {
+    if (!atomicOperation.getAtomicOperationsSnapshot().isEntryVisible(version)) {
+      return null;
+    }
+    acquireSharedLock();
+    try {
+      var entry =
+          atomicOperation.getSnapshotEntry(new SnapshotKey(id, collectionPosition, version));
+      return entry == null ? null : readRecordFromHistoricalEntry(collectionPosition,
+          entry.getPageIndex(), entry.getRecordPosition(), entry.getRecordVersion(),
+          atomicOperation);
+    } finally {
+      releaseSharedLock();
+    }
+  }
+
   /// Reads a record from the collection at the specified position, with tombstone awareness
   /// for snapshot isolation.
   ///
