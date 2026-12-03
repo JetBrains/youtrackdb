@@ -31,8 +31,6 @@ import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.CoreMetrics;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.Stopwatch;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.TimeRate;
-import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
-import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMetricsListener;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.cache.LocalRecordCache;
 import com.jetbrains.youtrackdb.internal.core.cache.WeakValueHashMap;
@@ -4906,23 +4904,6 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public Map<RID, RID> commit() {
-    return commitImpl(null, null, null);
-  }
-
-  /// Commit the current transaction with transaction metrics collection enabled.
-  /// The listener, mode, and tracking ID are passed through to the frontend
-  /// transaction so that timing data is captured around the storage commit.
-  public void monitoredCommit(
-      @Nonnull TransactionMetricsListener listener,
-      @Nonnull QueryMonitoringMode mode,
-      @Nonnull String trackingId) {
-    commitImpl(listener, mode, trackingId);
-  }
-
-  private Map<RID, RID> commitImpl(
-      @Nullable TransactionMetricsListener listener,
-      @Nullable QueryMonitoringMode mode,
-      @Nullable String trackingId) {
     assert assertIfNotActive();
 
     checkOpenness();
@@ -4955,12 +4936,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
       throw e;
     }
     try {
-      if (listener != null) {
-        assert mode != null && trackingId != null;
-        return currentTx.monitoredCommitInternal(listener, mode, trackingId);
-      } else {
-        return currentTx.commitInternal();
-      }
+      return currentTx.commitInternal();
     } catch (RuntimeException e) {
 
       if ((e instanceof HighLevelException) || (e instanceof NeedRetryException)) {

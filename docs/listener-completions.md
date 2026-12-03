@@ -12,9 +12,9 @@ The registration and removal methods take the internal listener types.
 These methods have the same support level as those interfaces.
 
 Process-wide query listeners receive embedded Gremlin query completions.
-Process-wide write-commit registration controls selection but does not enable delivery.
+Process-wide write-commit listeners receive outer write-commit outcomes.
 Selection does not filter by database or user.
-A process-wide query listener can observe every database and user in the process.
+A process-wide listener can observe every database and user in the process.
 
 The registry keeps listeners in registration order.
 It compares objects by identity, not by equality.
@@ -44,7 +44,6 @@ These methods have the same support level as the internal listener interfaces.
 Each kind of listener runs in insertion order.
 Adding the same object again leaves its position unchanged.
 Two distinct objects stay in the list even when they compare equal.
-A write-commit listener exception can stop delivery to later write-commit listeners.
 
 Configure the Gremlin transaction before open or while it is open.
 The frontend transaction is the underlying session transaction.
@@ -101,8 +100,47 @@ It includes no query text, parameters, exception message or cause chain.
 A logging failure does not stop delivery unless it is a `VirtualMachineError` or `ThreadDeath`.
 Those errors propagate.
 
-A monitored commit selects its listeners and identifier at commit start.
+## Write-commit delivery
+
+Both session and Gremlin commits start measuring after commit veto checks and record preprocessing.
+At that point, the commit reads the attached listeners, tracking identifier and timing mode.
+Changes that a before-commit session callback makes to these settings affect this commit.
+A direct session commit with no attached settings uses `LIGHTWEIGHT` timing.
 Set the tracking identifier before the first operation if query and commit details must agree.
+
+Delivery visits the process-wide listeners captured at outer begin first.
+It then visits the attached listeners in insertion order.
+Read-only commits, nested commits, begin and explicit rollback do not produce an event.
+
+Success delivery starts when storage commit returns.
+It precedes session after-commit work and transaction close.
+Failure delivery starts after rollback and its cleanup.
+If `SessionListener.onAfterTxRollback` throws an `Error`, such as an `AssertionError`,
+the caller receives that error and failure delivery does not start.
+The failed-commit duration includes time spent in session rollback callbacks.
+Neither duration includes time spent in write-commit outcome listeners.
+
+An exception, linkage error or assertion error from one listener does not stop later listeners.
+The log record names only the listener class and failure class.
+It includes no operation data, exception message or cause chain.
+Other listener errors propagate. A logging failure stops delivery only for
+`VirtualMachineError` or `ThreadDeath`.
+
+An error that interrupts delivery after successful storage commit does not undo the write.
+The transaction closes and releases the schema lock before that error propagates.
+If an error interrupts failure delivery, it carries the original commit exception when suppression
+is available.
+
+If only transaction close fails, `commit()` throws the close exception after storage commits the
+write and listeners receive success, without a rollback.
+Do not treat this exception as proof that the write did not happen.
+
+A commit listener must not work on the committing session. The database does not enforce this rule.
+A process-wide listener also sees writes that it commits through another session.
+Guard against recursion in the listener.
+Do not wait for schema changes from another thread while a successful commit holds the schema lock.
+
+## Thresholds and tracking values
 
 `withSlowQueryThresholdOverride` stores a nonnegative `Duration`.
 An unset threshold is absent. Zero is a valid threshold, not a way to leave it unset.
@@ -116,7 +154,8 @@ Transaction replacement or completion does not change these values.
 An override above the range of a signed 64-bit integer reports the largest representable value.
 The query also reports the caller summary if supplied.
 
-Commit details return `null` from `getExplicitTrackingId()` and do not expose a threshold.
+Commit details report the explicit identifier, or `null` when unset.
+They do not expose a database name or threshold.
 
 ## Values and lifetime
 

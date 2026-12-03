@@ -89,8 +89,9 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     assertEquals(first, second);
     var commitCalls = new ArrayList<CommitRecorder>();
     var commitIds = new ArrayList<String>();
-    var firstCommit = new CommitRecorder(commitCalls, commitIds);
-    var secondCommit = new CommitRecorder(commitCalls, commitIds);
+    var explicitIds = new ArrayList<String>();
+    var firstCommit = new CommitRecorder(commitCalls, commitIds, explicitIds);
+    var secondCommit = new CommitRecorder(commitCalls, commitIds, explicitIds);
     assertEquals(firstCommit, secondCommit);
 
     tx.withQueryListener(first).withTransactionListener(firstCommit);
@@ -129,6 +130,8 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     assertEquals(nextId, ids.getLast());
     assertEquals(List.of(firstId, firstId, nextId), commitIds);
     assertMembers(commitCalls, firstCommit, secondCommit, firstCommit);
+    assertEquals(3, explicitIds.size());
+    explicitIds.forEach(id -> assertNull(id));
   }
 
   private static void assertMembers(List<?> actual, Object... expected) {
@@ -138,19 +141,20 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     }
   }
 
-  private record CommitRecorder(List<CommitRecorder> calls, List<String> ids)
-      implements TransactionMetricsListener {
+  private record CommitRecorder(List<CommitRecorder> calls, List<String> ids,
+      List<String> explicitIds) implements TransactionMetricsListener {
     @Override
     public void writeTransactionCommitted(TransactionDetails details, long start, long duration) {
       calls.add(this);
       ids.add(details.getTransactionTrackingId());
-      assertNull(details.getExplicitTrackingId());
+      explicitIds.add(details.getExplicitTrackingId());
     }
 
     @Override
     public void writeTransactionFailed(
         TransactionDetails details, long start, long duration, Exception cause) {
-      throw new AssertionError("Unexpected commit failure callback", cause);
+      // A failed delivery cannot satisfy the assertions on recorded successes.
+      calls.add(null);
     }
 
     @Override
@@ -182,7 +186,8 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     var second = new QueryRecorder(calls, ids);
     var commitCalls = new ArrayList<CommitRecorder>();
     var commitIds = new ArrayList<String>();
-    var listener = new CommitRecorder(commitCalls, commitIds);
+    var explicitIds = new ArrayList<String>();
+    var listener = new CommitRecorder(commitCalls, commitIds, explicitIds);
     tx.withQueryListener(first).withTransactionListener(listener).open();
     graph.addVertex();
     var fallback = tx.getTrackingId();
@@ -200,6 +205,7 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     tx.commit();
     assertMembers(commitCalls, listener);
     assertEquals(List.of("later"), commitIds);
+    assertEquals(List.of("later"), explicitIds);
   }
 
   @Test
@@ -208,7 +214,8 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     var queryIds = new ArrayList<String>();
     var commitIds = new ArrayList<String>();
     var commitCalls = new ArrayList<CommitRecorder>();
-    var commitListener = new CommitRecorder(commitCalls, commitIds);
+    var explicitIds = new ArrayList<String>();
+    var commitListener = new CommitRecorder(commitCalls, commitIds, explicitIds);
     tx.withQueryListener(
         (details, start, duration) -> queryIds.add(details.getTransactionTrackingId()))
         .withTransactionListener(commitListener).open();
@@ -230,6 +237,8 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     tx.commit();
     assertMembers(commitCalls, commitListener);
     assertEquals(List.of(replacementId), commitIds);
+    assertEquals(1, explicitIds.size());
+    assertNull(explicitIds.getFirst());
     assertSame(TransactionMonitoringSettings.EMPTY, tx.monitoringSettings());
   }
 
@@ -268,9 +277,10 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
 
     var queryIds = new ArrayList<String>();
     var commitListener = mock(TransactionMetricsListener.class);
+    var commitIds = new ArrayList<String>();
     doAnswer(invocation -> {
       TransactionMetricsListener.TransactionDetails details = invocation.getArgument(0);
-      assertEquals("next", details.getTransactionTrackingId());
+      commitIds.add(details.getTransactionTrackingId());
       return null;
     }).when(commitListener).writeTransactionCommitted(any(), anyLong(), anyLong());
     tx.withQueryListener(
@@ -279,6 +289,7 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     graph.traversal().addV().toList();
     tx.commit();
     assertEquals(List.of("next"), queryIds);
+    assertEquals(List.of("next"), commitIds);
     verify(commitListener).writeTransactionCommitted(any(), anyLong(), anyLong());
   }
 
@@ -305,6 +316,10 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     var session = tx.getDatabaseSession();
     var completed = tx.monitoringSettings();
     graph.traversal().V(id).property("age", 1).iterate();
+    record ObservedSettings(TransactionMonitoringSettings wrapper,
+        TransactionMonitoringSettings frontend, String trackingId, Duration thresholdOverride) {
+    }
+    var observed = new ArrayList<ObservedSettings>();
     doAnswer(invocation -> {
       if (reopenThroughWrapper) {
         tx.open();
@@ -312,10 +327,8 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
         session.begin();
       }
       var replacement = session.getActiveTransaction();
-      assertSame(completed, tx.monitoringSettings());
-      assertSame(completed, replacement.monitoringSettings());
-      assertEquals("completed", tx.getTrackingId());
-      assertEquals(threshold, completed.slowQueryThresholdOverride());
+      observed.add(new ObservedSettings(tx.monitoringSettings(), replacement.monitoringSettings(),
+          tx.getTrackingId(), completed.slowQueryThresholdOverride()));
       return null;
     }).when(commitListener).writeTransactionFailed(any(), anyLong(), anyLong(), any());
 
@@ -326,6 +339,8 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     });
     assertThrows(ConcurrentModificationException.class, tx::commit);
     verify(commitListener).writeTransactionFailed(any(), anyLong(), anyLong(), any());
+    assertEquals(List.of(new ObservedSettings(completed, completed, "completed", threshold)),
+        observed);
     assertFalse(tx.isOpen());
     var sessionClosed = session.isClosed();
 
@@ -1956,12 +1971,6 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
       active.set(null);
       return null;
     }).when(session).commit();
-    // Monitored commit delegates to the same controlled database step.
-    doAnswer(invocation -> {
-      session.commit();
-      return null;
-    }).when(session).monitoredCommit(org.mockito.ArgumentMatchers.any(),
-        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString());
     return new MockSessionGraph(graph, session);
   }
 

@@ -119,15 +119,13 @@ public class YTDBTransactionMetricsListenerTest extends YTDBAbstractGremlinTest 
     var attemptedSession = tx.getDatabaseSession();
     var frontend = attemptedSession.getActiveTransaction();
     var openSettings = frontend.monitoringSettings();
+    var observed = new ArrayList<FailureSettings>();
     listener.onFailure = () -> {
       var settings = tx.monitoringSettings();
-      assertThat(settings).isSameAs(openSettings);
-      assertThat(frontend.monitoringSettings()).isSameAs(TransactionMonitoringSettings.EMPTY);
-      assertThat(settings.transactionListeners()).isEqualTo(List.of(listener, second));
-      assertThat(settings.queryListeners()).isEqualTo(List.of(queryListener));
-      assertThat(settings.getExplicitTrackingId()).isEqualTo("failed-commit");
-      assertThat(settings.slowQueryThresholdOverride()).isEqualTo(threshold);
-      assertThat(settings.mode()).isEqualTo(QueryMonitoringMode.EXACT);
+      observed.add(new FailureSettings(settings, frontend.monitoringSettings(),
+          settings.transactionListeners(), settings.queryListeners(),
+          settings.getExplicitTrackingId(),
+          settings.slowQueryThresholdOverride(), settings.mode()));
     };
     var marko = g().V().has("name", "marko").next();
     g().V(marko.id()).property("age", 99).iterate();
@@ -143,6 +141,10 @@ public class YTDBTransactionMetricsListenerTest extends YTDBAbstractGremlinTest 
     // The monitored commit should fail due to the version conflict.
     assertThatThrownBy(tx::commit)
         .isInstanceOf(ConcurrentModificationException.class);
+
+    assertThat(observed).isEqualTo(List.of(new FailureSettings(openSettings,
+        TransactionMonitoringSettings.EMPTY, List.of(listener, second), List.of(queryListener),
+        "failed-commit", threshold, QueryMonitoringMode.EXACT)));
 
     // writeTransactionCommitted must NOT have been called.
     assertThat(listener.callCount).isEqualTo(0);
@@ -362,6 +364,13 @@ public class YTDBTransactionMetricsListenerTest extends YTDBAbstractGremlinTest 
 
   private YTDBTransaction ytdbTx() {
     return (YTDBTransaction) g.tx();
+  }
+
+  private record FailureSettings(TransactionMonitoringSettings settings,
+      TransactionMonitoringSettings frontendSettings,
+      List<TransactionMetricsListener> transactionListeners,
+      List<QueryMetricsListener> queryListeners,
+      String trackingId, Duration threshold, QueryMonitoringMode mode) {
   }
 
   // Single-threaded test helper — no synchronization needed.

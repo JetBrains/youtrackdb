@@ -2,16 +2,26 @@ package com.jetbrains.youtrackdb.internal.common.profiler.monitoring;
 
 import javax.annotation.Nullable;
 
-/// Transaction-level listener that gets notified when a write transaction finishes (either
-/// successfully or with a failure). It won't get called if the transaction was idempotent.
+/// Observes an outer write-commit attempt after preprocessing and commit veto checks.
+/// Begin, read-only commit, nested commit and explicit rollback do not produce an event.
+/// An outer begin captures process-wide listeners in registration order.
+/// The start of the measured attempt fixes delivery to that list.
+/// It then selects attached listeners in insertion order.
 ///
-/// Both methods have default no-op implementations so that clients can override only the
-/// callbacks they care about.
+/// A listener exception, linkage error or assertion error does not stop later listeners.
+/// The log names only the listener class and failure class.
+/// Other listener errors propagate. A logging failure interrupts delivery only for
+/// [VirtualMachineError] or [ThreadDeath]. An error during successful commit delivery
+/// does not undo the write. The transaction closes before the error propagates.
+///
+/// A commit listener must not work on the committing session. The database does not enforce
+/// this rule.
 public interface TransactionMetricsListener {
 
   /// Called synchronously on the committing thread when a write transaction is committed
   /// successfully, providing information about its runtime. The callback fires after the
-  /// storage commit completes but before the transaction is closed.
+  /// storage commit completes but before after-commit work and transaction close.
+  /// The measured duration excludes time spent in write-commit outcome listeners.
   ///
   /// This method will not be called if:
   /// - the transaction was read-only (no writes to the database), or
@@ -28,14 +38,17 @@ public interface TransactionMetricsListener {
   }
 
   /// Called synchronously on the committing thread when a write transaction fails to commit
-  /// (e.g., due to a concurrent modification conflict). The callback fires after the internal
-  /// rollback but before the exception is rethrown to the caller.
+  /// (e.g., due to a concurrent modification conflict). The callback fires after rollback cleanup.
+  /// If `SessionListener.onAfterTxRollback` throws an [Error], the caller receives it before
+  /// failure delivery can start. The duration includes time spent in session rollback callbacks.
+  /// It excludes time spent in write-commit outcome listeners.
+  /// An error that interrupts delivery propagates with the commit exception suppressed when possible.
   ///
   /// @param txDetails       Provider of the transaction details.
   /// @param commitAtMillis  Exact or approximate (depending on the mode) timestamp when the
   ///                        commit was attempted.
   /// @param commitTimeNanos Exact or approximate (depending on the mode) duration from commit
-  ///                        start to the failure, in nanoseconds.
+  ///                        start through rollback cleanup, in nanoseconds.
   /// @param cause           The exception that caused the commit to fail.
   default void writeTransactionFailed(TransactionDetails txDetails, long commitAtMillis,
       long commitTimeNanos, Exception cause) {
@@ -51,7 +64,7 @@ public interface TransactionMetricsListener {
   /// Null means an object value is not available.
   interface TransactionDetails {
 
-    /// Get transaction tracking id
+    /// The explicit tracking identifier when set, or the frontend transaction's numeric identifier.
     String getTransactionTrackingId();
 
     /// Database name captured for the commit, absent when unavailable.

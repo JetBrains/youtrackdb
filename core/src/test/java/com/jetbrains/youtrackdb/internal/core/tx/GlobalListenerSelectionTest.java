@@ -11,7 +11,11 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
+import static org.objectweb.asm.Opcodes.ACONST_NULL;
 import static org.objectweb.asm.Opcodes.ANEWARRAY;
+import static org.objectweb.asm.Opcodes.ARETURN;
+import static org.objectweb.asm.Opcodes.IFEQ;
+import static org.objectweb.asm.Opcodes.IFNE;
 import static org.objectweb.asm.Opcodes.INVOKEDYNAMIC;
 import static org.objectweb.asm.Opcodes.MULTIANEWARRAY;
 import static org.objectweb.asm.Opcodes.NEW;
@@ -34,17 +38,19 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.JumpInsnNode;
 import org.objectweb.asm.tree.MethodInsnNode;
 import org.objectweb.asm.tree.TypeInsnNode;
 
@@ -193,25 +199,38 @@ public class GlobalListenerSelectionTest extends DbTestBase {
     // Model a schema-only write without performing storage work.
     tx.setCustomData(DatabaseSessionEmbedded.TX_SCHEMA_STATE_KEY, new Object());
     doNothing().when(callbackSession).internalCommit(tx);
-    var callbackReached = new AtomicBoolean();
+    record CallbackState(FrontendTransaction.TXSTATUS status, int nesting, boolean removed,
+        FrontendTransaction begun, GlobalMetricsListeners.Snapshot snapshot) {
+    }
+    var observed = new AtomicReference<CallbackState>();
     var listener = new TransactionMetricsListener() {
       @Override
       public void writeTransactionCommitted(
           TransactionDetails details, long commitAtMillis, long commitTimeNanos) {
-        assertEquals(FrontendTransaction.TXSTATUS.COMMITTING, tx.getStatus());
-        assertEquals(0, tx.amountOfNestedTxs());
-        assertTrue(YourTracks.removeGlobalQueryListener(firstQuery));
-        assertSame(tx, callbackSession.begin());
-        assertSame(before, tx.globalListenerSnapshot());
-        callbackReached.set(true);
+        var status = tx.getStatus();
+        var nesting = tx.amountOfNestedTxs();
+        var removed = YourTracks.removeGlobalQueryListener(firstQuery);
+        var begun = callbackSession.begin();
+        observed.set(new CallbackState(status, nesting, removed, begun,
+            tx.globalListenerSnapshot()));
         // Balance the reentrant begin so the original commit can finish its normal close.
         tx.txStartCounter--;
       }
     };
 
-    tx.monitoredCommitInternal(listener, QueryMonitoringMode.EXACT, "tracked-write");
+    var settings = new TransactionMonitoringSettings();
+    settings.addTransactionListener(listener);
+    settings.setMode(QueryMonitoringMode.EXACT);
+    settings.setExplicitTrackingId("tracked-write");
+    tx.setMonitoringSettings(settings);
+    tx.commitInternal();
 
-    assertTrue(callbackReached.get());
+    var state = observed.get();
+    assertEquals(FrontendTransaction.TXSTATUS.COMMITTING, state.status());
+    assertEquals(0, state.nesting());
+    assertTrue(state.removed());
+    assertSame(tx, state.begun());
+    assertSame(before, state.snapshot());
     assertSame(GlobalMetricsListeners.EMPTY, tx.globalListenerSnapshot());
   }
 
@@ -285,12 +304,45 @@ public class GlobalListenerSelectionTest extends DbTestBase {
     assertNoAllocationInstructions(TransactionMonitoringSettings.class, Set.of("queryListeners"));
   }
 
+  @Test
+  public void listenerFreeCommitSelectionDoesNotAllocateOrReadClocks() throws IOException {
+    // The selection gate only reads attached lists. Capture, clocks and identity resolution
+    // live in captureCommitMonitor, called only after finding write-commit listeners.
+    assertNoAllocationInstructions(FrontendTransactionImpl.class, Set.of("startCommitMonitoring"));
+    var selector = classNode(FrontendTransactionImpl.class).methods.stream()
+        .filter(method -> method.name.equals("startCommitMonitoring")).findFirst().orElseThrow();
+    var calls = new ArrayList<String>();
+    var branches = new ArrayList<JumpInsnNode>();
+    for (var instruction : selector.instructions) {
+      if (instruction instanceof MethodInsnNode call) {
+        calls.add(call.name);
+      } else if (instruction instanceof JumpInsnNode jump) {
+        branches.add(jump);
+      }
+      if (instruction.getOpcode() == ARETURN) {
+        // Empty membership must reach the first return without a call to any monitoring helper.
+        assertEquals("calls before returning from the listener-free branch",
+            List.of("globalListenerSnapshot", "transactionListeners", "monitoringSettings",
+                "isEmpty", "hasTransactionListeners"),
+            calls);
+        assertEquals(ACONST_NULL, instruction.getPrevious().getOpcode());
+        assertEquals(List.of(IFEQ, IFNE), branches.stream().map(JumpInsnNode::getOpcode).toList());
+        for (var branch : branches) {
+          assertTrue("positive membership must branch past the listener-free return",
+              selector.instructions.indexOf(branch.label)
+                  > selector.instructions.indexOf(instruction));
+        }
+        break;
+      }
+    }
+    assertEquals("selector must return before monitoring capture", 2, branches.size());
+    assertNoAllocationInstructions(TransactionMonitoringSettings.class,
+        Set.of("transactionListeners", "hasTransactionListeners"));
+  }
+
   private static void assertNoAllocationInstructions(Class<?> owner, Set<String> names)
       throws IOException {
-    var type = new ClassNode();
-    try (var bytes = owner.getResourceAsStream(owner.getSimpleName() + ".class")) {
-      new ClassReader(bytes).accept(type, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
-    }
+    var type = classNode(owner);
     for (var name : names) {
       var method = type.methods.stream().filter(m -> m.name.equals(name)).findFirst().orElseThrow();
       for (var instruction : method.instructions) {
@@ -305,6 +357,14 @@ public class GlobalListenerSelectionTest extends DbTestBase {
         }
       }
     }
+  }
+
+  private static ClassNode classNode(Class<?> owner) throws IOException {
+    var type = new ClassNode();
+    try (var bytes = owner.getResourceAsStream(owner.getSimpleName() + ".class")) {
+      new ClassReader(bytes).accept(type, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+    }
+    return type;
   }
 
   private static void assertNoClockOrContextCall(String caller, MethodInsnNode call) {

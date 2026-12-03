@@ -17,7 +17,6 @@ public final class TransactionMonitoringSettings {
   private List<QueryMetricsListener> queryListeners = List.of();
   private List<TransactionMetricsListener> transactionListeners = List.of();
   private QueryMetricsListener queryDispatch = QueryMetricsListener.NO_OP;
-  private TransactionMetricsListener transactionDispatch = TransactionMetricsListener.NO_OP;
 
   public QueryMonitoringMode mode() {
     return mode;
@@ -58,8 +57,10 @@ public final class TransactionMonitoringSettings {
     return queryDispatch;
   }
 
-  public TransactionMetricsListener transactionDispatch() {
-    return transactionDispatch;
+  public boolean hasTransactionListeners() {
+    return !transactionListeners.isEmpty()
+        && (transactionListeners.size() != 1
+            || transactionListeners.getFirst() != TransactionMetricsListener.NO_OP);
   }
 
   public void addQueryListener(QueryMetricsListener listener) {
@@ -77,27 +78,7 @@ public final class TransactionMonitoringSettings {
 
   public void addTransactionListener(TransactionMetricsListener listener) {
     requireConfigurable();
-    var updated = append(transactionListeners, listener);
-    if (updated != transactionListeners) {
-      transactionListeners = updated;
-      transactionDispatch = updated.size() == 1 ? listener : new TransactionMetricsListener() {
-        @Override
-        public void writeTransactionCommitted(
-            TransactionDetails details, long start, long duration) {
-          for (var member : updated) {
-            member.writeTransactionCommitted(details, start, duration);
-          }
-        }
-
-        @Override
-        public void writeTransactionFailed(
-            TransactionDetails details, long start, long duration, Exception cause) {
-          for (var member : updated) {
-            member.writeTransactionFailed(details, start, duration, cause);
-          }
-        }
-      };
-    }
+    transactionListeners = append(transactionListeners, listener);
   }
 
   private static <T> List<T> append(List<T> listeners, T listener) {

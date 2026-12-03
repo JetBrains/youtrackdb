@@ -25,6 +25,7 @@ public final class YourTracks {
   /// Without an active transaction, both identifiers are absent.
   /// Listener exceptions, linkage errors and assertion errors do not stop later callbacks.
   /// The error log receives only the listener and failure class names as diagnostic data.
+  /// A logging failure stops delivery only if it is a [VirtualMachineError] or [ThreadDeath].
   /// Register listeners only from trusted code. The same listener can serve concurrent sessions.
   /// This method has the same support level as the internal [QueryMetricsListener] type.
   ///
@@ -44,8 +45,10 @@ public final class YourTracks {
     return GlobalMetricsListeners.removeQueryListener(listener);
   }
 
-  /// Register a write-commit listener for process-wide selection without database or user filters.
-  /// Registration controls selection. It does not yet enable global callback delivery.
+  /// Register an outer write-commit listener without database or user filters.
+  /// Each outer begin captures process-wide listeners in registration order.
+  /// Commit calls them before listeners attached to that transaction.
+  /// See [TransactionMetricsListener] for the delivery and failure rules.
   /// Register listeners only from trusted code. The same listener can serve concurrent sessions.
   /// This method has the same support level as the internal [TransactionMetricsListener] type.
   ///

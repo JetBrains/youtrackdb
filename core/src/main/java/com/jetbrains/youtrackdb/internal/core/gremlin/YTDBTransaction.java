@@ -338,14 +338,7 @@ public final class YTDBTransaction extends AbstractTransaction {
     if (activeSession != null) {
       var committingSettings = monitoring;
       try {
-        if (isTransactionMetricsEnabled()) {
-          activeSession.monitoredCommit(
-              monitoring.transactionDispatch(),
-              monitoring.mode(),
-              getTrackingId());
-        } else {
-          activeSession.commit();
-        }
+        activeSession.commit();
       } catch (RuntimeException | Error failure) {
         var attempted = completion;
         // Failed storage commit can roll back the frontend opened by the failure callback.
@@ -524,7 +517,9 @@ public final class YTDBTransaction extends AbstractTransaction {
     return monitoring.queryDispatch();
   }
 
-  /// Adds a write-commit listener in embedded mode. Listeners run in insertion order.
+  /// Adds an embedded write-commit listener after any process-wide listeners.
+  /// Commit start fixes the selection. Configured listeners run in insertion order.
+  /// See [TransactionMetricsListener] for the delivery and failure rules.
   /// This method has the same support level as [TransactionMetricsListener].
   /// Adding the same object again leaves its position unchanged.
   /// Distinct objects stay registered even if they compare equal.
@@ -537,7 +532,7 @@ public final class YTDBTransaction extends AbstractTransaction {
   }
 
   public boolean isTransactionMetricsEnabled() {
-    return monitoring.transactionDispatch() != TransactionMetricsListener.NO_OP;
+    return monitoring.hasTransactionListeners();
   }
 
   /// Stores a slow-query threshold for the active transaction or the next transaction to open.
