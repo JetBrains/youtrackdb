@@ -1,6 +1,7 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -8,6 +9,9 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -15,28 +19,61 @@ import static org.mockito.Mockito.verify;
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
+import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
+import com.jetbrains.youtrackdb.internal.core.exception.CommandInterruptedException;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.index.Indexes;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeMultiValueIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeSingleValueIndexEngine;
+import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBootstrapMetadata;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.WalTestUtils;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.CellBTreeSingleValueEntryPointV3;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.logging.Handler;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+import java.util.zip.CRC32;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 import org.junit.rules.TemporaryFolder;
 
+@Category(SequentialTest.class)
 public class PageFreeIndexStorageTest {
 
   private static final String DATABASE = "pageFree";
@@ -53,12 +90,19 @@ public class PageFreeIndexStorageTest {
 
   @Before
   public void openManager() {
-    var configuration = YouTrackDBConfig.builder()
+    openManager(null);
+  }
+
+  private void openManager(ChecksumMode checksumMode) {
+    var builder = YouTrackDBConfig.builder()
         .addGlobalConfigurationParameter(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL,
-            100000000)
-        .build();
+            100000000);
+    if (checksumMode != null) {
+      builder.addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_CHECKSUM_MODE,
+          checksumMode);
+    }
     db = (YouTrackDBImpl) YourTracks.instance(directory.getRoot().toString(),
-        configuration.toApacheConfiguration());
+        builder.build().toApacheConfiguration());
   }
 
   @After
@@ -93,6 +137,259 @@ public class PageFreeIndexStorageTest {
       session.getStorage().getAtomicOperationsManager()
           .executeInsideAtomicOperation(op -> assertThat(engine.put(op, "value", KEPT)).isTrue());
       assertIndex(session, SINGLE, 5, "value", List.of(KEPT), 1, 0, 2, 0);
+    }
+  }
+
+  @Test
+  public void cleanOpenDoesNotAddPageZeroRequestsForIndexDataFiles() throws Exception {
+    createDatabase(DatabaseType.DISK);
+    List<String> files = new ArrayList<>();
+    try (var session = open(DATABASE)) {
+      createClass(session);
+      createSingle(session);
+      createMulti(session);
+      files.addAll(dataFiles(session).stream().map(DataFile::name).toList());
+    }
+    try (var session = reopenWithReadObserver(DATABASE)) {
+      for (var file : files) {
+        assertThat(pageZeroRequests(session.getStorage(), file)).as(file).isEmpty();
+      }
+    }
+    try (var session = open(DATABASE)) {
+      var storage = session.getStorage();
+      var single = engine(session, SINGLE);
+      var multi = engine(session, MULTI);
+      storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
+        assertThat(single.put(op, "value", KEPT)).isTrue();
+        assertThat(multi.put(op, "value", KEPT)).isTrue();
+        assertThat(multi.put(op, null, KEPT)).isTrue();
+      });
+    }
+    try (var session = reopenWithReadObserver(DATABASE)) {
+      var storage = session.getStorage();
+      for (var file : files) {
+        // This is the request sequence measured on the unmodified populated trees.
+        assertThat(pageZeroRequests(storage, file)).as(file)
+            .containsExactly("silentLoadForRead", "getCacheEntryOptimistic", "loadForRead");
+      }
+      var single = engine(session, SINGLE);
+      var multi = engine(session, MULTI);
+      storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
+        single.clear(storage, op);
+        multi.clear(storage, op);
+      });
+    }
+    closeManager();
+    openManager();
+    try (var warnings = new RepairWarnings(); var session = open(DATABASE)) {
+      assertIndex(session, SINGLE, 5, "value", List.of(), 0, 0, 2, 0);
+      assertIndex(session, MULTI, 5, "value", List.of(), 0, 0, 2, 0, 2, 0);
+      assertThat(warnings.messages()).isEmpty();
+    }
+  }
+
+  @Test
+  public void cleanOpenRemovesOneAndSeveralBlankPagesInLayout27() throws Exception {
+    assertCleanOpenRemovesBlankPages(StorageFormat.LAYOUT_27);
+  }
+
+  @Test
+  public void cleanOpenRemovesOneAndSeveralBlankPagesInLayout28() throws Exception {
+    assertCleanOpenRemovesBlankPages(StorageFormat.LAYOUT_28);
+  }
+
+  private void assertCleanOpenRemovesBlankPages(StorageFormat format) throws Exception {
+    try (var ignored = StorageBirthTestSupport.selectBirthFormat(db, DATABASE, format)) {
+      createDatabase(DatabaseType.DISK);
+    }
+    List<DataFile> files;
+    try (var session = open(DATABASE)) {
+      assertThat(session.getStorage().getStorageFormat()).isEqualTo(format);
+      createClass(session);
+      createSingle(session);
+      createMulti(session);
+      files = dataFiles(session);
+    }
+    for (int pages : new int[] {1, 3}) {
+      closeManager();
+      for (var file : files) {
+        assertThat(Files.size(file.path())).isEqualTo(File.HEADER_SIZE);
+        appendBlankPages(file, pages);
+        assertThat(Files.size(file.path()))
+            .isEqualTo(File.HEADER_SIZE + (long) pages * file.pageSize());
+      }
+      openManager();
+      try (var warnings = new RepairWarnings(); var session = open(DATABASE)) {
+        assertThat(session.getStorage().wereDataRestoredAfterOpen()).isFalse();
+        assertThat(dataFiles(session)).isEqualTo(files);
+        for (var file : files) {
+          assertThat(Files.size(file.path())).isEqualTo(File.HEADER_SIZE);
+        }
+        assertThat(warnings.messages()).hasSize(3);
+        for (var file : files) {
+          assertThat(warnings.messages()).anySatisfy(message -> assertThat(message)
+              .contains(file.nativeName(), "index '" + file.index() + "'",
+                  "No entries remain in this file.",
+                  "rebuild the index before the next incremental backup"));
+        }
+        assertIndex(session, SINGLE, 5, "value", List.of(), 0, 0, 0, 0);
+        assertIndex(session, MULTI, 5, null, List.of(), 0, 0, 0, 0, 0, 0);
+      }
+    }
+    RID row;
+    try (var session = open(DATABASE)) {
+      session.begin();
+      row = insert(session, "single", "value");
+      session.commit();
+      assertIndex(session, SINGLE, 5, "value", List.of(row), 1, 0, 2, 0);
+      assertIndex(session, MULTI, 5, null, List.of(row), 0, 1, 0, 0, 2, 0);
+    }
+    closeManager();
+    openManager();
+    try (var warnings = new RepairWarnings(); var session = open(DATABASE)) {
+      assertIndex(session, SINGLE, 5, "value", List.of(row), 1, 0, 2, 0);
+      assertIndex(session, MULTI, 5, null, List.of(row), 0, 1, 0, 0, 2, 0);
+      assertThat(warnings.messages()).isEmpty();
+    }
+  }
+
+  @Test
+  public void openRepairsBlankMainBeforeReadingPopulatedNullTreeCount() throws Exception {
+    createDatabase(DatabaseType.DISK);
+    DataFile main;
+    DataFile nullKey;
+    RID row;
+    try (var session = open(DATABASE)) {
+      createClass(session);
+      createMulti(session);
+      session.begin();
+      row = insert(session, "multi", null);
+      session.commit();
+      var cache = session.getStorage().getWriteCache();
+      var trees = trees(engine(session, MULTI));
+      main = dataFile(session, MULTI, trees.getFirst().getFileId());
+      nullKey = dataFile(session, MULTI, trees.getLast().getFileId());
+      assertThat(cache.getFilledUpTo(trees.getLast().getFileId())).isEqualTo(2);
+    }
+    closeManager();
+    appendBlankPages(main, 1);
+    openManager();
+    try (var warnings = new RepairWarnings(); var session = openWithReadObserver(DATABASE)) {
+      assertRepairBeforeCount(session.getStorage(), main.name(), nullKey.name());
+      assertThat(warnings.messages()).singleElement().asString()
+          .contains("file '" + main.nativeName() + "' of index '" + MULTI + "'",
+              "No entries remain in this file. Other files of the index can still hold entries.",
+              "If the index held entries before this check, rebuild the index"
+                  + " before the next incremental backup.");
+      assertIndex(session, MULTI, 5, null, List.of(row), 0, 1, 0, 0, 2, 0);
+      session.executeInTx(tx -> tx.newEntity("Item").setProperty("multi", "value"));
+      assertIndex(session, MULTI, 5, null, List.of(row), 1, 1, 2, 0, 2, 0);
+    }
+    closeManager();
+    openManager();
+    try (var warnings = new RepairWarnings(); var session = open(DATABASE)) {
+      assertIndex(session, MULTI, 5, null, List.of(row), 1, 1, 2, 0, 2, 0);
+      assertThat(warnings.messages()).isEmpty();
+    }
+  }
+
+  @Test
+  public void openRepairsBlankNullTreeBeforeReadingPopulatedMainCount() throws Exception {
+    createDatabase(DatabaseType.DISK);
+    DataFile main;
+    DataFile nullKey;
+    RID row;
+    try (var session = open(DATABASE)) {
+      createClass(session);
+      createMulti(session);
+      session.begin();
+      row = insert(session, "multi", "value");
+      session.commit();
+      var trees = trees(engine(session, MULTI));
+      main = dataFile(session, MULTI, trees.getFirst().getFileId());
+      nullKey = dataFile(session, MULTI, trees.getLast().getFileId());
+    }
+    closeManager();
+    assertThat(Files.size(nullKey.path())).isEqualTo(File.HEADER_SIZE);
+    appendBlankPages(nullKey, 1);
+    openManager();
+    try (var session = openWithReadObserver(DATABASE)) {
+      assertRepairBeforeCount(session.getStorage(), nullKey.name(), main.name());
+      assertThat(Files.size(nullKey.path())).isEqualTo(File.HEADER_SIZE);
+      assertIndex(session, MULTI, 5, "value", List.of(row), 1, 0, 2, 0, 0, 0);
+    }
+  }
+
+  @Test
+  public void legacyEngineDataFilesWithZeroWitnessAndRawBucketsKeepTheirPages() throws Exception {
+    createDatabase(DatabaseType.DISK);
+    List<DataFile> files;
+    var buckets = new ArrayList<DataFile>();
+    try (var session = open(DATABASE)) {
+      createClass(session);
+      session.begin();
+      createSingle(session);
+      createMulti(session);
+      IndexEngineFileBaseIdTest.selectDeferredIndexVersion(session, SINGLE, -1);
+      IndexEngineFileBaseIdTest.selectDeferredIndexVersion(session, MULTI, 4);
+      session.commit();
+      files = dataFiles(session);
+      for (var name : List.of(SINGLE, MULTI)) {
+        for (var tree : trees(engine(session, name))) {
+          buckets.add(dataFile(session, name, bucketId(tree)));
+        }
+      }
+    }
+    closeManager();
+    for (var file : files) {
+      setZeroWitness(file);
+    }
+    openManager();
+    try (var warnings = new RepairWarnings(); var session = open(DATABASE)) {
+      assertIndex(session, SINGLE, -1, "value", List.of(), 0, 0, 2, 1);
+      assertIndex(session, MULTI, 4, null, List.of(), 0, 0, 2, 1, 2, 1);
+      assertThat(warnings.messages()).isEmpty();
+    }
+    for (var bucket : buckets) {
+      assertThat(Files.size(bucket.path())).isEqualTo(File.HEADER_SIZE + bucket.pageSize());
+    }
+  }
+
+  @Test
+  public void ordinaryLoadAndFailedDropReloadLeaveBlankDataPagesAlone() throws Exception {
+    createDatabase(DatabaseType.DISK);
+    try (var warnings = new RepairWarnings(); var session = open(DATABASE)) {
+      createClass(session);
+      createSingle(session);
+      var storage = session.getStorage();
+      var original = engine(session, SINGLE);
+      var id = trees(original).getFirst().getFileId();
+      var writes = storage.getWriteCache();
+      var reads = storage.getReadCache();
+      var page = reads.loadOrAddForWrite(id, 0, writes, true, null);
+      reads.releaseFromWrite(page, writes, false);
+      writes.flush(id);
+      assertThat(writes.getFilledUpTo(id)).isEqualTo(1);
+      storage.getAtomicOperationsManager().executeInsideAtomicOperation(
+          op -> original.load(storage.configuration.getIndexEngine(SINGLE, -1, op), op));
+      assertThat(writes.getFilledUpTo(id)).isEqualTo(1);
+
+      storage.setPostEngineBuildTestHook(() -> {
+        assertThat(storage.isIndexEngineRegisteredInCommitWindow(SINGLE)).isFalse();
+        throw new CommandInterruptedException(DATABASE, "Injected drop failure");
+      });
+      try {
+        session.begin();
+        session.getSharedContext().getIndexManager().dropIndex(session, SINGLE);
+        assertThrows(CommandInterruptedException.class, session::commit);
+      } finally {
+        storage.setPostEngineBuildTestHook(null);
+      }
+      var restored = engine(session, SINGLE);
+      assertThat(restored).isNotSameAs(original);
+      assertThat(trees(restored).getFirst().getFileId()).isEqualTo(id);
+      assertThat(writes.getFilledUpTo(id)).isEqualTo(1);
+      assertThat(warnings.messages()).isEmpty();
     }
   }
 
@@ -163,6 +460,277 @@ public class PageFreeIndexStorageTest {
       assertThat(session.getStorage().wereDataRestoredAfterOpen()).isTrue();
       assertIndex(session, SINGLE, 5, "replayed", List.of(), 0, 0, 0, 0);
       assertIndex(session, MULTI, 5, "replayed", List.of(row), 1, 0, 2, 0, 0, 0);
+    }
+  }
+
+  @Test
+  public void dirtyCopyChecksBlankDataAfterReplayingCompletedWrites() throws Exception {
+    createDatabase(DatabaseType.DISK);
+    DataFile blank;
+    DataFile nullKey;
+    var copy = directory.getRoot().toPath().resolve("crashCopy");
+    try (var session = open(DATABASE)) {
+      createClass(session);
+      createMulti(session);
+      var trees = trees(engine(session, MULTI));
+      blank = dataFile(session, MULTI, trees.getFirst().getFileId());
+      nullKey = dataFile(session, MULTI, trees.getLast().getFileId());
+    }
+    closeManager();
+    openManager();
+    var rows = new ArrayList<RID>();
+    try (var session = open(DATABASE)) {
+      var disk = (DiskStorage) session.getStorage();
+      WalTestUtils.withWalProtection(session, () -> {
+        session.begin();
+        rows.add(insert(session, "multi", null));
+        session.commit();
+        disk.getWALInstance().flush();
+        WalTestUtils.copyDirtyStorage(disk.getStoragePath(), copy);
+      });
+    }
+    var copied = new DataFile(blank.index(), blank.name(), copy.resolve(blank.path().getFileName()),
+        blank.pageSize());
+    assertThat(Files.size(copied.path())).isEqualTo(File.HEADER_SIZE);
+    appendBlankPages(copied, 3);
+    closeManager();
+    openManager();
+    try (var warnings = new RepairWarnings(); var session = openWithReadObserver("crashCopy")) {
+      assertThat(session.getStorage().wereDataRestoredAfterOpen()).isTrue();
+      assertThat(Files.size(copied.path())).isEqualTo(File.HEADER_SIZE);
+      assertThat(warnings.messages()).singleElement().asString().contains(blank.nativeName(),
+          MULTI);
+      assertRepairBeforeCount(session.getStorage(), blank.name(), nullKey.name());
+      assertIndex(session, MULTI, 5, null, rows, 0, 1, 0, 0, 2, 0);
+    }
+  }
+
+  @Test
+  public void restoreChecksBlankDataAtTheEndOfFullAndIncrementalBackups() throws Exception {
+    createDatabase(DatabaseType.DISK);
+    var backup = directory.newFolder().toPath();
+    DataFile main;
+    RID row;
+    try (var session = open(DATABASE)) {
+      createClass(session);
+      createMulti(session);
+      var disk = (DiskStorage) session.getStorage();
+      main = dataFile(session, MULTI, trees(engine(session, MULTI)).getFirst().getFileId());
+      var id = disk.getWriteCache().fileIdByName(main.name());
+      writeBlankPage(disk, id, 0);
+      disk.fullBackup(backup);
+      session.begin();
+      row = insert(session, "multi", null);
+      session.commit();
+      // The extra page and its new LSN prove that the check sees the incremental unit.
+      writeBlankPage(disk, id, 1);
+      assertThat(disk.backup(backup)).isNotBlank();
+    }
+    assertRestoredBlank(backup, "restoredChain", main, row);
+
+    var full = directory.newFolder().toPath();
+    try (var session = open(DATABASE)) {
+      session.getStorage().fullBackup(full);
+    }
+    assertRestoredBlank(full, "restoredFull", main, row);
+  }
+
+  private void assertRestoredBlank(Path backup, String name, DataFile main, RID nullRow)
+      throws Exception {
+    try (var warnings = new RepairWarnings()) {
+      var sawBothPages = new AtomicBoolean();
+      setReadObserver(name, reads -> {
+        try {
+          doAnswer(call -> {
+            long id = call.getArgument(0);
+            WriteCache writes = call.getArgument(2);
+            if (main.name().equals(writes.fileNameById(id))) {
+              sawBothPages.set(writes.getFilledUpTo(id) == 2);
+            }
+            return call.callRealMethod();
+          }).when(reads).shrinkFile(anyLong(), eq(0L), any());
+        } catch (IOException impossible) {
+          throw new AssertionError(impossible);
+        }
+      });
+      try {
+        db.restore(name, backup.toString());
+      } finally {
+        DiskStorage.clearOpenIndicationActionForTesting();
+      }
+      assertThat(sawBothPages).as("the last backup unit must precede the check").isTrue();
+      try (var session = open(name)) {
+        var storage = session.getStorage();
+        var restoredTrees = trees(engine(session, MULTI));
+        var restoredMain = dataFile(session, MULTI, restoredTrees.getFirst().getFileId());
+        var nullKey = dataFile(session, MULTI, restoredTrees.getLast().getFileId());
+        assertThat(warnings.messages()).singleElement().asString()
+            .contains(restoredMain.nativeName(), MULTI);
+        assertRepairBeforeCount(storage, main.name(), nullKey.name());
+        assertIndex(session, MULTI, 5, null, List.of(nullRow), 0, 1, 0, 0, 2, 0);
+      }
+    }
+  }
+
+  @Test
+  public void coldOpenLogsDamageAndRepairsDecodedZeroInSwitchReadOnlyMode() throws Exception {
+    var blank = closeWithBlankSingleFile();
+    corruptChecksum(blank.path());
+    openManager(ChecksumMode.StoreAndSwitchReadOnlyMode);
+    try (var warnings = new RepairWarnings(); var session = openWithReadObserver(DATABASE)) {
+      var storage = session.getStorage();
+      assertThat(storage.isInError()).isFalse();
+      assertThat(warnings.broken())
+          .anySatisfy(message -> assertThat(message).contains(blank.name()));
+      assertThat(warnings.messages()).singleElement().asString().contains(blank.nativeName(),
+          SINGLE);
+      assertThat(Files.size(blank.path())).isEqualTo(File.HEADER_SIZE);
+      assertThat(pageZeroRequests(storage, blank.name())).containsExactly("silentLoadForRead");
+    }
+  }
+
+  @Test
+  public void coldOpenFailsWithoutRemovingDamagedPageInThrowMode() throws Exception {
+    var blank = closeWithBlankSingleFile();
+    corruptChecksum(blank.path());
+    openManager(ChecksumMode.StoreAndThrow);
+    try (var warnings = new RepairWarnings()) {
+      var failure = assertThrows(RuntimeException.class, () -> openWithReadObserver(DATABASE));
+      assertThat(failure).hasStackTraceContaining(blank.name())
+          .hasStackTraceContaining("check sum verification failed");
+      assertThat(warnings.messages()).isEmpty();
+      assertThat(Files.size(blank.path())).isEqualTo(File.HEADER_SIZE + blank.pageSize());
+    }
+  }
+
+  @Test
+  public void restoreDoesNotActivateAfterVerifiedReadLatchesChecksumError() throws Exception {
+    createDatabase(DatabaseType.DISK);
+    var backup = directory.newFolder().toPath();
+    DataFile blank;
+    try (var session = open(DATABASE)) {
+      createClass(session);
+      createSingle(session);
+      var disk = (DiskStorage) session.getStorage();
+      blank = dataFile(session, SINGLE, trees(engine(session, SINGLE)).getFirst().getFileId());
+      writeBlankPage(disk, disk.getWriteCache().fileIdByName(blank.name()), 0);
+      disk.fullBackup(backup);
+    }
+    closeManager();
+    openManager(ChecksumMode.StoreAndSwitchReadOnlyMode);
+    var target = directory.getRoot().toPath().resolve("brokenRestore");
+    var verified = new AtomicBoolean();
+    var damagedFile = new AtomicReference<Path>();
+    // Drop only the selected file's cache entries. The check must verify disk bytes,
+    // not reuse the clean frame that the backup restore just wrote.
+    var clearFile = LockFreeReadCache.class.getDeclaredMethod("clearFile",
+        long.class, WriteCache.class);
+    clearFile.setAccessible(true);
+    setReadObserver("brokenRestore", reads -> doAnswer(call -> {
+      long id = call.getArgument(0);
+      WriteCache writes = call.getArgument(2);
+      if (blank.name().equals(writes.fileNameById(id))) {
+        assertThat(call.<Boolean>getArgument(3)).isTrue();
+        assertThat(verified.compareAndSet(false, true)).isTrue();
+        writes.flush(id);
+        clearFile.invoke(reads, id, writes);
+        var path = target.resolve(writes.nativeFileNameById(id));
+        damagedFile.set(path);
+        corruptChecksum(path);
+      }
+      return call.callRealMethod();
+    }).when(reads).silentLoadForRead(anyLong(), eq(0), any(), anyBoolean()));
+    try (var warnings = new RepairWarnings()) {
+      var failure = assertThrows(RuntimeException.class,
+          () -> db.restore("brokenRestore", backup.toString()));
+      assertThat(verified).isTrue();
+      assertThat(warnings.broken())
+          .anySatisfy(message -> assertThat(message).contains(blank.name()));
+      assertThat(failure).hasStackTraceContaining(blank.name())
+          .hasStackTraceContaining("Internal error happened in storage");
+      assertThat(warnings.messages()).as("no removal warning or rebuild advice").isEmpty();
+      assertThat(Files.size(damagedFile.get())).isEqualTo(File.HEADER_SIZE + blank.pageSize());
+      var metadata = new StorageBootstrapMetadata(target, new FeatureFormatIdentity(1));
+      var refusal = assertThrows(StorageAdmissionException.class, metadata::readActiveRequired);
+      assertThat(refusal.reason()).isEqualTo(StorageAdmissionException.Reason.INTERRUPTED_RESTORE);
+    } finally {
+      DiskStorage.clearOpenIndicationActionForTesting();
+    }
+  }
+
+  @Test
+  public void purgeFailureAfterCutStopsOpenWithoutWarningAndFreshStorageCanOpen() throws Exception {
+    var blank = closeWithBlankSingleFile();
+    openManager();
+    var cut = new AtomicBoolean();
+    setReadObserver(DATABASE, reads -> {
+      try {
+        doAnswer(call -> {
+          long fileId = call.getArgument(0);
+          WriteCache writes = call.getArgument(2);
+          if (!blank.name().equals(writes.fileNameById(fileId))) {
+            return call.callRealMethod();
+          }
+          var pin = reads.loadForRead(fileId, 0, writes, true);
+          try {
+            return call.callRealMethod();
+          } catch (StorageException failure) {
+            assertThat(Files.size(blank.path())).isEqualTo(File.HEADER_SIZE);
+            cut.set(true);
+            throw failure;
+          } finally {
+            reads.releaseFromRead(pin);
+          }
+        }).when(reads).shrinkFile(anyLong(), eq(0L), any());
+      } catch (IOException impossible) {
+        throw new AssertionError(impossible);
+      }
+    });
+    try (var warnings = new RepairWarnings()) {
+      var failure = assertThrows(RuntimeException.class, () -> open(DATABASE));
+      assertThat(cut).isTrue();
+      assertThat(failure)
+          .hasStackTraceContaining("The check could not complete page removal for file '"
+              + blank.nativeName() + "' of index '" + SINGLE + "'.")
+          .hasStackTraceContaining("is used and cannot be removed");
+      assertThat(warnings.messages()).isEmpty();
+    } finally {
+      DiskStorage.clearOpenIndicationActionForTesting();
+    }
+    closeManager();
+    openManager();
+    try (var warnings = new RepairWarnings(); var session = open(DATABASE)) {
+      assertIndex(session, SINGLE, 5, "value", List.of(), 0, 0, 0, 0);
+      assertThat(warnings.messages()).isEmpty();
+    }
+  }
+
+  @Test
+  public void blankRawBucketIsKeptAndFirstRawNullPutUsesItsExistingPage() throws Exception {
+    createDatabase(DatabaseType.DISK);
+    DataFile bucket;
+    try (var session = open(DATABASE)) {
+      createClass(session);
+      createSingle(session);
+      var tree = trees(engine(session, SINGLE)).getFirst();
+      bucket = dataFile(session, SINGLE, bucketId(tree));
+    }
+    closeManager();
+    assertThat(Files.size(bucket.path())).isEqualTo(File.HEADER_SIZE);
+    appendBlankPages(bucket, 1);
+    openManager();
+    try (var warnings = new RepairWarnings(); var session = open(DATABASE)) {
+      assertThat(Files.size(bucket.path())).isEqualTo(File.HEADER_SIZE + bucket.pageSize());
+      var tree = trees(engine(session, SINGLE)).getFirst();
+      var storage = session.getStorage();
+      storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
+        assertThat(tree.get(null, op)).isNull();
+        assertThat(tree.put(op, null, KEPT)).isTrue();
+      });
+      storage.getAtomicOperationsManager()
+          .executeInsideAtomicOperation(op -> assertThat(tree.get(null, op)).isEqualTo(KEPT));
+      assertThat(Files.size(bucket.path())).isEqualTo(File.HEADER_SIZE + bucket.pageSize());
+      assertThat(warnings.messages()).isEmpty();
     }
   }
 
@@ -498,6 +1066,204 @@ public class PageFreeIndexStorageTest {
     var field = BTree.class.getDeclaredField("nullBucketFileId");
     field.setAccessible(true);
     return field.getLong(tree);
+  }
+
+  private record DataFile(String index, String name, Path path, int pageSize) {
+
+    String nativeName() {
+      return path.getFileName().toString();
+    }
+  }
+
+  private static List<DataFile> dataFiles(DatabaseSessionEmbedded session) throws Exception {
+    var files = new ArrayList<DataFile>();
+    for (var index : List.of(SINGLE, MULTI)) {
+      for (var tree : trees(engine(session, index))) {
+        files.add(dataFile(session, index, tree.getFileId()));
+      }
+    }
+    return files;
+  }
+
+  private static DataFile dataFile(DatabaseSessionEmbedded session, String index, long id) {
+    var disk = (DiskStorage) session.getStorage();
+    var writes = disk.getWriteCache();
+    return new DataFile(index, writes.fileNameById(id),
+        disk.getStoragePath().resolve(writes.nativeFileNameById(id)), writes.pageSize());
+  }
+
+  private static void setZeroWitness(DataFile file) throws Exception {
+    var offset = CellBTreeSingleValueEntryPointV3.class.getDeclaredField("PAGES_SIZE_OFFSET");
+    offset.setAccessible(true);
+    var page = ByteBuffer.allocate(file.pageSize()).order(ByteOrder.nativeOrder());
+    try (var disk = new RandomAccessFile(file.path().toFile(), "rw")) {
+      disk.seek(File.HEADER_SIZE);
+      disk.readFully(page.array());
+      assertThat(page.getInt(offset.getInt(null))).isPositive();
+      page.putInt(offset.getInt(null), 0);
+      stampChecksum(page);
+      disk.seek(File.HEADER_SIZE);
+      disk.write(page.array());
+    }
+  }
+
+  private static void stampChecksum(ByteBuffer page) {
+    page.putLong(0, WOWCache.MAGIC_NUMBER_WITH_CHECKSUM);
+    var body = WOWCache.CHECKSUM_OFFSET + Integer.BYTES;
+    var crc = new CRC32();
+    crc.update(page.array(), body, page.capacity() - body);
+    page.putInt(WOWCache.CHECKSUM_OFFSET, (int) crc.getValue());
+  }
+
+  private static void appendBlankPages(DataFile file, int pages) throws IOException {
+    var page = ByteBuffer.allocate(file.pageSize()).order(ByteOrder.nativeOrder());
+    DurablePage.setLogSequenceNumberForPage(page, new LogSequenceNumber(-1, -1));
+    stampChecksum(page);
+    try (var output = Files.newOutputStream(file.path(), StandardOpenOption.APPEND)) {
+      for (int i = 0; i < pages; i++) {
+        output.write(page.array());
+      }
+    }
+  }
+
+  private DataFile closeWithBlankSingleFile() throws Exception {
+    createDatabase(DatabaseType.DISK);
+    DataFile blank;
+    try (var session = open(DATABASE)) {
+      createClass(session);
+      createSingle(session);
+      blank = dataFile(session, SINGLE, trees(engine(session, SINGLE)).getFirst().getFileId());
+    }
+    closeManager();
+    assertThat(Files.size(blank.path())).isEqualTo(File.HEADER_SIZE);
+    appendBlankPages(blank, 1);
+    return blank;
+  }
+
+  private static void writeBlankPage(DiskStorage disk, long id, int pageIndex) throws IOException {
+    var reads = disk.getReadCache();
+    var writes = disk.getWriteCache();
+    var entry = reads.loadOrAddForWrite(id, pageIndex, writes, true, null);
+    try {
+      DurablePage.setLogSequenceNumberForPage(entry.getCachePointer().getBuffer(),
+          disk.getWALInstance().end());
+    } finally {
+      reads.releaseFromWrite(entry, writes, true);
+    }
+    writes.flush(id);
+  }
+
+  private static void corruptChecksum(Path path) throws IOException {
+    try (var file = new RandomAccessFile(path.toFile(), "rw")) {
+      var offset = File.HEADER_SIZE + WOWCache.CHECKSUM_OFFSET;
+      file.seek(offset);
+      var old = file.readByte();
+      file.seek(offset);
+      file.writeByte(old ^ 0xff);
+    }
+  }
+
+  private DatabaseSessionEmbedded reopenWithReadObserver(String name) {
+    closeManager();
+    openManager();
+    return openWithReadObserver(name);
+  }
+
+  private DatabaseSessionEmbedded openWithReadObserver(String name) {
+    setReadObserver(name, reads -> {
+    });
+    try {
+      return open(name);
+    } finally {
+      DiskStorage.clearOpenIndicationActionForTesting();
+    }
+  }
+
+  private void setReadObserver(String name, Consumer<ReadCache> configure) {
+    DiskStorage.setOpenIndicationActionForTesting(directory.getRoot().toPath().resolve(name),
+        disk -> {
+          AbstractStorage storage = disk;
+          storage.readCache = spy(storage.readCache);
+          configure.accept(storage.readCache);
+        });
+  }
+
+  private static void assertRepairBeforeCount(AbstractStorage storage, String blank,
+      String populated)
+      throws IOException {
+    var writes = storage.getWriteCache();
+    var reads = storage.getReadCache();
+    long blankId = writes.fileIdByName(blank);
+    long populatedId = writes.fileIdByName(populated);
+    var ordered = inOrder(reads);
+    ordered.verify(reads).silentLoadForRead(blankId, 0, writes, true);
+    ordered.verify(reads).shrinkFile(blankId, 0, writes);
+    var calls = mockingDetails(reads).getInvocations();
+    var shrink = calls.stream()
+        .filter(call -> call.getMethod().getName().equals("shrinkFile")
+            && Long.valueOf(blankId).equals(call.getArgument(0)))
+        .findFirst().orElseThrow();
+    var count = calls.stream()
+        .filter(call -> call.getMethod().getName().equals("getCacheEntryOptimistic")
+            && Long.valueOf(populatedId).equals(call.getArgument(0))
+            && Long.valueOf(0).equals(call.getArgument(1)))
+        .findFirst().orElseThrow();
+    assertThat(shrink.getSequenceNumber()).as("remove pages before the first count read")
+        .isLessThan(count.getSequenceNumber());
+  }
+
+  private static List<String> pageZeroRequests(AbstractStorage storage, String file) {
+    long id = storage.getWriteCache().fileIdByName(file);
+    return mockingDetails(storage.getReadCache()).getInvocations().stream()
+        .filter(invocation -> {
+          var args = invocation.getArguments();
+          var method = invocation.getMethod().getName();
+          return args.length >= 2 && Long.valueOf(id).equals(args[0])
+              && args[1] instanceof Number number && number.longValue() == 0
+              && (method.contains("LoadForRead") || method.contains("loadForRead")
+                  || method.equals("getCacheEntryOptimistic"));
+        })
+        .map(invocation -> invocation.getMethod().getName()).toList();
+  }
+
+  private static final class RepairWarnings extends Handler implements AutoCloseable {
+
+    private final Logger logger = Logger.getLogger("");
+    private final ConcurrentLinkedQueue<String> messages = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<String> broken = new ConcurrentLinkedQueue<>();
+
+    RepairWarnings() {
+      logger.addHandler(this);
+    }
+
+    List<String> messages() {
+      return List.copyOf(messages);
+    }
+
+    List<String> broken() {
+      return List.copyOf(broken);
+    }
+
+    @Override
+    public void publish(LogRecord record) {
+      var message = record.getMessage();
+      if (record.getLevel() == Level.WARNING
+          && (message.contains("Removed all pages") || message.contains("rebuild the index"))) {
+        messages.add(message);
+      }
+      if (record.getLevel() == Level.SEVERE && message.contains("has broken page")) {
+        broken.add(message);
+      }
+    }
+
+    @Override
+    public void flush() {
+    }
+
+    @Override
+    public void close() {
+      logger.removeHandler(this);
+    }
   }
 
   private void createDatabase(DatabaseType type) {

@@ -132,6 +132,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.collection.SnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.VisibilityKey;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionV2;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
+import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.PreparedBackupChain;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileKind;
@@ -1248,7 +1249,11 @@ public abstract class AbstractStorage
 
       final var engine = Indexes.createIndexEngine(this, engineData);
 
-      engine.load(engineData, atomicOperation);
+      if (this instanceof DiskStorage && engine instanceof BTreeIndexEngine btreeEngine) {
+        btreeEngine.loadForDiskOpen(engineData, atomicOperation);
+      } else {
+        engine.load(engineData, atomicOperation);
+      }
 
       // Wire histogram manager for B-tree engines
       if (engine instanceof BTreeIndexEngine btreeEngine) {

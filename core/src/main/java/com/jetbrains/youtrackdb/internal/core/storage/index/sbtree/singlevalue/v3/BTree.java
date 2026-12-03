@@ -22,12 +22,14 @@ package com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.comparator.DefaultComparator;
+import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.BinarySerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.ShortSerializer;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.exception.TooBigIndexKeyException;
 import com.jetbrains.youtrackdb.internal.core.id.SnapshotMarkerRID;
 import com.jetbrains.youtrackdb.internal.core.id.TombstoneRID;
@@ -1439,10 +1441,59 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         : PageFileNames.layout28(nullIdentity);
   }
 
+  /**
+   * Classifies the data file under the disk lifecycle lock before any engine count read.
+   * Removes all pages only if page 0 is present and its pagesSize field is zero.
+   */
+  public void checkDataFileAtOpen(AtomicOperation operation, String indexName) {
+    if (formatPolicy != FormatPolicy.LAZY_PAGES) {
+      return;
+    }
+
+    var file = requireFileStates(false).file(false);
+    var observed = physicalSize(operation, fileId, PhysicalReadIntent.DEFENSIVE_PRESENCE) == 0
+        ? null : readFileState(file);
+    // A verified read can report damage and return a page. Stop if storage latched the error.
+    storage.checkErrorState();
+    if (observed == State.UNINITIALISED) {
+      // readFileState has released both the lock and pin before the cache purges the file.
+      var fileName = writeCache.nativeFileNameById(fileId);
+      try {
+        readCache.shrinkFile(fileId, 0, writeCache);
+      } catch (IOException | RuntimeException cause) {
+        var failure = new StorageException(storage.getName(),
+            "The check could not complete page removal for file '" + fileName
+                + "' of index '" + indexName + "'.");
+        failure.initCause(cause);
+        throw failure;
+      }
+      rememberOpenState(file, State.UNINITIALISED);
+      LogManager.instance().warn(this, storage.getName(),
+          "Removed all pages from file '%s' of index '%s'."
+              + " No entries remain in this file. Other files of the index can still hold entries."
+              + " If the index held entries before this check, rebuild the index"
+              + " before the next incremental backup.",
+          fileName, indexName);
+    } else {
+      rememberOpenState(file, observed == null ? State.UNINITIALISED : observed);
+    }
+  }
+
+  private static void rememberOpenState(BTreeFileStates.File file, State state) {
+    synchronized (file.pair()) {
+      file.remember(state);
+    }
+  }
+
   private State discoverFileState(BTreeFileStates.File file) {
+    var state = readFileState(file);
+    return state == null ? State.UNINITIALISED : state;
+  }
+
+  @Nullable private State readFileState(BTreeFileStates.File file) {
     var page = readCache.silentLoadForRead(file.id(), ENTRY_POINT_INDEX, writeCache, true);
     if (page == null) {
-      return State.UNINITIALISED;
+      return null;
     }
 
     try {

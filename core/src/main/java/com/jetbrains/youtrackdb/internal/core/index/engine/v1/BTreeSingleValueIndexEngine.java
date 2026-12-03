@@ -218,6 +218,16 @@ public final class BTreeSingleValueIndexEngine
 
   @Override
   public void load(IndexEngineData data, @Nonnull AtomicOperation atomicOperation) {
+    load(data, atomicOperation, false);
+  }
+
+  @Override
+  public void loadForDiskOpen(IndexEngineData data, AtomicOperation atomicOperation) {
+    load(data, atomicOperation, true);
+  }
+
+  private void load(IndexEngineData data, AtomicOperation atomicOperation,
+      boolean checkDataFiles) {
     assert data.getFileBaseId() == fileBaseId
         : "engine constructed for fileBaseId " + fileBaseId + " but loaded with "
             + data.getFileBaseId();
@@ -229,6 +239,9 @@ public final class BTreeSingleValueIndexEngine
     // name, which keys no file.
     sbTree.load(AbstractStorage.indexEngineFileStem(fileBaseId), keySize + 1, sbTypes,
         new IndexMultiValuKeySerializer(), atomicOperation);
+    if (checkDataFiles) {
+      ((BTree<?>) sbTree).checkDataFileAtOpen(atomicOperation, name);
+    }
 
     // Read persisted visible count from the BTree entry point page — O(1)
     // instead of the previous O(n) visibility-filtered scan.

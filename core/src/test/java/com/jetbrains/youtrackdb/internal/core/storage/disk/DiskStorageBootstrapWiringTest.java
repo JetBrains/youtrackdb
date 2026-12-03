@@ -767,6 +767,7 @@ public class DiskStorageBootstrapWiringTest {
 
   /** Open-time atomic work must set the indication after a clean close and before its timestamp. */
   @Test(timeout = 60_000)
+  @Category(SequentialTest.class)
   public void openTimeAtomicWriteMarksBeforeTakingTimestamp() throws Exception {
     try (var ignored = createDatabase()) {
       // A clean close leaves open-time work responsible for enabling recovery again.
@@ -800,6 +801,7 @@ public class DiskStorageBootstrapWiringTest {
 
   /** A failed open-time indication releases the startup metadata lock for a fresh open. */
   @Test(timeout = 60_000)
+  @Category(SequentialTest.class)
   public void failedOpenIndicationClosesMetadataAndPermitsRetry() throws Exception {
     try (var ignored = createDatabase()) {
       // The next open must perform its own atomic setup on a clean image.

@@ -264,6 +264,16 @@ public final class BTreeMultiValueIndexEngine
 
   @Override
   public void load(IndexEngineData data, @Nonnull AtomicOperation atomicOperation) {
+    load(data, atomicOperation, false);
+  }
+
+  @Override
+  public void loadForDiskOpen(IndexEngineData data, AtomicOperation atomicOperation) {
+    load(data, atomicOperation, true);
+  }
+
+  private void load(IndexEngineData data, AtomicOperation atomicOperation,
+      boolean checkDataFiles) {
     assert data.getFileBaseId() == fileBaseId
         : "engine constructed for fileBaseId " + fileBaseId + " but loaded with "
             + data.getFileBaseId();
@@ -280,6 +290,10 @@ public final class BTreeMultiValueIndexEngine
         nullTreeName, 2,
         new PropertyTypeInternal[] {PropertyTypeInternal.LINK, PropertyTypeInternal.LONG},
         new IndexMultiValuKeySerializer(), atomicOperation);
+    if (checkDataFiles) {
+      ((BTree<?>) svTree).checkDataFileAtOpen(atomicOperation, name);
+      ((BTree<?>) nullTree).checkDataFileAtOpen(atomicOperation, name);
+    }
 
     // Read persisted visible counts from both trees' entry point pages — O(1)
     // instead of the previous O(n) visibility-filtered scans.
