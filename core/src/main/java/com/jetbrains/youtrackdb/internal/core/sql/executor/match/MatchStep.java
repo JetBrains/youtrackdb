@@ -179,6 +179,10 @@ public class MatchStep extends AbstractExecutionStep {
     } else if (descriptor instanceof RidFilterDescriptor.IndexLookup indexLookup) {
       result.append(" (intersection: index ")
           .append(indexLookup.indexDescriptor().getIndex().getName());
+      if (ctx != null && ctx.isDetachedPlanTemplate()) {
+        result.append(")");
+        return;
+      }
       // Show selectivity: use cached value (PROFILE) or compute lazily (EXPLAIN)
       double selectivity = edge.getIndexLookupSelectivity();
       if (Double.isNaN(selectivity) && ctx != null) {
