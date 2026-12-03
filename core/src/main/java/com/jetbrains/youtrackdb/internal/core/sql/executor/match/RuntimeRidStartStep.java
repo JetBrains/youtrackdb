@@ -4,7 +4,9 @@ import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.internal.common.concur.TimeoutException;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.DBRecord;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.RuntimeRidStart;
+import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.AbstractExecutionStep;
@@ -12,9 +14,11 @@ import com.jetbrains.youtrackdb.internal.core.sql.executor.ExecutionStepInternal
 import com.jetbrains.youtrackdb.internal.core.sql.executor.ResultInternal;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLWhereClause;
+import java.util.Arrays;
+import java.util.List;
 import java.util.Objects;
 
-/** Direct MATCH source for a single persistent RID supplied by the current execution. */
+/** Direct MATCH source for persistent RIDs supplied by the current execution. */
 public final class RuntimeRidStartStep extends AbstractExecutionStep {
 
   private final RuntimeRidStart start;
@@ -38,8 +42,10 @@ public final class RuntimeRidStartStep extends AbstractExecutionStep {
 
     var parameters = ctx.getInputParameters();
     var value = parameters == null ? null : parameters.get(start.parameterSlot());
-    if (!(value instanceof com.jetbrains.youtrackdb.internal.core.db.record.record.RID rid)
-        || !rid.isPersistent()) {
+    if (start.listLength() > 0) {
+      return startList(value, ctx);
+    }
+    if (!(value instanceof RID rid) || !rid.isPersistent()) {
       throw new IllegalStateException("runtime RID start requires a persistent RID for alias "
           + start.alias());
     }
@@ -70,6 +76,61 @@ public final class RuntimeRidStartStep extends AbstractExecutionStep {
     });
   }
 
+  private ExecutionStream startList(Object value, CommandContext ctx) {
+    if (!(value instanceof List<?> list) || list.size() != start.listLength()) {
+      throw invalidList("expected a list of length " + start.listLength());
+    }
+
+    var schema = ctx.getDatabaseSession().getMetadata().getImmutableSchemaSnapshot();
+    var aliasClass = schema.getClassInternal(start.aliasClass());
+    var snapshot = new RID[start.listLength()];
+    var members = list.iterator();
+    // Validate the entire binding before opening the loader. Resolve the alias class once and
+    // reuse immutable coordinates. Mutable RIDs cannot change what the loader sees.
+    for (int i = 0; i < snapshot.length; i++) {
+      if (!members.hasNext()) {
+        throw invalidList("length changed while binding");
+      }
+      if (!(members.next() instanceof RID rid)) {
+        throw invalidList("expected a persistent RID at index " + i);
+      }
+      var coordinate = switch (rid) {
+        case RecordId immutable -> immutable;
+        // Read both coordinates from the same atomic backing value.
+        case ChangeableRecordId changeable -> changeable.copy();
+        default -> new RecordId(rid);
+      };
+      if (!coordinate.isPersistent()) {
+        throw invalidList("expected a persistent RID at index " + i);
+      }
+      if (aliasClass == null
+          || !aliasClass.hasPolymorphicCollectionId(coordinate.getCollectionId())) {
+        throw invalidList("RID collection is outside the alias class at index " + i);
+      }
+      snapshot[i] = coordinate;
+    }
+    if (members.hasNext()) {
+      throw invalidList("length changed while binding");
+    }
+
+    var records = ExecutionStream.loadIterator(Arrays.asList(snapshot).iterator(), true);
+    if (remainingFilter != null) {
+      records = records.filter(
+          (record, context) -> remainingFilter.matchesFilters(record, context) ? record : null);
+    }
+    return records.map((record, context) -> {
+      var row = new ResultInternal(context.getDatabaseSession());
+      row.setMatchProperty(start.alias(), record);
+      context.setSystemVariable(CommandContext.VAR_MATCHED, row);
+      return row;
+    });
+  }
+
+  private IllegalStateException invalidList(String reason) {
+    return new IllegalStateException("runtime RID list start for alias " + start.alias()
+        + ": " + reason);
+  }
+
   @Override
   public boolean canBeCached() {
     // The template retains no bound RID, loaded record, or schema snapshot; copies own their filters.
@@ -85,7 +146,8 @@ public final class RuntimeRidStartStep extends AbstractExecutionStep {
   @Override
   public String prettyPrint(int depth, int indent) {
     var text = new StringBuilder(ExecutionStepInternal.getIndent(depth, indent))
-        .append("+ FETCH FROM RID PARAMETER");
+        .append(start.listLength() == 0 ? "+ FETCH FROM RID PARAMETER"
+            : "+ FETCH FROM RID LIST PARAMETER");
     if (profilingEnabled) {
       text.append(" (").append(getCostFormatted()).append(")");
     }
@@ -93,7 +155,7 @@ public final class RuntimeRidStartStep extends AbstractExecutionStep {
         .append(ExecutionStepInternal.getIndent(depth, indent))
         .append("  alias ").append(start.alias())
         .append(" class ").append(start.aliasClass())
-        .append(" RID ?")
+        .append(start.listLength() == 0 ? " RID ?" : " RID list ? length " + start.listLength())
         .toString();
   }
 }

@@ -16,6 +16,10 @@ public final class RuntimeRidStartTestFactory {
     cache.putInternal(key, plan, db, new CacheScope(cache.getGeneration(), true, db));
   }
 
+  public static RuntimeRidStart createList(String alias, String aliasClass, int slot, int length) {
+    return RuntimeRidStart.forList(alias, aliasClass, slot, length);
+  }
+
   public static RuntimeRidStart create(String alias, String aliasClass, int slot) {
     return new RuntimeRidStart(alias, aliasClass, slot);
   }
