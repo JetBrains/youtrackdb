@@ -20,26 +20,42 @@ package org.apache.tinkerpop.gremlin.server;
 
 import org.apache.tinkerpop.gremlin.driver.Cluster;
 import org.apache.tinkerpop.gremlin.driver.simple.WebSocketClient;
+import org.apache.tinkerpop.gremlin.server.util.ServerGremlinExecutor;
 
 import java.net.URI;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * @author Stephen Mallette (http://stephen.genoprime.com)
  */
 public final class TestClientFactory {
 
-    public static final int PORT = 45940;
-    public static final URI WEBSOCKET_URI = URI.create("ws://localhost:" + PORT + "/gremlin");
-    public static final URI SSL_WEBSOCKET_URI = URI.create("wss://localhost:" + PORT + "/gremlin");
-    public static final String HTTP = "http://localhost:" + PORT;
     public static final String RESOURCE_PATH = "conf/remote-objects.yaml";
+
+    // One fixture owns the endpoint in each test JVM. Reconnect tests use it while the server is down.
+    private static volatile int port;
+
+    public static CompletableFuture<ServerGremlinExecutor> startServer(final GremlinServer server) throws Exception {
+        return server.start().thenApply(executor -> {
+            port = server.getPort();
+            return executor;
+        });
+    }
+
+    public static int getPort() {
+        final int boundPort = port;
+        if (boundPort == 0) {
+            throw new IllegalStateException("Start the Gremlin test server before creating a client");
+        }
+        return boundPort;
+    }
 
     public static Cluster.Builder build() {
         return build("localhost");
     }
 
     public static Cluster.Builder build(final String address) {
-        return Cluster.build(address).port(PORT);
+        return Cluster.build(address).port(getPort());
     }
 
     public static Cluster open() {
@@ -47,11 +63,11 @@ public final class TestClientFactory {
     }
 
     public static WebSocketClient createWebSocketClient() {
-        return new WebSocketClient(WEBSOCKET_URI);
+        return new WebSocketClient(URI.create("ws://localhost:" + getPort() + "/gremlin"));
     }
 
     public static WebSocketClient createSSLWebSocketClient() {
-        return new WebSocketClient(SSL_WEBSOCKET_URI);
+        return new WebSocketClient(URI.create("wss://localhost:" + getPort() + "/gremlin"));
     }
 
     public static String createURLString() {
@@ -59,6 +75,6 @@ public final class TestClientFactory {
     }
 
     public static String createURLString(final String suffix) {
-        return HTTP + suffix;
+        return "http://localhost:" + getPort() + suffix;
     }
 }

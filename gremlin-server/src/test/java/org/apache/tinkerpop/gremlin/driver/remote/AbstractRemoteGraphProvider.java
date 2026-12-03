@@ -103,19 +103,19 @@ public abstract class AbstractRemoteGraphProvider extends AbstractGraphProvider 
     private final boolean useComputer;
 
 
-    public AbstractRemoteGraphProvider(final Cluster cluster) {
-        this(cluster, false);
+    public AbstractRemoteGraphProvider(final Serializers serializer) {
+        this(serializer, false);
     }
 
-    public AbstractRemoteGraphProvider(final Cluster cluster, final boolean useComputer) {
-        this.cluster = cluster;
-        this.client = this.cluster.connect();
+    public AbstractRemoteGraphProvider(final Serializers serializer, final boolean useComputer) {
         this.useComputer = useComputer;
         try {
             startServer();
         } catch (Exception ex) {
             throw new RuntimeException(ex);
         }
+        this.cluster = createClusterBuilder(serializer).create();
+        this.client = this.cluster.connect();
     }
 
     @Override
@@ -150,7 +150,7 @@ public abstract class AbstractRemoteGraphProvider extends AbstractGraphProvider 
             put(Graph.GRAPH, RemoteGraph.class.getName());
             put(RemoteConnection.GREMLIN_REMOTE_CONNECTION_CLASS, DriverRemoteConnection.class.getName());
             put(DriverRemoteConnection.GREMLIN_REMOTE_DRIVER_SOURCENAME, "g" + serverGraphName);
-            put("clusterConfiguration.port", TestClientFactory.PORT);
+            put("clusterConfiguration.port", server.getPort());
             put("clusterConfiguration.hosts", "localhost");
             put(GREMLIN_REMOTE + "attachment", graphGetter);
         }};
@@ -203,7 +203,7 @@ public abstract class AbstractRemoteGraphProvider extends AbstractGraphProvider 
         return g;
     }
 
-    public static Cluster.Builder createClusterBuilder(final Serializers serializer) {
+    private static Cluster.Builder createClusterBuilder(final Serializers serializer) {
         // match the content length in the server yaml
         return TestClientFactory.build().maxContentLength(1000000).serializer(serializer);
     }
@@ -218,7 +218,7 @@ public abstract class AbstractRemoteGraphProvider extends AbstractGraphProvider 
 
         server = new GremlinServer(settings);
 
-        server.start().get(100, TimeUnit.SECONDS);
+        TestClientFactory.startServer(server).get(100, TimeUnit.SECONDS);
     }
 
     public static void stopServer() throws Exception {
