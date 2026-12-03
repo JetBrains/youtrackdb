@@ -24,11 +24,13 @@ import org.apache.kerby.kerberos.kerb.client.KrbConfig;
 import org.apache.kerby.kerberos.kerb.client.KrbConfigKey;
 import org.apache.kerby.kerberos.kerb.server.SimpleKdcServer;
 import org.apache.kerby.kerberos.kerb.type.ticket.TgtTicket;
+import org.apache.kerby.util.NetworkUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.net.Inet4Address;
+import java.util.function.IntSupplier;
 
 /**
  * This class is derived from the following classes from https://github.com/apache/directory-kerby/blob/kerby-all-1.0.0-RC2:
@@ -43,6 +45,8 @@ import java.net.Inet4Address;
 public class KdcFixture {
 
     private static final Logger logger = LoggerFactory.getLogger(KdcFixture.class);
+
+    private static final int MAX_START_ATTEMPTS = 3;
 
     final String clientPassword = "123456";
     final String clientPassword2 = "1234562";
@@ -66,13 +70,19 @@ public class KdcFixture {
 
     final String gremlinHostname;
     final String kdcHostname;
-    private SimpleKdcServer kdcServer;
+    private final IntSupplier ports;
+    private TestKdcServer kdcServer;
 
     public KdcFixture(final String moduleBaseDir) {
         this(moduleBaseDir, "localhost");
     }
 
     public KdcFixture(final String moduleBaseDir, final String kdcHostName) {
+        this(moduleBaseDir, kdcHostName, NetworkUtil::getServerPort);
+    }
+
+    KdcFixture(final String moduleBaseDir, final String kdcHostName, final IntSupplier ports) {
+        this.ports = ports;
         this.kdcHostname = kdcHostName;
         gremlinHostname = findHostname();
         serverPrincipal = serverPrincipalName + "/" + gremlinHostname + "@" + KdcFixture.TestKdcServer.KDC_REALM;
@@ -104,15 +114,14 @@ public class KdcFixture {
     private class TestKdcServer extends SimpleKdcServer {
         public static final String KDC_REALM = "TEST.COM";
         public final String HOSTNAME = kdcHostname;
-        public static final int KDC_PORT = 4588;
-
-        TestKdcServer() throws KrbException {
+        TestKdcServer(final int port) {
+            super(new KrbConfig());
             setKdcRealm(KDC_REALM);
             setKdcHost(HOSTNAME);
             setAllowTcp(true);
             setAllowUdp(true);
-            setKdcTcpPort(KDC_PORT);
-            setKdcUdpPort(KDC_PORT);
+            setKdcTcpPort(port);
+            setKdcUdpPort(port);
 
             final KrbClient krbClnt = getKrbClient();
             final KrbConfig krbConfig = krbClnt.getKrbConfig();
@@ -128,26 +137,34 @@ public class KdcFixture {
         setUpPrincipals();
     }
 
-    private void setUpKdcServer() throws Exception {
-        kdcServer = new TestKdcServer();
-        kdcServer.setWorkDir(testDir);
-        kdcServer.init();
-
-        // we start/stop the Kdc Server with some rapidity in tests. in low resource environments (travis or docker),
-        // it's possible that the socket for the server is left in TIME_WAIT when it comes time to restart. with a
-        // bit of retry and pausing perhaps it will make tests less flaky in those environments
-        for (int ix = 0; ix < 10; ix++) {
+    private void setUpKdcServer() throws KrbException {
+        for (int attempt = 1; ; attempt++) {
+            final int port = ports.getAsInt();
+            final TestKdcServer candidate = new TestKdcServer(port);
+            candidate.setWorkDir(testDir);
+            candidate.init();
             try {
-                kdcServer.start();
-                break;
-            } catch (Exception ex) {
-                // on the last try ending in failure just toss the exception
-                if (ix == 9) throw ex;
-                final int pause = (ix + 1) * 1500;
-                logger.warn(String.format("Failed to start Kerberos Server - pausing for %s milliseconds and trying again - try #%s", pause, ix + 1), ex);
-                Thread.sleep(pause);
+                candidate.start();
+                kdcServer = candidate;
+                return;
+            } catch (KrbException startFailure) {
+                // Kerby can bind TCP before a UDP failure. Stop before reusing the configuration path.
+                try {
+                    candidate.stop();
+                } catch (KrbException cleanupFailure) {
+                    startFailure.addSuppressed(cleanupFailure);
+                    throw startFailure;
+                }
+                if (attempt == MAX_START_ATTEMPTS) {
+                    throw startFailure;
+                }
+                logger.warn("Kerberos server failed to start on port {}. Trying another port.", port, startFailure);
             }
         }
+    }
+
+    int getPort() {
+        return kdcServer.getKdcSetting().getKdcTcpPort();
     }
 
     private void setUpPrincipals() throws KrbException {
@@ -168,10 +185,13 @@ public class KdcFixture {
     public void close() {
         deletePrincipals();
 
-        try {
-            kdcServer.stop();
-        } catch (KrbException krbex) {
-            logger.warn("Tried to stop KdcServer but encountered an exception", krbex);
+        if (kdcServer != null) {
+            try {
+                kdcServer.stop();
+                kdcServer = null;
+            } catch (KrbException krbex) {
+                logger.warn("Tried to stop KdcServer but encountered an exception", krbex);
+            }
         }
 
         ticketCacheFile.delete();
@@ -181,6 +201,9 @@ public class KdcFixture {
     }
 
     void deletePrincipals() {
+        if (kdcServer == null) {
+            return;
+        }
         try {
             kdcServer.getKadmin().deleteBuiltinPrincipals();
         } catch (KrbException krbex) {

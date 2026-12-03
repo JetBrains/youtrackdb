@@ -338,7 +338,6 @@
           <!-- Keep server options separate from the inherited test JVM arguments. -->
           <systemPropertyVariables>
             <host>localhost</host>
-            <port>8182</port>
           </systemPropertyVariables>
           <includes>
             <include>**/IT*.java</include>
