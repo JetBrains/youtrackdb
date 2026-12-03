@@ -607,6 +607,11 @@ public final class WOWCache extends AbstractWriteCache
       if (state != null && !state.diskPresent()) {
         return resolvePendingPageFile(state, file, permission);
       }
+      if (nonDurableRegistrySaveIncomplete && permission == RecoveryFilePermission.RESTORE
+          && logicalFiles.live(internalId) == null && !nonDurableFileIds.contains(internalId)) {
+        // A failed save may list an unpublished identity. Repair before restore admits it.
+        writeNonDurableRegistry();
+      }
     }
 
     final var firstAdmission = file == null;
@@ -855,7 +860,7 @@ public final class WOWCache extends AbstractWriteCache
   // Additions need a successful save or load. Removals precede I/O. Published sets are immutable.
   private volatile IntOpenHashSet savedNonDurableFileIds = new IntOpenHashSet();
 
-  // Guarded by filesLock. Until a save completes, recovery might read either registry copy.
+  // Guarded by filesLock. A failed save or shadow fallback requires checking the copies.
   private boolean nonDurableRegistrySaveIncomplete;
 
   /**
@@ -3993,8 +3998,8 @@ public final class WOWCache extends AbstractWriteCache
 
   /**
    * Writes the current set of non-durable file IDs to the shadow-copy side file pair.
-   * When fsync is enabled, the write protocol is write shadow → fsync → write primary → fsync.
-   * When fsync is disabled, writes proceed without file synchronization.
+   * Writes shadow first unless the shadow is the only readable copy. Forces each copy
+   * before continuing when fsync is enabled.
    *
    * <p>Format: {@code [4 bytes version][8 bytes xxHash64][4 bytes count][count × 4 bytes fileId]}
    *
@@ -4005,7 +4010,7 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   private void writeNonDurableRegistry(IntOpenHashSet currentSet) throws IOException {
-    // A partial write can make recovery use the shadow without removed IDs. Withdraw their
+    // A partial save can make recovery read a copy without removed IDs. Withdraw their
     // creation evidence before I/O, but authorize added IDs only after both writes succeed.
     final var retainedSavedSet = new IntOpenHashSet(savedNonDurableFileIds);
     retainedSavedSet.retainAll(currentSet);
@@ -4054,37 +4059,32 @@ public final class WOWCache extends AbstractWriteCache
 
     buffer.rewind();
 
-    // Write shadow first, then primary
-    final var shadowPath = storagePath.resolve(NON_DURABLE_FILES_SHADOW);
-    nonDurableRegistrySaveIncomplete = true;
-    try (final var channel =
-        FileChannel.open(
-            shadowPath,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.WRITE,
-            StandardOpenOption.TRUNCATE_EXISTING)) {
-      IOUtils.writeByteBuffer(buffer, channel, 0);
-      if (callFsync) {
-        channel.force(true);
-      }
-    }
-
-    buffer.rewind();
-
     final var primaryPath = storagePath.resolve(NON_DURABLE_FILES);
-    try (final var channel =
-        FileChannel.open(
-            primaryPath,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.WRITE,
-            StandardOpenOption.TRUNCATE_EXISTING)) {
-      IOUtils.writeByteBuffer(buffer, channel, 0);
-      if (callFsync) {
-        channel.force(true);
-      }
-    }
+    final var shadowPath = storagePath.resolve(NON_DURABLE_FILES_SHADOW);
+    // A failed write can leave complete bytes. Check readability before choosing a target.
+    final var primaryFirst = nonDurableRegistrySaveIncomplete
+        && readNonDurableRegistryFile(primaryPath) == null
+        && readNonDurableRegistryFile(shadowPath) != null;
+    nonDurableRegistrySaveIncomplete = true;
+    writeNonDurableRegistryFile(primaryFirst ? primaryPath : shadowPath, buffer);
+    buffer.rewind();
+    writeNonDurableRegistryFile(primaryFirst ? shadowPath : primaryPath, buffer);
     savedNonDurableFileIds = currentSet;
     nonDurableRegistrySaveIncomplete = false;
+  }
+
+  private void writeNonDurableRegistryFile(Path path, ByteBuffer buffer) throws IOException {
+    try (final var channel =
+        FileChannel.open(
+            path,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.TRUNCATE_EXISTING)) {
+      IOUtils.writeByteBuffer(buffer, channel, 0);
+      if (callFsync) {
+        channel.force(true);
+      }
+    }
   }
 
   /**
@@ -4100,13 +4100,14 @@ public final class WOWCache extends AbstractWriteCache
     final var primaryPath = storagePath.resolve(NON_DURABLE_FILES);
     final var shadowPath = storagePath.resolve(NON_DURABLE_FILES_SHADOW);
 
-    var result = readNonDurableRegistryFile(primaryPath);
+    var result = tryReadNonDurableRegistryFile(primaryPath);
     if (result != null) {
       return result;
     }
 
-    result = readNonDurableRegistryFile(shadowPath);
+    result = tryReadNonDurableRegistryFile(shadowPath);
     if (result != null) {
+      nonDurableRegistrySaveIncomplete = true;
       return result;
     }
 
@@ -4114,17 +4115,18 @@ public final class WOWCache extends AbstractWriteCache
     return new IntOpenHashSet();
   }
 
-  /**
-   * Attempts to read non-durable file IDs from a single side file. Returns null if the file
-   * does not exist, is too small, or has an invalid xxHash.
-   */
-  private IntOpenHashSet readNonDurableRegistryFile(final Path path) {
-    if (!Files.exists(path)) {
+  private IntOpenHashSet tryReadNonDurableRegistryFile(Path path) {
+    try {
+      return readNonDurableRegistryFile(path);
+    } catch (IOException e) {
+      logger.warn("Failed to read non-durable registry file {}", path, e);
       return null;
     }
+  }
 
-    try (final var channel =
-        FileChannel.open(path, StandardOpenOption.READ)) {
+  // Absence and invalid contents are distinct from an I/O error during validation.
+  private IntOpenHashSet readNonDurableRegistryFile(Path path) throws IOException {
+    try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
       final var size = channel.size();
 
       // Minimum valid size: version(4) + hash(8) + count(4) = 16 bytes
@@ -4189,8 +4191,7 @@ public final class WOWCache extends AbstractWriteCache
       }
 
       return result;
-    } catch (final IOException e) {
-      logger.warn("Failed to read non-durable registry file {}", path, e);
+    } catch (NoSuchFileException absent) {
       return null;
     }
   }
