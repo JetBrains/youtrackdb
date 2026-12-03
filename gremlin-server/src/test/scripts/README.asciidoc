@@ -14,4 +14,4 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ////
-This directory holds an initialization script and graph configuration files for the Gremlin Server tests.
+This directory holds an initialization script and two graph configuration files that the Gremlin Server tests load. It also holds a sample graph configuration file for Neo4j that no test loads.
