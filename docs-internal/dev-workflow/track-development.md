@@ -284,6 +284,7 @@ full verification runs:
    above still apply. The pipeline can miss integration-gate classes in dependent modules.
    The Failsafe report gate requires each expected module to execute at least one non-skipped
    test. Individual skipped tests are allowed when that module also executes tests.
+   The test failure gate lists failed tests in the job log and the job summary.
 
    A developer machine never runs an integration test.
    If the integration-gate set remains uncertain, record the searches and results in the thread report. The
