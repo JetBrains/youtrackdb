@@ -20,6 +20,7 @@ import com.jetbrains.youtrackdb.internal.core.exception.InconsistentStorageMetad
 import com.jetbrains.youtrackdb.internal.core.index.Index;
 import com.jetbrains.youtrackdb.internal.core.index.IndexAbstract;
 import com.jetbrains.youtrackdb.internal.core.index.IndexEngineTestSupport;
+import com.jetbrains.youtrackdb.internal.core.index.IndexMetadata;
 import com.jetbrains.youtrackdb.internal.core.index.IndexNotUnique;
 import com.jetbrains.youtrackdb.internal.core.index.engine.BaseIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeMultiValueIndexEngine;
@@ -153,9 +154,9 @@ public class IndexEngineFileBaseIdTest {
     }
   }
 
-  /** Immediate creation stores version 5, selects its policy, and allocates the tree pages. */
+  /** Immediate creation registers both page-free tree files and initializes statistics. */
   @Test
-  public void immediateCreationPersistsVersion5AndAllocatesPages() throws Exception {
+  public void immediateCreationPersistsVersion5AndRegistersPageFreeTree() throws Exception {
     var dbName = "indexImmediate5";
     ytdb.create(dbName, DatabaseType.DISK, ADMIN, PWD, "admin");
 
@@ -165,12 +166,14 @@ public class IndexEngineFileBaseIdTest {
       assertLiveTreePolicies(session, "Immediate.val", FormatPolicy.LAZY_PAGES);
       assertTreePages(session.getStorage(), engineData, PageFileRole.INDEX_DATA,
           PageFileRole.INDEX_NULL_BUCKET, "");
+      assertPageCount(session.getStorage(), engineData.getFileBaseId(),
+          PageFileRole.HISTOGRAM, "", ".ixs", 1);
     }
   }
 
-  /** Deferred creation stores version 5 and selects its policy for both allocated trees. */
+  /** Deferred creation registers both page-free trees and initializes statistics. */
   @Test
-  public void deferredCreationPersistsVersion5AndAllocatesPages() throws Exception {
+  public void deferredCreationPersistsVersion5AndRegistersPageFreeTrees() throws Exception {
     var dbName = "indexDeferred5";
     ytdb.create(dbName, DatabaseType.DISK, ADMIN, PWD, "admin");
 
@@ -186,6 +189,8 @@ public class IndexEngineFileBaseIdTest {
           PageFileRole.INDEX_NULL_BUCKET, "");
       assertTreePages(session.getStorage(), engineData, PageFileRole.NULL_KEY_DATA,
           PageFileRole.NULL_KEY_NULL_BUCKET, AbstractStorage.NULL_TREE_SUFFIX);
+      assertPageCount(session.getStorage(), engineData.getFileBaseId(),
+          PageFileRole.HISTOGRAM, "", ".ixs", 1);
     }
   }
 
@@ -200,35 +205,20 @@ public class IndexEngineFileBaseIdTest {
       var explicitClass = session.createClass("Explicit");
       explicitClass.createProperty("val", PropertyType.STRING);
       explicitClass.createIndex("Explicit.val", SchemaClass.INDEX_TYPE.NOTUNIQUE, "val");
-      createIndexedClass(session, "Implicit");
+      var implicitClass = session.createClass("Implicit");
+      implicitClass.createProperty("val", PropertyType.STRING);
+      session.begin();
+      implicitClass.createIndex("Implicit.val", SchemaClass.INDEX_TYPE.UNIQUE, "val");
+      selectDeferredIndexVersion(session, "Implicit.val", -1);
+      session.commit();
       createIndexedClass(session, "Missing");
       for (var cls : new String[] {"Explicit", "Implicit", "Missing"}) {
         session.executeInTx(tx -> tx.newEntity(cls).setProperty("val", "key"));
       }
 
-      // All supported formats share the same eager page layout. Change only the stored metadata
-      // to make the fixture match a database written with an implicit version.
-      var legacy = readEngineData(session, "Implicit.val");
-      var storage = session.getStorage();
-      var config = (CollectionBasedStorageConfiguration) storage.configuration;
-      storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
-        config.deleteIndexEngine(op, legacy.getName());
-        config.addIndexEngine(op, legacy.getName(), new IndexEngineData(
-            legacy.getIndexId(), legacy.getFileBaseId(), legacy.getName(), legacy.getAlgorithm(),
-            legacy.getIndexType(), legacy.getDurableInNonTxMode(), -1, legacy.getApiVersion(),
-            legacy.isMultivalue(), legacy.getValueSerializerId(), legacy.getKeySerializedId(),
-            legacy.isAutomatic(), legacy.getKeyTypes(), legacy.isNullValuesSupport(),
-            legacy.getKeySize(), legacy.getEncryption(), legacy.getEncryptionOptions(),
-            legacy.getEngineProperties()));
-      });
-
       var manager = session.getSharedContext().getIndexManager();
-      session.executeInTx(tx -> {
-        tx.loadEntity(manager.getIndex("Implicit.val").getIdentity())
-            .setInt(Index.INDEX_VERSION, -1);
-        tx.loadEntity(manager.getIndex("Missing.val").getIdentity())
-            .removeProperty(Index.INDEX_VERSION);
-      });
+      session.executeInTx(tx -> tx.loadEntity(manager.getIndex("Missing.val").getIdentity())
+          .removeProperty(Index.INDEX_VERSION));
     }
 
     ytdb.close();
@@ -251,8 +241,11 @@ public class IndexEngineFileBaseIdTest {
       assertEquals(1, missing.getVersion());
       session.executeInTx(tx -> {
         assertFalse(explicit.get(session, "key").isEmpty());
-        assertNotNull(implicit.get(session, "key"));
-        assertNotNull(missing.get(session, "key"));
+        try (var implicitRids = implicit.getRids(session, "key");
+            var missingRids = missing.getRids(session, "key")) {
+          assertEquals(1, implicitRids.count());
+          assertEquals(1, missingRids.count());
+        }
       });
 
       explicit.rebuild(session);
@@ -263,9 +256,22 @@ public class IndexEngineFileBaseIdTest {
       assertLiveTreePolicies(session, "Implicit.val", FormatPolicy.EAGER_PAGES);
       session.executeInTx(tx -> {
         assertFalse(explicit.get(session, "key").isEmpty());
-        assertNotNull(implicit.get(session, "key"));
+        try (var rids = implicit.getRids(session, "key")) {
+          assertEquals(1, rids.count());
+        }
       });
     }
+  }
+
+  static void selectDeferredIndexVersion(DatabaseSessionEmbedded session, String name, int version)
+      throws ReflectiveOperationException {
+    var index =
+        (IndexAbstract) session.getSharedContext().getIndexManager().getIndex(session, name);
+    // The deferred descriptor does not own any engine files yet.
+    assertTrue(index.getIndexId() < 0);
+    var field = IndexAbstract.class.getDeclaredField("im");
+    field.setAccessible(true);
+    ((IndexMetadata) field.get(index)).setVersion(version);
   }
 
   private static void assertLiveTreePolicies(DatabaseSessionEmbedded session, String name,
@@ -307,8 +313,8 @@ public class IndexEngineFileBaseIdTest {
 
   private static void assertTreePages(AbstractStorage storage, IndexEngineData data,
       PageFileRole dataRole, PageFileRole bucketRole, String suffix) {
-    assertPageCount(storage, data.getFileBaseId(), dataRole, suffix, ".cbt", 2);
-    assertPageCount(storage, data.getFileBaseId(), bucketRole, suffix, ".nbt", 1);
+    assertPageCount(storage, data.getFileBaseId(), dataRole, suffix, ".cbt", 0);
+    assertPageCount(storage, data.getFileBaseId(), bucketRole, suffix, ".nbt", 0);
   }
 
   private static void assertPageCount(AbstractStorage storage, int baseId, PageFileRole role,
@@ -317,6 +323,7 @@ public class IndexEngineFileBaseIdTest {
         ? PageFileNames.layout28(new PageFileIdentity(role, baseId))
         : AbstractStorage.indexEngineFileStem(baseId) + suffix + extension;
     var cache = storage.getWriteCache();
+    assertTrue(fileName, cache.exists(fileName));
     assertEquals(fileName, expected, cache.getFilledUpTo(cache.fileIdByName(fileName)));
   }
 

@@ -41,7 +41,7 @@ public class IndexOperationsBenchmark {
 
   private static final int SIZE = 8192;
   static final int BATCH = 32;
-  static final int BATCHES_PER_ITERATION = 128;
+  private static final int COMMITS_PER_SAMPLE = 32;
   private static final int RANGE = 128;
   private static final String DATABASE = "index-benchmark";
   private static final String INDEX = "Entry.key";
@@ -236,17 +236,19 @@ public class IndexOperationsBenchmark {
 
   @Benchmark
   @BenchmarkMode(Mode.SingleShotTime)
-  @Warmup(iterations = 5, batchSize = BATCHES_PER_ITERATION)
-  @Measurement(iterations = 10, batchSize = BATCHES_PER_ITERATION)
+  @Warmup(iterations = 5)
+  @Measurement(iterations = 10)
   public void batchPuts(WriteState state) throws IOException {
-    // Each iteration starts with the same tree and rewrites a fixed number of entries.
-    int first = state.next;
-    state.next = (first + BATCH) % SIZE;
-    state.storage.getAtomicOperationsManager().executeInsideAtomicOperation(operation -> {
-      for (int key = first; key < first + BATCH; key++) {
-        state.storage.putRidIndexEntry(state.indexId, key, state.rids[key], operation);
-      }
-    });
+    // One shot rewrites a fixed prefix of the index seeded by iteration setup.
+    var manager = state.storage.getAtomicOperationsManager();
+    for (int batch = 0; batch < COMMITS_PER_SAMPLE; batch++) {
+      int first = batch * BATCH;
+      manager.executeInsideAtomicOperation(operation -> {
+        for (int key = first; key < first + BATCH; key++) {
+          state.storage.putRidIndexEntry(state.indexId, key, state.rids[key], operation);
+        }
+      });
+    }
   }
 
   @Benchmark

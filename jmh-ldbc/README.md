@@ -196,10 +196,10 @@ The null-key lookup searches the empty second tree.
 The range visits 128 entries across several cursor fetches.
 The populated point lookup rotates through the seeded keys.
 The no-index case times an entire empty atomic operation.
-The write case rebuilds the same fixture before each iteration and times a fixed burst of
-128 commits with 32 rewrites each. History grows only within that burst, not across iterations.
-The write score reports time per burst, not per commit. Keep single-shot mode and the default
-batch size to preserve the history bound.
+Each write iteration rebuilds the 8,192-row fixture before timing starts.
+One shot rewrites keys 0 through 1,023 in 32 commits of 32 rewrites each.
+The score reports time per shot, not per commit.
+Use single-shot mode and a batch size of one to reset the fixture between shots.
 
 ## Manual page-lock runs
 

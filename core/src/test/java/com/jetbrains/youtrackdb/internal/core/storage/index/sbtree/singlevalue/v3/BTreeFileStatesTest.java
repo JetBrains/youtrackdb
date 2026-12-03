@@ -74,11 +74,15 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AbstractPageWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.OperationUnitBodyRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates.State;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -206,7 +210,7 @@ public class BTreeFileStatesTest {
           };
           assertThat(endpoint.read(tree, op)).as(endpoint.name()).isEqualTo(expected);
           if (token != null) {
-            verify(token).state();
+            verify(token).snapshot();
             clearInvocations(token);
           }
         }
@@ -279,8 +283,12 @@ public class BTreeFileStatesTest {
   @Test
   public void cursorCreatedBeforePutSeesThePutAndChecksStateOncePerRealFetch() throws Exception {
     var tree = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
-    operations.executeInsideAtomicOperation(
-        op -> tree.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length));
+    operations.executeInsideAtomicOperation(op -> {
+      tree.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length);
+      // Leave an empty root so later writes do not take the shared first-write path.
+      assertThat(tree.put(op, KEY, VALUE)).isTrue();
+      assertThat(tree.remove(op, KEY)).isEqualTo(VALUE);
+    });
     // Warm the committed token before wrapping it so the spy counts only ordinary state reads.
     operations.executeInsideAtomicOperation(op -> assertThat(tree.firstKey(op)).isNull());
     var files = binding(tree);
@@ -302,7 +310,7 @@ public class BTreeFileStatesTest {
           tree.put(op, new CompositeKey("key", (long) row), new RecordId(7, row));
         }
         // Each put decides the data file state once. Count cursor decisions separately.
-        verify(token, times(batch + 1)).state();
+        verify(token, times(batch + 1)).snapshot();
         clearInvocations(token);
         for (int row = 0; row < batch; row++) {
           int expected = row;
@@ -313,14 +321,14 @@ public class BTreeFileStatesTest {
               entry -> assertThat(entry.second()).isEqualTo(new RecordId(7, batch - expected))))
               .isTrue();
         }
-        verify(token, times(2)).state();
+        verify(token, times(2)).snapshot();
         assertThat(
             backward.tryAdvance(entry -> assertThat(entry.second()).isEqualTo(new RecordId(7, 0))))
             .isTrue();
-        verify(token, times(3)).state();
+        verify(token, times(3)).snapshot();
         assertThat(forward.tryAdvance(ignored -> {
         })).isFalse();
-        verify(token, times(4)).state();
+        verify(token, times(4)).snapshot();
       }
 
       clearInvocations(token);
@@ -328,7 +336,7 @@ public class BTreeFileStatesTest {
       var retired = new IllegalStateException("read retired during refill");
       try (var guarded = tree.iterateEntriesMajorForHistogram(KEY, true, op, () -> {
         int previousCalls = guardCalls.getAndIncrement();
-        verify(token, times(previousCalls)).state();
+        verify(token, times(previousCalls)).snapshot();
         if (previousCalls == 1) {
           throw retired;
         }
@@ -343,7 +351,7 @@ public class BTreeFileStatesTest {
         assertThatThrownBy(() -> cursor.tryAdvance(ignored -> {
         })).isSameAs(retired);
         assertThat(guardCalls.get()).isEqualTo(2);
-        verify(token).state();
+        verify(token).snapshot();
       }
     });
   }
@@ -365,8 +373,8 @@ public class BTreeFileStatesTest {
     var token = observeDataToken(tree);
     doAnswer(call -> {
       assertThat(tree.isSharedOwner()).as("cursor state decision holds the shared lock").isTrue();
-      return realToken.state();
-    }).when(token).state();
+      return realToken.snapshot();
+    }).when(token).snapshot();
 
     operations.executeInsideAtomicOperation(op -> {
       for (boolean ascending : new boolean[] {true, false}) {
@@ -381,14 +389,14 @@ public class BTreeFileStatesTest {
           clearInvocations(token, observed);
           // Sample at the load boundary so an early load cannot hide behind a later one.
           doAnswer(call -> {
-            verify(token).state();
+            verify(token).snapshot();
             return op.loadPageForRead(call.getArgument(0), call.getArgument(1));
           }).when(observed).loadPageForRead(eq(tree.getFileId()), anyLong());
           int expected = ascending ? batch : 0;
           assertThat(cursor
               .tryAdvance(entry -> assertThat(entry.second()).isEqualTo(new RecordId(7, expected))))
               .isTrue();
-          verify(token).state();
+          verify(token).snapshot();
           verify(observed, atLeastOnce())
               .loadPageForRead(eq(tree.getFileId()), anyLong());
           clearInvocations(token);
@@ -461,8 +469,8 @@ public class BTreeFileStatesTest {
         assertThat(Endpoint.HISTOGRAM_VISIBLE.read(tree, observed)).isNull();
         var order = inOrder(observed, token);
         order.verify(observed).getAtomicOperationsSnapshot();
-        order.verify(token, times(call == 0 ? 2 : 1)).state();
-        verify(token, times(call == 0 ? 2 : 1)).state();
+        order.verify(token, times(call == 0 ? 2 : 1)).snapshot();
+        verify(token, times(call == 0 ? 2 : 1)).snapshot();
       }
     });
   }
@@ -1282,28 +1290,448 @@ public class BTreeFileStatesTest {
   }
 
   @Test
+  public void createdPageFreePairPublishesUnknownAndSupportsLaterFirstWrite() throws Exception {
+    var creator = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var loader = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var before = storage.getWALInstance().end();
+    operations.executeInsideAtomicOperation(op -> {
+      creator.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length);
+      load(loader, op);
+      assertThat(binding(loader)).isSameAs(binding(creator));
+      assertEmptyCreatorView(creator, op);
+      assertEmptyCreatorView(loader, op);
+      for (var file : List.of(binding(loader).data(), binding(loader).nullBucket())) {
+        assertThat(op.filledUpTo(file.id())).isZero();
+        assertThat(op.hasChangesForPage(file.id(), 0)).isFalse();
+      }
+    });
+
+    var files = binding(creator);
+    var data = files.data().id();
+    var bucket = files.nullBucket().id();
+    var cache = storage.getWriteCache();
+    assertThat(cache.fileIdByName(DATA)).isEqualTo(data);
+    assertThat(cache.fileIdByName(BUCKET)).isEqualTo(bucket);
+    assertThat(cache.getFilledUpTo(data)).isZero();
+    assertThat(cache.getFilledUpTo(bucket)).isZero();
+    assertThat(pageWalSince(before, data, bucket)).isEmpty();
+    assertThat(storage.getWALInstance().next(before, 128).stream()
+        .filter(FileCreatedWALRecord.class::isInstance)
+        .map(FileCreatedWALRecord.class::cast)
+        .map(FileCreatedWALRecord::getFileId)
+        .filter(id -> id == data || id == bucket))
+        .containsExactlyInAnyOrder(data, bucket);
+    assertThat(PairStates.capture(files)).isEqualTo(new PairStates(State.UNKNOWN, State.UNKNOWN));
+    operations.executeInsideAtomicOperation(op -> {
+      clearInvocations(reads);
+      assertThat(loader.get(KEY, op)).isNull();
+      assertThat(creator.get(null, op)).isNull();
+      verifySilentProbes(data, 1);
+      verifySilentProbes(bucket, 1);
+    });
+    operations.executeInsideAtomicOperation(op -> {
+      assertThat(creator.put(op, KEY, VALUE)).isTrue();
+      assertThat(loader.get(KEY, op)).isEqualTo(VALUE);
+    });
+    operations.executeInsideAtomicOperation(op -> {
+      assertThat(loader.put(op, null, PRIVATE_VALUE)).isTrue();
+      assertThat(creator.get(null, op)).isEqualTo(PRIVATE_VALUE);
+    });
+    assertThat(PairStates.capture(files))
+        .isEqualTo(new PairStates(State.INITIALISED, State.INITIALISED));
+  }
+
+  @Test
+  public void ignoredCreatorPutLeavesNoPrivatePagesAndNestedPutReusesItsRoot() throws Exception {
+    var tree = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var other = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var nestedKey = new CompositeKey("key", 2L);
+    var calls = new AtomicInteger();
+    operations.executeInsideAtomicOperation(op -> {
+      tree.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length);
+      load(other, op);
+      var files = binding(tree);
+      var data = files.data().id();
+      var bucket = files.nullBucket().id();
+      assertThat(tree.validatedPut(op, KEY, VALUE, (key, old, value) -> {
+        assertThat(old).isNull();
+        assertThat(op.hasChangesForPage(data, 0)).isFalse();
+        return com.jetbrains.youtrackdb.internal.core.index.engine.IndexEngineValidator.IGNORE;
+      })).isEqualTo(-1);
+      assertThat(op.filledUpTo(data)).isZero();
+      assertThat(op.filledUpTo(bucket)).isZero();
+
+      try (var cursor = other.iterateEntriesMajor(KEY, true, true, op)) {
+        assertThat(tree.validatedPut(op, KEY, VALUE, (key, old, value) -> {
+          assertThat(calls.incrementAndGet()).isOne();
+          assertThat(old).isNull();
+          assertThat(op.hasChangesForPage(data, 0)).isFalse();
+          assertThat(tree.put(op, nestedKey, PRIVATE_VALUE)).isTrue();
+          return value;
+        })).isOne();
+        assertThat(cursor.map(entry -> entry.second()).toList()).containsExactly(VALUE,
+            PRIVATE_VALUE);
+      }
+      assertThat(calls.get()).isOne();
+      assertThat(op.filledUpTo(data)).isEqualTo(2);
+      assertThat(op.filledUpTo(bucket)).isZero();
+      assertThat(other.size(op)).isEqualTo(2);
+      assertThat(other.get(nestedKey, op)).isEqualTo(PRIVATE_VALUE);
+      assertThat(PairStates.capture(files)).isEqualTo(new PairStates(null, null));
+      assertThat(field(op.getClass(), "commitResultCallbacks").get(op)).isNull();
+      verifyNoReadAttempts(bucket);
+      verify(reads, never()).silentLoadForRead(eq(data), anyInt(), any(), anyBoolean());
+    });
+    operations.executeInsideAtomicOperation(op -> {
+      assertThat(other.get(KEY, op)).isEqualTo(VALUE);
+      assertThat(tree.get(nestedKey, op)).isEqualTo(PRIVATE_VALUE);
+    });
+  }
+
+  @Test
+  public void firstCreatorRawNullPutInitializesBothFilesWithoutAResultCallback() throws Exception {
+    var tree = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    operations.executeInsideAtomicOperation(op -> {
+      tree.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length);
+      var files = binding(tree);
+      var data = files.data().id();
+      var bucket = files.nullBucket().id();
+      assertThat(tree.validatedPut(op, null, VALUE, (key, old, value) -> {
+        assertThat(old).isNull();
+        assertThat(op.hasChangesForPage(data, 0)).isFalse();
+        assertThat(op.hasChangesForPage(bucket, 0)).isFalse();
+        return PRIVATE_VALUE;
+      })).isOne();
+      assertThat(op.filledUpTo(data)).isEqualTo(2);
+      assertThat(op.filledUpTo(bucket)).isOne();
+      assertThat(tree.get(null, op)).isEqualTo(VALUE);
+      assertThat(tree.size(op)).isOne();
+      assertThat(field(op.getClass(), "commitResultCallbacks").get(op)).isNull();
+      verify(reads, never()).silentLoadForRead(eq(data), anyInt(), any(), anyBoolean());
+      verify(reads, never()).silentLoadForRead(eq(bucket), anyInt(), any(), anyBoolean());
+    });
+  }
+
+  @Test
+  public void nestedCreatorRawNullPutKeepsTheRootAndDoesNotCountTheReplacementTwice()
+      throws Exception {
+    var tree = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var calls = new AtomicInteger();
+    operations.executeInsideAtomicOperation(op -> {
+      tree.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length);
+      assertThat(tree.validatedPut(op, null, VALUE, (key, old, value) -> {
+        assertThat(calls.incrementAndGet()).isOne();
+        assertThat(old).isNull();
+        assertThat(tree.put(op, null, PRIVATE_VALUE)).isTrue();
+        assertThat(tree.put(op, KEY, PRIVATE_VALUE)).isTrue();
+        return value;
+      })).isZero();
+      assertThat(tree.size(op)).isEqualTo(2);
+      assertThat(tree.get(null, op)).isEqualTo(VALUE);
+      assertThat(tree.get(KEY, op)).isEqualTo(PRIVATE_VALUE);
+      assertThat(calls.get()).isOne();
+    });
+  }
+
+  @Test
+  public void rejectedOversizedRootAfterCreatorStartsInitializationForcesRollback()
+      throws Exception {
+    var tree = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var cache = storage.getWriteCache();
+    int pageSize = GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() * 1024;
+    operations.executeInsideAtomicOperation(op -> {
+      tree.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length);
+      // Reach the physical-fit failure after the normal key-size check.
+      field(BTree.class, "maxKeySize").setInt(tree, 0);
+      var oversized = new CompositeKey("x".repeat(pageSize), 1L);
+      assertNamedPutFailure(() -> tree.put(op, oversized, VALUE),
+          "First entry does not fit in the root", DATA);
+      assertThat(op.hasChangesForPage(tree.getFileId(), 1)).isTrue();
+      assertThat(op.isRollbackInProgress()).isTrue();
+    });
+    assertCompletedEmptyCreation(tree);
+    assertThat(cache.exists(DATA)).isFalse();
+    assertThat(cache.exists(BUCKET)).isFalse();
+  }
+
+  @Test
+  public void replacementOfRegisteredFilesInitializesWithoutExposingTheOldEntries()
+      throws Exception {
+    var original = createPopulatedTree(BTree.FormatPolicy.LAZY_PAGES);
+    var replacement = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    operations.executeInsideAtomicOperation(op -> {
+      assertThat(original.get(KEY, op)).isEqualTo(VALUE);
+      assertThat(original.get(null, op)).isEqualTo(VALUE);
+      original.delete(op);
+      replacement.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length);
+      var files = binding(replacement);
+      assertThat(files.isCreationOwner(op)).isFalse();
+      assertThat(files.data().id()).isEqualTo(original.getFileId());
+      assertThat(op.hasChangesForPage(files.data().id(), 1)).isTrue();
+      assertThat(op.hasChangesForPage(files.nullBucket().id(), 0)).isTrue();
+      assertThat(replacement.get(KEY, op)).isNull();
+      assertThat(replacement.get(null, op)).isNull();
+      assertThat(replacement.size(op)).isZero();
+    });
+    operations.executeInsideAtomicOperation(op -> assertThat(replacement.size(op)).isZero());
+  }
+
+  @Test
+  public void mixedCreationRejectsBeforeChangingTheOperationInEitherOrder() throws Exception {
+    assertMixedCreationRejected(false);
+    operations.executeInsideAtomicOperation(op -> op.deleteFile(op.loadFile(DATA)));
+    assertMixedCreationRejected(true);
+  }
+
+  private void assertMixedCreationRejected(boolean committedBucket) throws Exception {
+    String committed = committedBucket ? BUCKET : DATA;
+    String fresh = committedBucket ? DATA : BUCKET;
+    long committedId = operations.calculateInsideAtomicOperation(op -> op.addFile(committed));
+    var registry = observingRegistry();
+    var before = storage.getWALInstance().end();
+    withRegistry(registry, () -> operations.executeInsideAtomicOperation(op -> {
+      op.deleteFile(committedId);
+      var tree = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+      var observed = observedOperation(op);
+      assertNamedCreationFailure(tree, observed, fresh, "mixed");
+      assertThat(op.isRollbackInProgress()).isTrue();
+      assertThat(op.isFileExists(committed)).isFalse();
+      assertThat(op.isFileExists(fresh)).isFalse();
+      verifyNoWriteAttempts(observed);
+      verify(registry, never()).reserve(any(), anyLong(), anyLong());
+      assertThat(binding(tree)).isNull();
+    }));
+    assertThat(storage.getWriteCache().exists(committed)).isTrue();
+    assertThat(storage.getWriteCache().exists(fresh)).isFalse();
+    assertThat(pageWalSince(before, committedId, committedId)).isEmpty();
+  }
+
+  @Test
+  public void cancelledPopulatedCreationCannotReuseBothIdsOrCommitItsRedo() throws Exception {
+    assertRepeatedCreationRejected(".sbt", ".nbt", DATA, true);
+  }
+
+  @Test
+  public void cancelledPopulatedCreationCannotShareDataOrBucketIdWithAnotherPair()
+      throws Exception {
+    assertRepeatedCreationRejected(".sbt", ".other", DATA, true);
+    assertRepeatedCreationRejected(".other", ".nbt", BUCKET, true);
+  }
+
+  @Test
+  public void liveCreationCannotShareDataOrBucketIdWithAnotherPair() throws Exception {
+    assertRepeatedCreationRejected(".sbt", ".other", DATA, false);
+    assertRepeatedCreationRejected(".other", ".nbt", BUCKET, false);
+  }
+
+  private void assertRepeatedCreationRejected(String dataExt, String bucketExt, String shared,
+      boolean cancel) throws Exception {
+    var original = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var other = new BTree<CompositeKey>(NAME, dataExt, bucketExt,
+        BTree.FormatPolicy.LAZY_PAGES, storage);
+    var registry = observingRegistry();
+    var wal = storage.getWALInstance();
+    var before = wal.end();
+    var beforeRejection = new AtomicReference<LogSequenceNumber>();
+    var unit = new AtomicLong();
+    withRegistry(registry, () -> operations.executeInsideAtomicOperation(op -> {
+      populateNewTree(original, op);
+      unit.set(op.getCommitTs());
+      var files = binding(original);
+      if (cancel) {
+        original.delete(op);
+      }
+      clearInvocations(registry);
+      beforeRejection.set(wal.end());
+      assertNamedCreationFailure(other, op, shared, "already used");
+      assertThat(op.isRollbackInProgress()).isTrue();
+      assertThat(binding(other)).isNull();
+      assertThat(binding(original)).isSameAs(files);
+      assertThat(files.snapshot().isCreating()).isTrue();
+      verify(registry, never()).reserve(any(), anyLong(), anyLong());
+      var sibling = NAME + (shared.equals(DATA) ? bucketExt : dataExt);
+      if (!sibling.equals(DATA) && !sibling.equals(BUCKET)) {
+        assertThat(op.isFileExists(sibling)).isFalse();
+      }
+    }));
+    assertCompletedEmptyCreation(original);
+    assertThat(storage.getWriteCache().exists(DATA)).isFalse();
+    assertThat(storage.getWriteCache().exists(BUCKET)).isFalse();
+    // The first writes can append redo before rollback. The rejection must append no
+    // file or page records of its own, and no successful end can make the earlier redo replayable.
+    wal.flush();
+    assertThat(wal.next(beforeRejection.get(), 128))
+        .noneMatch(record -> record instanceof OperationUnitBodyRecord body
+            && body.getOperationUnitId() == unit.get()
+            && (body instanceof FileCreatedWALRecord || body instanceof AbstractPageWALRecord));
+    assertThat(wal.next(before, 128)).noneMatch(record -> record instanceof AtomicUnitEndRecord end
+        && end.getOperationUnitId() == unit.get()
+        && !end.isRollback());
+  }
+
+  private static void assertNamedCreationFailure(BTree<CompositeKey> tree, AtomicOperation op,
+      String name, String detail) {
+    assertThatThrownBy(
+        () -> tree.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length))
+        .satisfiesAnyOf(failure -> assertThat(failure)
+            .isInstanceOf(CellBTreeSingleValueV3Exception.class)
+            .hasMessageContaining(name).hasMessageContaining(detail),
+            failure -> assertThat(failure.getCause())
+                .isInstanceOf(CellBTreeSingleValueV3Exception.class)
+                .hasMessageContaining(name).hasMessageContaining(detail));
+  }
+
+  @Test
+  public void manyDistinctCreationsInOneOperationPublishTheirOwnPages() throws Exception {
+    var trees = new ArrayList<BTree<CompositeKey>>();
+    operations.executeInsideAtomicOperation(op -> {
+      for (int i = 0; i < 64; i++) {
+        var tree = new BTree<CompositeKey>(NAME + i, ".sbt", ".nbt",
+            BTree.FormatPolicy.LAZY_PAGES, storage);
+        populateNewTree(tree, op);
+        trees.add(tree);
+      }
+    });
+    operations.executeInsideAtomicOperation(op -> {
+      for (var tree : trees) {
+        assertThat(tree.get(KEY, op)).isEqualTo(VALUE);
+        assertThat(tree.get(null, op)).isEqualTo(VALUE);
+      }
+    });
+  }
+
+  @Test
+  public void cancellingAnEagerReplacementDoesNotPermitASecondCreationInTheSameOperation()
+      throws Exception {
+    var original = createPopulatedTree(BTree.FormatPolicy.LAZY_PAGES);
+    var replacement = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    operations.executeInsideAtomicOperation(op -> {
+      original.delete(op);
+      replacement.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length);
+      assertThat(replacement.size(op)).isZero();
+      replacement.delete(op);
+      var repeated = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+      assertNamedCreationFailure(repeated, op, DATA, "already used");
+      assertThat(op.isRollbackInProgress()).isTrue();
+    });
+    operations
+        .executeInsideAtomicOperation(op -> assertThat(original.get(KEY, op)).isEqualTo(VALUE));
+  }
+
+  @Test
+  public void activeEmptyCreatorMakesNoOperationPageReadAttempts() throws Exception {
+    var creator = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    operations.executeInsideAtomicOperation(op -> {
+      var observed = observedOperation(op);
+      // Reserve and read through the same operation object. The observer delegates all work.
+      var files = operations.getBTreeFileStates()
+          .reserve(observed, op.addFile(DATA), op.addFile(BUCKET));
+      load(creator, observed);
+      assertThat(binding(creator)).isSameAs(files);
+      assertEmptyCreatorView(creator, observed);
+      verifyNoOperationReads(observed, files);
+      op.rollbackInProgress();
+    });
+  }
+
+  private static void verifyNoOperationReads(AtomicOperation observed,
+      BTreeFileStates.Binding files) throws IOException {
+    verify(observed, never()).loadPageForRead(eq(files.data().id()), anyLong());
+    verify(observed, never()).loadPageForRead(eq(files.nullBucket().id()), anyLong());
+  }
+
+  @Test
+  public void activeOwnerLoadsRawReservedFilesAsEmptyWithoutProbing() throws Exception {
+    var creator = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    operations.executeInsideAtomicOperation(op -> {
+      long data = op.addFile(DATA);
+      long bucket = op.addFile(BUCKET);
+      var files = operations.getBTreeFileStates().reserve(op, data, bucket);
+      load(creator, op);
+      assertThat(binding(creator)).isSameAs(files);
+      assertThat(op.hasChangesForPage(data, 0)).isFalse();
+      assertThat(op.hasChangesForPage(bucket, 0)).isFalse();
+      assertEmptyCreatorView(creator, op);
+      assertThat(op.hasChangesForPage(data, 0)).isFalse();
+      assertThat(op.hasChangesForPage(bucket, 0)).isFalse();
+      // A raw booking holds no tree lock. A foreign write reaches the guard directly.
+      operations.executeInsideAtomicOperation(other -> {
+        clearInvocations(reads);
+        assertUnavailable(() -> creator.get(KEY, other), DATA);
+        assertUnavailable(() -> creator.get(null, other), BUCKET);
+        assertUnavailable(() -> creator.put(other, KEY, VALUE), DATA);
+        assertUnavailable(() -> creator.put(other, null, VALUE), DATA);
+        verifyNoReadAttempts(data);
+        verifyNoReadAttempts(bucket);
+      });
+      op.rollbackInProgress();
+    });
+  }
+
+  private void assertEmptyCreatorView(BTree<CompositeKey> tree, AtomicOperation op)
+      throws Exception {
+    var files = binding(tree);
+    clearInvocations(reads);
+    assertThat(tree.get(KEY, op)).isNull();
+    assertThat(tree.get(null, op)).isNull();
+    assertThat(tree.getVisible(new CompositeKey("key"), snapshot(), op)).isNull();
+    assertThat(tree.getVisibleForHistogram(new CompositeKey("key"), snapshot(), op, () -> {
+    })).isNull();
+    tree.assertFreePages(op);
+    assertThat(tree.size(op)).isZero();
+    assertThat(tree.getApproximateEntriesCount(op)).isZero();
+    tree.setApproximateEntriesCount(op, 0);
+    tree.addToApproximateEntriesCount(op, 0);
+    assertCountWriteFailure(() -> tree.setApproximateEntriesCount(op, 1), 1);
+    assertCountWriteFailure(() -> tree.addToApproximateEntriesCount(op, 1), 1);
+    assertThat(tree.remove(op, KEY)).isNull();
+    assertThat(tree.remove(op, null)).isNull();
+    for (var endpoint : Endpoint.values()) {
+      assertThat(endpoint.read(tree, op)).isNull();
+    }
+    for (var cursor : Cursor.values()) {
+      try (var stream = cursor.open(tree, op, () -> {
+      })) {
+        assertThat(stream.spliterator().tryAdvance(ignored -> {
+          throw new AssertionError("Unexpected entry from " + cursor);
+        })).isFalse();
+      }
+    }
+    verifyNoReadAttempts(files.data().id());
+    verifyNoReadAttempts(files.nullBucket().id());
+  }
+
+  @Test
   public void privateCreatorReadsItsSentinelAndRollbackDropsBothPendingBindings()
       throws Exception {
     var creator = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var loader = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
     operations.executeInsideAtomicOperation(op -> {
       populateNewTree(creator, op);
-      var loader = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
       load(loader, op);
       assertThat(binding(loader).data()).isSameAs(binding(creator).data());
       assertThat(binding(loader).nullBucket()).isSameAs(binding(creator).nullBucket());
       clearInvocations(reads);
       assertThat(loader.get(KEY, op)).isEqualTo(VALUE);
       assertThat(creator.get(null, op)).isEqualTo(VALUE);
-      verify(reads, never()).silentLoadForRead(anyLong(), eq(0), any(), anyBoolean());
+      verify(reads, never()).silentLoadForRead(anyLong(), anyInt(), any(), anyBoolean());
       assertThat(binding(creator).data().state()).isNull();
       assertThat(binding(loader).nullBucket().state()).isNull();
       op.rollbackInProgress();
     });
     var old = binding(creator);
     assertThat(boundTokens()).doesNotContainKeys(old.data().id(), old.nullBucket().id());
+    assertCompletedEmptyCreation(creator);
+    assertCompletedEmptyCreation(loader);
+    assertThat(storage.getWriteCache().exists(DATA)).isFalse();
+    assertThat(storage.getWriteCache().exists(BUCKET)).isFalse();
+    operations.getBTreeFileStates().invalidate(old.data().id());
+    assertCompletedEmptyCreation(creator);
 
     var ids = createEmptyFiles();
     assertThat(ids).containsExactly(old.data().id(), old.nullBucket().id());
+    assertThat(storage.getWriteCache().getFilledUpTo(ids[0])).isZero();
+    assertThat(storage.getWriteCache().getFilledUpTo(ids[1])).isZero();
     var clean = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
     assertThat(binding(clean).data()).isNotSameAs(old.data());
     operations.executeInsideAtomicOperation(op -> assertThat(clean.get(KEY, op)).isNull());
@@ -1323,6 +1751,166 @@ public class BTreeFileStatesTest {
     });
     var files = binding(creator);
     assertThat(boundTokens()).doesNotContainKeys(files.data().id(), files.nullBucket().id());
+    assertCompletedEmptyCreation(creator);
+  }
+
+  private void assertCompletedEmptyCreation(BTree<CompositeKey> creator) throws IOException {
+    operations.executeInsideAtomicOperation(op -> {
+      assertEmptyCreatorView(creator, op);
+      assertUnavailable(() -> creator.put(op, KEY, VALUE), DATA);
+      assertUnavailable(() -> creator.put(op, null, VALUE), DATA);
+    });
+  }
+
+  @Test
+  public void oneCreateReceiptDoesNotPublishEitherFileOfThePrivatelyFilledPair() throws Exception {
+    assertPrivateCreateReceipts(null);
+  }
+
+  @Test
+  public void mixedCreateReceiptsPublishOnlyTheKeptFileInEitherOrder() throws Exception {
+    assertPrivateCreateReceipts(false);
+    operations.executeInsideAtomicOperation(op -> op.deleteFile(op.loadFile(BUCKET)));
+    assertPrivateCreateReceipts(true);
+  }
+
+  private void assertPrivateCreateReceipts(Boolean cancelBucket) throws Exception {
+    var tree = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var delegate = operations.getBTreeFileStates();
+    var registry = observingRegistry();
+    var reports = new ArrayList<PairStates>();
+    var presentAtFirstReceipt = new AtomicReference<List<Boolean>>();
+    var readerAtFirstReceipt = new AtomicReference<FutureTask<Void>>();
+    try (var writer = new WriterScope()) {
+      var op = writer.operation;
+      populateNewTree(tree, op);
+      var files = binding(tree);
+      var loader = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+      load(loader, op);
+      if (cancelBucket != null) {
+        op.deleteFile(files.file(cancelBucket).id());
+      }
+      var alias = binding(loader);
+      doAnswer(call -> {
+        delegate.finishCreate(op, call.getArgument(1), call.getArgument(2));
+        reports.add(PairStates.capture(alias));
+        if (reports.size() == 1) {
+          var tokens = boundTokens(delegate);
+          presentAtFirstReceipt.set(List.of(tokens.containsKey(files.data().id()),
+              tokens.containsKey(files.nullBucket().id())));
+          var reader = new FutureTask<Void>(() -> {
+            var readerOperation = operations.startAtomicOperation();
+            try {
+              var observed = observedOperation(readerOperation);
+              clearInvocations(reads);
+              assertUnavailable(() -> loader.get(KEY, observed), DATA);
+              assertUnavailable(() -> loader.get(null, observed), BUCKET);
+              verifyNoOperationReads(observed, files);
+              verifyNoReadAttempts(files.data().id());
+              verifyNoReadAttempts(files.nullBucket().id());
+            } finally {
+              readerOperation.deactivate();
+            }
+            return null;
+          });
+          readerAtFirstReceipt.set(reader);
+          Thread.ofPlatform().daemon().start(reader);
+          try {
+            reader.get(20, TimeUnit.SECONDS);
+          } catch (java.util.concurrent.ExecutionException failure) {
+            // Check the reader result outside receipt delivery.
+          }
+        }
+        return null;
+      }).when(registry).finishCreate(eq(op), anyLong(), anyBoolean());
+      withRegistry(registry, writer::end);
+      assertThat(readerAtFirstReceipt.get()).isNotNull();
+      readerAtFirstReceipt.get().get(20, TimeUnit.SECONDS);
+      var expected = new PairStates(Boolean.FALSE.equals(cancelBucket) ? null : State.UNKNOWN,
+          Boolean.TRUE.equals(cancelBucket) ? null : State.UNKNOWN);
+      assertThat(reports).containsExactly(new PairStates(null, null), expected);
+      assertThat(presentAtFirstReceipt.get()).containsExactly(false, false);
+      assertThat(PairStates.capture(files)).isEqualTo(expected);
+      assertThat(storage.getWriteCache().exists(DATA)).isEqualTo(expected.data() != null);
+      assertThat(storage.getWriteCache().exists(BUCKET)).isEqualTo(expected.bucket() != null);
+      operations.executeInsideAtomicOperation(reader -> {
+        clearInvocations(reads);
+        boolean bucket = expected.data() == null;
+        assertThat(tree.get(bucket ? null : KEY, reader)).isEqualTo(VALUE);
+        if (cancelBucket != null) {
+          assertUnavailable(() -> tree.get(bucket ? KEY : null, reader), bucket ? DATA : BUCKET);
+        }
+        verifySilentProbes(files.file(bucket).id(), 1);
+        verifyNoReadAttempts(files.file(!bucket).id());
+      });
+    }
+  }
+
+  @Test
+  public void rollbackBeforeApplyCannotSettleAnotherOperationWithTheSameBookedIds()
+      throws Exception {
+    assertOverlappingReservations(false, false);
+  }
+
+  @Test
+  public void losingReservationRollbackKeepsTheWinnerBinding() throws Exception {
+    assertOverlappingReservations(true, false);
+  }
+
+  @Test
+  public void failedSecondCreateReceiptInvalidatesByIdWithoutRemovingTheOtherReservation()
+      throws Exception {
+    assertOverlappingReservations(true, true);
+  }
+
+  private void assertOverlappingReservations(boolean firstApplies, boolean failReport)
+      throws Exception {
+    // Direct bookings bypass the tree's transaction-length component lock.
+    var delegate = operations.getBTreeFileStates();
+    var registry = observingRegistry();
+    try (var first = new WriterScope(); var second = new WriterScope()) {
+      long data = first.operation.addFile(DATA);
+      long bucket = first.operation.addFile(BUCKET);
+      assertThat(second.operation.addFile(DATA)).isEqualTo(data);
+      assertThat(second.operation.addFile(BUCKET)).isEqualTo(bucket);
+      // Put the losing reservation first so routing by file ID alone selects the wrong owner.
+      var pairB = delegate.reserve(second.operation, data, bucket);
+      var pairA = delegate.reserve(first.operation, data, bucket);
+      assertThat(pairA).isNotEqualTo(pairB);
+      var empty = new PairStates(null, null);
+      var unknown = new PairStates(State.UNKNOWN, State.UNKNOWN);
+      if (failReport) {
+        doThrow(new IllegalStateException("Second creation receipt failed"))
+            .when(registry).finishCreate(first.operation, bucket, true);
+      }
+      if (!firstApplies) {
+        first.operation.rollbackInProgress();
+      }
+      withRegistry(registry, first::end);
+      if (failReport) {
+        verify(registry).invalidate(data);
+        verify(registry).invalidate(bucket);
+      }
+      assertThat(PairStates.capture(pairA))
+          .isEqualTo(firstApplies && !failReport ? unknown : empty);
+      assertThat(PairStates.capture(pairB)).isEqualTo(empty);
+      assertThat(delegate.bind(second.operation, data, bucket)).isSameAs(pairB);
+      if (firstApplies) {
+        second.operation.rollbackInProgress();
+      }
+      second.end();
+      assertThat(PairStates.capture(pairA))
+          .isEqualTo(firstApplies && !failReport ? unknown : empty);
+      assertThat(PairStates.capture(pairB)).isEqualTo(firstApplies ? empty : unknown);
+      var finalFiles = binding(loadedTree(BTree.FormatPolicy.LAZY_PAGES));
+      if (!failReport) {
+        assertThat(finalFiles).isEqualTo(firstApplies ? pairA : pairB);
+      } else {
+        assertThat(finalFiles).isNotEqualTo(pairA).isNotEqualTo(pairB);
+      }
+      assertThat(storage.getWriteCache().exists(DATA)).isTrue();
+      assertThat(storage.getWriteCache().exists(BUCKET)).isTrue();
+    }
   }
 
   @Test
@@ -1516,6 +2104,7 @@ public class BTreeFileStatesTest {
     });
 
     assertThat(writer.getFileId()).isEqualTo(ids[0]);
+    assertThat(binding(writer)).isEqualTo(binding(retained));
     assertThat(binding(retained).data().state()).isEqualTo(State.UNKNOWN);
     assertThat(binding(retained).nullBucket().state()).isEqualTo(State.UNKNOWN);
     var fresh = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
@@ -2523,6 +3112,26 @@ public class BTreeFileStatesTest {
         .hasMessageContaining(detail).hasMessageContaining(name);
   }
 
+  private static void assertUnavailable(Runnable access, String name) {
+    assertThatThrownBy(access::run).satisfiesAnyOf(
+        failure -> assertThat(failure).isInstanceOf(CellBTreeSingleValueV3Exception.class)
+            .hasMessageStartingWith("B-tree file has no usable state: " + name),
+        failure -> assertThat(failure.getCause())
+            .isInstanceOf(CellBTreeSingleValueV3Exception.class)
+            .hasMessageStartingWith("B-tree file has no usable state: " + name));
+  }
+
+  private void assertUnavailableDataRead(BTree<CompositeKey> tree, long id) throws IOException {
+    var reader = operations.startAtomicOperation();
+    try {
+      clearInvocations(reads);
+      assertUnavailable(() -> tree.size(reader), DATA);
+      verifyNoReadAttempts(id);
+    } finally {
+      reader.deactivate();
+    }
+  }
+
   private static void assertInDoubt(Runnable access, String name) {
     assertThatThrownBy(access::run).satisfiesAnyOf(
         failure -> assertThat(failure).isInstanceOf(CellBTreeSingleValueV3Exception.class)
@@ -2560,11 +3169,269 @@ public class BTreeFileStatesTest {
     var file = binding(retained).data();
     assertThat(boundTokens()).doesNotContainKey(file.id());
     assertThat(file.state()).isNull();
-    var reader = operations.startAtomicOperation();
-    try {
-      assertThatThrownBy(() -> retained.size(reader)).isInstanceOf(IllegalArgumentException.class);
-    } finally {
-      reader.deactivate();
+    assertUnavailableDataRead(retained, ids[0]);
+  }
+
+  @Test
+  public void uncertainDeletionBeforePhysicalApplyDoesNotReattachRetainedHandle()
+      throws Exception {
+    var ids = createEmptyFiles();
+    var retained = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    readEmptyTree(false, retained);
+    var failure = new IllegalStateException("Deletion failed before physical apply");
+    doThrow(failure).when(reads).deleteFile(ids[0], storage.getWriteCache());
+    try (var scope = new WriterScope()) {
+      scope.operation.deleteFile(ids[0]);
+      discardAfterUncertainApply = true;
+      assertThatThrownBy(scope::end).isSameAs(failure);
+    }
+    assertThat(storage.getWriteCache().exists(DATA)).isTrue();
+    assertUnavailableDataRead(retained, ids[0]);
+    var fresh = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    assertThat(binding(fresh).data()).isNotSameAs(binding(retained).data());
+    operations.executeInsideAtomicOperation(op -> {
+      assertThat(fresh.put(op, KEY, VALUE)).isTrue();
+      clearInvocations(reads);
+      assertUnavailable(() -> retained.get(KEY, op), DATA);
+      verifyNoReadAttempts(ids[0]);
+      assertThat(fresh.get(KEY, op)).isEqualTo(VALUE);
+    });
+    assertUnavailableDataRead(retained, ids[0]);
+  }
+
+  @Test
+  public void uncertainDeletionReleasesAnInDoubtFileWithoutUnfencingItsHandles()
+      throws Exception {
+    var tree = emptyDiscoveredTree();
+    try (var firstWriter = new WriterScope()) {
+      assertThat(tree.put(firstWriter.operation, KEY, VALUE)).isTrue();
+      failDuringApply(firstWriter, 2);
+    }
+    var observer = loadedTree(BTree.FormatPolicy.LAZY_PAGES);
+    var file = binding(observer).data();
+    assertThat(file.state()).isEqualTo(State.IN_DOUBT);
+    var failure = new IllegalStateException("In-doubt file deletion failed");
+    doThrow(failure).when(reads).deleteFile(file.id(), storage.getWriteCache());
+    try (var deleting = new WriterScope()) {
+      deleting.operation.deleteFile(file.id());
+      assertThatThrownBy(deleting::end).isSameAs(failure);
+    }
+    assertThat(file.state()).isNull();
+    assertUnavailableDataRead(tree, file.id());
+    assertUnavailableDataRead(observer, file.id());
+  }
+
+  @Test
+  public void failedIndexRemovalKeepsRegisteredEngineAndRejectedWritePoisonsStorage()
+      throws Exception {
+    try (var session = db.open("fileStates", "admin", "admin")) {
+      session.execute("create class ReleasedIndex").close();
+      session.execute("create property ReleasedIndex.label STRING").close();
+      session.execute("create index ReleasedIndex.label on ReleasedIndex (label) UNIQUE")
+          .close();
+      var index = session.getSharedContext().getIndexManager().getIndex("ReleasedIndex.label");
+      int indexId = index.getIndexId();
+      var engine = storage.getIndexEngine(indexId);
+      var tree = engineTree(indexId);
+      long id = tree.getFileId();
+      String name = storage.getWriteCache().fileNameById(id);
+      var fault = new IllegalStateException("Index deletion failed before physical removal");
+      doThrow(fault).when(reads).deleteFile(id, storage.getWriteCache());
+      discardAfterUncertainApply = true;
+      assertThatThrownBy(() -> storage.deleteIndexEngine(indexId)).isSameAs(fault);
+      assertThat(storage.getIndexEngine(indexId)).isSameAs(engine);
+      assertThat(binding(tree).data().state()).isNull();
+      storage.checkErrorState();
+
+      var reader = operations.startAtomicOperation();
+      try {
+        clearInvocations(reads);
+        assertUnavailable(() -> tree.get(KEY, reader), name);
+        verifyNoReadAttempts(id);
+      } finally {
+        reader.deactivate();
+      }
+      storage.checkErrorState();
+      session.begin();
+      session.newEntity("ReleasedIndex").setProperty("label", "blocked");
+      assertUnavailable(session::commit, name);
+      assertThatThrownBy(storage::checkErrorState).hasMessageContaining("re-open the storage");
+    }
+  }
+
+  @Test
+  public void failedApplyLeavesCreatorRejectingWithoutGuardingCloseOrFileDelete()
+      throws Exception {
+    var tree = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var failure = new IllegalStateException("Creator page apply failed");
+    try (var scope = new WriterScope()) {
+      populateNewTree(tree, scope.operation);
+      installBeforePageApply(scope.operation, ignored -> {
+        throw failure;
+      });
+      discardAfterUncertainApply = true;
+      assertThatThrownBy(scope::end).isSameAs(failure);
+    }
+    var files = binding(tree);
+    assertUnavailableDataRead(tree, files.data().id());
+    assertThat(PairStates.capture(files)).isEqualTo(new PairStates(null, null));
+    tree.close();
+    operations.executeInsideAtomicOperation(op -> {
+      clearInvocations(reads);
+      assertUnavailable(() -> tree.put(op, KEY, VALUE), DATA);
+      tree.delete(op);
+      verifyNoReadAttempts(files.data().id());
+      verifyNoReadAttempts(files.nullBucket().id());
+    });
+    assertThat(storage.getWriteCache().exists(DATA)).isFalse();
+    assertThat(storage.getWriteCache().exists(BUCKET)).isFalse();
+  }
+
+  @Test
+  public void interruptedFallbackReleasesOnlyItsDeliveredFileAcrossTwoTrees() throws Exception {
+    var first = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var second = new BTree<CompositeKey>("secondTree", ".sbt", ".nbt",
+        BTree.FormatPolicy.LAZY_PAGES, storage);
+    var registry = observingRegistry();
+    try (var scope = new WriterScope()) {
+      var op = scope.operation;
+      populateNewTree(first, op);
+      populateNewTree(second, op);
+      var published = binding(first);
+      var pending = binding(second);
+      doThrow(new IllegalStateException("Second tree report failed"))
+          .when(registry).finishCreate(op, pending.nullBucket().id(), true);
+      doThrow(new IllegalStateException("Fallback stopped"))
+          .when(registry).invalidate(published.nullBucket().id());
+      withRegistry(registry, scope::end);
+      var order = inOrder(registry);
+      order.verify(registry).finishCreate(op, published.data().id(), true);
+      order.verify(registry).finishCreate(op, published.nullBucket().id(), true);
+      order.verify(registry).finishCreate(op, pending.data().id(), true);
+      order.verify(registry).finishCreate(op, pending.nullBucket().id(), true);
+      order.verify(registry).invalidate(published.data().id());
+      order.verify(registry).invalidate(published.nullBucket().id());
+      assertThat(PairStates.capture(published)).isEqualTo(new PairStates(null, State.UNKNOWN));
+      assertThat(PairStates.capture(pending)).isEqualTo(new PairStates(null, null));
+      operations.executeInsideAtomicOperation(reader -> {
+        clearInvocations(reads);
+        assertUnavailable(() -> first.get(KEY, reader), DATA);
+        assertUnavailable(() -> second.get(KEY, reader), "secondTree.sbt");
+        assertUnavailable(() -> second.get(null, reader), "secondTree.nbt");
+        assertThat(first.get(null, reader)).isEqualTo(VALUE);
+        assertUnavailable(() -> first.remove(reader, null), DATA);
+        assertThat(first.get(null, reader)).isEqualTo(VALUE);
+        verifyNoReadAttempts(published.data().id());
+        verifyNoReadAttempts(pending.data().id());
+        verifyNoReadAttempts(pending.nullBucket().id());
+        verifySilentProbes(published.nullBucket().id(), 1);
+      });
+    }
+  }
+
+  @Test
+  public void partiallyReportedMultiValueIndexKeepsItsMainKeyRoute() throws Exception {
+    try (var session = db.open("fileStates", "admin", "admin")) {
+      session.execute("create class ReportedIndex").close();
+      session.execute("create property ReportedIndex.label STRING").close();
+      var registry = observingRegistry();
+      var delegate = operations.getBTreeFileStates();
+      var reported = new ArrayList<Long>();
+      doAnswer(call -> {
+        long id = call.getArgument(1);
+        var name = storage.getWriteCache().fileNameById(id);
+        if (name.endsWith(".cbt") || name.endsWith(".nbt")) {
+          reported.add(id);
+          if (reported.size() == 4) {
+            throw new IllegalStateException("Final tree receipt failed");
+          }
+        }
+        delegate.finishCreate(call.getArgument(0), id, call.getArgument(2));
+        return null;
+      }).when(registry).finishCreate(any(), anyLong(), eq(true));
+      doThrow(new IllegalStateException("Fallback stopped before release"))
+          .when(registry).invalidate(anyLong());
+      withRegistry(registry, () -> session.execute(
+          "create index ReportedIndex.label on ReportedIndex (label) NOTUNIQUE").close());
+      var index = session.getSharedContext().getIndexManager().getIndex("ReportedIndex.label");
+      var engine =
+          (com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeMultiValueIndexEngine) storage
+              .getIndexEngine(index.getIndexId());
+      var main = (BTree<?>) field(engine.getClass(), "svTree").get(engine);
+      var nulls = (BTree<?>) field(engine.getClass(), "nullTree").get(engine);
+      var mainFiles = binding(main);
+      var nullFiles = binding(nulls);
+      assertThat(reported).containsExactly(mainFiles.data().id(), mainFiles.nullBucket().id(),
+          nullFiles.data().id(), nullFiles.nullBucket().id());
+      var nullName = storage.getWriteCache().fileNameById(nullFiles.data().id());
+      operations.executeInsideAtomicOperation(op -> {
+        clearInvocations(reads);
+        try (var entries = engine.get("missing", op)) {
+          assertThat(entries.toList()).isEmpty();
+        }
+        assertUnavailable(() -> engine.get(null, op).close(), nullName);
+        verifyNoReadAttempts(nullFiles.data().id());
+        verifyNoReadAttempts(nullFiles.nullBucket().id());
+      });
+    }
+  }
+
+  @Test
+  public void interruptedFallbackLeavesNoStrongApplyingOwner() throws Exception {
+    var tree = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
+    var delegate = operations.getBTreeFileStates();
+    var registry = observingRegistry();
+    try (var scope = new WriterScope()) {
+      var writer = scope.operation;
+      populateNewTree(tree, writer);
+      var files = binding(tree);
+      long data = files.data().id();
+      long bucket = files.nullBucket().id();
+      var reader = operations.startAtomicOperation();
+      try {
+        assertThat(delegate.bind(reader, data, bucket)).isSameAs(files);
+      } finally {
+        reader.deactivate();
+      }
+      doThrow(new IllegalStateException("Second creation receipt failed"))
+          .when(registry).finishCreate(writer, bucket, true);
+      doThrow(new IllegalStateException("Second invalidation failed"))
+          .when(registry).invalidate(bucket);
+
+      withRegistry(registry, scope::end);
+
+      var order = inOrder(registry);
+      order.verify(registry).finishCreate(writer, data, true);
+      order.verify(registry).finishCreate(writer, bucket, true);
+      order.verify(registry).invalidate(data);
+      order.verify(registry).invalidate(bucket);
+      assertThat(writer.isActive()).isFalse();
+      assertThat(storage.getWriteCache().exists(DATA)).isTrue();
+      assertThat(storage.getWriteCache().exists(BUCKET)).isTrue();
+      assertThat(PairStates.capture(files)).isEqualTo(new PairStates(null, null));
+      clearInvocations(reads);
+      assertUnavailable(() -> tree.get(KEY, writer), DATA);
+      verifyNoReadAttempts(data);
+      assertUnavailableDataRead(tree, data);
+
+      // Inspect the remaining marker instead of depending on GC timing.
+      var markers = (Long2ObjectOpenHashMap<?>) field(BTreeFileStates.Registry.class,
+          "applyingCreates").get(delegate);
+      assertThat(markers.containsKey(data)).isFalse();
+      var marker = markers.get(bucket);
+      assertThat(marker).isExactlyInstanceOf(WeakReference.class);
+      var reference = (WeakReference<?>) marker;
+      assertThat(reference.get()).isSameAs(writer);
+
+      operations.executeInsideAtomicOperation(op -> {
+        // An intact marker still identifies the pending pair even after apply deactivates it.
+        assertThat(delegate.bind(op, data, bucket)).isSameAs(files);
+        // Simulate collection. The ID still fences discovery but cannot select the pair.
+        reference.clear();
+        var fresh = delegate.bind(op, data, bucket);
+        assertThat(fresh).isNotEqualTo(files);
+        assertThat(PairStates.capture(fresh)).isEqualTo(new PairStates(State.UNKNOWN, null));
+      });
     }
   }
 
@@ -2613,6 +3480,7 @@ public class BTreeFileStatesTest {
     verify(registry).invalidate(file.id());
     assertThat(table.snapshotAtomicOperationTableState(ts).isEntryVisible(ts)).isTrue();
     assertThat(file.state()).isNull();
+    assertUnavailableDataRead(retained, file.id());
   }
 
   @Test
@@ -2642,13 +3510,23 @@ public class BTreeFileStatesTest {
 
     verify(registry, times(2)).invalidate(ids[0]);
     assertThat(binding(retained).data().state()).isNull();
+    assertUnavailableDataRead(retained, ids[0]);
   }
 
   @Test
   public void foreignHandleCannotDiscoverInstalledFilesUntilCreationApplies() throws Exception {
-    // The creating operation has no lazy binding. The foreign handle must not mistake
-    // cache presence for successful apply when it is the first handle to bind.
-    var writerTree = newTree(BTree.FormatPolicy.EAGER_PAGES, storage);
+    // The eager creating operation has no reservation. Cache presence is not a result.
+    assertForeignHandleRejectsUntilReport(BTree.FormatPolicy.EAGER_PAGES);
+  }
+
+  @Test
+  public void foreignHandleCannotReadPrivateCreatorEntriesDuringPageApply() throws Exception {
+    assertForeignHandleRejectsUntilReport(BTree.FormatPolicy.LAZY_PAGES);
+  }
+
+  private void assertForeignHandleRejectsUntilReport(BTree.FormatPolicy writerPolicy)
+      throws Exception {
+    var writerTree = newTree(writerPolicy, storage);
     var committed = newTree(BTree.FormatPolicy.LAZY_PAGES, storage);
     var installed = new CountDownLatch(1);
     var proceed = new CountDownLatch(1);
@@ -2681,12 +3559,14 @@ public class BTreeFileStatesTest {
       operations.executeInsideAtomicOperation(op -> {
         load(foreign, op);
         boolean dataFirst = firstFile.get() == writerTree.getFileId();
-        assertThat(foreign.get(dataFirst ? KEY : null, op)).isEqualTo(VALUE);
+        assertUnavailable(() -> foreign.get(dataFirst ? KEY : null, op),
+            dataFirst ? DATA : BUCKET);
         var files = binding(foreign);
         assertThat(files.data().state()).isNull();
         assertThat(files.nullBucket().state()).isNull();
+        verifyNoReadAttempts(files.data().id());
+        verifyNoReadAttempts(files.nullBucket().id());
       });
-      verify(reads, never()).silentLoadForRead(anyLong(), anyInt(), any(), anyBoolean());
     } finally {
       proceed.countDown();
       writer.join(TimeUnit.SECONDS.toMillis(20));
@@ -2714,6 +3594,55 @@ public class BTreeFileStatesTest {
     assertThat(boundTokens()).doesNotContainKeys(ids[0], ids[1]);
     assertThat(binding(retained).data().state()).isNull();
     assertThat(binding(retained).nullBucket().state()).isNull();
+    operations.executeInsideAtomicOperation(op -> {
+      clearInvocations(reads);
+      assertUnavailable(() -> retained.get(KEY, op), DATA);
+      assertUnavailable(() -> retained.get(null, op), BUCKET);
+      assertUnavailable(() -> retained.getVisible(new CompositeKey("key"), snapshot(), op), DATA);
+      assertUnavailable(() -> retained.size(op), DATA);
+      assertUnavailable(() -> retained.getApproximateEntriesCount(op), DATA);
+      assertUnavailable(() -> retained.setApproximateEntriesCount(op, 0), DATA);
+      assertUnavailable(() -> retained.addToApproximateEntriesCount(op, 0), DATA);
+      assertUnavailable(() -> retained.remove(op, KEY), DATA);
+      assertUnavailable(() -> retained.remove(op, null), BUCKET);
+      assertUnavailable(() -> retained.put(op, KEY, VALUE), DATA);
+      assertUnavailable(() -> retained.put(op, null, VALUE), DATA);
+      for (var endpoint : Endpoint.values()) {
+        assertUnavailable(() -> endpoint.read(retained, op), DATA);
+      }
+      for (var cursor : Cursor.values()) {
+        try (var stream = cursor.open(retained, op, () -> {
+        })) {
+          assertUnavailable(() -> stream.spliterator().tryAdvance(ignored -> {
+          }), DATA);
+        }
+      }
+      verifyNoReadAttempts(ids[0]);
+      verifyNoReadAttempts(ids[1]);
+    });
+  }
+
+  @Test
+  public void releasingDataLeavesBufferedEntriesAndRejectsTheNextFetch() throws Exception {
+    var tree = createPopulatedTree(BTree.FormatPolicy.LAZY_PAGES);
+    var id = tree.getFileId();
+    operations.executeInsideAtomicOperation(
+        op -> tree.put(op, new CompositeKey("key", 2L), PRIVATE_VALUE));
+    var reader = operations.startAtomicOperation();
+    try (var stream = tree.allEntries(reader)) {
+      var cursor = stream.spliterator();
+      assertThat(cursor.tryAdvance(entry -> assertThat(entry.second()).isEqualTo(VALUE))).isTrue();
+      operations.executeInsideAtomicOperation(tree::delete);
+      clearInvocations(reads);
+      assertThat(tree.getVisible(new CompositeKey(), snapshot(), reader)).isNull();
+      assertThat(cursor.tryAdvance(entry -> assertThat(entry.second()).isEqualTo(PRIVATE_VALUE)))
+          .isTrue();
+      assertUnavailable(() -> cursor.tryAdvance(ignored -> {
+      }), DATA);
+      verifyNoReadAttempts(id);
+    } finally {
+      reader.deactivate();
+    }
   }
 
   @Test
@@ -2755,7 +3684,14 @@ public class BTreeFileStatesTest {
     var configTree = (BTree<?>) field(configuration.getClass(), "btree").get(configuration);
     assertThat(binding(configTree)).as("storage configuration binds no state").isNull();
     assertThat(boundTokens()).doesNotContainKey(configTree.getFileId());
-    var tree = createPopulatedTree(BTree.FormatPolicy.EAGER_PAGES);
+    var tree = newTree(BTree.FormatPolicy.EAGER_PAGES, storage);
+    operations.executeInsideAtomicOperation(op -> {
+      tree.create(op, new IndexMultiValuKeySerializer(), TYPES, TYPES.length);
+      assertThat(op.filledUpTo(tree.getFileId())).isEqualTo(2);
+      assertThat(op.filledUpTo(op.loadFile(BUCKET))).isOne();
+      tree.put(op, KEY, VALUE);
+      tree.put(op, null, VALUE);
+    });
     var other = loadedTree(BTree.FormatPolicy.EAGER_PAGES);
     assertThat(boundTokens()).doesNotContainKey(tree.getFileId());
     operations.executeInsideAtomicOperation(op -> {
@@ -2785,6 +3721,9 @@ public class BTreeFileStatesTest {
     assertThat(restored.getFileId()).isEqualTo(id);
     assertThat(binding(restored).data()).isNotSameAs(previousToken);
     operations.executeInsideAtomicOperation(op -> {
+      clearInvocations(reads);
+      assertUnavailable(() -> tree.get(KEY, op), DATA);
+      verifyNoReadAttempts(id);
       assertThat(restored.size(op)).isEqualTo(2);
       assertThat(restored.get(KEY, op)).isEqualTo(VALUE);
     });
@@ -2872,9 +3811,125 @@ public class BTreeFileStatesTest {
     }
   }
 
-  @SuppressWarnings("unchecked")
+  @Test
+  public void memoryCachePresenceDoesNotPublishPendingRolledBackOrPartlyReportedFiles()
+      throws Exception {
+    db.create("memoryState", DatabaseType.MEMORY, "admin", "admin", "admin");
+    try (var session = db.open("memoryState", "admin", "admin")) {
+      var memory = session.getStorage();
+      var manager = memory.getAtomicOperationsManager();
+      var registry = manager.getBTreeFileStates();
+      var observed = mock(BTreeFileStates.Registry.class,
+          withSettings().defaultAnswer(AdditionalAnswers.delegatesTo(registry)));
+      for (boolean failReport : new boolean[] {false, true}) {
+        var creator = newTree(BTree.FormatPolicy.LAZY_PAGES, memory);
+        var writer = manager.startAtomicOperation();
+        manager.startToApplyOperations(writer);
+        populateNewTree(creator, writer);
+        var files = binding(creator);
+        var foreign = newTree(BTree.FormatPolicy.LAZY_PAGES, memory);
+        manager.executeInsideAtomicOperation(reader -> {
+          load(foreign, reader);
+          assertUnavailable(() -> foreign.get(KEY, reader), DATA);
+        });
+        writer.rollbackInProgress();
+        if (failReport) {
+          doThrow(new IllegalStateException("Rollback report stopped after first receipt"))
+              .when(observed).finishCreate(writer, files.nullBucket().id(), false);
+        }
+        var registryField = field(AtomicOperationsManager.class, "btreeFileStates");
+        registryField.set(manager, observed);
+        try {
+          manager.endAtomicOperation(writer, null);
+        } finally {
+          registryField.set(manager, registry);
+        }
+        assertThat(memory.getWriteCache().exists(DATA)).isTrue();
+        assertThat(memory.getWriteCache().exists(BUCKET)).isTrue();
+        var later = newTree(BTree.FormatPolicy.LAZY_PAGES, memory);
+        manager.executeInsideAtomicOperation(reader -> {
+          load(later, reader);
+          assertThat(PairStates.capture(binding(later))).isEqualTo(new PairStates(null, null));
+          assertUnavailable(() -> foreign.get(KEY, reader), DATA);
+          assertUnavailable(() -> later.get(KEY, reader), DATA);
+          if (failReport) {
+            assertUnavailable(() -> creator.get(KEY, reader), DATA);
+            assertUnavailable(() -> creator.put(reader, KEY, VALUE), DATA);
+          } else {
+            assertThat(creator.size(reader)).isZero();
+            assertThat(creator.get(KEY, reader)).isNull();
+          }
+          creator.close();
+          creator.delete(reader);
+        });
+      }
+    }
+  }
+
+  @Test
+  public void physicalMemoryReopenBindsEmptyAndPopulatedIndexes() throws Exception {
+    assertPhysicalReopenBindsIndexes(DatabaseType.MEMORY);
+  }
+
+  @Test
+  public void physicalDiskReopenBindsEmptyAndPopulatedIndexes() throws Exception {
+    assertPhysicalReopenBindsIndexes(DatabaseType.DISK);
+  }
+
+  private void assertPhysicalReopenBindsIndexes(DatabaseType type) throws Exception {
+    db.create("reopenStates", type, "admin", "admin", "admin");
+    AbstractStorage owner;
+    int emptyId;
+    int populatedId;
+    try (var session = db.open("reopenStates", "admin", "admin")) {
+      session.execute("create class ReopenState").close();
+      session.execute("create property ReopenState.empty STRING").close();
+      session.execute("create property ReopenState.populated STRING").close();
+      session.execute("create index ReopenState.empty on ReopenState (empty) UNIQUE").close();
+      session.execute("create index ReopenState.populated on ReopenState (populated) UNIQUE")
+          .close();
+      var indexManager = session.getSharedContext().getIndexManager();
+      emptyId = indexManager.getIndex("ReopenState.empty").getIndexId();
+      populatedId = indexManager.getIndex("ReopenState.populated").getIndexId();
+      owner = session.getStorage();
+    }
+    var empty = engineTree(owner, emptyId);
+    var populated = engineTree(owner, populatedId);
+    assertThat(empty.getFormatPolicy()).isEqualTo(BTree.FormatPolicy.LAZY_PAGES);
+    assertThat(populated.getFormatPolicy()).isEqualTo(BTree.FormatPolicy.LAZY_PAGES);
+    var before = owner.getAtomicOperationsManager();
+    before.executeInsideAtomicOperation(op -> populated.put(op, KEY, VALUE));
+    owner.close(null, true);
+    assertThat(binding(populated).data().state()).isNull();
+    assertThat(binding(empty).data().state()).isNull();
+    owner.open(new com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration());
+
+    var after = owner.getAtomicOperationsManager();
+    assertThat(after).isNotSameAs(before);
+    var openedEmpty = engineTree(owner, emptyId);
+    var openedPopulated = engineTree(owner, populatedId);
+    assertThat(binding(openedEmpty).data()).isNotSameAs(binding(empty).data());
+    assertThat(binding(openedPopulated).data()).isNotSameAs(binding(populated).data());
+    after.executeInsideAtomicOperation(op -> {
+      assertThat(openedEmpty.get(KEY, op)).isNull();
+      assertThat(openedEmpty.size(op)).isZero();
+      assertThat(openedPopulated.get(KEY, op)).isEqualTo(VALUE);
+      openedEmpty.put(op, KEY, PRIVATE_VALUE);
+    });
+    after.executeInsideAtomicOperation(op -> {
+      assertThat(openedEmpty.get(KEY, op)).isEqualTo(PRIVATE_VALUE);
+      assertThat(openedPopulated.get(KEY, op)).isEqualTo(VALUE);
+    });
+  }
+
   private BTree<CompositeKey> engineTree(int indexId) throws Exception {
-    var engine = storage.getIndexEngine(indexId);
+    return engineTree(storage, indexId);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static BTree<CompositeKey> engineTree(AbstractStorage owner, int indexId)
+      throws Exception {
+    var engine = owner.getIndexEngine(indexId);
     assertThat(engine).isInstanceOf(BTreeSingleValueIndexEngine.class);
     return (BTree<CompositeKey>) field(BTreeSingleValueIndexEngine.class, "sbTree").get(engine);
   }

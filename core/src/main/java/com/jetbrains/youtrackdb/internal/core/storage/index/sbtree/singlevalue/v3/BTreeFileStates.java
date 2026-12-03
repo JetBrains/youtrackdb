@@ -27,13 +27,16 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryOnlyDiskCache;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import javax.annotation.Nullable;
 
 /**
  * The two physical files of a B-tree share one state snapshot and one discovery monitor.
  *
- * <p>A file without a slot is pending or released. Its reads use the existing page path without
- * discovery. A slot with state {@link State#UNKNOWN} allows discovery from committed pages.
+ * <p>A slot with state {@link State#UNKNOWN} allows discovery from committed pages.
+ * A reservation carries the private view of the creation until the complete report.
  */
 public final class BTreeFileStates {
 
@@ -49,6 +52,11 @@ public final class BTreeFileStates {
 
     Snapshot snapshot() {
       return data.pair.snapshot;
+    }
+
+    boolean isCreationOwner(AtomicOperation operation) {
+      var owner = data.pair.creationOwner;
+      return owner != null && owner.refersTo(operation);
     }
 
     Claim claimInitialization(AtomicOperation operation, boolean initializeData,
@@ -71,8 +79,16 @@ public final class BTreeFileStates {
 
   record File(long id, BTreeFileStates pair, boolean bucket) {
 
+    Snapshot snapshot() {
+      return pair.snapshot;
+    }
+
     @Nullable State state() {
-      return pair.snapshot.state(this);
+      return state(snapshot());
+    }
+
+    @Nullable State state(Snapshot snapshot) {
+      return snapshot.state(this);
     }
 
     boolean isClaimed() {
@@ -104,6 +120,16 @@ public final class BTreeFileStates {
   static final class Snapshot {
 
     private static final Snapshot EMPTY = new Snapshot(null, null, null, null);
+    private static final Snapshot CREATING = new Snapshot(null, null, null, null);
+    private static final Snapshot CREATION_ROLLED_BACK = new Snapshot(null, null, null, null);
+
+    boolean isCreating() {
+      return this == CREATING;
+    }
+
+    boolean isCreationRolledBack() {
+      return this == CREATION_ROLLED_BACK;
+    }
 
     // Set before publication only. A result reserves its combined snapshot before applying pages.
     private @Nullable Slot data;
@@ -164,10 +190,23 @@ public final class BTreeFileStates {
     }
   }
 
-  private volatile Snapshot snapshot = Snapshot.EMPTY;
+  private final @Nullable WeakReference<AtomicOperation> creationOwner;
+  private volatile Snapshot snapshot;
+
+  private BTreeFileStates(@Nullable WeakReference<AtomicOperation> creationOwner) {
+    this.creationOwner = creationOwner;
+    snapshot = creationOwner == null ? Snapshot.EMPTY : Snapshot.CREATING;
+  }
+
+  sealed interface FirstWrite permits Claim, PrivateFirstWrite {
+  }
+
+  enum PrivateFirstWrite implements FirstWrite {
+    INSTANCE
+  }
 
   /** Tentative slots selected by one put. Registration transfers them to the result ticket. */
-  final class Claim implements AutoCloseable {
+  final class Claim implements FirstWrite, AutoCloseable {
 
     private final Initialization ticket;
     private final @Nullable Participant data;
@@ -313,19 +352,124 @@ public final class BTreeFileStates {
     }
   }
 
+  private static final class Creation extends WeakReference<AtomicOperation> {
+
+    private final long dataId;
+    private final long bucketId;
+    private final @Nullable Binding files;
+    private @Nullable Boolean dataApplied;
+    private @Nullable Boolean bucketApplied;
+
+    private Creation(AtomicOperation operation, ReferenceQueue<AtomicOperation> endedOwners,
+        long dataId, long bucketId, boolean reserve) {
+      super(operation, endedOwners);
+      this.dataId = dataId;
+      this.bucketId = bucketId;
+      var pair = reserve ? new BTreeFileStates(this) : null;
+      files = pair == null ? null
+          : new Binding(new File(dataId, pair, false), new File(bucketId, pair, true));
+    }
+
+    private boolean reserves(long dataId, long bucketId) {
+      return files != null && this.dataId == dataId && this.bucketId == bucketId;
+    }
+  }
+
   /** The registry belongs to one open storage. Read paths use the bound tokens directly. */
   public static final class Registry {
 
     private final WriteCache writeCache;
     @Nullable private final LongOpenHashSet appliedMemoryFiles;
     private final Long2ObjectOpenHashMap<File> bindings = new Long2ObjectOpenHashMap<>();
-    private final Long2ObjectOpenHashMap<AtomicOperation> applyingCreates =
+    // A failed report can leave a marker behind. The marker fences discovery without
+    // keeping an ended operation alive.
+    private final Long2ObjectOpenHashMap<WeakReference<AtomicOperation>> applyingCreates =
         new Long2ObjectOpenHashMap<>();
+    // Different operations can book the same disk ID. Match the owner inside each ID bucket.
+    private final Long2ObjectOpenHashMap<ArrayList<Creation>> creations =
+        new Long2ObjectOpenHashMap<>();
+    private final ReferenceQueue<AtomicOperation> endedOwners = new ReferenceQueue<>();
 
     public Registry(WriteCache writeCache) {
       this.writeCache = writeCache;
+      // A physical reopen can retain the memory files. During this open, only
+      // lifecycle reports can make newly installed files eligible for discovery.
       appliedMemoryFiles = writeCache instanceof DirectMemoryOnlyDiskCache
-          ? new LongOpenHashSet() : null;
+          ? new LongOpenHashSet(writeCache.files().values()) : null;
+    }
+
+    synchronized Binding reserve(AtomicOperation operation, long dataId, long nullId) {
+      var creation = trackCreation(operation, dataId, nullId, true);
+      return creation.files;
+    }
+
+    synchronized void rememberEagerCreation(AtomicOperation operation, long dataId, long nullId) {
+      trackCreation(operation, dataId, nullId, false);
+    }
+
+    synchronized boolean createdBy(AtomicOperation operation, long id) {
+      reapAbandonedCreations();
+      return findCreation(operation, id) != null;
+    }
+
+    private @Nullable Creation findCreation(AtomicOperation operation, long id) {
+      var candidates = creations.get(id);
+      if (candidates != null) {
+        for (var candidate : candidates) {
+          if (candidate.refersTo(operation)) {
+            return candidate;
+          }
+        }
+      }
+      return null;
+    }
+
+    private Creation trackCreation(AtomicOperation operation, long dataId, long nullId,
+        boolean reserve) {
+      reapAbandonedCreations();
+      var creation = new Creation(operation, endedOwners, dataId, nullId, reserve);
+      creations.computeIfAbsent(dataId, ignored -> new ArrayList<>()).add(creation);
+      creations.computeIfAbsent(nullId, ignored -> new ArrayList<>()).add(creation);
+      return creation;
+    }
+
+    private void reapAbandonedCreations() {
+      Creation creation;
+      while ((creation = (Creation) endedOwners.poll()) != null) {
+        removeCreation(creation);
+      }
+    }
+
+    private void removeCreation(Creation creation) {
+      removeCreation(creation.dataId, creation);
+      removeCreation(creation.bucketId, creation);
+    }
+
+    private void removeCreation(long id, Creation creation) {
+      var candidates = creations.get(id);
+      if (candidates != null && candidates.remove(creation) && candidates.isEmpty()) {
+        creations.remove(id);
+      }
+    }
+
+    synchronized Binding bind(AtomicOperation operation, long dataId, long nullId) {
+      reapAbandonedCreations();
+      var own = findCreation(operation, dataId);
+      if (own != null && own.reserves(dataId, nullId)) {
+        return own.files;
+      }
+      var candidates = creations.get(dataId);
+      if (candidates != null && !bindings.containsKey(dataId) && !bindings.containsKey(nullId)) {
+        // A foreign loader keeps the same tokens but cannot see private pages.
+        for (var creation : candidates) {
+          var owner = creation.get();
+          if (owner != null && creation.reserves(dataId, nullId)
+              && (owner.isActive() || isApplying(dataId, owner) || isApplying(nullId, owner))) {
+            return creation.files;
+          }
+        }
+      }
+      return bind(dataId, nullId);
     }
 
     synchronized Binding bind(long dataId, long nullId) {
@@ -335,7 +479,8 @@ public final class BTreeFileStates {
         assert data.pair == bucket.pair;
         return new Binding(data, bucket);
       }
-      var pair = data != null ? data.pair : bucket != null ? bucket.pair : new BTreeFileStates();
+      var pair =
+          data != null ? data.pair : bucket != null ? bucket.pair : new BTreeFileStates(null);
       // Check both files before registering either. A failed cache check must leave no token.
       boolean attachData = data == null && isCommitted(dataId);
       boolean attachBucket = bucket == null && isCommitted(nullId);
@@ -378,14 +523,32 @@ public final class BTreeFileStates {
               : writeCache.exists(id));
     }
 
+    private boolean isApplying(long id, AtomicOperation operation) {
+      var marker = applyingCreates.get(id);
+      return marker != null && marker.refersTo(operation);
+    }
+
     public synchronized void beginCreate(AtomicOperation operation, long id) {
-      applyingCreates.put(id, operation);
+      applyingCreates.put(id, new WeakReference<>(operation));
     }
 
     public synchronized void finishCreate(AtomicOperation operation, long id, boolean applied) {
+      var creation = findCreation(operation, id);
+      if (creation != null && creation.files != null) {
+        if (id == creation.dataId) {
+          creation.dataApplied = applied;
+        } else {
+          creation.bucketApplied = applied;
+        }
+        if (creation.dataApplied != null && creation.bucketApplied != null) {
+          publish(creation, operation);
+          removeCreation(creation);
+        }
+        return;
+      }
       // A booked disk ID can be reserved again by a different operation after a rollback.
       var applying = applyingCreates.get(id);
-      if (applying != null && applying != operation) {
+      if (applying != null && !applying.refersTo(operation)) {
         return;
       }
       applyingCreates.remove(id);
@@ -402,6 +565,52 @@ public final class BTreeFileStates {
         if (file != null && file.state() == null) {
           bindings.remove(id);
         }
+      }
+    }
+
+    private void publish(Creation reservation, AtomicOperation operation) {
+      var data = reservation.files.data;
+      var bucket = reservation.files.nullBucket;
+      var snapshot = Snapshot.EMPTY;
+      if (reservation.dataApplied) {
+        snapshot = snapshot.with(false, new Slot(data, State.UNKNOWN));
+      }
+      if (reservation.bucketApplied) {
+        snapshot = snapshot.with(true, new Slot(bucket, State.UNKNOWN));
+      }
+      int count = (reservation.dataApplied ? 1 : 0) + (reservation.bucketApplied ? 1 : 0);
+      if (count != 0) {
+        bindings.ensureCapacity(bindings.size() + count + 1);
+        if (appliedMemoryFiles != null) {
+          appliedMemoryFiles.ensureCapacity(appliedMemoryFiles.size() + count + 1);
+        }
+      }
+
+      clearApplying(data.id, operation);
+      clearApplying(bucket.id, operation);
+      if (reservation.dataApplied) {
+        publishFile(data);
+      }
+      if (reservation.bucketApplied) {
+        publishFile(bucket);
+      }
+      // Two false receipts also occur when an applied operation cancels both files.
+      data.pair.snapshot = count == 0 ? Snapshot.CREATION_ROLLED_BACK : snapshot;
+    }
+
+    private void clearApplying(long id, AtomicOperation operation) {
+      if (isApplying(id, operation)) {
+        applyingCreates.remove(id);
+      }
+    }
+
+    private void publishFile(File file) {
+      var previous = bindings.put(file.id, file);
+      if (previous != null) {
+        previous.pair.detach(previous);
+      }
+      if (appliedMemoryFiles != null) {
+        appliedMemoryFiles.add(file.id);
       }
     }
 
@@ -452,6 +661,8 @@ public final class BTreeFileStates {
       }
       bindings.clear();
       applyingCreates.clear();
+      creations.clear();
+      reapAbandonedCreations();
       if (appliedMemoryFiles != null) {
         appliedMemoryFiles.clear();
       }
