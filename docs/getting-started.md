@@ -316,11 +316,13 @@ A link bag holds the edges of one class and one direction on a vertex. A small l
 stores its entries inside the vertex record. When the bag reaches 40 entries by default,
 YouTrackDB moves the entries to a separate tree.
 
-A merge needs proof about this transaction and every commit that wrote the vertex
-since the version this transaction read. Each must have added only new edges to link
-bags that already used trees. For example, creating a link bag or changing how it stores its
-entries prevents a merge. Adding an edge to a small link bag or to a collection that is not a link bag
-also prevents a merge. So does changing a vertex property, removing an edge, or deleting the vertex.
+A merge needs proof about changes to the vertex in this transaction and every commit that wrote it
+since the record version this transaction read. Each must have changed the vertex only by adding
+new edges to link bags that already used trees. For example, creating a link bag or changing how it
+stores its entries prevents a merge. Adding an edge to a small link bag or to a collection that is
+not a link bag also prevents a merge. So does changing a property on this vertex, removing an edge,
+or deleting the vertex. A transaction can also change other records and still merge its edge
+additions to this vertex.
 
 YouTrackDB takes a number called the commit timestamp when a commit starts, before it
 locks the records. A commit uses that number as the new version of each record it creates or updates.
