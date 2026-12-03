@@ -55,6 +55,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.L
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.TestPageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import java.io.EOFException;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.ByteBuffer;
@@ -6164,10 +6165,10 @@ public class WOWCacheLoadOrAddTest {
       retained.decrementReadersReferrer();
       assertEquals(Long.valueOf(3), earliestRetainedSegment());
       final var load = WOWCache.class.getDeclaredMethod("loadFileContent",
-          int.class, long.class, boolean.class);
+          int.class, long.class, boolean.class, boolean.class, long.class);
       load.setAccessible(true);
       final var fromDwl = (CachePointer) load.invoke(wowCache,
-          wowCache.internalFileId(id), 2L, true);
+          wowCache.internalFileId(id), 2L, true, false, 0L);
       assertNotNull(fromDwl);
       fromDwl.incrementReadersReferrer();
       assertEquals(728, fromDwl.getBuffer().getInt(DurablePage.NEXT_FREE_POSITION));
@@ -6476,34 +6477,281 @@ public class WOWCacheLoadOrAddTest {
     return fileId;
   }
 
-  // A completion during disk-size sampling must survive publication of the sampled stale size.
   @Test
-  public void reregistrationPreservesWriteCompletionDuringSizeSample() throws Exception {
-    wowCache.setStorageFormat(
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_28);
-    final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9123);
-    final var name = PageFileNames.layout28(identity);
-    final var fileId = createHeaderOnlyFile(identity);
-    wowCache.logicalFiles().forget(identity.internalId());
-    final var original = files.remove(fileId);
-    final var wrapper = mock(File.class, Mockito.withSettings()
-        .defaultAnswer(org.mockito.AdditionalAnswers.delegatesTo(original)));
-    Mockito.doAnswer(inv -> {
-      final var state = wowCache.logicalFiles().live(identity.internalId());
-      assertNotNull(state);
-      state.extents().writtenThrough(7);
-      return 0L;
-    }).when(wrapper).getUnderlyingFileSize();
-    files.add(fileId, wrapper);
+  public void interruptedPageLoadDrainsReadBeforeReturningTheFrame() throws Exception {
+    assertInterruptedDiskRead(false, true, false, 1);
+    assertInterruptedDiskRead(false, false, false, 1);
+  }
+
+  @Test
+  public void interruptedStoredPageCheckDrainsReadBeforeReturningTheBuffer() throws Exception {
+    assertInterruptedDiskRead(true, true, false, 1);
+    assertInterruptedDiskRead(true, false, false, 1);
+  }
+
+  @Test
+  public void interruptAtPartialReadCompletionDoesNotSubmitAnotherRead() throws Exception {
+    assertInterruptedDiskRead(false, false, true, 1);
+  }
+
+  @Test
+  public void interruptedStrictPageLoadReportsEndOfFileAsSuppressed() throws Exception {
+    assertInterruptedDiskRead(false, false, false, -1);
+  }
+
+  private void assertInterruptedDiskRead(boolean verify, boolean readFails,
+      boolean interruptAtCompletion, int result) throws Exception {
+    wowCache.pauseBackgroundFlush();
+    final long id = useIdentityRecovery(9123);
+    Files.write(standaloneIdentityPath(id), new byte[File.HEADER_SIZE + PAGE_SIZE]);
+    assertTrue(registerOpenOnly(id, true));
+
+    final var file = files.get(id);
+    final var channelField = AsyncFile.class.getDeclaredField("fileChannel");
+    channelField.setAccessible(true);
+    final var originalChannel = channelField.get(file);
+    final var channel = mock(AsynchronousFileChannel.class);
+    final var originalPool = (PageFramePool) cacheField("pageFramePool");
+    final var frames = mock(PageFramePool.class, AdditionalAnswers.delegatesTo(originalPool));
+    final var buffers = mock(ByteBufferPool.class, AdditionalAnswers.delegatesTo(bufferPool));
+    final var readError = new IOException("Disk read failed");
+    final var buffer = new AtomicReference<ByteBuffer>();
+    final var read = Mockito.spy(new FutureTask<>(() -> {
+      if (readFails) {
+        throw readError;
+      }
+      if (result > 0) {
+        buffer.get().put((byte) 42);
+      }
+      return result;
+    }));
+    final int[] waits = {0};
+    Mockito.doAnswer(call -> {
+      // Deliver two interrupts while the read is in flight, or race the first completion.
+      final var reader = Thread.currentThread();
+      if (++waits[0] <= 2 && !interruptAtCompletion) {
+        asyncFileExecutor.execute(reader::interrupt);
+      } else {
+        read.run();
+        if (interruptAtCompletion) {
+          reader.interrupt();
+        }
+      }
+      return call.callRealMethod();
+    }).when(read).get();
+    when(channel.read(any(ByteBuffer.class), eq((long) File.HEADER_SIZE))).thenAnswer(call -> {
+      buffer.set(call.getArgument(0));
+      return read;
+    });
+    Mockito.doAnswer(call -> {
+      originalPool.release(call.getArgument(0));
+      assertTrue("Page frame released before the read settled", read.isDone());
+      return null;
+    }).when(frames).release(any());
+    Mockito.doAnswer(call -> {
+      bufferPool.release(call.getArgument(0));
+      assertTrue("Verification buffer released before the read settled", read.isDone());
+      return null;
+    }).when(buffers).release(any());
+
     try {
-      var registration = WOWCache.class.getDeclaredMethod("registerLogicalFile",
-          String.class, int.class, boolean.class);
-      registration.setAccessible(true);
-      registration.invoke(wowCache, name, identity.internalId(), false);
-      assertEquals(7, wowCache.logicalFiles().live(identity.internalId()).diskExtent());
+      channelField.set(file, channel);
+      setCacheField("pageFramePool", frames);
+      setCacheField("bufferPool", buffers);
+      final var failure = assertThrows(ThreadInterruptedException.class, () -> {
+        if (verify) {
+          wowCache.checkStoredPages(null);
+        } else {
+          wowCache.loadIfPresent(id, 0, false);
+        }
+      });
+      assertTrue(Thread.interrupted());
+      assertTrue(failure.getCause() instanceof InterruptedException);
+      if (result == -1) {
+        assertEquals(1, failure.getSuppressed().length);
+        final var eof = failure.getSuppressed()[0];
+        assertTrue(eof instanceof EOFException);
+        assertEquals("End of file " + standaloneIdentityPath(id) + " is reached.",
+            eof.getMessage());
+      } else {
+        assertEquals(readFails ? List.of(readError) : List.of(),
+            List.of(failure.getSuppressed()));
+      }
+      assertEquals(interruptAtCompletion ? 1 : 3, waits[0]);
+      Mockito.verify(channel).read(any(ByteBuffer.class), eq((long) File.HEADER_SIZE));
+      Mockito.verifyNoMoreInteractions(channel);
+      Mockito.verify(frames, Mockito.times(verify ? 0 : 1)).release(any());
+      Mockito.verify(buffers, Mockito.times(verify ? 1 : 0)).release(any());
     } finally {
-      files.remove(fileId);
-      files.add(fileId, original);
+      Thread.interrupted();
+      channelField.set(file, originalChannel);
+      setCacheField("pageFramePool", originalPool);
+      setCacheField("bufferPool", bufferPool);
+      wowCache.deleteFile(id);
+    }
+  }
+
+  @Test
+  public void failedSizeCheckClosesNewHandleAndRetryReadsOriginalPage() throws Exception {
+    wowCache.setStorageFormat(StorageFormat.LAYOUT_28);
+    wowCache = Mockito.spy(wowCache);
+    final var failedHandle = new AtomicReference<AsyncFile>();
+    final var sizeFailure = new IOException("Size check failed");
+    Mockito.doAnswer(call -> {
+      final var file = Mockito.spy((AsyncFile) call.callRealMethod());
+      if (failedHandle.compareAndSet(null, file)) {
+        final int internal = call.getArgument(1);
+        Mockito.doAnswer(size -> {
+          assertNull("File must not be live during measurement",
+              wowCache.logicalFiles().live(internal));
+          assertEquals(File.HEADER_SIZE + PAGE_SIZE,
+              Files.size(standaloneIdentityPath(wowCache.externalFileId(internal))));
+          throw sizeFailure;
+        }).when(file).getUnderlyingFileSize();
+      }
+      return file;
+    }).when(wowCache).createFileHandle(any(), Mockito.anyInt());
+
+    int component = 9470;
+    for (final var permission : registrationModes()) {
+      final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, component++);
+      final int internal = identity.internalId();
+      final long id = wowCache.externalFileId(internal);
+      final var name = PageFileNames.layout28(identity);
+      final var table = wowCache.logicalFiles();
+      if (permission == null) {
+        table.reserve(name, internal);
+      } else if (permission == RecoveryFilePermission.RESTORE) {
+        table.delete(name, internal);
+      }
+      final var bytes = new byte[File.HEADER_SIZE + PAGE_SIZE + 1];
+      bytes[File.HEADER_SIZE] = 42;
+      Files.write(standaloneIdentityPath(id), bytes);
+      failedHandle.set(null);
+
+      assertSame(sizeFailure,
+          assertThrows(IOException.class, () -> registerRecoveryMode(id, permission)));
+      assertNull("A failed size check must not publish a live record", table.live(internal));
+      assertNull("A failed size check must not install a handle", files.get(id));
+      assertFalse(failedHandle.get().isOpen());
+      assertEquals(permission == null, table.reserved(internal));
+      assertEquals(permission == RecoveryFilePermission.RESTORE, table.deleted(internal));
+      final var failures = unadmittedPageAccessFailures(id);
+      if (!failures.isEmpty()) {
+        wowCache.close(id, false);
+      }
+      assertEquals(List.of(), failures);
+
+      assertTrue(registerRecoveryMode(id, permission));
+      assertNotSame(failedHandle.get(), files.get(id));
+      assertEquals(1, table.live(internal).logicalExtent());
+      assertEquals(1, table.live(internal).diskExtent());
+      final var page = wowCache.loadOrAdd(id, 0, false);
+      try {
+        assertEquals(42, page.getBuffer().get(0));
+      } finally {
+        page.decrementReadersReferrer();
+      }
+    }
+  }
+
+  @Test
+  public void failedSizeCheckLeavesContainerOwnedHandleAndRetryMeasuresIt() throws Exception {
+    final long id = useIdentityRecovery(9474);
+    final int internal = wowCache.internalFileId(id);
+    final var path = standaloneIdentityPath(id);
+    final var bytes = new byte[File.HEADER_SIZE + PAGE_SIZE];
+    bytes[File.HEADER_SIZE] = 42;
+    Files.write(path, bytes);
+    wowCache.pauseBackgroundFlush();
+    final var handle = Mockito.spy((AsyncFile) wowCache.createFileHandle(
+        PageFileNames.layout28(PageFileIdentity.decode(internal)), internal));
+    handle.open();
+    try {
+      files.add(id, handle);
+      final var failure = new IOException("Size check failed on owned handle");
+      Mockito.doAnswer(size -> {
+        assertNull("File must not be live during measurement",
+            wowCache.logicalFiles().live(internal));
+        throw failure;
+      }).doAnswer(size -> {
+        assertNull("File must not be live during retry measurement",
+            wowCache.logicalFiles().live(internal));
+        return size.callRealMethod();
+      }).when(handle).getUnderlyingFileSize();
+
+      assertSame(failure, assertThrows(IOException.class, () -> registerOpenOnly(id, true)));
+      assertNull(wowCache.logicalFiles().live(internal));
+      assertSame(handle, files.get(id));
+      assertTrue(handle.isOpen());
+      final var failures = unadmittedPageAccessFailures(id);
+      assertTrue(registerOpenOnly(id, true));
+      final var state = wowCache.logicalFiles().live(internal);
+      assertEquals(1, state.diskExtent());
+      if (state.logicalExtent() != 1) {
+        failures.add("Retry published allocated extent " + state.logicalExtent());
+      }
+      assertEquals(List.of(), failures);
+      final var page = wowCache.loadOrAdd(id, 0, false);
+      try {
+        assertEquals(42, page.getBuffer().get(0));
+      } finally {
+        page.decrementReadersReferrer();
+      }
+      assertTrue(registerOpenOnly(id, true));
+      Mockito.verify(handle, Mockito.times(2)).getUnderlyingFileSize();
+      assertSame(handle, files.get(id));
+      assertTrue(handle.isOpen());
+    } finally {
+      if (wowCache.logicalFiles().live(internal) == null) {
+        files.remove(id);
+        handle.close();
+      }
+    }
+  }
+
+  private List<String> unadmittedPageAccessFailures(long id) throws Exception {
+    final var failures = new ArrayList<String>();
+    final var message = "File with id " + wowCache.internalFileId(id) + " not found in WOW Cache";
+    expectMissingFile(failures, message, "loadOrAdd existing",
+        () -> releaseIfLoaded(wowCache.loadOrAdd(id, 0, false)));
+    expectMissingFile(failures, message, "loadOrAdd next",
+        () -> releaseIfLoaded(wowCache.loadOrAdd(id, 1, false)));
+    expectMissingFile(failures, message, "load",
+        () -> releaseIfLoaded(wowCache.load(id, 0, new ModifiableBoolean(), false)));
+    expectMissingFile(failures, message, "loadIfPresent",
+        () -> releaseIfLoaded(wowCache.loadIfPresent(id, 0, false)));
+    final var pool = (PageFramePool) cacheField("pageFramePool");
+    final var frame = pool.acquire(true, Intention.ADD_NEW_PAGE_IN_DISK_CACHE);
+    final var pointer = new CachePointer(frame, pool, id, 1);
+    pointer.incrementReadersReferrer();
+    try {
+      expectMissingFile(failures, message, "store", () -> wowCache.store(id, 1, pointer));
+    } finally {
+      pointer.decrementReadersReferrer();
+    }
+    final var extent = wowCache.getFilledUpTo(id);
+    if (extent != 0) {
+      failures.add("getFilledUpTo returned " + extent);
+    }
+    return failures;
+  }
+
+  private static void expectMissingFile(List<String> failures, String message, String method,
+      ThrowingRunnable call) {
+    try {
+      call.run();
+      failures.add(method + " accepted the unadmitted file");
+    } catch (Throwable failure) {
+      if (!(failure instanceof IllegalArgumentException) || !message.equals(failure.getMessage())) {
+        failures.add(method + " threw " + failure);
+      }
+    }
+  }
+
+  private static void releaseIfLoaded(CachePointer pointer) {
+    if (pointer != null) {
+      pointer.decrementReadersReferrer();
     }
   }
 
