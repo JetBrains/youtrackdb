@@ -7,6 +7,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.jetbrains.youtrackdb.benchmarks.index.IndexCursorRefillBenchmark.Fixture;
+import com.jetbrains.youtrackdb.benchmarks.index.IndexCursorRefillBenchmark.Reader;
 import com.jetbrains.youtrackdb.benchmarks.index.IndexCursorRefillBenchmark.WriterSample;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
@@ -20,11 +21,14 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.junit.Test;
 import org.openjdk.jmh.annotations.Mode;
+import org.openjdk.jmh.annotations.Scope;
+import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.infra.BenchmarkParams;
 import org.openjdk.jmh.infra.Control;
 import org.openjdk.jmh.infra.IterationParams;
@@ -44,6 +48,15 @@ public class IndexCursorRefillBenchmarkTest {
   }
 
   @Test
+  public void rejectsSynchronizedIterationsForSeveralReadersBeforeSeeding() {
+    var state = new Fixture();
+    state.expectedBatch = 10;
+    var failure = assertThrows(IllegalArgumentException.class,
+        () -> state.setup(params(2, true)));
+    assertEquals("Several readers require -si false", failure.getMessage());
+  }
+
+  @Test
   public void seededWorkloadsConsumeTheExpectedIndexEntries() throws Exception {
     var benchmark = new IndexCursorRefillBenchmark();
     var control = new Control();
@@ -51,8 +64,10 @@ public class IndexCursorRefillBenchmarkTest {
     state.expectedBatch = 10;
     state.setup(params());
     assertNotNull("Iteration setup did not open a database", state.storage);
-    try (AutoCloseable teardown = () -> state.tearDown(iteration(IterationType.WARMUP))) {
-      var op = state.snapshot(control);
+    var reader = new Reader();
+    reader.setup(state);
+    try (AutoCloseable teardown = () -> reader.tearDown(state, iteration(IterationType.WARMUP))) {
+      var op = reader.snapshot(state, control);
       try (var rows = state.storage.getIndexValues(state.multiId, 0, op)) {
         long fanOut = rows.count();
         assertTrue("The multi-value key needs at least 64 entries but has " + fanOut, fanOut >= 64);
@@ -60,25 +75,25 @@ public class IndexCursorRefillBenchmarkTest {
       } finally {
         op.deactivate();
       }
-      var first = benchmark.firstMultiValue(state, control);
+      var first = benchmark.firstMultiValue(state, reader, control);
       assertNotNull(first);
       assertEquals("The timed lookup must consume one RID from the multi-value cursor",
           List.of(first), state.values);
 
-      assertEquals(51, benchmark.left51(state, control));
+      assertEquals(51, benchmark.left51(state, reader, control));
       assertEquals("Left scan must consume keys 0 through 50 in order",
           IntStream.range(0, 51).boxed().toList(), state.keys);
       assertEquals(Access.ASCENDING, state.access);
       state.keys.clear();
 
       int size = IndexCursorRefillBenchmark.SIZE;
-      assertEquals(size, benchmark.longScan(state, control));
+      assertEquals(size, benchmark.longScan(state, reader, control));
       assertEquals("Long scan must consume exactly the seeded range",
           IntStream.range(0, size).boxed().toList(), state.keys);
       assertEquals(Access.BOUNDED, state.access);
       state.keys.clear();
 
-      assertEquals(51, benchmark.rightReplayControl(state, control));
+      assertEquals(51, benchmark.rightReplayControl(state, reader, control));
       assertEquals("Replay control must consume the rightmost keys in reverse order",
           IntStream.range(0, 51).map(i -> size - 1 - i).boxed().toList(), state.keys);
       assertEquals(Access.DESCENDING, state.access);
@@ -89,36 +104,62 @@ public class IndexCursorRefillBenchmarkTest {
   }
 
   @Test
-  public void teardownReportsExactReaderDeltasOnlyForMeasurement() throws Exception {
+  public void teardownReportsTheExactSumOfBothReadersOnlyForMeasurement() throws Exception {
+    assertEquals("JMH must seed once per iteration, not once per reader",
+        Scope.Benchmark, Fixture.class.getAnnotation(State.class).value());
     var state = new Fixture();
     state.expectedBatch = 10;
-    RefillOutcomeCounters.record(Outcome.SUCCESS);
     try (var reports = new Reports()) {
-      state.setup(params());
-      RefillOutcomeCounters.record(Outcome.SUCCESS);
-      state.tearDown(iteration(IterationType.WARMUP));
+      runReaders(state, IterationType.WARMUP, List.of(Outcome.FALLBACK_PAGE_READ_LIMIT),
+          List.of(Outcome.SUCCESS));
       assertEquals("Warmup must not print a report", List.of(), reports.lines());
 
-      state.setup(params());
-      var other = new Thread(() -> RefillOutcomeCounters.record(Outcome.FALLBACK_LOCAL_CHANGES));
-      other.start();
-      other.join();
-      RefillOutcomeCounters.record(Outcome.SUCCESS);
-      RefillOutcomeCounters.record(Outcome.FALLBACK_VALIDATION);
-      RefillOutcomeCounters.record(Outcome.LOCKED_FILE_NOT_READY);
-      state.tearDown(iteration(IterationType.MEASUREMENT));
-      var expected = new StringBuilder("writer commits/s=0.000 | reader refills:");
+      runReaders(state, IterationType.MEASUREMENT,
+          List.of(Outcome.SUCCESS, Outcome.FALLBACK_VALIDATION),
+          List.of(Outcome.SUCCESS, Outcome.SUCCESS, Outcome.LOCKED_FILE_NOT_READY));
+      var expected = new StringBuilder("writer commits/s=0.000 | readers=2 | reader refills:");
       for (var outcome : Outcome.values()) {
         int count = switch (outcome) {
-          case SUCCESS, FALLBACK_VALIDATION, LOCKED_FILE_NOT_READY -> 1;
+          case SUCCESS -> 3;
+          case FALLBACK_VALIDATION, LOCKED_FILE_NOT_READY -> 1;
           default -> 0;
         };
         expected.append(' ').append(outcome).append('=').append(count);
       }
-      assertEquals("Measurement must print exact reader deltas", List.of(expected.toString()),
-          reports.lines());
+      assertEquals("Measurement must print one report with both readers and their exact deltas",
+          List.of(expected.toString()), reports.lines());
     }
-    assertFalse(Files.exists(state.directory));
+  }
+
+  private static void runReaders(Fixture state, IterationType type, List<Outcome> firstOutcomes,
+      List<Outcome> secondOutcomes) throws Exception {
+    state.setup(params(2, false));
+    var seededDirectory = state.directory;
+    var benchmark = new IndexCursorRefillBenchmark();
+    var control = new Control();
+    var params = iteration(type);
+    // The fixture owner is not a reader. Its counts must not appear in the report.
+    RefillOutcomeCounters.record(Outcome.FALLBACK_LOCAL_CHANGES);
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var first = pool.submit(() -> runReader(state, benchmark, control, params, firstOutcomes));
+      var second = pool.submit(() -> runReader(state, benchmark, control, params, secondOutcomes));
+      assertEquals(51L, first.get().longValue());
+      assertEquals(51L, second.get().longValue());
+    }
+    assertEquals("Readers must share the one seeded database", seededDirectory, state.directory);
+    assertFalse(Files.exists(seededDirectory));
+  }
+
+  private static long runReader(Fixture state, IndexCursorRefillBenchmark benchmark,
+      Control control,
+      IterationParams params, List<Outcome> outcomes) throws Exception {
+    RefillOutcomeCounters.record(Outcome.SUCCESS);
+    var reader = new Reader();
+    reader.setup(state);
+    try (AutoCloseable teardown = () -> reader.tearDown(state, params)) {
+      outcomes.forEach(RefillOutcomeCounters::record);
+      return benchmark.left51(state, reader, control);
+    }
   }
 
   @Test
@@ -129,19 +170,21 @@ public class IndexCursorRefillBenchmarkTest {
     state.expectedBatch = 10;
     state.writers = true;
     state.setup(params());
+    var reader = new Reader();
+    reader.setup(state);
     try (var reports = new Reports()) {
       WriterSample sample;
       // Resource cleanup stops the writer even if an assertion fails. It preserves that failure.
       try (AutoCloseable teardown = () -> {
         control.stopMeasurement = true;
-        state.tearDown(iteration(IterationType.MEASUREMENT));
+        reader.tearDown(state, iteration(IterationType.MEASUREMENT));
       }) {
-        assertEquals(51, benchmark.rightReplayControl(state, control));
+        assertEquals(51, benchmark.rightReplayControl(state, reader, control));
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
         // Wait for the second appended key so the first commit is already counted.
-        while (!secondAppendIsVisible(state, control)) {
+        while (!secondAppendIsVisible(state, reader, control)) {
           assertTrue("No committed right-end append", System.nanoTime() < deadline);
-          assertEquals(51, benchmark.rightReplayControl(state, control));
+          assertEquals(51, benchmark.rightReplayControl(state, reader, control));
         }
         control.stopMeasurement = true;
         sample = state.stopWriter();
@@ -165,15 +208,21 @@ public class IndexCursorRefillBenchmarkTest {
     state.expectedBatch = 10;
     state.writers = true;
     state.setup(params());
+    var reader = new Reader();
+    reader.setup(state);
     var failure = assertThrows(IllegalStateException.class,
-        () -> state.tearDown(iteration(IterationType.MEASUREMENT)));
+        () -> reader.tearDown(state, iteration(IterationType.MEASUREMENT)));
     assertTrue(failure.getMessage().contains("No writer commits"));
     assertFalse(Files.exists(state.directory));
   }
 
   private static BenchmarkParams params() {
-    return new BenchmarkParams(IndexCursorRefillBenchmark.class.getName(), "", true,
-        1, new int[] {1}, List.of(), 1, 0, iteration(IterationType.WARMUP),
+    return params(1, true);
+  }
+
+  private static BenchmarkParams params(int threads, boolean sync) {
+    return new BenchmarkParams(IndexCursorRefillBenchmark.class.getName(), "", sync,
+        threads, new int[] {1}, List.of(), 1, 0, iteration(IterationType.WARMUP),
         iteration(IterationType.MEASUREMENT), Mode.AverageTime, new WorkloadParams(),
         TimeUnit.MICROSECONDS, 1, "", List.of(), "", "", "", "", TimeValue.minutes(5));
   }
@@ -182,8 +231,9 @@ public class IndexCursorRefillBenchmarkTest {
     return new IterationParams(type, 1, TimeValue.seconds(1), 1);
   }
 
-  private static boolean secondAppendIsVisible(Fixture state, Control control) throws Exception {
-    var op = state.snapshot(control);
+  private static boolean secondAppendIsVisible(Fixture state, Reader reader, Control control)
+      throws Exception {
+    var op = reader.snapshot(state, control);
     try (var rows = state.storage.getIndexDescStream(state.uniqueId, null, op)) {
       return (int) rows.findFirst().orElseThrow().first() >= IndexCursorRefillBenchmark.SIZE + 1;
     } finally {

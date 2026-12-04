@@ -529,21 +529,25 @@ jar and set the Java options. This benchmark creates its own disk database in th
 temporary directory. It does not need the LDBC dataset.
 
 ```bash
-# Locked baseline at batch 10 when run on the locked implementation.
-java "${LDBC_JAVA_OPTS[@]}" -Dyoutrackdb.index.stream.prefetchSize=10 \
-    -jar "$LDBC_JAR" '^.*IndexCursorRefillBenchmark\..*$' -f 1 -p expectedBatch=10 -foe true
-
-# Batch 64 in separate forks.
-java "${LDBC_JAVA_OPTS[@]}" -Dyoutrackdb.index.stream.prefetchSize=64 \
-    -jar "$LDBC_JAR" '^.*IndexCursorRefillBenchmark\..*$' -f 1 -p expectedBatch=64 -foe true
+for batch in 10 64; do
+    for readers in 1 32; do
+        java "${LDBC_JAVA_OPTS[@]}" "-Dyoutrackdb.index.stream.prefetchSize=$batch" \
+            -jar "$LDBC_JAR" '^.*IndexCursorRefillBenchmark\..*$' \
+            -t "$readers" -si false -f 1 -p "expectedBatch=$batch" -foe true
+    done
+done
 ```
 
-Run both writer settings (the default) with one reader thread. The benchmark scores
-first-result latency for a multi-value key, latency for the leftmost 51 unique entries,
-and long-scan throughput. The descending right-end scan is a replay control, not a primary
-workload. Keep the console output for writer commits per second and reader-only refill
-outcome counts for each measurement iteration. The writer rate covers the time from the
-first reader invocation through the last writer commit counted before the measurement stops.
+Each command runs both writer settings and seeds one database per iteration.
+Several readers require `-si false` so JMH calls the benchmark only in the scored loop.
+With this option, the iteration time budget includes setup. Set `-w` and `-r` long enough
+to leave time for the writer to commit.
+
+The workloads measure first-result latency for a multi-value key, latency for the leftmost
+51 unique entries, and long-scan throughput. The descending right-end scan is a replay control.
+Each measurement iteration prints one line with the writer rate, reader count, and summed
+reader-only refill counts by outcome. The writer rate covers the time from the first reader
+invocation through the last writer commit counted before the stop signal.
 
 ## Database Tool
 

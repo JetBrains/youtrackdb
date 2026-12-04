@@ -60,7 +60,40 @@ public class IndexCursorRefillBenchmark {
   record WriterSample(long commits, long elapsedNanos) {
   }
 
+  private record WriterStart(Control control, long nanos) {
+  }
+
   @State(Scope.Thread)
+  public static class Reader {
+
+    private final long[] before = new long[OUTCOMES.length];
+    private boolean startWriter;
+
+    @Setup(Level.Iteration)
+    public void setup(Fixture fixture) {
+      for (var outcome : OUTCOMES) {
+        before[outcome.ordinal()] = RefillOutcomeCounters.count(outcome);
+      }
+      startWriter = fixture.writers;
+    }
+
+    AtomicOperation snapshot(Fixture fixture, Control control) {
+      if (startWriter) {
+        fixture.startWriter(control);
+        startWriter = false;
+      }
+      return fixture.storage.getAtomicOperationsManager().startAtomicOperation();
+    }
+
+    @TearDown(Level.Iteration)
+    public void tearDown(Fixture fixture, IterationParams params) throws Exception {
+      if (fixture.collect(before)) {
+        fixture.finishIteration(params);
+      }
+    }
+  }
+
+  @State(Scope.Benchmark)
   public static class Fixture {
 
     @Param({"10"})
@@ -75,15 +108,22 @@ public class IndexCursorRefillBenchmark {
     int multiId;
     private RID insertRid;
     private YouTrackDBImpl instance;
-    private final long[] before = new long[OUTCOMES.length];
-    private CompletableFuture<Control> writerStart;
+    private final long[] totals = new long[OUTCOMES.length];
+    private int readers;
+    private int completedReaders;
+    private CompletableFuture<WriterStart> writerStart;
     private FutureTask<WriterSample> writer;
-    private long startNanos;
 
     @Setup(Level.Iteration)
     public void setup(BenchmarkParams params) throws Exception {
-      if (params.getThreads() != 1) {
-        throw new IllegalArgumentException("The benchmark requires exactly one reader");
+      readers = params.getThreads();
+      // JMH can invoke the benchmark outside the scored loop when readers synchronize.
+      if (readers > 1 && params.shouldSynchIterations()) {
+        throw new IllegalArgumentException("Several readers require -si false");
+      }
+      completedReaders = 0;
+      for (var outcome : OUTCOMES) {
+        totals[outcome.ordinal()] = 0;
       }
       open();
     }
@@ -115,9 +155,6 @@ public class IndexCursorRefillBenchmark {
           uniqueId = storage.loadIndexEngine(UNIQUE);
           multiId = storage.loadIndexEngine(MULTI);
         }
-        for (var outcome : OUTCOMES) {
-          before[outcome.ordinal()] = RefillOutcomeCounters.count(outcome);
-        }
         if (writers) {
           writerStart = new CompletableFuture<>();
           writer = new FutureTask<>(this::appendWhileReading);
@@ -133,12 +170,21 @@ public class IndexCursorRefillBenchmark {
       }
     }
 
-    AtomicOperation snapshot(Control control) {
-      if (writers && !writerStart.isDone()) {
-        startNanos = System.nanoTime();
-        writerStart.complete(control);
+    private void startWriter(Control control) {
+      if (!writerStart.isDone()) {
+        // Only the first completion publishes its control and timestamp to the writer.
+        writerStart.complete(new WriterStart(control, System.nanoTime()));
       }
-      return storage.getAtomicOperationsManager().startAtomicOperation();
+    }
+
+    private synchronized boolean collect(long[] before) {
+      // JMH does not wait for all thread teardowns before it runs shared teardown.
+      // Let the last reader report and close the fixture.
+      for (var outcome : OUTCOMES) {
+        int slot = outcome.ordinal();
+        totals[slot] += RefillOutcomeCounters.count(outcome) - before[slot];
+      }
+      return ++completedReaders == readers;
     }
 
     Stream<RID> indexValues(int indexId, int key, AtomicOperation op) throws Exception {
@@ -161,10 +207,12 @@ public class IndexCursorRefillBenchmark {
     }
 
     private WriterSample appendWhileReading() throws IOException {
-      var control = writerStart.join();
-      if (control == null) {
+      var start = writerStart.join();
+      if (start == null) {
         return new WriterSample(0, 0);
       }
+      var control = start.control();
+      long startNanos = start.nanos();
       var manager = storage.getAtomicOperationsManager();
       long commits = 0;
       long endNanos = startNanos;
@@ -190,8 +238,7 @@ public class IndexCursorRefillBenchmark {
       return writer.get();
     }
 
-    @TearDown(Level.Iteration)
-    public void tearDown(IterationParams params) throws Exception {
+    private void finishIteration(IterationParams params) throws Exception {
       try {
         var report = finish();
         if (params.getType() == IterationType.MEASUREMENT) {
@@ -212,10 +259,9 @@ public class IndexCursorRefillBenchmark {
         rate = sample.commits() * 1e9 / sample.elapsedNanos();
       }
       var result = new StringBuilder(String.format(Locale.ROOT, "writer commits/s=%.3f", rate));
-      result.append(" | reader refills:");
+      result.append(" | readers=").append(readers).append(" | reader refills:");
       for (var outcome : OUTCOMES) {
-        result.append(' ').append(outcome).append('=')
-            .append(RefillOutcomeCounters.count(outcome) - before[outcome.ordinal()]);
+        result.append(' ').append(outcome).append('=').append(totals[outcome.ordinal()]);
       }
       return result.toString();
     }
@@ -246,8 +292,9 @@ public class IndexCursorRefillBenchmark {
   }
 
   @Benchmark
-  public RID firstMultiValue(Fixture state, Control control) throws Exception {
-    var op = state.snapshot(control);
+  public RID firstMultiValue(Fixture state, Reader reader, Control control)
+      throws Exception {
+    var op = reader.snapshot(state, control);
     try (var rows = state.indexValues(state.multiId, 0, op)) {
       return rows.findFirst().orElseThrow();
     } finally {
@@ -256,8 +303,9 @@ public class IndexCursorRefillBenchmark {
   }
 
   @Benchmark
-  public long left51(Fixture state, Control control) throws Exception {
-    var op = state.snapshot(control);
+  public long left51(Fixture state, Reader reader, Control control)
+      throws Exception {
+    var op = reader.snapshot(state, control);
     try (var rows = state.ascendingEntries(state.uniqueId, op)) {
       return requireCount(rows.limit(SHORT_READ), SHORT_READ);
     } finally {
@@ -268,8 +316,9 @@ public class IndexCursorRefillBenchmark {
   @Benchmark
   @BenchmarkMode(Mode.Throughput)
   @OutputTimeUnit(TimeUnit.SECONDS)
-  public long longScan(Fixture state, Control control) throws Exception {
-    var op = state.snapshot(control);
+  public long longScan(Fixture state, Reader reader, Control control)
+      throws Exception {
+    var op = reader.snapshot(state, control);
     try (var rows = state.boundedEntries(state.uniqueId, 0, SIZE, op)) {
       return requireCount(rows, SIZE);
     } finally {
@@ -278,8 +327,9 @@ public class IndexCursorRefillBenchmark {
   }
 
   @Benchmark
-  public long rightReplayControl(Fixture state, Control control) throws Exception {
-    var op = state.snapshot(control);
+  public long rightReplayControl(Fixture state, Reader reader, Control control)
+      throws Exception {
+    var op = reader.snapshot(state, control);
     try (var rows = state.descendingEntries(state.uniqueId, op)) {
       return requireCount(rows.limit(SHORT_READ), SHORT_READ);
     } finally {
