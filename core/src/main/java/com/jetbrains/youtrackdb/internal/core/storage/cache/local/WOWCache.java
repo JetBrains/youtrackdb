@@ -3140,12 +3140,12 @@ public final class WOWCache extends AbstractWriteCache
         && !pendingCreationHandles.containsKey(internalId)
         && Files.notExists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS);
     doRemoveCachePages(internalId, 0);
-    changedPageTracker.deleteFile(internalId);
     final var name = PageFileNames.layout28(identity);
     if (absent) {
+      changedPageTracker.deleteFile(internalId);
       logicalFiles.finalizeAbsentDrop(name, internalId, dropEndLsn);
     } else {
-      // Keep the handle and double write log protection for bytes still on disk.
+      // Keep the backup marks, handle and double write log protection for bytes still on disk.
       logicalFiles.hide(name, internalId, dropEndLsn);
     }
   }
@@ -7532,6 +7532,10 @@ public final class WOWCache extends AbstractWriteCache
     files.remove(fileId, () -> {
       pendingCreationHandles.remove(internalId);
       final var refusal = unlinkHiddenFile(path);
+      if (refusal == null) {
+        // Clear marks before the ID can be registered for another lifetime.
+        changedPageTracker.deleteFile(internalId);
+      }
       // Publish before retention or logging, which can fail independently of unlink.
       logicalFiles.finalizeHiddenDrop(internalId, hidden);
       if (refusal == null) {

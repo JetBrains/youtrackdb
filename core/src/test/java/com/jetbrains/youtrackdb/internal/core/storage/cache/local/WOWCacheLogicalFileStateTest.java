@@ -5,6 +5,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
@@ -1197,7 +1198,10 @@ public class WOWCacheLogicalFileStateTest {
         trackerField.setAccessible(true);
         final var tracker = (ChangedPageTracker) trackerField.get(cache);
         tracker.mark(durable.internalId(), 7);
-        assertTrue(trackedPages(tracker, durable.internalId()).contains(7L));
+        final var priorSeal = tracker.beginBackup();
+        assertNotNull(priorSeal);
+        tracker.mark(durable.internalId(), 6);
+        assertTrackedPages(tracker, priorSeal, durable.internalId(), List.of(7L), List.of(6L));
         final var wal = storage.getWALInstance();
         final var beforeCommit = wal.end();
         final var gate = executor.submit(() -> {
@@ -1206,6 +1210,7 @@ public class WOWCacheLogicalFileStateTest {
           return null;
         });
         final LogSequenceNumber afterCommit;
+        final ChangedPageTracker.SealedGeneration currentSeal;
         try {
           assertTrue(entered.await(10, TimeUnit.SECONDS));
           final long submissionsBefore = executor.getTaskCount();
@@ -1220,9 +1225,13 @@ public class WOWCacheLogicalFileStateTest {
           }).get(10, TimeUnit.SECONDS);
           assertEquals("Commit must not submit work to the commitExecutor() thread",
               submissionsBefore, executor.getTaskCount());
-          assertFalse("Registration must reset the prior lifetime's tracker marks",
-              trackedPages(tracker, durable.internalId()).contains(7L));
+          // Registration clears both prior marks. The committed page adds its own mark.
+          assertTrackedPages(tracker, priorSeal, durable.internalId(), List.of(), List.of(0L));
+          tracker.mergeBack(priorSeal);
           tracker.mark(durable.internalId(), 8);
+          currentSeal = tracker.beginBackup();
+          assertNotNull(currentSeal);
+          tracker.mark(durable.internalId(), 9);
           assertNotNull(afterCommit);
           assertEquals("Registration must retain the committing unit's end LSN", afterCommit,
               cache.logicalFiles().live(durable.internalId()).creationLsn());
@@ -1279,8 +1288,9 @@ public class WOWCacheLogicalFileStateTest {
               .order(java.nio.ByteOrder.nativeOrder()).getInt(File.HEADER_SIZE + payloadOffset));
         }
         assertEquals(2, count.get());
-        assertTrue("First write must preserve tracker marks from the current lifetime",
-            trackedPages(tracker, durable.internalId()).contains(8L));
+        assertTrackedPages(tracker, currentSeal, durable.internalId(),
+            List.of(0L, 8L), List.of(9L));
+        tracker.mergeBack(currentSeal);
       } finally {
         try {
           worker.shutdownNow();
@@ -1294,18 +1304,21 @@ public class WOWCacheLogicalFileStateTest {
     });
   }
 
-  private static List<Long> trackedPages(ChangedPageTracker tracker, int id) throws IOException {
-    final var seal = tracker.beginBackup();
-    assertNotNull(seal);
+  private static void assertTrackedPages(ChangedPageTracker tracker,
+      ChangedPageTracker.SealedGeneration seal, int id, List<Long> sealed, List<Long> active) {
+    final var lock = tracker.saveOrderLock();
+    lock.lock();
     try {
-      final var result = new ArrayList<Long>();
-      final var bitmap = tracker.candidateBitmap(seal, id);
-      if (bitmap != null) {
-        bitmap.forEachCandidate(9, result::add);
-      }
-      return result;
+      final var snapshot = tracker.capture();
+      assertSame(seal, snapshot.sealed());
+      final var candidates = new ArrayList<Long>();
+      seal.pages().forEachCandidate(id, candidates::add);
+      assertEquals("Sealed marks", sealed, candidates);
+      candidates.clear();
+      snapshot.active().forEachCandidate(id, candidates::add);
+      assertEquals("Active marks", active, candidates);
     } finally {
-      tracker.mergeBack(seal);
+      lock.unlock();
     }
   }
 
