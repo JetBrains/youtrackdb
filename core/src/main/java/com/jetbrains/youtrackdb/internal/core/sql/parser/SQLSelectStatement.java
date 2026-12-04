@@ -340,7 +340,7 @@ public class SQLSelectStatement extends SQLStatement {
     var planner = new LookupPublishingPlanner(this);
     var result = planner.createExecutionPlan(ctx, enableProfiling, true);
     result.setStatement(this.originalStatement);
-    result.setGenericStatement(this.toGenericStatement());
+    result.setGenericStatementFrom(this);
     return result;
   }
 

@@ -7,6 +7,7 @@ import com.jetbrains.youtrackdb.internal.core.exception.CommandExecutionExceptio
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionStep;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLSelectStatement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -335,6 +336,11 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
   @Override
   public String getGenericStatement() {
     return this.genericStatement;
+  }
+
+  @Override
+  public void setGenericStatementFrom(SQLSelectStatement statement) {
+    this.genericStatement = statement.toGenericStatement();
   }
 
   @Override

@@ -26,6 +26,7 @@ final class SharedLookupPlan extends SelectExecutionPlan {
 
   private final SelectExecutionPlan template;
   private final SQLIdentifier target;
+  @Nullable private SQLSelectStatement genericStatementSource;
 
   private SharedLookupPlan(SelectExecutionPlan template, SQLIdentifier target,
       CommandContext context) {
@@ -218,6 +219,22 @@ final class SharedLookupPlan extends SelectExecutionPlan {
   @Override
   public Result serialize(DatabaseSessionEmbedded session) {
     return copy(ctx).serialize(session);
+  }
+
+  @Override
+  public void setGenericStatementFrom(SQLSelectStatement statement) {
+    genericStatementSource = statement;
+  }
+
+  @Override
+  public String getGenericStatement() {
+    // Use the calling SELECT to preserve the spelling and placeholders of its generic text.
+    var source = genericStatementSource;
+    if (source != null) {
+      super.setGenericStatement(source.toGenericStatement());
+      genericStatementSource = null;
+    }
+    return super.getGenericStatement();
   }
 
   @Override

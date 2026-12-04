@@ -2,6 +2,7 @@ package com.jetbrains.youtrackdb.internal.core.sql.executor;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
@@ -259,31 +260,89 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
   }
 
   @Test
-  public void warmPlanCopyMatchesOrdinarySqlMetadata() {
+  public void sharedHitAndOrdinaryHitExposeEqualSqlMetadataBeforeAndAfterClose() {
     session.begin();
-    var statement = parse(LOOKUP);
-    statement.createExecutionPlan(context(session, "a", 1), false).close();
-    var warm = statement.createExecutionPlan(context(session, "b", 1), false);
-    assertEquals(SharedLookupPlan.class, warm.getClass());
-    assertEquals(LOOKUP, warm.getStatement());
-    assertEquals(statement.toGenericStatement(), warm.getGenericStatement());
-    var copy = warm.copy(context(session, "b", 1));
-    assertEquals(SelectExecutionPlan.class, copy.getClass());
     var cache = YqlExecutionPlanCache.instance(session);
-    cache.putInternal(LOOKUP, copy, session, cache.getGeneration(), null);
-    var ordinary = statement.createExecutionPlan(context(session, "b", 1), false);
-    assertEquals(SelectExecutionPlan.class, ordinary.getClass());
-    assertEquals(warm.getGenericStatement(), ordinary.getGenericStatement());
-    var ordinaryCopy = ordinary.copy(context(session, "b", 1));
-    assertEquals(LOOKUP, ordinaryCopy.getStatement());
-    assertNull(ordinaryCopy.getGenericStatement());
-    assertEquals(ordinaryCopy.getStatement(), copy.getStatement());
-    assertEquals(ordinaryCopy.getGenericStatement(), copy.getGenericStatement());
-    ordinaryCopy.close();
-    ordinary.close();
-    copy.close();
-    warm.close();
+    for (var sql : List.of(LOOKUP, "SELECT FROM LookupRow WHERE code = ?",
+        "SELECT FROM LookupRow WHERE code = ? LIMIT ?",
+        "SELECT FROM LookupRow WHERE code == 'b' LIMIT 1")) {
+      var statement = parse(sql);
+      var ctx = context(session, "b", 1);
+      ctx.setInputParameters(Map.of("code", "b", "n", 1, 0, "b", 1, 1));
+      statement.createExecutionPlan(ctx, false).close();
+      var warm = statement.createExecutionPlan(ctx, false);
+      assertEquals(sql, SharedLookupPlan.class, warm.getClass());
+      assertEquals(sql, warm.getStatement());
+      var copy = warm.copy(ctx);
+      assertEquals(sql, copy.getStatement());
+      assertNull(copy.getGenericStatement());
+      cache.putInternal(sql, copy, session, cache.getGeneration(), null);
+      var hits = cache.getHits();
+      var ordinary = statement.createExecutionPlan(ctx, false);
+      assertEquals("Expected an ordinary cache hit for " + sql, hits + 1, cache.getHits());
+      assertEquals(SelectExecutionPlan.class, ordinary.getClass());
+      String generic;
+      try (var sharedRows = new LocalResultSet(session, warm);
+          var ordinaryRows = new LocalResultSet(session, ordinary)) {
+        assertEquals(ordinary.getStatement(), warm.getStatement());
+        generic = warm.getGenericStatement();
+        assertEquals(statement.toGenericStatement(), generic);
+        assertEquals(ordinary.getGenericStatement(), generic);
+      }
+      assertEquals(generic, warm.getGenericStatement());
+      assertEquals(ordinary.getGenericStatement(), warm.getGenericStatement());
+      var renderedSharedCopy = warm.copy(ctx);
+      var ordinaryCopy = ordinary.copy(ctx);
+      assertEquals(sql, renderedSharedCopy.getStatement());
+      assertEquals(sql, ordinaryCopy.getStatement());
+      assertNull("A copy must omit rendered generic SQL for " + sql,
+          renderedSharedCopy.getGenericStatement());
+      assertNull(ordinaryCopy.getGenericStatement());
+      renderedSharedCopy.close();
+      ordinaryCopy.close();
+      copy.close();
+    }
     session.rollback();
+  }
+
+  @Test
+  public void sharedHitRendersItsOwnCallerOnFirstReadAfterClose() {
+    session.begin();
+    var cached = parse(LOOKUP);
+    var ctx = context(session, "a", 1);
+    cached.createExecutionPlan(ctx, false).close();
+    var caller = cached.copy();
+    caller.setOriginalStatement(LOOKUP);
+    var run = caller.createExecutionPlan(ctx, false);
+    assertEquals(SharedLookupPlan.class, run.getClass());
+    try (var rows = new LocalResultSet(session, run)) {
+      assertEquals(List.of("a"), read(rows));
+    }
+    var originalLimit = caller.getLimit();
+    caller.setLimit(null);
+    var expected = caller.toGenericStatement();
+    assertNotEquals(cached.toGenericStatement(), expected);
+    assertEquals("The first read must render the calling statement", expected,
+        run.getGenericStatement());
+    caller.setLimit(originalLimit);
+    assertEquals(expected, run.getGenericStatement());
+
+    var laterRun = caller.createExecutionPlan(ctx, false);
+    assertEquals(SharedLookupPlan.class, laterRun.getClass());
+    assertEquals(cached.toGenericStatement(), laterRun.getGenericStatement());
+    laterRun.close();
+    session.rollback();
+  }
+
+  @Test
+  public void defaultPlanDispatchStoresEagerGenericTextThroughTheStringSetter() {
+    var caller = parse(LOOKUP).copy();
+    var expected = caller.toGenericStatement();
+    InternalExecutionPlan plan = new ScriptExecutionPlan(context(session, "a", 1));
+    plan.setGenericStatementFrom(caller);
+    caller.setLimit(null);
+    assertNotEquals(expected, caller.toGenericStatement());
+    assertEquals(expected, plan.getGenericStatement());
   }
 
   @Test
@@ -344,9 +403,15 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
       statement.createExecutionPlan(context(session, "a", 1), false).close();
       assertTrue(cache.contains(sql));
       var hits = cache.getHits();
-      var ordinary = statement.createExecutionPlan(context(session, "a", 1), false);
+      var caller = statement.copy();
+      caller.setOriginalStatement(sql);
+      var ordinary = caller.createExecutionPlan(context(session, "a", 1), false);
       assertEquals(SelectExecutionPlan.class, ordinary.getClass());
       assertEquals(hits + 1, cache.getHits());
+      caller.setTarget(null);
+      var expected = statement.toGenericStatement();
+      assertNotEquals(expected, caller.toGenericStatement());
+      assertEquals(expected, ordinary.getGenericStatement());
       try (var rows = new LocalResultSet(session, ordinary)) {
         assertEquals(List.of("a"), read(rows));
       }
@@ -440,6 +505,8 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
         try (var first = session.query(sql, Map.of("code", "a"))) {
           var plan = (InternalExecutionPlan) first.getExecutionPlan();
           assertEquals(type, plan.getClass());
+          assertEquals(sql, plan.getStatement());
+          assertEquals(statement.toGenericStatement(), plan.getGenericStatement());
           assertSame(session, plan.getContext().getDatabaseSession());
           assertEquals(List.of("a"), read(first));
           assertEquals(hits + 1, cache.getHits());
@@ -793,7 +860,7 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
     fields(AbstractIndexDefinition.class, "collate nullValuesIgnored");
     fields(IndexDefinition.class);
     fields(IndexCallback.class);
-    fields(SharedLookupPlan.class, "template target");
+    fields(SharedLookupPlan.class, "template target genericStatementSource");
     fields(SharedLookupPlan.SharedFilterStep.class);
     fields(SelectExecutionPlan.class,
         "location ctx steps lastStep statement genericStatement orderReport");

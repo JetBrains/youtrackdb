@@ -118,6 +118,7 @@ public class SharedLookupPublicationPositionsTest extends BaseMemoryInternalData
       counts[Policy.REJECT.ordinal()]++;
       assertNull(fixture.bind((SelectExecutionPlan) subclassWithFields(plan)));
       visit(fixture, root -> root, plan, "plan", counts, preserved);
+      visit(fixture, root -> root, warm, "run", counts, preserved);
     }
     for (var position : preserved) {
       witnesses.computeIfAbsent(position.key, key -> new HashSet<>()).add(position.value);
@@ -130,7 +131,7 @@ public class SharedLookupPublicationPositionsTest extends BaseMemoryInternalData
       position.check(alternative);
     }
     session.rollback();
-    assertEquals("Classified and reject positions", List.of(3855, 1570),
+    assertEquals("Classified and reject positions", List.of(3879, 1570),
         List.of(Arrays.stream(counts).sum(), counts[Policy.REJECT.ordinal()]));
   }
 
@@ -217,7 +218,9 @@ public class SharedLookupPublicationPositionsTest extends BaseMemoryInternalData
 
   private static void visit(Fixture fixture, Slot parent, Object object, String path,
       int[] counts, List<PreservedPosition> preserved) throws Exception {
-    for (var owner = object.getClass(); owner != Object.class; owner = owner.getSuperclass()) {
+    // The plan traversal already classifies the inherited fields.
+    var stop = object instanceof SharedLookupPlan ? SelectExecutionPlan.class : Object.class;
+    for (var owner = object.getClass(); owner != stop; owner = owner.getSuperclass()) {
       for (var field : owner.getDeclaredFields()) {
         if (Modifier.isStatic(field.getModifiers())) {
           continue;
@@ -312,7 +315,9 @@ public class SharedLookupPublicationPositionsTest extends BaseMemoryInternalData
 
   private static Policy policy(String key, String path) {
     return switch (key) {
-      case "SelectExecutionPlan.ctx", "AbstractExecutionStep.ctx",
+      case "SharedLookupPlan.template", "SharedLookupPlan.target",
+          "SharedLookupPlan.genericStatementSource",
+          "SelectExecutionPlan.ctx", "AbstractExecutionStep.ctx",
           "SimpleNode.parent", "SimpleNode.children", "SimpleNode.id", "SimpleNode.value",
           "SimpleNode.parser", "SimpleNode.firstToken", "SimpleNode.lastToken",
           "IndexSearchDescriptor.index", "PropertyIndexDefinition.className",
