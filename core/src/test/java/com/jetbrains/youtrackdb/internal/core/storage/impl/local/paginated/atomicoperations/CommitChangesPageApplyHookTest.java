@@ -306,9 +306,10 @@ public class CommitChangesPageApplyHookTest {
       }
     });
 
-    Assert.assertNotNull(op.commitChanges(42, wal));
+    var endLsn = op.commitChanges(42, wal);
+    Assert.assertNotNull(endLsn);
     Assert.assertTrue(appliedPageOrder.isEmpty());
-    verify(readCache).deleteFile(fileId, writeCache);
+    verify(readCache).deleteFile(fileId, writeCache, endLsn);
     Assert.assertEquals(1, epoch.enterSeq());
     Assert.assertEquals(1, epoch.exitSeq());
   }
@@ -341,6 +342,7 @@ public class CommitChangesPageApplyHookTest {
     verify(readCache).loadOrAddForWrite(eq(fileId), eq(0L), eq(writeCache),
         anyBoolean(), any());
     verify(readCache, never()).deleteFile(anyLong(), eq(writeCache));
+    verify(readCache, never()).deleteFile(anyLong(), eq(writeCache), any());
     verify(readCache, never()).addFile(any(), anyLong(), eq(writeCache), anyBoolean());
     var records = ArgumentCaptor.forClass(WriteableWALRecord.class);
     verify(wal, atLeastOnce()).log(records.capture());
@@ -377,7 +379,8 @@ public class CommitChangesPageApplyHookTest {
 
     var offered = new HashMap<Long, List<Long>>();
     observePerFileSet(op, offered);
-    Assert.assertNotNull(op.commitChanges(42, wal));
+    var endLsn = op.commitChanges(42, wal);
+    Assert.assertNotNull(endLsn);
     var expected = Map.of(durableId, List.of(0L, 1L), nonDurableId, List.of(2L));
     Assert.assertEquals(expected, offered);
 
@@ -392,7 +395,7 @@ public class CommitChangesPageApplyHookTest {
     }
     applied.values().forEach(Collections::sort);
     Assert.assertEquals(expected, applied);
-    verify(readCache).deleteFile(deletedId, writeCache);
+    verify(readCache).deleteFile(deletedId, writeCache, endLsn);
     var records = ArgumentCaptor.forClass(WriteableWALRecord.class);
     verify(wal, atLeastOnce()).log(records.capture());
     Assert.assertEquals(List.of(FileDeletedWALRecord.class, FileCreatedWALRecord.class),

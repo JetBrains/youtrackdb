@@ -531,25 +531,6 @@ public final class WOWCache extends AbstractWriteCache
     return logicalFiles;
   }
 
-  private void registerLogicalFile(String name, int internalId, boolean nonDurable)
-      throws IOException {
-    // Layout 28 validates explicit admissions and registrations, not persisted map records.
-    // Layout 27 keeps registrations in maps and has no logical table.
-    validateLogicalRegistration(name, internalId);
-    if (logicalFiles != null) {
-      if (logicalFiles.live(internalId) == null) {
-        final var file = files.get(composeFileId(id, internalId));
-        final var allocated = file == null ? 0 : file.getFileSize() / pageSize;
-        // Publish before sampling disk so a concurrent flush can record its completed write.
-        logicalFiles.register(name, internalId, nonDurable, allocated, 0, file != null);
-        final var written = file == null ? 0 : file.getUnderlyingFileSize() / pageSize;
-        recordWrittenExtent(internalId, written);
-      } else {
-        logicalFiles.register(name, internalId, nonDurable);
-      }
-    }
-  }
-
   private void validateLogicalRegistration(String name, int internalId) {
     if (logicalFiles != null) {
       try {
@@ -620,6 +601,7 @@ public final class WOWCache extends AbstractWriteCache
     final var canonicalName = PageFileNames.layout28(identity);
     final int internalId = identity.internalId();
     final long externalId = composeFileId(id, internalId);
+    rejectHiddenFile(internalId);
     var file = files.get(externalId);
     if (ordered) {
       // First creation and its completion run on the same commitExecutor() thread.
@@ -627,13 +609,19 @@ public final class WOWCache extends AbstractWriteCache
       if (state != null && !state.diskPresent()) {
         return resolvePendingPageFile(state, file, permission);
       }
+      if (nonDurableRegistrySaveIncomplete && permission == RecoveryFilePermission.RESTORE
+          && logicalFiles.live(internalId) == null && !nonDurableFileIds.contains(internalId)) {
+        // A failed save may list an unpublished identity. Repair before restore admits it.
+        writeNonDurableRegistry();
+      }
     }
 
     final var firstAdmission = file == null;
     if (firstAdmission) {
       file = createFileHandle(canonicalName, internalId);
     }
-    if (!file.exists()) {
+    final var exists = file.exists();
+    if (!exists) {
       if (permission == RecoveryFilePermission.OPEN_ONLY) {
         return false;
       }
@@ -646,19 +634,49 @@ public final class WOWCache extends AbstractWriteCache
       if (permission == RecoveryFilePermission.RESTORE && !startupReplayPreservation) {
         changedPageTracker.resetFile(internalId);
       }
+    }
+    if (ordered) {
+      registerResolvedPageFile(canonicalName, internalId, file, firstAdmission, exists);
     } else if (firstAdmission) {
-      openFile(storageName, file);
-    }
-    if (firstAdmission) {
-      if (ordered) {
-        admitRegistrationHandle(externalId, file);
-      } else {
-        files.add(externalId, file);
+      if (exists) {
+        openFile(storageName, file);
       }
+      files.add(externalId, file);
     }
-    // Install the handle before publishing logical membership to background readers.
-    registerLogicalFile(canonicalName, internalId, nonDurableFileIds.contains(internalId));
     return true;
+  }
+
+  private void registerResolvedPageFile(String name, int internalId, File file,
+      boolean firstAdmission, boolean exists) throws IOException, InterruptedException {
+    final var fileId = externalFileId(internalId);
+    final var nonDurable = nonDurableFileIds.contains(internalId);
+    final var live = logicalFiles.live(internalId) != null;
+    long allocated = 0;
+    long written = 0;
+    try {
+      if (firstAdmission && exists) {
+        openFile(storageName, file);
+      }
+      if (!live) {
+        // Opening cuts a partial last page. Measure before publishing this lifetime.
+        allocated = file.getFileSize() / pageSize;
+        written = file.getUnderlyingFileSize() / pageSize;
+      }
+    } catch (IOException | RuntimeException | Error failure) {
+      if (firstAdmission) {
+        closeUnadmittedFile(fileId, file, failure);
+      }
+      throw failure;
+    }
+
+    if (firstAdmission) {
+      admitRegistrationHandle(fileId, file);
+    }
+    if (live) {
+      logicalFiles.register(name, internalId, nonDurable);
+    } else {
+      logicalFiles.register(name, internalId, nonDurable, allocated, written, true);
+    }
   }
 
   private boolean resolvePendingPageFile(LogicalPageFileTable.State state, @Nullable File file,
@@ -706,21 +724,26 @@ public final class WOWCache extends AbstractWriteCache
     try {
       files.add(fileId, file);
     } catch (java.lang.InterruptedException | RuntimeException | Error failure) {
-      // An admission failure after insertion does not transfer the handle back to this step.
-      if (files.get(fileId) != file) {
-        try {
-          if (file instanceof AsyncFile asyncFile) {
-            asyncFile.closeAfterFailedCreate();
-          } else {
-            file.close();
-          }
-        } catch (IOException | RuntimeException | Error closeFailure) {
-          if (closeFailure != failure) {
-            failure.addSuppressed(closeFailure);
-          }
-        }
-      }
+      closeUnadmittedFile(fileId, file, failure);
       throw failure;
+    }
+  }
+
+  private void closeUnadmittedFile(long fileId, File file, Throwable failure) {
+    // An admission failure after insertion does not transfer the handle back to this step.
+    if (files.get(fileId) == file) {
+      return;
+    }
+    try {
+      if (file instanceof AsyncFile asyncFile) {
+        asyncFile.closeAfterFailedCreate();
+      } else {
+        file.close();
+      }
+    } catch (IOException | RuntimeException | Error closeFailure) {
+      if (closeFailure != failure) {
+        failure.addSuppressed(closeFailure);
+      }
     }
   }
 
@@ -733,7 +756,42 @@ public final class WOWCache extends AbstractWriteCache
     return logicalFiles.liveIds();
   }
 
+  private java.util.Collection<Integer> fileIdsIncludingHidden() {
+    final var liveIds = liveFileIds();
+    if (logicalFiles == null || logicalFiles.hiddenIds().isEmpty()) {
+      return liveIds;
+    }
+    final var allIds = new ArrayList<>(liveIds);
+    allIds.addAll(logicalFiles.hiddenIds());
+    return allIds;
+  }
+
+  private boolean isHiddenFile(int internalId) {
+    return logicalFiles != null && logicalFiles.hidden(internalId) != null;
+  }
+
+  // A commit drop is either hidden with retained disk state or finalized without it.
+  private boolean isCommitDroppedFile(int internalId) {
+    final var state = logicalFiles == null ? null : logicalFiles.state(internalId);
+    return state != null && state.dropEndLsn() != null;
+  }
+
+  private void rejectCommitDroppedFile(int internalId) {
+    if (isCommitDroppedFile(internalId)) {
+      throw new StorageException(storageName, "File does not exist: " + internalId);
+    }
+  }
+
+  private void rejectHiddenFile(int internalId) {
+    if (isHiddenFile(internalId)) {
+      throw new StorageException(storageName, "File does not exist: " + internalId);
+    }
+  }
+
   private boolean hasDiskFile(int internalId) {
+    if (isCommitDroppedFile(internalId)) {
+      return false;
+    }
     var state = logicalState(internalId);
     return logicalFiles == null || (state != null ? state.diskPresent()
         : files.get(composeFileId(id, internalId)) != null);
@@ -839,7 +897,7 @@ public final class WOWCache extends AbstractWriteCache
   // Additions need a successful save or load. Removals precede I/O. Published sets are immutable.
   private volatile IntOpenHashSet savedNonDurableFileIds = new IntOpenHashSet();
 
-  // Guarded by filesLock. Until a save completes, recovery might read either registry copy.
+  // Guarded by filesLock. A failed save or shadow fallback requires checking the copies.
   private boolean nonDurableRegistrySaveIncomplete;
 
   /**
@@ -1103,7 +1161,7 @@ public final class WOWCache extends AbstractWriteCache
   /**
    * Returns physical size in layout 27 and published size in layout 28, never the size
    * of an unpublished sink-owned handle. Pending live files are selectable at extent zero.
-   * Returns -1 for an absent layout 27 handle or a non-live/obsolete layout 28 lifetime.
+   * Returns -1 for an absent layout 27 handle or a confirmed layout 28 drop.
    */
   private long selectedFileSize(int fileId,
       ArrayList<ArrayList<WritePageContainer>> chunks,
@@ -1113,7 +1171,7 @@ public final class WOWCache extends AbstractWriteCache
       return file == null ? -1 : file.getUnderlyingFileSize();
     }
     try {
-      final var state = classifyPageFile(fileId, lifetimeToken(fileId));
+      final var state = classifyPageFile(fileId);
       return state == null ? -1 : state.diskExtent() * pageSize;
     } catch (PageFileFailure failure) {
       abandonSelectedPages(chunks, chunk);
@@ -1122,15 +1180,17 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   /**
-   * Classifies absence independently of handle capacity. Callers keep lifecycle state stable
-   * from token capture through completed I/O. A token check is not lifecycle exclusion.
+   * Only a verified drop allows the writer to discard work. The writer orders lifecycle
+   * changes through completed I/O. Blank tasks also validate their captured lifetime token.
    */
-  private LogicalPageFileTable.State classifyPageFile(int internalId,
-      LogicalPageFileTable.Extents token) throws PageFileFailure {
-    if (!logicalFiles.isCurrent(internalId, token)) {
-      return null;
-    }
+  private LogicalPageFileTable.State classifyPageFile(int internalId) throws PageFileFailure {
     final var state = logicalState(internalId);
+    if (state == null) {
+      if (logicalFiles.deleted(internalId)) {
+        return null;
+      }
+      throw pageFileFailure("Missing live page-file registration " + internalId);
+    }
     if (state.diskPresent()) {
       final var file = files.get(externalFileId(internalId));
       if (file == null || !file.exists()) {
@@ -1219,6 +1279,7 @@ public final class WOWCache extends AbstractWriteCache
             () -> new StorageException(storageName,
                 "Not a canonical layout 28 logical name: " + fileName));
         int internalId = identity.internalId();
+        rejectHiddenFile(internalId);
         if (logicalFiles.live(internalId) != null
             || files.get(composeFileId(id, internalId)) != null
             || backingFileMayExist(fileName, internalId)) {
@@ -1256,11 +1317,11 @@ public final class WOWCache extends AbstractWriteCache
 
   @Override
   public long bookFileId(String fileName, long fileId, boolean reconstructAuxiliary) {
-    final int intId = extractFileId(fileId);
-    if (intId <= 0) {
+    final int intFileId = extractFileId(fileId);
+    if (intFileId <= 0) {
       throw new IllegalArgumentException("Internal file identifier must be positive");
     }
-    validateLogicalRegistration(fileName, intId);
+    validateLogicalRegistration(fileName, intFileId);
     if (reconstructAuxiliary) {
       validateAuxiliaryReconstruction(fileName, storageName);
     }
@@ -1268,37 +1329,39 @@ public final class WOWCache extends AbstractWriteCache
     try {
       checkForClose();
       if (logicalFiles != null) {
-        if (logicalFiles.live(intId) != null
+        rejectHiddenFile(intFileId);
+        if (logicalFiles.live(intFileId) != null
             || (!reconstructAuxiliary
-                && (logicalFiles.reserved(intId) || logicalFiles.deleted(intId)))
-            || files.get(composeFileId(id, intId)) != null
-            || backingFileMayExist(fileName, intId)) {
+                && (logicalFiles.reserved(intFileId) || logicalFiles.deleted(intFileId)))
+            || files.get(composeFileId(id, intFileId)) != null
+            || backingFileMayExist(fileName, intFileId)) {
           throw new StorageException(storageName,
-              "Conflicting registration or backing file for " + fileName + " and id " + intId);
+              "Conflicting registration or backing file for " + fileName + " and id " + intFileId);
         }
-        if (!logicalFiles.reserved(intId)) {
-          logicalFiles.reserve(fileName, intId);
+        if (!logicalFiles.reserved(intFileId)) {
+          logicalFiles.reserve(fileName, intFileId);
         }
-        return composeFileId(id, intId);
+        return composeFileId(id, intFileId);
       }
       final var registered = nameIdMap.get(fileName);
-      final var liveName = idNameMap.get(intId);
-      final var bookedOrDeletedName = idNameMap.get(-intId);
+      final var liveName = idNameMap.get(intFileId);
+      final var bookedOrDeletedName = idNameMap.get(-intFileId);
       final boolean nameRegisteredWithOtherState =
-          registered != null && (!reconstructAuxiliary || registered != -intId);
+          registered != null && (!reconstructAuxiliary || registered != -intFileId);
       final boolean liveRegistrationExists = liveName != null;
       final boolean idBookedOrDeletedUnderOtherName =
           bookedOrDeletedName != null && !bookedOrDeletedName.equals(fileName);
       // Keep scans and disk path construction after the cheap conflict checks.
       if (nameRegisteredWithOtherState || liveRegistrationExists || idBookedOrDeletedUnderOtherName
-          || hasOtherAliasForId(fileName, intId) || files.get(composeFileId(id, intId)) != null
-          || backingFileMayExist(fileName, intId)) {
+          || hasOtherAliasForId(fileName, intFileId)
+          || files.get(composeFileId(id, intFileId)) != null
+          || backingFileMayExist(fileName, intFileId)) {
         throw new StorageException(storageName,
-            "Conflicting registration or backing file for " + fileName + " and id " + intId);
+            "Conflicting registration or backing file for " + fileName + " and id " + intFileId);
       }
-      nameIdMap.put(fileName, -intId);
-      idNameMap.put(-intId, fileName);
-      return composeFileId(id, intId);
+      nameIdMap.put(fileName, -intFileId);
+      idNameMap.put(-intFileId, fileName);
+      return composeFileId(id, intFileId);
     } finally {
       filesLock.releaseWriteLock();
     }
@@ -1335,19 +1398,19 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
-  private boolean hasOtherAliasForId(String fileName, int intId) {
+  private boolean hasOtherAliasForId(String fileName, int intFileId) {
     // Older registries can contain several negative aliases for one id.
     for (final var entry : nameIdMap.entrySet()) {
-      if (Math.abs(entry.getValue()) == intId && !entry.getKey().equals(fileName)) {
+      if (Math.abs(entry.getValue()) == intFileId && !entry.getKey().equals(fileName)) {
         return true;
       }
     }
     return false;
   }
 
-  private boolean backingFileMayExist(String fileName, int intId) {
+  private boolean backingFileMayExist(String fileName, int intFileId) {
     // An indeterminate disk probe must also prevent booking.
-    final var path = storagePath.resolve(createInternalFileName(fileName, intId));
+    final var path = storagePath.resolve(createInternalFileName(fileName, intFileId));
     return logicalFiles == null ? !Files.notExists(path)
         : !Files.notExists(path, LinkOption.NOFOLLOW_LINKS);
   }
@@ -1464,7 +1527,6 @@ public final class WOWCache extends AbstractWriteCache
 
         nameIdMap.put(fileName, fileId);
         idNameMap.put(fileId, fileName);
-        registerLogicalFile(fileName, fileId, nonDurableFileIds.contains(fileId));
 
         writeNameIdEntry(new NameFileIdEntry(fileName, fileId, fileClassic.getName()), true);
 
@@ -1548,7 +1610,6 @@ public final class WOWCache extends AbstractWriteCache
 
       nameIdMap.put(fileName, fileId);
       idNameMap.put(fileId, fileName);
-      registerLogicalFile(fileName, fileId, nonDurableFileIds.contains(fileId));
 
       writeNameIdEntry(new NameFileIdEntry(fileName, fileId, fileClassic.getName()), true);
 
@@ -1563,14 +1624,14 @@ public final class WOWCache extends AbstractWriteCache
 
   @Override
   public long fileIdByName(final String fileName) {
-    final var intId = logicalFiles == null ? nameIdMap.get(fileName)
+    final var intFileId = logicalFiles == null ? nameIdMap.get(fileName)
         : logicalFiles.fileId(fileName);
 
-    if (intId == null || intId < 0) {
+    if (intFileId == null || intFileId < 0) {
       return -1;
     }
 
-    return composeFileId(id, intId);
+    return composeFileId(id, intFileId);
   }
 
   @Override
@@ -1598,6 +1659,7 @@ public final class WOWCache extends AbstractWriteCache
       final CachePointer pointer, final LogSequenceNumber startLSN) {
     final var fileId = pointer.getFileId();
     final var intFileId = internalFileId(fileId);
+    rejectCommitDroppedFile(intFileId);
 
     // Non-durable pages must never enter the dirtyPages table — they have no WAL records,
     // so tracking them would block WAL segment truncation for segments with no durable data.
@@ -1658,19 +1720,19 @@ public final class WOWCache extends AbstractWriteCache
 
       File fileClassic;
 
-      final var intId = extractFileId(fileId);
+      final var intFileId = extractFileId(fileId);
       // Replay preservation suppresses tracker clearing, not file-ID validation.
-      if (intId <= 0) {
+      if (intFileId <= 0) {
         throw new IllegalArgumentException("Internal file identifier must be positive");
       }
 
-      validateLogicalRegistration(fileName, intId);
+      validateLogicalRegistration(fileName, intFileId);
       if (logicalFiles != null) {
-        return registerPendingFile(fileName, intId, nonDurable, creationLsn);
+        return registerPendingFile(fileName, intFileId, nonDurable, creationLsn);
       }
       final var existingFileId = nameIdMap.get(fileName);
       if (existingFileId != null && existingFileId >= 0) {
-        if (existingFileId == intId) {
+        if (existingFileId == intFileId) {
           throw new StorageException(storageName,
               "File with name '" + fileName + "'' already exists in storage '" + storageName + "'");
         } else {
@@ -1685,16 +1747,16 @@ public final class WOWCache extends AbstractWriteCache
       }
 
       // Map-free admission publishes live membership only in the layout 28 logical table.
-      if (logicalFiles != null && logicalFiles.live(intId) != null) {
+      if (logicalFiles != null && logicalFiles.live(intFileId) != null) {
         throw new StorageException(storageName,
             "File with name '" + fileName + "'' already exists in storage '" + storageName + "'");
       }
 
-      fileId = composeFileId(id, intId);
+      fileId = composeFileId(id, intFileId);
       fileClassic = files.get(fileId);
 
       if (fileClassic != null) {
-        if (!fileClassic.getName().equals(createInternalFileName(fileName, intId))) {
+        if (!fileClassic.getName().equals(createInternalFileName(fileName, intFileId))) {
           throw new StorageException(storageName,
               "File with given id exists but has different name "
                   + fileClassic.getName()
@@ -1710,7 +1772,7 @@ public final class WOWCache extends AbstractWriteCache
         }
       } else {
         discardRetainedContents(fileId, 0);
-        fileClassic = createFileHandle(fileName, intId);
+        fileClassic = createFileHandle(fileName, intFileId);
         createFile(fileClassic, callFsync);
 
         files.add(fileId, fileClassic);
@@ -1720,22 +1782,19 @@ public final class WOWCache extends AbstractWriteCache
       // exclusion during recovery/restore. filesLock orders inventory, not lock-free marks.
       // Empty-file creation during startup keeps both generations and their existing trust.
       if (!startupReplayPreservation) {
-        changedPageTracker.resetFile(intId);
+        changedPageTracker.resetFile(intFileId);
       }
-      idNameMap.remove(-intId);
+      idNameMap.remove(-intFileId);
 
-      nameIdMap.put(fileName, intId);
-      idNameMap.put(intId, fileName);
-      // Mirror the current set even if the name-id write below fails.
-      registerLogicalFile(fileName, intId, nonDurableFileIds.contains(intId));
+      nameIdMap.put(fileName, intFileId);
+      idNameMap.put(intFileId, fileName);
 
-      writeNameIdEntry(new NameFileIdEntry(fileName, intId, fileClassic.getName()), true);
+      writeNameIdEntry(new NameFileIdEntry(fileName, intFileId, fileClassic.getName()), true);
 
       if (nonDurable) {
         final var updated = new IntOpenHashSet(nonDurableFileIds);
-        updated.add(intId);
+        updated.add(intFileId);
         nonDurableFileIds = updated;
-        registerLogicalFile(fileName, intId, nonDurableFileIds.contains(intId));
         writeNonDurableRegistry();
       }
 
@@ -1751,6 +1810,7 @@ public final class WOWCache extends AbstractWriteCache
   // The caller holds filesLock for registration. The first changed-page write owns creation.
   private long registerPendingFile(String name, int internalId, boolean nonDurable,
       LogSequenceNumber creationLsn) throws IOException {
+    rejectHiddenFile(internalId);
     long externalId = composeFileId(id, internalId);
     if (logicalFiles.live(internalId) != null || files.get(externalId) != null) {
       throw new StorageException(storageName, "File with name " + name + " already exists");
@@ -1793,8 +1853,8 @@ public final class WOWCache extends AbstractWriteCache
 
   @Override
   public boolean isNonDurable(final long fileId) {
-    final var intId = extractFileId(fileId);
-    return nonDurableFileIds.contains(intId);
+    final var intFileId = extractFileId(fileId);
+    return nonDurableFileIds.contains(intFileId);
   }
 
   @SuppressWarnings("CheckedExceptionNotThrown") // Interface contract declares IOException
@@ -1823,8 +1883,8 @@ public final class WOWCache extends AbstractWriteCache
     try {
       // Delete each non-durable file from both caches (lock-free iteration over snapshot)
       for (final var intIterator = deletedIds.iterator(); intIterator.hasNext();) {
-        final var intId = intIterator.nextInt();
-        final var externalId = composeFileId(id, intId);
+        final var intFileId = intIterator.nextInt();
+        final var externalId = composeFileId(id, intFileId);
 
         try {
           // readCache.deleteFile() clears read cache pages and delegates to
@@ -1839,7 +1899,7 @@ public final class WOWCache extends AbstractWriteCache
           logger.error(
               "Failed to delete non-durable file with internal ID {} during crash recovery,"
                   + " continuing. WAL replay will skip records for this file.",
-              intId,
+              intFileId,
               e);
         }
       }
@@ -1882,19 +1942,19 @@ public final class WOWCache extends AbstractWriteCache
 
       doubleWriteLog.startCheckpoint();
       try {
-        for (final var intId : liveFileIds()) {
-          if (intId < 0 || !hasDiskFile(intId)) {
+        for (final var intFileId : liveFileIds()) {
+          if (intFileId < 0 || !hasDiskFile(intFileId)) {
             continue;
           }
 
           // Non-durable files do not need fsync — their data is discarded on crash,
           // so forcing it to stable storage would be unnecessary write amplification.
-          if (nonDurableFileIds.contains(intId)) {
+          if (nonDurableFileIds.contains(intFileId)) {
             continue;
           }
 
           if (callFsync) {
-            final var fileId = composeFileId(id, intId);
+            final var fileId = composeFileId(id, intFileId);
             final var entry = files.acquire(fileId);
             try {
               final var fileClassic = entry.get();
@@ -2018,9 +2078,9 @@ public final class WOWCache extends AbstractWriteCache
       if (logicalFiles != null) {
         return logicalFiles.fileId(fileName) != null;
       }
-      final var intId = nameIdMap.get(fileName);
-      if (intId != null && intId >= 0) {
-        final var fileClassic = files.get(externalFileId(intId));
+      final var intFileId = nameIdMap.get(fileName);
+      if (intFileId != null && intFileId >= 0) {
+        final var fileClassic = files.get(externalFileId(intFileId));
 
         if (fileClassic == null) {
           return false;
@@ -2038,13 +2098,13 @@ public final class WOWCache extends AbstractWriteCache
     filesLock.acquireReadLock();
     try {
       checkForClose();
-      var intId = extractFileId(fileId);
+      var intFileId = extractFileId(fileId);
       if (logicalFiles != null) {
-        var state = logicalFiles.live(intId);
+        var state = logicalFiles.live(intFileId);
         return state != null && Files.exists(
             storagePath.resolve(PageFileNames.layout28DiskName(state.identity())));
       }
-      var file = files.get(composeFileId(id, intId));
+      var file = files.get(composeFileId(id, intFileId));
       return file != null && file.exists();
     } finally {
       filesLock.releaseReadLock();
@@ -2057,11 +2117,11 @@ public final class WOWCache extends AbstractWriteCache
     try {
       checkForClose();
 
-      final var intId = extractFileId(fileId);
+      final var intFileId = extractFileId(fileId);
       if (logicalFiles != null) {
-        return logicalFiles.live(intId) != null;
+        return logicalFiles.live(intFileId) != null;
       }
-      fileId = composeFileId(id, intId);
+      fileId = composeFileId(id, intFileId);
 
       final var file = files.get(fileId);
       if (file == null) {
@@ -2153,20 +2213,22 @@ public final class WOWCache extends AbstractWriteCache
 
   @Override
   public void store(final long fileId, final long pageIndex, final CachePointer dataPointer) {
-    final var intId = extractFileId(fileId);
+    final var intFileId = extractFileId(fileId);
 
     filesLock.acquireReadLock();
     try {
       checkForClose();
+      rejectCommitDroppedFile(intFileId);
 
-      final var pageKey = new PageKey(intId, pageIndex);
+      final var state = requiredLogicalState(intFileId);
+      final var pageKey = new PageKey(intFileId, pageIndex);
 
       final var groupLock = lockManager.acquireExclusiveLock(pageKey);
       try {
         final var pagePointer = writeCachePages.get(pageKey);
 
         if (pagePointer == null) {
-          doPutInCache(dataPointer, pageKey);
+          doPutInCache(dataPointer, pageKey, state);
         } else {
           assert pagePointer.equals(dataPointer);
         }
@@ -2184,15 +2246,18 @@ public final class WOWCache extends AbstractWriteCache
   private final Map<Integer, LogicalPageFileTable.Extents> pendingCreationHandles =
       new ConcurrentHashMap<>();
 
-  private void doPutInCache(final CachePointer dataPointer, final PageKey pageKey) {
-    final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
-    try {
+  private void doPutInCache(final CachePointer dataPointer, final PageKey pageKey,
+      @Nullable LogicalPageFileTable.State state) {
+    if (state == null) {
       writeCachePages.put(pageKey, dataPointer);
-      if (logicalFiles != null) {
-        cachedPageCoverage.add(pageKey.fileId, pageKey.pageIndex, lifetimeToken(pageKey.fileId));
+    } else {
+      final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
+      try {
+        writeCachePages.put(pageKey, dataPointer);
+        cachedPageCoverage.add(pageKey.fileId, pageKey.pageIndex, state.extents());
+      } finally {
+        coverageLock.unlock();
       }
-    } finally {
-      coverageLock.unlock();
     }
 
     writeCacheSize.incrementAndGet();
@@ -2279,12 +2344,16 @@ public final class WOWCache extends AbstractWriteCache
       final ModifiableBoolean cacheHit,
       final boolean verifyChecksums)
       throws IOException {
-    final var intId = extractFileId(fileId);
+    final var intFileId = extractFileId(fileId);
     filesLock.acquireReadLock();
     try {
       checkForClose();
 
-      final var pageKey = new PageKey(intId, startPageIndex);
+      if (isCommitDroppedFile(intFileId)) {
+        return null;
+      }
+      final var state = requiredLogicalState(intFileId);
+      final var pageKey = new PageKey(intFileId, startPageIndex);
       final var pageLock = lockManager.acquireSharedLock(pageKey);
 
       // check if page already presented in write cache
@@ -2295,7 +2364,8 @@ public final class WOWCache extends AbstractWriteCache
         try {
           // load requested page and preload requested amount of pages
           final var filePagePointer =
-              loadFileContent(intId, startPageIndex, verifyChecksums);
+              loadFileContent(intFileId, startPageIndex, verifyChecksums, false,
+                  state == null ? -1 : state.diskExtent());
           if (filePagePointer != null) {
             filePagePointer.incrementReadersReferrer();
           }
@@ -2337,12 +2407,16 @@ public final class WOWCache extends AbstractWriteCache
   @Override
   public CachePointer loadIfPresent(
       final long fileId, final long pageIndex, final boolean verifyChecksums) throws IOException {
-    final var intId = extractFileId(fileId);
+    final var intFileId = extractFileId(fileId);
     filesLock.acquireReadLock();
     try {
       checkForClose();
 
-      final var pageKey = new PageKey(intId, pageIndex);
+      if (isCommitDroppedFile(intFileId)) {
+        return null;
+      }
+      final var state = requiredLogicalState(intFileId);
+      final var pageKey = new PageKey(intFileId, pageIndex);
       final var pageLock = lockManager.acquireSharedLock(pageKey);
 
       // Dirty-write priority: a more recent in-memory pointer shadows the on-disk image.
@@ -2352,7 +2426,8 @@ public final class WOWCache extends AbstractWriteCache
         try {
           // A canonical unwritten range with no DWL copy is a miss. Legacy files use
           // wrapper size for this boundary. Unlike loadOrAdd, this read never extends.
-          final var filePagePointer = loadFileContent(intId, pageIndex, verifyChecksums);
+          final var filePagePointer = loadFileContent(intFileId, pageIndex, verifyChecksums, false,
+              state == null ? -1 : state.diskExtent());
           if (filePagePointer != null) {
             filePagePointer.incrementReadersReferrer();
           }
@@ -2387,15 +2462,16 @@ public final class WOWCache extends AbstractWriteCache
     if (pageIndex < 0) {
       throw new IllegalArgumentException("Illegal page index value " + pageIndex);
     }
-    final var intId = extractFileId(fileId);
+    final var intFileId = extractFileId(fileId);
     filesLock.acquireReadLock();
     try {
       checkForClose();
 
-      final var state = logicalState(intId);
+      rejectCommitDroppedFile(intFileId);
+      final var state = requiredLogicalState(intFileId);
       if (state != null) {
         if (pageIndex < state.logicalExtent()) {
-          return loadOrAddLoadBranch(intId, pageIndex, verifyChecksums);
+          return loadOrAddLoadBranch(intFileId, pageIndex, verifyChecksums, state);
         }
         final long growth = pageIndex - state.logicalExtent() + 1;
         if (pageIndex > Integer.MAX_VALUE || growth > Integer.MAX_VALUE / pageSize) {
@@ -2404,7 +2480,7 @@ public final class WOWCache extends AbstractWriteCache
         if (state.diskPresent()) {
           final var entry = files.acquire(fileId);
           if (entry == null) {
-            throw new StorageException(storageName, "Missing materialized file " + intId);
+            throw new StorageException(storageName, "Missing materialized file " + intFileId);
           }
           try {
             final var file = entry.get();
@@ -2414,11 +2490,11 @@ public final class WOWCache extends AbstractWriteCache
             files.release(entry);
           }
           for (long gap = state.logicalExtent(); gap <= pageIndex; gap++) {
-            commitExecutor().submit(new EnsurePageIsValidInFileTask(intId, (int) gap, this));
+            commitExecutor().submit(new EnsurePageIsValidInFileTask(intFileId, (int) gap, this));
           }
         }
         state.extents().allocateThrough(pageIndex + 1);
-        return newEmptyCachePointer(composeFileId(id, intId), pageIndex);
+        return newEmptyCachePointer(composeFileId(id, intFileId), pageIndex);
       }
 
       // Single files.acquire / files.release cycle covers the whole call: the dispatch
@@ -2433,14 +2509,14 @@ public final class WOWCache extends AbstractWriteCache
       // across the two paths.
       if (entry == null) {
         throw new IllegalArgumentException(
-            "File with id " + intId + " not found in WOW Cache");
+            "File with id " + intFileId + " not found in WOW Cache");
       }
       var entryConsumed = false;
       try {
         final var fileClassic = entry.get();
         if (fileClassic == null) {
           throw new IllegalArgumentException(
-              "File with id " + intId + " not found in WOW Cache");
+              "File with id " + intFileId + " not found in WOW Cache");
         }
         // currentSize is in pages; the value is consistent within the call but other
         // threads may extend the file concurrently (different pageIndex keys are not
@@ -2451,13 +2527,13 @@ public final class WOWCache extends AbstractWriteCache
           // internally, so holding it across the call would double-acquire.
           files.release(entry);
           entryConsumed = true;
-          return loadOrAddLoadBranch(intId, pageIndex, verifyChecksums);
+          return loadOrAddLoadBranch(intFileId, pageIndex, verifyChecksums, null);
         }
         if (pageIndex == currentSize) {
-          return loadOrAddExtendBranch(intId, pageIndex, fileClassic);
+          return loadOrAddExtendBranch(intFileId, pageIndex, fileClassic);
         }
         // pageIndex > currentSize: gap-fill (recovery-only path under normal callers).
-        return loadOrAddGapFillBranch(intId, pageIndex, currentSize, fileClassic);
+        return loadOrAddGapFillBranch(intFileId, pageIndex, currentSize, fileClassic);
       } finally {
         if (!entryConsumed) {
           files.release(entry);
@@ -2478,7 +2554,8 @@ public final class WOWCache extends AbstractWriteCache
    * blank page only beyond the written range. A missing materialized page is an error.
    */
   private CachePointer loadOrAddLoadBranch(
-      final int intFileId, final long pageIndex, final boolean verifyChecksums) throws IOException {
+      final int intFileId, final long pageIndex, final boolean verifyChecksums,
+      @Nullable LogicalPageFileTable.State state) throws IOException {
     final var context = recoveryPageContext.get();
     final var pageKey = new PageKey(intFileId, pageIndex);
     final var pageLock = lockManager.acquireSharedLock(pageKey);
@@ -2492,7 +2569,6 @@ public final class WOWCache extends AbstractWriteCache
     }
 
     try {
-      final var state = logicalState(intFileId);
       final long writtenExtent = state == null ? -1 : state.diskExtent();
       final boolean rebuildAllowed =
           context != null && context.isDeclaredPage(intFileId, pageIndex);
@@ -2551,7 +2627,7 @@ public final class WOWCache extends AbstractWriteCache
    * not re-acquire.
    */
   private CachePointer loadOrAddExtendBranch(
-      final int intId, final long pageIndex, final File fileClassic) throws IOException {
+      final int intFileId, final long pageIndex, final File fileClassic) throws IOException {
     final var allocatedPosition = fileClassic.allocateSpace(pageSize);
     final long allocatedIndex = allocatedPosition / pageSize;
     if (allocatedIndex < 0) {
@@ -2573,12 +2649,12 @@ public final class WOWCache extends AbstractWriteCache
               + pageIndex);
     }
     commitExecutor()
-        .submit(new EnsurePageIsValidInFileTask(intId, (int) pageIndex, this));
+        .submit(new EnsurePageIsValidInFileTask(intFileId, (int) pageIndex, this));
     // Positive-evidence probe — see field Javadoc. Counted at the end of the branch so a
     // throw from allocateSpace, the hard sanity check above, or the EnsurePageIsValidInFileTask
     // submission does not record a spurious increment.
     loadOrAddExtendBranchInvocations.increment();
-    return newEmptyCachePointer(composeFileId(id, intId), pageIndex);
+    return newEmptyCachePointer(composeFileId(id, intFileId), pageIndex);
   }
 
   /**
@@ -2597,7 +2673,7 @@ public final class WOWCache extends AbstractWriteCache
    * not re-acquire.
    */
   private CachePointer loadOrAddGapFillBranch(
-      final int intId, final long pageIndex, final long currentSize, final File fileClassic)
+      final int intFileId, final long pageIndex, final long currentSize, final File fileClassic)
       throws IOException {
     final long pagesToAllocate = pageIndex - currentSize + 1L;
     final long requestedBytes = pagesToAllocate * pageSize;
@@ -2637,13 +2713,13 @@ public final class WOWCache extends AbstractWriteCache
     // resubmission against an already-stamped page is a no-op.
     for (long gapPage = currentSize; gapPage <= pageIndex; gapPage++) {
       commitExecutor()
-          .submit(new EnsurePageIsValidInFileTask(intId, (int) gapPage, this));
+          .submit(new EnsurePageIsValidInFileTask(intFileId, (int) gapPage, this));
     }
     // Positive-evidence probe — see field Javadoc. Counted at the end of the branch so a
     // throw from allocateSpace or the hard sanity check above does not record a spurious
     // increment.
     loadOrAddGapFillBranchInvocations.increment();
-    return newEmptyCachePointer(composeFileId(id, intId), pageIndex);
+    return newEmptyCachePointer(composeFileId(id, intFileId), pageIndex);
   }
 
   /**
@@ -2679,9 +2755,20 @@ public final class WOWCache extends AbstractWriteCache
 
   @Override
   public void flush(final long fileId) {
-    final var future =
-        commitExecutor().submit(
-            new FileFlushTask(this, Collections.singleton(extractFileId(fileId))));
+    flushSelected(fileId, true);
+  }
+
+  private void flushSelected(long fileId, boolean runDeferredDeletes) {
+    final int internalId = extractFileId(fileId);
+    final var future = logicalFiles == null
+        ? commitExecutor().submit(new FileFlushTask(this, Collections.singleton(internalId)))
+        : commitExecutor().submit(() -> {
+          executeFileFlush(new IntOpenHashSet(new int[] {internalId}));
+          if (runDeferredDeletes) {
+            finishExplicitFlush();
+          }
+          return null;
+        });
     try {
       future.get();
     } catch (final java.lang.InterruptedException e) {
@@ -2697,8 +2784,21 @@ public final class WOWCache extends AbstractWriteCache
 
   @Override
   public void flush() {
+    flushAll(false);
+  }
 
-    final var future = commitExecutor().submit(new FileFlushTask(this, liveFileIds()));
+  private void flushAll(boolean terminalClose) {
+    // Snapshot layout 28 membership on the writer so stale IDs cannot suppress the
+    // cache-wide WAL force when the last live file is dropped before this task runs.
+    final var future = logicalFiles == null
+        ? commitExecutor().submit(new FileFlushTask(this, liveFileIds()))
+        : commitExecutor().submit(() -> {
+          doExecuteFileFlush(new IntOpenHashSet(liveFileIds()), terminalClose);
+          if (!terminalClose) {
+            finishExplicitFlush();
+          }
+          return null;
+        });
     try {
       future.get();
     } catch (final java.lang.InterruptedException e) {
@@ -2802,16 +2902,16 @@ public final class WOWCache extends AbstractWriteCache
   @SuppressWarnings("deprecation")
   @Override
   public long getFilledUpTo(long fileId) {
-    final var intId = extractFileId(fileId);
-    fileId = composeFileId(id, intId);
+    final var intFileId = extractFileId(fileId);
+    fileId = composeFileId(id, intFileId);
 
     filesLock.acquireReadLock();
     try {
       checkForClose();
 
-      final var state = logicalState(intId);
-      if (state != null) {
-        return state.logicalExtent();
+      if (logicalFiles != null) {
+        final var state = logicalFiles.live(intFileId);
+        return state == null ? 0 : state.logicalExtent();
       }
       var file = files.get(fileId);
       // File may be null if it was concurrently deleted (e.g., during storage
@@ -2843,6 +2943,18 @@ public final class WOWCache extends AbstractWriteCache
 
   private LogicalPageFileTable.State logicalState(int internalId) {
     return logicalFiles == null ? null : logicalFiles.live(internalId);
+  }
+
+  // Call under filesLock so page access cannot cross a file lifetime change.
+  @Nullable private LogicalPageFileTable.State requiredLogicalState(int internalId) {
+    if (logicalFiles == null) {
+      return null;
+    }
+    final var state = logicalFiles.live(internalId);
+    if (state == null) {
+      throw new IllegalArgumentException("File with id " + internalId + " not found in WOW Cache");
+    }
+    return state;
   }
 
   private void recordWrittenExtent(int internalId, long pages) {
@@ -2936,15 +3048,28 @@ public final class WOWCache extends AbstractWriteCache
     return loadOrAddGapFillBranchInvocations.sum();
   }
 
+  private enum DeletePolicy {
+    LIVE, REPLAY, TASK
+  }
+
   @Override
   public void deleteFile(final long fileId) throws IOException {
-    final var intId = extractFileId(fileId);
-    if (intId <= 0) {
+    deleteFile(fileId, DeletePolicy.LIVE);
+  }
+
+  @Override
+  public void deleteFileForReplay(long fileId) throws IOException {
+    deleteFile(fileId, DeletePolicy.REPLAY);
+  }
+
+  private void deleteFile(long fileId, DeletePolicy policy) throws IOException {
+    final var intFileId = extractFileId(fileId);
+    if (intFileId <= 0) {
       throw new IllegalArgumentException("Internal file identifier must be positive");
     }
 
     if (logicalFiles != null) {
-      orderedDeleteFile(fileId, intId);
+      orderedDeleteFile(fileId, intFileId, policy);
       return;
     }
 
@@ -2966,19 +3091,78 @@ public final class WOWCache extends AbstractWriteCache
             storageName);
       }
 
-      finishDeleteFile(intId, file);
+      finishDeleteFile(intFileId, file);
     } finally {
       filesLock.releaseWriteLock();
     }
   }
 
-  private void orderedDeleteFile(long fileId, int intId) throws IOException {
+  @Override
+  public boolean supportsCommitDropHide() {
+    return logicalFiles != null;
+  }
+
+  @Override
+  public void deleteFile(long fileId, LogSequenceNumber dropEndLsn) throws IOException {
+    if (logicalFiles == null || dropEndLsn == null) {
+      deleteFile(fileId);
+      return;
+    }
+    final int internalId = extractFileId(fileId);
+    final var identity = PageFileIdentity.decode(internalId);
+    FileLifecycleStep.requireCaller(commitExecutor());
+    try (var step = new FileLifecycleStep(storageName, "File hide")) {
+      filesLock.acquireWriteLock();
+      try {
+        checkForClose();
+        step.await(submitHideStep(identity, dropEndLsn));
+      } finally {
+        filesLock.releaseWriteLock();
+      }
+    }
+  }
+
+  Future<Void> submitHideStep(PageFileIdentity identity, LogSequenceNumber dropEndLsn) {
+    return commitExecutor().submit(() -> {
+      hidePageFile(identity, dropEndLsn);
+      return null;
+    });
+  }
+
+  // The caller holds filesLock. This step runs after earlier writer work, including its I/O.
+  private void hidePageFile(PageFileIdentity identity, LogSequenceNumber dropEndLsn) {
+    final int internalId = identity.internalId();
+    if (isCommitDroppedFile(internalId)) {
+      return;
+    }
+    final var path = storagePath.resolve(PageFileNames.layout28DiskName(identity));
+    final boolean absent = files.get(externalFileId(internalId)) == null
+        && !pendingCreationHandles.containsKey(internalId)
+        && Files.notExists(path, java.nio.file.LinkOption.NOFOLLOW_LINKS);
+    doRemoveCachePages(internalId, 0);
+    changedPageTracker.deleteFile(internalId);
+    final var name = PageFileNames.layout28(identity);
+    if (absent) {
+      logicalFiles.finalizeAbsentDrop(name, internalId, dropEndLsn);
+    } else {
+      // Keep the handle and double write log protection for bytes still on disk.
+      logicalFiles.hide(name, internalId, dropEndLsn);
+    }
+  }
+
+  private void orderedDeleteFile(long fileId, int intFileId, DeletePolicy policy)
+      throws IOException {
     FileLifecycleStep.requireCaller(commitExecutor());
     try (var step = new FileLifecycleStep(storageName, "File data removal")) {
       filesLock.acquireWriteLock();
       try {
         checkForClose();
-        final var future = submitDeleteStep(fileId);
+        if (isCommitDroppedFile(intFileId)) {
+          return;
+        }
+        final var future = policy == DeletePolicy.REPLAY
+            ? commitExecutor().submit(() -> executeDeleteFile(fileId, policy))
+            : submitDeleteStep(fileId);
         final RawPair<String, String> file;
         try {
           file = step.awaitCompletion(future);
@@ -2990,7 +3174,7 @@ public final class WOWCache extends AbstractWriteCache
         }
 
         try {
-          finishDeleteFile(intId, file);
+          finishDeleteFile(intFileId, file);
         } catch (ClosedByInterruptException failure) {
           // Keep the I/O error primary even if registry I/O consumes the interrupt.
           Thread.currentThread().interrupt();
@@ -3003,22 +3187,22 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   Future<RawPair<String, String>> submitDeleteStep(long fileId) {
-    return commitExecutor().submit(() -> executeDeleteFile(fileId, true));
+    return commitExecutor().submit(() -> executeDeleteFile(fileId, DeletePolicy.LIVE));
   }
 
-  private void finishDeleteFile(int intId, @Nullable RawPair<String, String> file)
+  private void finishDeleteFile(int intFileId, @Nullable RawPair<String, String> file)
       throws IOException {
     // The caller excludes writers for this file through its component or lifecycle lock.
     // Startup removal keeps both generations and their existing trust, even for an absent file.
     // Ordinary deletion clears marks even for absent IDs.
     if (!startupReplayPreservation) {
-      changedPageTracker.deleteFile(intId);
+      changedPageTracker.deleteFile(intFileId);
     }
     if (file != null || logicalFiles != null) {
       // Remove from non-durable registry if present (clone-mutate-publish under filesLock)
-      if (nonDurableFileIds.contains(intId)) {
+      if (nonDurableFileIds.contains(intFileId)) {
         final var updated = new IntOpenHashSet(nonDurableFileIds);
-        updated.remove(intId);
+        updated.remove(intFileId);
         nonDurableFileIds = updated;
 
         // During bulk recovery the caller batches a single registry write at the end,
@@ -3029,7 +3213,7 @@ public final class WOWCache extends AbstractWriteCache
       }
 
       if (file != null && logicalFiles == null) {
-        writeNameIdEntry(new NameFileIdEntry(file.second(), -intId, file.first()), true);
+        writeNameIdEntry(new NameFileIdEntry(file.second(), -intFileId, file.first()), true);
       }
     }
   }
@@ -3077,8 +3261,8 @@ public final class WOWCache extends AbstractWriteCache
               + " pageSize="
               + pageSizeLocal);
     }
-    final var intId = extractFileId(fileId);
-    fileId = composeFileId(id, intId);
+    final var intFileId = extractFileId(fileId);
+    fileId = composeFileId(id, intFileId);
     final int minPageIndex = (int) (targetBytes / pageSizeLocal);
     if (logicalFiles != null) {
       return orderedShrinkFile(fileId, targetBytes, minPageIndex, clearTail);
@@ -3097,8 +3281,10 @@ public final class WOWCache extends AbstractWriteCache
       filesLock.acquireWriteLock();
       try {
         checkForClose();
+        final int internalId = extractFileId(fileId);
+        rejectCommitDroppedFile(internalId);
         // Growth is excluded by filesLock. First creation publishes only the written extent.
-        final var state = logicalState(extractFileId(fileId));
+        final var state = logicalState(internalId);
         if (state != null && state.logicalExtent() <= minPageIndex) {
           return false;
         }
@@ -3135,39 +3321,41 @@ public final class WOWCache extends AbstractWriteCache
   // thread. Later writes cannot observe the file before its extents have been clamped.
   private void shrinkPageFile(long fileId, long targetBytes, int minPageIndex)
       throws IOException, InterruptedException {
-    final int intId = extractFileId(fileId);
-    final var state = logicalState(intId);
+    final int intFileId = extractFileId(fileId);
+    rejectCommitDroppedFile(intFileId);
+    final var state = logicalState(intFileId);
     if (state != null && !state.diskPresent()) {
       if (files.get(fileId) == null) {
         if (pageRetentionState.hasRetainedContents(fileId)
             && !Files.notExists(storagePath.resolve(PageFileNames.layout28DiskName(
                 state.identity())))) {
-          throw new IOException("Cannot confirm absence of pending page file " + intId);
+          throw new IOException("Cannot confirm absence of pending page file " + intFileId);
         }
-        discardPagesForOrderedShrink(intId, minPageIndex);
+        discardPagesForOrderedShrink(intFileId, minPageIndex);
         state.extents().shrink(minPageIndex);
         pageRetentionState.discardAfterRemoval(fileId, minPageIndex);
         return;
       }
-      if (pendingCreationHandles.get(intId) != state.extents()) {
-        throw new IOException("Cannot truncate an unowned pending page file " + intId);
+      if (pendingCreationHandles.get(intFileId) != state.extents()) {
+        throw new IOException("Cannot truncate an unowned pending page file " + intFileId);
       }
     }
 
     final var entry = acquireFileForShrink(fileId);
     try {
       if (state == null) {
-        throw new IOException("Cannot truncate a page file without a live logical entry " + intId);
+        throw new IOException(
+            "Cannot truncate a page file without a live logical entry " + intFileId);
       }
       final var file = entry.get();
       final long reservedBytes = file.getFileSize();
-      discardPagesForOrderedShrink(intId, minPageIndex);
+      discardPagesForOrderedShrink(intFileId, minPageIndex);
       file.shrink(Math.min(targetBytes, reservedBytes));
       // A failed channel truncate can leave the wrapper counter at the target. Check the disk
       // length before lowering extents or discarding protection, including on retry.
       if (file.getUnderlyingFileSize() > targetBytes) {
         throw new IOException(
-            "Page file " + intId + " still exceeds " + targetBytes + " bytes after shrink");
+            "Page file " + intFileId + " still exceeds " + targetBytes + " bytes after shrink");
       }
       state.extents().shrink(minPageIndex);
       pageRetentionState.discardAfterRemoval(fileId, minPageIndex);
@@ -3176,9 +3364,9 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
-  private void discardPagesForOrderedShrink(int intId, int minPageIndex) {
+  private void discardPagesForOrderedShrink(int intFileId, int minPageIndex) {
     try {
-      doRemoveCachePages(intId, minPageIndex);
+      doRemoveCachePages(intFileId, minPageIndex);
     } catch (Exception | Error failure) {
       // Discard declares no checked exceptions. Catch Exception to include any checked failures.
       // Keep the original behind a wrapper to avoid the HighLevelException shortcut.
@@ -3240,8 +3428,8 @@ public final class WOWCache extends AbstractWriteCache
 
   @Override
   public void renameFile(long fileId, final String newFileName) throws IOException {
-    final var intId = extractFileId(fileId);
-    fileId = composeFileId(id, intId);
+    final var intFileId = extractFileId(fileId);
+    fileId = composeFileId(id, intFileId);
     if (logicalFiles != null) {
       throw new StorageException(storageName, "Layout 28 page files cannot be renamed: "
           + newFileName);
@@ -3258,7 +3446,7 @@ public final class WOWCache extends AbstractWriteCache
       }
 
       final String oldOsFileName;
-      final var newOsFileName = createInternalFileName(newFileName, intId);
+      final var newOsFileName = createInternalFileName(newFileName, intFileId);
 
       try {
         final var file = entry.get();
@@ -3270,15 +3458,15 @@ public final class WOWCache extends AbstractWriteCache
         files.release(entry);
       }
 
-      final var oldFileName = idNameMap.get(intId);
+      final var oldFileName = idNameMap.get(intFileId);
 
       nameIdMap.remove(oldFileName);
-      nameIdMap.put(newFileName, intId);
+      nameIdMap.put(newFileName, intFileId);
 
-      idNameMap.put(intId, newFileName);
+      idNameMap.put(intFileId, newFileName);
 
       writeNameIdEntry(new NameFileIdEntry(oldFileName, -1, oldOsFileName), false);
-      writeNameIdEntry(new NameFileIdEntry(newFileName, intId, newOsFileName), true);
+      writeNameIdEntry(new NameFileIdEntry(newFileName, intFileId, newOsFileName), true);
     } catch (final java.lang.InterruptedException e) {
       throw BaseException.wrapException(
           new StorageException(storageName, "Rename of file was interrupted"),
@@ -3383,13 +3571,18 @@ public final class WOWCache extends AbstractWriteCache
     if (!closed) {
       deferDwlCleanup = true;
     }
-    flush();
+    if (logicalFiles == null) {
+      flush();
+    } else {
+      flushAll(true);
+    }
     stopFlush();
 
     // A failed open admits no page writers. Release its handles without final synchronization.
     if (!closed) {
       // This task also drains submissions without a completion waiter.
       final var barrier = commitExecutor().submit(() -> {
+        deleteCoveredHiddenFiles();
         synchronizeDataFilesForClose();
         if (flushError != null) {
           throw BaseException.wrapException(
@@ -3446,20 +3639,20 @@ public final class WOWCache extends AbstractWriteCache
         return new long[0];
       }
 
-      final var fileIds = liveFileIds();
+      final var fileIds = fileIdsIncludingHidden();
 
       final var closedIds = new LongArrayList(1_000);
       final var idFileNameMap = new Int2ObjectOpenHashMap<String>(1_000);
 
-      for (final var intId : fileIds) {
-        if (intId >= 0) {
-          final var extId = composeFileId(id, intId);
+      for (final var intFileId : fileIds) {
+        if (intFileId >= 0) {
+          final var extId = composeFileId(id, intFileId);
           final var fileClassic = files.get(extId);
           if (logicalFiles != null && fileClassic == null) {
             continue;
           }
 
-          idFileNameMap.put(intId.intValue(), fileClassic.getName());
+          idFileNameMap.put(intFileId.intValue(), fileClassic.getName());
           // Transition the container entry as well as its channel. Closed entries remain
           // registered until the registry and DWL close, so any failure can be retried.
           if (!files.close(extId)) {
@@ -3556,50 +3749,48 @@ public final class WOWCache extends AbstractWriteCache
 
   @Override
   public void close(long fileId, final boolean flush) {
-    final var intId = extractFileId(fileId);
-    fileId = composeFileId(id, intId);
+    final var intFileId = extractFileId(fileId);
+    fileId = composeFileId(id, intFileId);
     if (logicalFiles != null) {
-      orderedCloseFile(fileId, intId, flush);
-      return;
+      FileLifecycleStep.requireCaller(commitExecutor());
     }
-
-    filesLock.acquireWriteLock();
-    try {
-      checkForClose();
-
-      if (flush) {
-        flush(intId);
-      } else {
-        removeCachedPages(intId);
-      }
-
-      closePageFileHandle(fileId, intId);
-    } finally {
-      filesLock.releaseWriteLock();
-    }
-  }
-
-  private void orderedCloseFile(long fileId, int intId, boolean flush) {
-    FileLifecycleStep.requireCaller(commitExecutor());
     final var operation = flush ? "File flush" : "File data removal";
-    try (var step = new FileLifecycleStep(storageName, operation)) {
+    try (var step = logicalFiles == null ? null : new FileLifecycleStep(storageName, operation)) {
       filesLock.acquireWriteLock();
       try {
+        if (isCommitDroppedFile(intFileId)) {
+          // Check writer failures without retiring the retained handle.
+          if (flush) {
+            checkForClose();
+            flushSelected(fileId, false);
+          }
+          return;
+        }
         checkForClose();
-        step.awaitClose(submitCloseStep(fileId, intId, flush, operation));
+
+        if (step != null) {
+          step.awaitClose(submitCloseStep(fileId, intFileId, flush, operation));
+        } else {
+          if (flush) {
+            flush(intFileId);
+          } else {
+            removeCachedPages(intFileId);
+          }
+          closePageFileHandle(fileId, intFileId);
+        }
       } finally {
         filesLock.releaseWriteLock();
       }
     }
   }
 
-  Future<Void> submitCloseStep(long fileId, int intId, boolean flush, String operation) {
+  Future<Void> submitCloseStep(long fileId, int intFileId, boolean flush, String operation) {
     return commitExecutor().submit(() -> {
       try {
         if (flush) {
-          executeFileFlush(new IntOpenHashSet(new int[] {intId}));
+          executeFileFlush(new IntOpenHashSet(new int[] {intFileId}));
         } else {
-          doRemoveCachePages(intId, 0);
+          doRemoveCachePages(intFileId, 0);
         }
       } catch (IOException | InterruptedException | RuntimeException | Error failure) {
         throw FileLifecycleStep.fileWorkFailure(storageName, operation,
@@ -3607,14 +3798,14 @@ public final class WOWCache extends AbstractWriteCache
       }
 
       // Close on the commitExecutor() thread without dropping registration or pending ownership.
-      closePageFileHandle(fileId, intId);
+      closePageFileHandle(fileId, intFileId);
       return null;
     });
   }
 
-  private void closePageFileHandle(long fileId, int intId) {
+  private void closePageFileHandle(long fileId, int intFileId) {
     if (!files.close(fileId)) {
-      throw FileLifecycleStep.closeInUse(storageName, intId);
+      throw FileLifecycleStep.closeInUse(storageName, intFileId);
     }
   }
 
@@ -3624,13 +3815,13 @@ public final class WOWCache extends AbstractWriteCache
       // Deleted map entries never authorize creation of layout 28 files.
       return null;
     }
-    final var intId = extractFileId(fileId);
+    final var intFileId = extractFileId(fileId);
     filesLock.acquireWriteLock();
     try {
       checkForClose();
 
       for (final var entry : nameIdMap.entrySet()) {
-        if (entry.getValue() == -intId) {
+        if (entry.getValue() == -intFileId) {
           addFile(entry.getKey(), fileId);
           return entry.getKey();
         }
@@ -3653,17 +3844,17 @@ public final class WOWCache extends AbstractWriteCache
     try {
       checkForClose();
 
-      for (final var intId : liveFileIds()) {
-        if (intId < 0) {
+      for (final var intFileId : liveFileIds()) {
+        if (intFileId < 0) {
           continue;
         }
         // Pending work can materialize here. Never pin a verification handle across flush.
-        flush(intId);
-        if (!hasDiskFile(intId)) {
+        flush(intFileId);
+        if (!hasDiskFile(intFileId)) {
           continue;
         }
 
-        checkFileStoredPages(commandOutputListener, notificationTimeOut, errors, intId);
+        checkFileStoredPages(commandOutputListener, notificationTimeOut, errors, intFileId);
       }
 
       return errors.toArray(new PageDataVerificationError[0]);
@@ -3679,10 +3870,10 @@ public final class WOWCache extends AbstractWriteCache
       final CommandOutputListener commandOutputListener,
       @SuppressWarnings("SameParameterValue") final int notificationTimeOut,
       final List<PageDataVerificationError> errors,
-      final Integer intId)
+      final Integer intFileId)
       throws java.lang.InterruptedException {
     boolean fileIsCorrect;
-    final var externalId = composeFileId(id, intId);
+    final var externalId = composeFileId(id, intFileId);
     final var entry = files.acquire(externalId);
     final var fileClassic = entry.get();
     final var fileName = fileNameById(externalId);
@@ -3699,7 +3890,7 @@ public final class WOWCache extends AbstractWriteCache
 
       var time = System.currentTimeMillis();
 
-      final var state = logicalState(intId);
+      final var state = logicalState(intFileId);
       final var filledUpTo = state == null ? fileClassic.getFileSize()
           : state.diskExtent() * pageSize;
       fileIsCorrect = true;
@@ -3802,6 +3993,59 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
+  @Nullable private Throwable awaitDeletionBarrierAndReleaseHiddenHandles(
+      FileLifecycleStep step, LongArrayList result) throws IOException {
+    FileLifecycleStep.requireCaller(commitExecutor());
+    try {
+      step.await(submitDeletionBarrier());
+    } catch (java.util.concurrent.RejectedExecutionException rejection) {
+      throw BaseException.wrapException(
+          new WriteCacheException(storageName, "Storage deletion barrier was rejected"),
+          rejection, storageName);
+    }
+
+    Throwable failure = null;
+    filesLock.acquireWriteLock();
+    try {
+      checkForClose();
+      for (int internalId : logicalFiles.hiddenIds()) {
+        final long fileId = externalFileId(internalId);
+        if (files.get(fileId) != null) {
+          try {
+            // If close fails, leave the handle registered and continue with the remaining ids.
+            closeHiddenHandle(fileId);
+            files.remove(fileId);
+            result.add(fileId);
+          } catch (RuntimeException | Error cleanupFailure) {
+            failure = accumulateDeletionFailure(failure, cleanupFailure);
+          }
+        }
+      }
+    } finally {
+      filesLock.releaseWriteLock();
+    }
+    return failure;
+  }
+
+  @Nullable private static Throwable accumulateDeletionFailure(
+      @Nullable Throwable first, @Nullable Throwable later) {
+    if (first == null) {
+      return later;
+    }
+    if (later != null && first != later) {
+      first.addSuppressed(later);
+    }
+    return first;
+  }
+
+  Future<?> submitDeletionBarrier() {
+    return commitExecutor().submit(() -> {
+      // This task does no work. The writer runs tasks in order.
+      // When this task finishes, every task accepted before it has finished.
+      // That includes a periodic cycle still deleting files after an interrupted stopFlush().
+    });
+  }
+
   @Override
   public long[] delete() throws IOException {
     // Stop the periodic flush FIRST so the single-threaded commitExecutor is free
@@ -3810,9 +4054,46 @@ public final class WOWCache extends AbstractWriteCache
     // a PeriodicFlushTask occupying the same single-threaded executor cannot
     // complete (e.g., stuck in writePageChunksToFiles retry loop or waiting on a
     // resource held by the main thread).
-    stopFlush();
-
     final var result = new LongArrayList(1_024);
+    // Report a barrier wait interruption only after cleanup. In particular, do not let
+    // a hidden handle failure or a barrier wait interruption skip healthy live files.
+    try (var step = logicalFiles == null ? null
+        : new FileLifecycleStep(storageName, "Storage deletion barrier")) {
+      Throwable failure = null;
+      try {
+        stopFlush();
+      } catch (RuntimeException | Error stopFailure) {
+        failure = stopFailure;
+      }
+
+      final boolean stopped = failure == null;
+      try {
+        if (step != null) {
+          // Even a failed stop can leave a pass in flight. Drain accepted writer work
+          // before releasing this storage's hidden handles.
+          failure = accumulateDeletionFailure(failure,
+              awaitDeletionBarrierAndReleaseHiddenHandles(step, result));
+        }
+        if (stopped) {
+          deleteLiveFilesAndMetadata(result);
+        }
+      } catch (IOException | RuntimeException | Error later) {
+        failure = accumulateDeletionFailure(failure, later);
+      }
+
+      switch (failure) {
+        case null -> {
+          return result.toLongArray();
+        }
+        case IOException io -> throw io;
+        case RuntimeException runtime -> throw runtime;
+        case Error error -> throw error;
+        default -> throw new AssertionError(failure);
+      }
+    }
+  }
+
+  private void deleteLiveFilesAndMetadata(LongArrayList result) throws IOException {
     filesLock.acquireWriteLock();
     try {
       checkForClose();
@@ -3860,19 +4141,17 @@ public final class WOWCache extends AbstractWriteCache
     }
 
     doubleWriteLog.close();
-
-    return result.toLongArray();
   }
 
   @Override
   public String fileNameById(final long fileId) {
-    final var intId = extractFileId(fileId);
+    final var intFileId = extractFileId(fileId);
 
     if (logicalFiles != null) {
-      var state = logicalFiles.live(intId);
+      var state = logicalFiles.live(intFileId);
       return state == null ? null : PageFileNames.layout28(state.identity());
     }
-    return idNameMap.get(intId);
+    return idNameMap.get(intFileId);
   }
 
   @Nullable @Override
@@ -4040,8 +4319,8 @@ public final class WOWCache extends AbstractWriteCache
 
   /**
    * Writes the current set of non-durable file IDs to the shadow-copy side file pair.
-   * When fsync is enabled, the write protocol is write shadow → fsync → write primary → fsync.
-   * When fsync is disabled, writes proceed without file synchronization.
+   * Writes shadow first unless the shadow is the only readable copy. Forces each copy
+   * before continuing when fsync is enabled.
    *
    * <p>Format: {@code [4 bytes version][8 bytes xxHash64][4 bytes count][count × 4 bytes fileId]}
    *
@@ -4052,7 +4331,7 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   private void writeNonDurableRegistry(IntOpenHashSet currentSet) throws IOException {
-    // A partial write can make recovery use the shadow without removed IDs. Withdraw their
+    // A partial save can make recovery read a copy without removed IDs. Withdraw their
     // creation evidence before I/O, but authorize added IDs only after both writes succeed.
     final var retainedSavedSet = new IntOpenHashSet(savedNonDurableFileIds);
     retainedSavedSet.retainAll(currentSet);
@@ -4101,37 +4380,32 @@ public final class WOWCache extends AbstractWriteCache
 
     buffer.rewind();
 
-    // Write shadow first, then primary
-    final var shadowPath = storagePath.resolve(NON_DURABLE_FILES_SHADOW);
-    nonDurableRegistrySaveIncomplete = true;
-    try (final var channel =
-        FileChannel.open(
-            shadowPath,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.WRITE,
-            StandardOpenOption.TRUNCATE_EXISTING)) {
-      IOUtils.writeByteBuffer(buffer, channel, 0);
-      if (callFsync) {
-        channel.force(true);
-      }
-    }
-
-    buffer.rewind();
-
     final var primaryPath = storagePath.resolve(NON_DURABLE_FILES);
-    try (final var channel =
-        FileChannel.open(
-            primaryPath,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.WRITE,
-            StandardOpenOption.TRUNCATE_EXISTING)) {
-      IOUtils.writeByteBuffer(buffer, channel, 0);
-      if (callFsync) {
-        channel.force(true);
-      }
-    }
+    final var shadowPath = storagePath.resolve(NON_DURABLE_FILES_SHADOW);
+    // A failed write can leave complete bytes. Check readability before choosing a target.
+    final var primaryFirst = nonDurableRegistrySaveIncomplete
+        && readNonDurableRegistryFile(primaryPath) == null
+        && readNonDurableRegistryFile(shadowPath) != null;
+    nonDurableRegistrySaveIncomplete = true;
+    writeNonDurableRegistryFile(primaryFirst ? primaryPath : shadowPath, buffer);
+    buffer.rewind();
+    writeNonDurableRegistryFile(primaryFirst ? shadowPath : primaryPath, buffer);
     savedNonDurableFileIds = currentSet;
     nonDurableRegistrySaveIncomplete = false;
+  }
+
+  private void writeNonDurableRegistryFile(Path path, ByteBuffer buffer) throws IOException {
+    try (final var channel =
+        FileChannel.open(
+            path,
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.TRUNCATE_EXISTING)) {
+      IOUtils.writeByteBuffer(buffer, channel, 0);
+      if (callFsync) {
+        channel.force(true);
+      }
+    }
   }
 
   /**
@@ -4147,13 +4421,14 @@ public final class WOWCache extends AbstractWriteCache
     final var primaryPath = storagePath.resolve(NON_DURABLE_FILES);
     final var shadowPath = storagePath.resolve(NON_DURABLE_FILES_SHADOW);
 
-    var result = readNonDurableRegistryFile(primaryPath);
+    var result = tryReadNonDurableRegistryFile(primaryPath);
     if (result != null) {
       return result;
     }
 
-    result = readNonDurableRegistryFile(shadowPath);
+    result = tryReadNonDurableRegistryFile(shadowPath);
     if (result != null) {
+      nonDurableRegistrySaveIncomplete = true;
       return result;
     }
 
@@ -4161,17 +4436,18 @@ public final class WOWCache extends AbstractWriteCache
     return new IntOpenHashSet();
   }
 
-  /**
-   * Attempts to read non-durable file IDs from a single side file. Returns null if the file
-   * does not exist, is too small, or has an invalid xxHash.
-   */
-  private IntOpenHashSet readNonDurableRegistryFile(final Path path) {
-    if (!Files.exists(path)) {
+  private IntOpenHashSet tryReadNonDurableRegistryFile(Path path) {
+    try {
+      return readNonDurableRegistryFile(path);
+    } catch (IOException e) {
+      logger.warn("Failed to read non-durable registry file {}", path, e);
       return null;
     }
+  }
 
-    try (final var channel =
-        FileChannel.open(path, StandardOpenOption.READ)) {
+  // Absence and invalid contents are distinct from an I/O error during validation.
+  private IntOpenHashSet readNonDurableRegistryFile(Path path) throws IOException {
+    try (final var channel = FileChannel.open(path, StandardOpenOption.READ)) {
       final var size = channel.size();
 
       // Minimum valid size: version(4) + hash(8) + count(4) = 16 bytes
@@ -4236,8 +4512,7 @@ public final class WOWCache extends AbstractWriteCache
       }
 
       return result;
-    } catch (final IOException e) {
-      logger.warn("Failed to read non-durable registry file {}", path, e);
+    } catch (NoSuchFileException absent) {
       return null;
     }
   }
@@ -4799,14 +5074,6 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
-  @Nullable private CachePointer loadFileContent(
-      final int internalFileId, final long pageIndex, final boolean verifyChecksums)
-      throws IOException {
-    final var state = logicalState(internalFileId);
-    return loadFileContent(internalFileId, pageIndex, verifyChecksums, false,
-        state == null ? -1 : state.diskExtent());
-  }
-
   /**
    * Rebuilding is allowed only for a declared page loaded for crash replay writes.
    * A negative extent selects legacy file-size checks.
@@ -4989,7 +5256,7 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   private void addMagicChecksumAndEncryption(
-      final int intId, final int pageIndex, final ByteBuffer buffer) {
+      final int intFileId, final int pageIndex, final ByteBuffer buffer) {
     assert buffer.order() == ByteOrder.nativeOrder();
 
     if (checksumMode != ChecksumMode.Off) {
@@ -5015,7 +5282,7 @@ public final class WOWCache extends AbstractWriteCache
       }
 
       buffer.putLong(MAGIC_NUMBER_OFFSET, magicNumber);
-      doEncryptionDecryption(intId, pageIndex, Cipher.ENCRYPT_MODE, buffer, updateCounter);
+      doEncryptionDecryption(intFileId, pageIndex, Cipher.ENCRYPT_MODE, buffer, updateCounter);
     } else {
       buffer.putLong(
           MAGIC_NUMBER_OFFSET,
@@ -5026,7 +5293,7 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   private void doEncryptionDecryption(
-      final int intId,
+      final int intFileId,
       final int pageIndex,
       final int mode,
       final ByteBuffer buffer,
@@ -5043,7 +5310,7 @@ public final class WOWCache extends AbstractWriteCache
 
       for (var i = 0; i < IntegerSerializer.INT_SIZE; i++) {
         updatedIv[i + IntegerSerializer.INT_SIZE] =
-            (byte) (iv[i + IntegerSerializer.INT_SIZE] ^ ((intId >>> i) & 0xFF));
+            (byte) (iv[i + IntegerSerializer.INT_SIZE] ^ ((intFileId >>> i) & 0xFF));
       }
 
       for (var i = 0; i < LongSerializer.LONG_SIZE - 1; i++) {
@@ -5078,7 +5345,7 @@ public final class WOWCache extends AbstractWriteCache
 
   @SuppressWarnings("BooleanMethodIsAlwaysInverted")
   private boolean verifyMagicChecksumAndDecryptPage(
-      final ByteBuffer buffer, final int intId, final long pageIndex) {
+      final ByteBuffer buffer, final int intFileId, final long pageIndex) {
     assert buffer.order() == ByteOrder.nativeOrder();
 
     buffer.position(MAGIC_NUMBER_OFFSET);
@@ -5095,7 +5362,7 @@ public final class WOWCache extends AbstractWriteCache
 
       if (aesKey != null && (magicNumber & 0xFF) == MAGIC_NUMBER_WITHOUT_CHECKSUM_ENCRYPTED) {
         doEncryptionDecryption(
-            intId, (int) pageIndex, Cipher.DECRYPT_MODE, buffer, magicNumber >>> 8);
+            intFileId, (int) pageIndex, Cipher.DECRYPT_MODE, buffer, magicNumber >>> 8);
       }
 
       return true;
@@ -5103,7 +5370,7 @@ public final class WOWCache extends AbstractWriteCache
 
     if (aesKey != null && (magicNumber & 0xFF) == MAGIC_NUMBER_WITH_CHECKSUM_ENCRYPTED) {
       doEncryptionDecryption(
-          intId, (int) pageIndex, Cipher.DECRYPT_MODE, buffer, magicNumber >>> 8);
+          intFileId, (int) pageIndex, Cipher.DECRYPT_MODE, buffer, magicNumber >>> 8);
     }
 
     buffer.position(CHECKSUM_OFFSET);
@@ -5133,7 +5400,7 @@ public final class WOWCache extends AbstractWriteCache
     if (!callFsync) {
       return;
     }
-    for (int fileId : logicalFiles == null ? idNameMap.keySet() : liveFileIds()) {
+    for (int fileId : logicalFiles == null ? idNameMap.keySet() : fileIdsIncludingHidden()) {
       if (fileId < 0 || nonDurableFileIds.contains(fileId)) {
         continue;
       }
@@ -5158,8 +5425,8 @@ public final class WOWCache extends AbstractWriteCache
     }
     if (callFsync) {
       for (int intFileId : logicalFiles == null
-          ? idNameMap.keySet() : liveFileIds()) {
-        if (intFileId >= 0 && hasDiskFile(intFileId)) {
+          ? idNameMap.keySet() : fileIdsIncludingHidden()) {
+        if (intFileId >= 0 && (isHiddenFile(intFileId) || hasDiskFile(intFileId))) {
           final var extFileId = externalFileId(intFileId);
 
           final var fileEntry = files.acquire(extFileId);
@@ -5346,12 +5613,16 @@ public final class WOWCache extends AbstractWriteCache
           // modifications to this page key.
           pagePointer.decrementWritersReferrer();
 
-          final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
-          try {
+          if (logicalFiles == null) {
             entryIterator.remove();
-            cachedPageCoverage.remove(pageKey.fileId, pageKey.pageIndex);
-          } finally {
-            coverageLock.unlock();
+          } else {
+            final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
+            try {
+              entryIterator.remove();
+              cachedPageCoverage.remove(pageKey.fileId, pageKey.pageIndex);
+            } finally {
+              coverageLock.unlock();
+            }
           }
         } finally {
           groupLock.unlock();
@@ -5580,6 +5851,8 @@ public final class WOWCache extends AbstractWriteCache
     // Copying removes dirty entries, but images stay cached until the final write. Exclude
     // those images from later segment passes that probe cached publication barriers.
     final var selectedPages = new HashSet<PageKey>();
+    // Share the allowance across plans, including visits to pages copied by earlier plans.
+    long coverageBudget = pagesFlushLimit;
 
     var chunks = new ArrayList<ArrayList<WritePageContainer>>(16);
     var chunk = new ArrayList<WritePageContainer>(16);
@@ -5592,7 +5865,7 @@ public final class WOWCache extends AbstractWriteCache
     fileIdSizeMap.defaultReturnValue(-1);
 
     LogSequenceNumber maxFullLogLSN = null;
-    flushCycle : while (chunksSize < pagesFlushLimit) {
+    flushCycle : while (chunksSize < pagesFlushLimit && coverageBudget > 0) {
       final var segmentPages = localDirtyPagesBySegment.get(currentSegment);
 
       if (segmentPages == null) {
@@ -5664,10 +5937,11 @@ public final class WOWCache extends AbstractWriteCache
       long lastFileId = -1;
 
       if (logicalFiles != null) {
-        final var protectedKeys =
-            precedingCachedPages(pageKeysToFlush, pagesFlushLimit - chunksSize, selectedPages);
+        final var plan = precedingCachedPages(
+            pageKeysToFlush, pagesFlushLimit - chunksSize, coverageBudget, selectedPages);
+        coverageBudget = plan.remainingVisits();
         pageKeysToFlush.clear();
-        for (final var protectedKeysIterator = protectedKeys.iterator();
+        for (final var protectedKeysIterator = plan.keys().iterator();
             protectedKeysIterator.hasNext()
                 && pageKeysToFlush.size() < pagesFlushLimit - chunksSize;) {
           pageKeysToFlush.add(protectedKeysIterator.next());
@@ -6216,12 +6490,16 @@ public final class WOWCache extends AbstractWriteCache
             if (pageFrame != null && pageFrame.validate(chunkPage.pageStamp)
                 && isPagePublished(pointer)) {
               final CachePointer removed;
-              final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
-              try {
+              if (logicalFiles == null) {
                 removed = writeCachePages.remove(pageKey);
-                cachedPageCoverage.remove(pageKey.fileId, pageKey.pageIndex);
-              } finally {
-                coverageLock.unlock();
+              } else {
+                final var coverageLock = cachedPageCoverage.acquireExclusiveLock(pageKey.fileId);
+                try {
+                  removed = writeCachePages.remove(pageKey);
+                  cachedPageCoverage.remove(pageKey.fileId, pageKey.pageIndex);
+                } finally {
+                  coverageLock.unlock();
+                }
               }
               if (removed == null) {
                 throw new IllegalStateException("Page is not found in write cache");
@@ -6317,7 +6595,7 @@ public final class WOWCache extends AbstractWriteCache
 
         final int internalId = extractFileId(entry.getLongKey());
         final var state = logicalFiles == null ? null
-            : classifyPageFile(internalId, lifetimeToken(internalId));
+            : classifyPageFile(internalId);
         if (logicalFiles != null) {
           if (state == null) {
             entry = null;
@@ -6499,11 +6777,18 @@ public final class WOWCache extends AbstractWriteCache
 
   private void writeMaterializedBlank(int internalId, int pageIndex,
       LogicalPageFileTable.Extents token) {
-    if (stopFlush || flushError != null || !logicalFiles.isCurrent(internalId, token)) {
+    if (stopFlush || flushError != null) {
       return;
     }
     try {
-      final var state = classifyPageFile(internalId, token);
+      final var current = logicalFiles.state(internalId);
+      if (current == null) {
+        throw pageFileFailure("Missing live page-file registration " + internalId);
+      }
+      if (current.kind() != LogicalPageFileTable.Kind.LIVE || current.extents() != token) {
+        return;
+      }
+      final var state = classifyPageFile(internalId);
       if (state == null || state.diskExtent() > pageIndex) {
         return;
       }
@@ -6637,32 +6922,49 @@ public final class WOWCache extends AbstractWriteCache
       int internalFileId, LogicalPageFileTable.Extents token, long completedPrefix) {
   }
 
+  private record SelectionPlan(TreeSet<PageKey> keys, long remainingVisits) {
+  }
+
   /**
-   * Includes cached publication barriers in the protected copy phase, even when the read cache
-   * still owns them or their WAL segment is newer than the selected upper page.
+   * Keeps dirty seeds and includes their cached predecessors, even when the read cache still
+   * owns a predecessor or its WAL segment is newer. Every copy lookup is for a seed or a
+   * visited coverage entry.
    */
-  private TreeSet<PageKey> precedingCachedPages(Iterable<PageKey> selected, long limit,
-      Set<PageKey> alreadySelected) {
+  private SelectionPlan precedingCachedPages(Iterable<PageKey> selected, long seedLimit,
+      long remainingVisits, Set<PageKey> alreadySelected) {
     final var result = new TreeSet<PageKey>();
-    final var upperByFile = new Int2LongOpenHashMap();
+    final var upperByFile = new TreeMap<Integer, Long>();
     for (final var key : selected) {
-      result.add(key);
-      upperByFile.merge(key.fileId, key.pageIndex, Math::max);
-      if (result.size() >= limit) {
+      if (result.size() >= seedLimit) {
         break;
       }
+      result.add(key);
+      upperByFile.merge(key.fileId, key.pageIndex, Math::max);
     }
-    // Probe only unpublished positions below this bounded selection, not unrelated cached pages.
-    for (final var entry : upperByFile.int2LongEntrySet()) {
-      final int fileId = entry.getIntKey();
-      for (long page = logicalState(fileId).diskExtent(); page < entry.getLongValue(); page++) {
+    for (final var entry : upperByFile.entrySet()) {
+      final int fileId = entry.getKey();
+      final long upper = entry.getValue();
+      final var state = logicalState(fileId);
+      if (state == null || state.diskExtent() >= upper) {
+        continue;
+      }
+      final var pages = cachedPageCoverage.scanThrough(
+          fileId, state.extents(), state.diskExtent(), upper, remainingVisits);
+      for (final long page : pages) {
         final var key = new PageKey(fileId, page);
-        if (!alreadySelected.contains(key) && writeCachePages.containsKey(key)) {
+        if (page < upper && !alreadySelected.contains(key)) {
           result.add(key);
         }
       }
+      remainingVisits -= pages.size();
+      if (remainingVisits == 0) {
+        // Only the prefix up to the last visited entry (or upper seed) is proven.
+        final long last = Math.min(upper, pages.getLast());
+        result.tailSet(new PageKey(fileId, last), false).clear();
+        break;
+      }
     }
-    return result;
+    return new SelectionPlan(result, remainingVisits);
   }
 
   private void flushExclusiveWriteCache(final CountDownLatch latch, long pagesToFlushLimit)
@@ -6715,8 +7017,12 @@ public final class WOWCache extends AbstractWriteCache
     long lastFileId = -1;
     long lastPageIndex = -1;
 
+    // Reserve visits for the exclusive seeds and for read-cache-owned predecessors. The
+    // exclusive count bounds the seeds, but does not include those predecessors.
     var iterator = (logicalFiles == null ? exclusiveWritePages
-        : precedingCachedPages(exclusiveWritePages, pagesToFlushLimit, Set.of())).iterator();
+        : precedingCachedPages(exclusiveWritePages, pagesToFlushLimit,
+            2 * Math.min(pagesToFlushLimit, Long.MAX_VALUE / 2), Set.of()).keys())
+        .iterator();
     flushCycle : while (flushedPages < pagesToFlushLimit) {
       // if nothing to flush we should add the last gathered chunk and stop cycle.
       if (!iterator.hasNext()) {
@@ -6972,10 +7278,10 @@ public final class WOWCache extends AbstractWriteCache
 
   public Void executeFileFlush(IntOpenHashSet fileIdSet)
       throws java.lang.InterruptedException, IOException {
-    return doExecuteFileFlush(fileIdSet);
+    return doExecuteFileFlush(fileIdSet, false);
   }
 
-  private Void doExecuteFileFlush(IntOpenHashSet fileIdSet)
+  private Void doExecuteFileFlush(IntOpenHashSet fileIdSet, boolean terminalClose)
       throws java.lang.InterruptedException, IOException {
     if (flushError != null) {
       // A file flush is the synchronization barrier before a full checkpoint cuts WAL.
@@ -6990,6 +7296,31 @@ public final class WOWCache extends AbstractWriteCache
               iAdditionalArgs);
       throw new IOException("File flush cannot complete because a write failure is latched",
           flushError);
+    }
+
+    if (logicalFiles != null && !fileIdSet.isEmpty()) {
+      final var selectedIds = new IntOpenHashSet(fileIdSet);
+      var iterator = selectedIds.intIterator();
+      while (iterator.hasNext()) {
+        final int internalId = iterator.nextInt();
+        final var state = logicalFiles.state(internalId);
+        if (state == null) {
+          final var failure = new PageFileFailure(
+              "Missing live page-file registration " + internalId);
+          // Reject the barrier without poisoning the writer unless it has page work to do.
+          if (writeCachePages.keySet().stream().anyMatch(key -> key.fileId == internalId)) {
+            latchFlushError(failure);
+          }
+          throw failure;
+        }
+        if (state.kind() != LogicalPageFileTable.Kind.LIVE) {
+          iterator.remove();
+        }
+      }
+      if (selectedIds.isEmpty()) {
+        return null;
+      }
+      fileIdSet = selectedIds;
     }
 
     // Only flush WAL if at least one file in the set is durable. Non-durable
@@ -7078,35 +7409,167 @@ public final class WOWCache extends AbstractWriteCache
       throw new IOException("Page flush failed", flushError);
     }
 
-    if (callFsync) {
+    // Terminal close tolerates rows with no handle when no page writes or retention remain.
+    // It still checks page write failures above and retained pages at its final barrier.
+    if (callFsync || (!terminalClose && logicalFiles != null)) {
       var fileIdIterator = fileIdSet.intIterator();
       while (fileIdIterator.hasNext()) {
         final var intFileId = fileIdIterator.nextInt();
-
-        // Non-durable files do not need fsync — skip to avoid unnecessary I/O.
-        // Use the same snapshot as the WAL-guard loop above for consistency.
-        if (localNonDurableFileIds.contains(intFileId)) {
+        final var state = logicalState(intFileId);
+        if (logicalFiles != null && (state == null || !state.diskPresent())) {
           continue;
         }
 
         final var finalId = composeFileId(id, intFileId);
-        final var entry = files.acquire(finalId);
-        // Silent skip is correct here: a file deleted concurrently with this flush has
-        // nothing left to fsync, so the null case is a benign no-op. Contrast
-        // writeValidPageInFile, which logs at WARN for the same null because there the
-        // missing file means an already-acknowledged page allocation lost its backing file.
-        if (entry != null) {
-          try {
-            pageRetentionState.synchronizeOnFlushExecutor(Set.of(finalId),
-                () -> entry.get().synch());
-          } finally {
-            files.release(entry);
+        // Even a flush with no cached pages must account for every materialized handle.
+        // Non-durable files and caches with fsync disabled do not force the handle.
+        if (!callFsync || localNonDurableFileIds.contains(intFileId)) {
+          if (!terminalClose && state != null && files.get(finalId) == null) {
+            throw pageFileFailure("Missing materialized page file " + intFileId);
           }
+          continue;
+        }
+
+        final var entry = files.acquire(finalId);
+        if (entry == null) {
+          if (!terminalClose && state != null) {
+            throw pageFileFailure("Missing materialized page file " + intFileId);
+          }
+          continue;
+        }
+        try {
+          pageRetentionState.synchronizeOnFlushExecutor(Set.of(finalId),
+              () -> entry.get().synch());
+        } finally {
+          files.release(entry);
         }
       }
     }
 
     return null;
+  }
+
+  private void finishExplicitFlush() throws IOException, InterruptedException {
+    // A stopped cache cannot start an explicit pass behind the storage deletion barrier.
+    if (!stopFlush) {
+      executeDeferredDeletes();
+    }
+  }
+
+  /**
+   * Forces the write-ahead log and runs the deferred delete pass before an in-place restore.
+   * Refuses restore if any page file is still hidden.
+   * The caller must not run on the writer thread.
+   * The caller must hold storage lifecycle exclusion through inventory capture.
+   */
+  public void prepareForInPlaceRestore() throws IOException {
+    if (logicalFiles == null) {
+      return;
+    }
+    FileLifecycleStep.requireCaller(commitExecutor());
+    try (var step = new FileLifecycleStep(storageName, "In-place restore preflight")) {
+      step.await(commitExecutor().submit(() -> {
+        writeAheadLog.flush();
+        executeDeferredDeletes();
+        if (!logicalFiles.hiddenIds().isEmpty()) {
+          throw new IOException("Cannot restore while a page-file drop is still hidden");
+        }
+        return null;
+      }));
+    }
+  }
+
+  private void executeDeferredDeletes() throws IOException, InterruptedException {
+    try {
+      deleteCoveredHiddenFiles();
+    } catch (IOException | RuntimeException | Error failure) {
+      latchFlushError(failure);
+      throw failure;
+    }
+  }
+
+  // Writer only. A foreground caller can hold filesLock while waiting for this work.
+  private void deleteCoveredHiddenFiles() throws IOException, InterruptedException {
+    if (logicalFiles == null) {
+      return;
+    }
+    checkDeferredDeleteInterruption();
+    final var hiddenIds = logicalFiles.hiddenIds();
+    if (!hiddenIds.isEmpty()) {
+      final var flushed = writeAheadLog.getFlushedLsn();
+      if (flushed != null) {
+        for (int internalId : hiddenIds) {
+          final var hidden = logicalFiles.hidden(internalId);
+          if (flushed.compareTo(hidden.dropEndLsn()) >= 0) {
+            deleteHiddenFile(internalId, hidden);
+          }
+        }
+      }
+    }
+    // Reading the forced position may be interrupted even when no file is eligible.
+    checkDeferredDeleteInterruption();
+  }
+
+  private void deleteHiddenFile(int internalId, LogicalPageFileTable.State hidden)
+      throws IOException, InterruptedException {
+    checkDeferredDeleteInterruption();
+    final long fileId = externalFileId(internalId);
+    final var path = storagePath.resolve(PageFileNames.layout28DiskName(hidden.identity()));
+    if (files.get(fileId) != null) {
+      // Propagate close failures even if the handle also restored the interrupt flag.
+      if (callFsync) {
+        // Explicit container close also retries a force missed by eviction. Only acknowledge
+        // successfully synchronized writes. Retention for unresolved writes stays in place.
+        pageRetentionState.synchronizeOnFlushExecutor(Set.of(fileId),
+            () -> closeHiddenHandle(fileId));
+      } else {
+        closeHiddenHandle(fileId);
+      }
+    }
+    // AsyncFile.close can finish despite interruption. Leave the closed handle registered
+    // until the next pass. Once removed, finish unlink and publication as one writer step.
+    checkDeferredDeleteInterruption();
+    files.remove(fileId, () -> {
+      pendingCreationHandles.remove(internalId);
+      final var refusal = unlinkHiddenFile(path);
+      // Publish before retention or logging, which can fail independently of unlink.
+      logicalFiles.finalizeHiddenDrop(internalId, hidden);
+      if (refusal == null) {
+        pageRetentionState.discardAfterRemoval(fileId, 0);
+      } else {
+        LogManager.instance().warn(this,
+            "%s: cannot unlink dropped page file %s (file id %d)", refusal,
+            storageName, path, fileId);
+      }
+    });
+  }
+
+  private void closeHiddenHandle(long fileId) {
+    if (!files.close(fileId)) {
+      throw new StorageException(storageName, "File is still in use: " + fileId);
+    }
+  }
+
+  private static void checkDeferredDeleteInterruption() throws InterruptedException {
+    if (Thread.currentThread().isInterrupted()) {
+      throw new InterruptedException("Deferred page-file deletion was interrupted");
+    }
+  }
+
+  @Nullable private Exception unlinkHiddenFile(Path path) {
+    try {
+      deleteHiddenPath(path);
+    } catch (NoSuchFileException missing) {
+      return null;
+    } catch (Exception refusal) {
+      // Any exception from the unlink call is a refusal. Finalize the drop without retrying.
+      return refusal;
+    }
+    return null;
+  }
+
+  void deleteHiddenPath(Path path) throws IOException {
+    Files.delete(path);
   }
 
   private static Cipher getCipherInstance() {
@@ -7127,13 +7590,16 @@ public final class WOWCache extends AbstractWriteCache
 
   @Nullable public RawPair<String, String> executeDeleteFile(long externalFileId)
       throws IOException, java.lang.InterruptedException {
-    return executeDeleteFile(externalFileId, false);
+    return executeDeleteFile(externalFileId, DeletePolicy.TASK);
   }
 
   @Nullable private RawPair<String, String> executeDeleteFile(long externalFileId,
-      boolean repairUnlinkFailure) throws IOException, InterruptedException {
+      DeletePolicy policy) throws IOException, InterruptedException {
     final var internalFileId = extractFileId(externalFileId);
     final var fileId = composeFileId(id, internalFileId);
+    if (isCommitDroppedFile(internalFileId)) {
+      return null;
+    }
 
     doRemoveCachePages(internalFileId, 0);
 
@@ -7155,18 +7621,24 @@ public final class WOWCache extends AbstractWriteCache
       final var removed = files.remove(fileId);
       final var owner = pendingCreationHandles.remove(internalFileId);
       final var file = removed != null ? removed : createFileHandle(name, internalFileId);
+      final Exception refusal;
       try {
-        file.delete();
-      } catch (NoSuchFileException missingFile) {
-        // A missing path still needs logical deletion.
-      } catch (IOException | RuntimeException | Error unlinkFailure) {
-        if (repairUnlinkFailure && removed != null) {
-          repairFailedUnlink(fileId, internalFileId, removed, owner, unlinkFailure);
+        refusal = unlinkPageFile(file, policy);
+      } catch (IOException | RuntimeException | Error failure) {
+        if (policy != DeletePolicy.TASK && removed != null) {
+          repairFailedUnlink(fileId, internalFileId, removed, owner, failure);
         }
-        throw unlinkFailure;
+        throw failure;
       }
-      pageRetentionState.discardAfterRemoval(fileId, 0);
+      if (refusal == null) {
+        pageRetentionState.discardAfterRemoval(fileId, 0);
+      }
       logicalFiles.delete(name, internalFileId);
+      if (refusal != null) {
+        LogManager.instance().warn(this,
+            "%s: cannot unlink dropped page file %s (file id %d)", refusal,
+            storageName, storagePath.resolve(file.getName()), fileId);
+      }
       // Preserve the removed-handle result for whole-database deletion inventory.
       // Layout 28 records deletion only in the logical table, never in the legacy map.
       return registered == null ? null : new RawPair<>(file.getName(), name);
@@ -7193,6 +7665,20 @@ public final class WOWCache extends AbstractWriteCache
       return new RawPair<>(fileClassic.getName(), name);
     }
 
+    return null;
+  }
+
+  @Nullable private static Exception unlinkPageFile(File file, DeletePolicy policy)
+      throws IOException, InterruptedException {
+    try {
+      if (policy == DeletePolicy.REPLAY) {
+        // Layout 28 admits only canonical AsyncFile handles.
+        return ((AsyncFile) file).deleteForReplay();
+      }
+      file.delete();
+    } catch (NoSuchFileException missing) {
+      // A missing path still needs logical deletion, even if close reports it.
+    }
     return null;
   }
 
@@ -7260,6 +7746,12 @@ public final class WOWCache extends AbstractWriteCache
       }
 
       try {
+        try {
+          deleteCoveredHiddenFiles();
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          return;
+        }
         if (writeCachePages.isEmpty()) {
           return;
         }

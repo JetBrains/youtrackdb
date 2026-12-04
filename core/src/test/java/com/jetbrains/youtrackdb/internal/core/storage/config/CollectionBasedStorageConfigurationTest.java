@@ -127,7 +127,7 @@ public class CollectionBasedStorageConfigurationTest {
     }
   }
 
-  /** Deleting a real configuration removes all six live registrations and disk backing files. */
+  /** Deleting a real configuration makes all six files undiscoverable by name and identifier. */
   @Test
   public void configurationDeleteRemovesAllSixFixedIdentities() throws Exception {
     for (var type : DatabaseType.values()) {
@@ -158,10 +158,7 @@ public class CollectionBasedStorageConfigurationTest {
             assertEquals(name, -1L, cache.fileIdByName(name));
             assertFalse(name, cache.files().containsKey(name));
             assertFalse(name, cache.exists(name));
-            if (type == DatabaseType.DISK) {
-              assertFalse(name, java.nio.file.Files.exists(
-                  root.resolve("selected").resolve(PageFileNames.layout28DiskName(identity))));
-            }
+            assertFalse(name, cache.exists(cache.externalFileId(identity.internalId())));
           }
         } finally {
           // The configuration is intentionally gone. Discard the storage instead of closing it,

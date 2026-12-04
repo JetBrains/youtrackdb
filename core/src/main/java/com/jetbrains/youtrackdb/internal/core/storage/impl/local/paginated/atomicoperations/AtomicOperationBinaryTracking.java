@@ -113,6 +113,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   private final Long2ObjectOpenHashMap<FileChanges> fileChanges = new Long2ObjectOpenHashMap<>();
   private final Object2LongOpenHashMap<String> newFileNamesId = new Object2LongOpenHashMap<>();
   private final LongOpenHashSet deletedFiles = new LongOpenHashSet();
+  private LongOpenHashSet cancelledNewFiles;
   // Positive committed-file IDs deleted by this operation.
   // Commit deletes the committed file from the cache.
   private final Object2LongOpenHashMap<String> deletedFileNameIdMap =
@@ -1225,6 +1226,11 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
         // Reuse cancelled a committed-file deletion. Deleting the replacement restores it.
         deletedFiles.add(fileId);
         deletedFileNameIdMap.put(fileChanges.fileName, fileId);
+      } else {
+        if (cancelledNewFiles == null) {
+          cancelledNewFiles = new LongOpenHashSet();
+        }
+        cancelledNewFiles.add(fileId);
       }
       if (fileChanges.isNew && suppliedBookings.containsKey(fileChanges.fileName)
           && fileChanges.eagerlyInstalledInCache) {
@@ -1308,6 +1314,9 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       assert !hasPendingOperations
           : "hasPendingOperations still true after flushPendingOperations in commitChanges";
 
+      // Only final drops of preexisting files whose deletion this loop logs belong here.
+      // A deletion record for a new file created and cancelled in this operation never qualifies.
+      LongOpenHashSet loggedDrops = null;
       var deletedFilesIterator = deletedFiles.longIterator();
       while (deletedFilesIterator.hasNext()) {
         final var deletedFileId = deletedFilesIterator.nextLong();
@@ -1319,6 +1328,12 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
           walUnitStarted = true;
         }
         writeAheadLog.log(new FileDeletedWALRecord(operationCommitTs, deletedFileId));
+        if (cancelledNewFiles == null || !cancelledNewFiles.contains(deletedFileId)) {
+          if (loggedDrops == null) {
+            loggedDrops = new LongOpenHashSet();
+          }
+          loggedDrops.add(deletedFileId);
+        }
       }
 
       final var commitPages = new CommitPageSet(fileChanges.size());
@@ -1482,7 +1497,11 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
         deletedFilesIterator = deletedFiles.longIterator();
         while (deletedFilesIterator.hasNext()) {
           var deletedFileId = deletedFilesIterator.nextLong();
-          readCache.deleteFile(deletedFileId, writeCache);
+          if (loggedDrops != null && loggedDrops.contains(deletedFileId)) {
+            readCache.deleteFile(deletedFileId, writeCache, txEndLsn);
+          } else {
+            readCache.deleteFile(deletedFileId, writeCache);
+          }
         }
 
         for (final var fileChangesEntry : fileChanges.long2ObjectEntrySet()) {

@@ -12,16 +12,17 @@ import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Layout 28 disk-cache logical inventory. Callers supply existing file or lifecycle exclusion.
- * Lookups never probe disk. Reservations and deletions are distinct session-only states.
+ * Lookups never probe disk. Reservations, hides and deletions are session-only states.
  */
 final class LogicalPageFileTable {
 
   enum Kind {
-    LIVE, RESERVED, DELETED
+    LIVE, RESERVED, HIDDEN, DELETED
   }
 
   record State(PageFileIdentity identity, Extents extents,
-      boolean diskPresent, boolean nonDurable, Kind kind, LogSequenceNumber creationLsn) {
+      boolean diskPresent, boolean nonDurable, Kind kind, LogSequenceNumber creationLsn,
+      LogSequenceNumber dropEndLsn) {
 
     long logicalExtent() {
       return extents.logical.get();
@@ -64,6 +65,7 @@ final class LogicalPageFileTable {
   // executor deletion finishes, so inventory publication must also tolerate concurrent mutation.
   // Name lookups and background enumeration need no lock or copy.
   private final Map<String, Integer> liveNames = new ConcurrentHashMap<>();
+  private final java.util.Set<Integer> hiddenIds = ConcurrentHashMap.newKeySet();
 
   private record Inventory(long version, Map<String, Integer> snapshot) {
   }
@@ -96,6 +98,10 @@ final class LogicalPageFileTable {
     return liveNames.values();
   }
 
+  Collection<Integer> hiddenIds() {
+    return hiddenIds;
+  }
+
   List<String> deletedFiles() {
     return states.values().stream().filter(state -> state.kind() != Kind.LIVE)
         .map(state -> PageFileNames.layout28(state.identity())).toList();
@@ -117,11 +123,27 @@ final class LogicalPageFileTable {
   }
 
   void reserve(String name, int expectedId) {
-    put(name, expectedId, false, Kind.RESERVED);
+    put(name, expectedId, Kind.RESERVED, null);
   }
 
   void delete(String name, int expectedId) {
-    put(name, expectedId, false, Kind.DELETED);
+    put(name, expectedId, Kind.DELETED, null);
+  }
+
+  void finalizeAbsentDrop(String name, int expectedId, LogSequenceNumber dropEndLsn) {
+    put(name, expectedId, Kind.DELETED, dropEndLsn);
+  }
+
+  void finalizeHiddenDrop(int internalId, State hidden) {
+    // Hiding already removed the name. Publish DELETED only after all hidden membership
+    // cleanup so an admissible registration cannot race a later name or membership removal.
+    hiddenIds.remove(internalId);
+    states.put(internalId, new State(hidden.identity(), null, false, false, Kind.DELETED,
+        null, hidden.dropEndLsn()));
+  }
+
+  void hide(String name, int expectedId, LogSequenceNumber dropEndLsn) {
+    put(name, expectedId, Kind.HIDDEN, dropEndLsn);
   }
 
   void register(String name, int expectedId, boolean nonDurable) {
@@ -144,6 +166,7 @@ final class LogicalPageFileTable {
       boolean metadataOnly) {
     var identity = resolve(name, expectedId);
     states.compute(expectedId, (key, previous) -> {
+      requireNotHidden(expectedId, previous);
       boolean refresh = previous != null && previous.kind() == Kind.LIVE;
       var extents = refresh ? previous.extents() : new Extents(logicalExtent, diskExtent);
       // Metadata refresh and completion share this atomic update. Preserve published disk
@@ -153,7 +176,7 @@ final class LogicalPageFileTable {
         publishedDiskPresent = previous.diskPresent() || (!metadataOnly && diskPresent);
       }
       return new State(identity, extents, publishedDiskPresent,
-          nonDurable, Kind.LIVE, refresh ? previous.creationLsn() : creationLsn);
+          nonDurable, Kind.LIVE, refresh ? previous.creationLsn() : creationLsn, null);
     });
     if (liveNames.put(name, expectedId) == null) {
       invalidateInventory();
@@ -188,16 +211,25 @@ final class LogicalPageFileTable {
       token.writtenThrough(completedPrefix);
       published[0] = true;
       return new State(current.identity(), token, true, current.nonDurable(), Kind.LIVE,
-          current.creationLsn());
+          current.creationLsn(), null);
     });
     return published[0];
   }
 
-  private void put(String name, int expectedId, boolean nonDurable, Kind kind) {
+  private void put(String name, int expectedId, Kind kind, LogSequenceNumber dropEndLsn) {
     var identity = resolve(name, expectedId);
-    var previous = states.put(expectedId, new State(identity, null, false, nonDurable, kind, null));
-    if (previous != null && previous.kind() == Kind.LIVE) {
-      liveNames.remove(name);
+    states.compute(expectedId, (key, current) -> {
+      if (kind == Kind.RESERVED) {
+        requireNotHidden(expectedId, current);
+      }
+      return new State(identity, null, false, false, kind, null, dropEndLsn);
+    });
+    if (kind == Kind.HIDDEN) {
+      hiddenIds.add(expectedId);
+    } else {
+      hiddenIds.remove(expectedId);
+    }
+    if (liveNames.remove(name, expectedId)) {
       invalidateInventory();
     }
   }
@@ -205,6 +237,7 @@ final class LogicalPageFileTable {
   // Remove session membership without changing the physical file.
   void forget(int internalId) {
     var previous = states.remove(internalId);
+    hiddenIds.remove(internalId);
     if (previous != null) {
       liveNames.remove(PageFileNames.layout28(previous.identity()));
       invalidateInventory();
@@ -214,6 +247,10 @@ final class LogicalPageFileTable {
   State live(String name, int expectedId) {
     resolve(name, expectedId);
     return live(expectedId);
+  }
+
+  State state(int internalId) {
+    return states.get(internalId);
   }
 
   State live(int internalId) {
@@ -236,14 +273,26 @@ final class LogicalPageFileTable {
     return state != null && state.kind() == Kind.RESERVED;
   }
 
+  State hidden(int internalId) {
+    var state = states.get(internalId);
+    return state != null && state.kind() == Kind.HIDDEN ? state : null;
+  }
+
+  private static void requireNotHidden(int internalId, State state) {
+    if (state != null && state.kind() == Kind.HIDDEN) {
+      throw new IllegalStateException("Page file is hidden: " + internalId);
+    }
+  }
+
   boolean deleted(int internalId) {
     var state = states.get(internalId);
-    return state != null && state.kind() == Kind.DELETED;
+    return state != null && (state.kind() == Kind.DELETED || state.kind() == Kind.HIDDEN);
   }
 
   void clear() {
     states.clear();
     liveNames.clear();
+    hiddenIds.clear();
     invalidateInventory();
   }
 }
