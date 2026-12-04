@@ -89,6 +89,101 @@ public class WriteCommitDispatchTest extends DbTestBase {
   }
 
   @Test
+  public void listenerOwnedRecursionGuardAllowsOneCommitThroughAnotherSession() {
+    var insideNestedCommit = new boolean[1];
+    var outerTrackingId = new AtomicReference<String>();
+    var nestedTrackingId = new AtomicReference<String>();
+    var observed = new ArrayList<String>();
+    var listener = new TransactionMetricsListener() {
+      @Override
+      public void writeTransactionCommitted(TransactionDetails details, long start, long duration) {
+        if (insideNestedCommit[0]) {
+          observed.add("nested " + details.getTransactionTrackingId());
+          return;
+        }
+
+        outerTrackingId.set(details.getTransactionTrackingId());
+        observed.add("outer " + details.getTransactionTrackingId());
+        insideNestedCommit[0] = true;
+        try (var other = openDatabase()) {
+          var nested = other.begin();
+          nestedTrackingId.set(nested.getFallbackTrackingId());
+          other.newVertex("V").setProperty("listenerGuard", "nested");
+          other.commit();
+        } finally {
+          insideNestedCommit[0] = false;
+        }
+      }
+    };
+    YourTracks.registerGlobalTransactionListener(listener);
+    try {
+      var outer = session.begin();
+      var outerId = outer.getFallbackTrackingId();
+      session.newVertex("V").setProperty("listenerGuard", "outer");
+      session.commit();
+      assertThat(outerTrackingId.get()).isEqualTo(outerId);
+      assertThat(observed).containsExactly("outer " + outerId,
+          "nested " + nestedTrackingId.get());
+      assertThat(nestedTrackingId.get()).isNotEqualTo(outerId);
+      assertDurableListenerGuardVertices();
+    } finally {
+      YourTracks.removeGlobalTransactionListener(listener);
+    }
+  }
+
+  @Test
+  public void globalListenerCannotUseCommittingSessionOnEitherOutcome() {
+    var type = session.getMetadata().getSchema().createClass("GlobalGuard", 1);
+    type.createProperty("key", PropertyType.STRING).createIndex(SchemaClass.INDEX_TYPE.UNIQUE);
+    var results = new ArrayList<Throwable>();
+    var listener = new TransactionMetricsListener() {
+      private void probe() {
+        try {
+          session.exists(null);
+          results.add(null);
+        } catch (RuntimeException failure) {
+          results.add(failure);
+        }
+      }
+
+      @Override
+      public void writeTransactionCommitted(TransactionDetails details, long start, long duration) {
+        probe();
+      }
+
+      @Override
+      public void writeTransactionFailed(TransactionDetails details, long start, long duration,
+          Exception cause) {
+        probe();
+      }
+    };
+    YourTracks.registerGlobalTransactionListener(listener);
+    try {
+      session.begin();
+      session.newInstance("GlobalGuard").setProperty("key", "same");
+      session.commit();
+      session.begin();
+      session.newInstance("GlobalGuard").setProperty("key", "same");
+      assertThrows(RecordDuplicatedException.class, session::commit);
+      assertThat(results).hasSize(2).allSatisfy(failure -> assertThat(failure)
+          .isExactlyInstanceOf(IllegalStateException.class)
+          .hasMessage("Cannot use the committing session from a write-commit outcome listener"));
+    } finally {
+      YourTracks.removeGlobalTransactionListener(listener);
+    }
+  }
+
+  private void assertDurableListenerGuardVertices() {
+    session.beginReadOnly();
+    try (var rows = session.query("select listenerGuard from V")) {
+      assertThat(rows.stream().map(row -> (String) row.getProperty("listenerGuard")))
+          .containsExactlyInAnyOrder("outer", "nested");
+    } finally {
+      session.rollback();
+    }
+  }
+
+  @Test
   public void callbackDiagnosticAndAfterCommitFailuresDoNotUndoDurableWrite() {
     var events = new ArrayList<String>();
     session.registerListener(new SessionListener() {

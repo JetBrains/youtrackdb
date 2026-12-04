@@ -67,7 +67,7 @@ Otherwise it is the frontend transaction's numeric identifier.
 The metrics strategy checks for query listeners before installing a step.
 It checks the captured registry and configured listeners when a transaction is open.
 Before open, it checks the live registry and listeners configured for the next transaction.
-A sole transaction listener of `QueryMetricsListener.NO_OP` does not enable monitoring.
+A sole query listener of `QueryMetricsListener.NO_OP` does not enable monitoring.
 If monitoring is enabled, the metrics strategy uses the same inspection open as other
 traversal strategies. It calls the configured read-write behavior if the transaction is closed.
 If that behavior leaves the transaction closed, the strategy still installs the step.
@@ -103,9 +103,11 @@ Those errors propagate.
 ## Write-commit delivery
 
 Both session and Gremlin commits start measuring after commit veto checks and record preprocessing.
-At that point, the commit reads the attached listeners, tracking identifier and timing mode.
-Changes that a before-commit session callback makes to these settings affect this commit.
-A direct session commit with no attached settings uses `LIGHTWEIGHT` timing.
+At that point, the commit checks whether it has a listener recipient. It reads the tracking identifier
+and timing mode and starts measuring only when it has at least one recipient. It still checks
+listener membership when no listener is selected. Changes that a before-commit session callback
+makes to these settings affect this commit. A direct session commit with no attached settings uses
+`LIGHTWEIGHT` timing.
 Set the tracking identifier before the first operation if query and commit details must agree.
 
 Delivery visits the process-wide listeners captured at outer begin first.
@@ -135,10 +137,65 @@ If only transaction close fails, `commit()` throws the close exception after sto
 write and listeners receive success, without a rollback.
 Do not treat this exception as proof that the write did not happen.
 
-A commit listener must not work on the committing session. The database does not enforce this rule.
-A process-wide listener also sees writes that it commits through another session.
-Guard against recursion in the listener.
-Do not wait for schema changes from another thread while a successful commit holds the schema lock.
+A commit listener runs on the thread that commits the write. The following rules apply to that
+thread and to the session that commits the write.
+
+The listener cannot start or join a transaction on that session. It cannot run a query,
+execution plan, command or script. It cannot browse, load, create or delete records or check
+whether a record exists. It cannot use transaction helpers, commit, roll back or close the
+session.
+
+Calls that need a bound record cannot read or change its content. Examples include property
+reads, `toJSON`, reading a blob stream and `updateFromJSON`. Formatting a loaded entity with
+`toString` reads its content. Comparing it with a record identifier using `equals` loads a
+record. Both calls are rejected.
+
+The listener can read state the record already holds. Examples include identity, version, the
+dirty flag and the lazy loading flag (`isLazyLoad`). It can compare two records from the same
+session. The rule does not cover result sets, cursors or collection values obtained before commit.
+
+The engine does not check methods it uses only to build, fill or refresh records in memory.
+Examples include `fromStream` and `setDeserializedPropertyInternal`.
+A `fill` with `dirty` set to `false` also skips the check. It does not mark the record dirty.
+A listener must not call these methods. They can change the object in memory but do not change
+stored data.
+The engine rejects `fill` with `dirty` set to `true` as a record change.
+
+The transaction handle allows status reads. Only an active handle reports its nesting depth.
+It rejects other operations, including collection
+factories such as `newEmbeddedList`. The Gremlin transaction object rejects open, reopen,
+read-write, commit, rollback and close. It also rejects the first advance of a query on that
+session. A prepared traversal that needs neither database access nor query monitoring can
+still produce a value.
+
+A rejected call throws an `IllegalStateException` with no operation data. If the listener lets
+it escape, delivery logs only the listener class and failure class. Later listeners still run.
+The commit keeps its normal result.
+
+The listener can activate the session. It can read status and monitoring settings and change
+Gremlin transaction settings. Internal session methods outside the listed entries are not
+covered.
+
+TinkerPop status callbacks run outside this rule. When both notifications occur, the status
+callback follows write-commit delivery. Session after-commit and after-rollback listeners and
+record hooks also run outside the rule.
+
+Work through another session follows the normal database rules. A schema write on the listener
+thread fails if the outer transaction holds the schema lock. Do not wait for another thread to
+change the schema while holding that lock. A process-wide listener receives writes that it
+commits through another session. The listener must limit its own recursion.
+
+The rule does not cover closing a graph object. Closing a graph can call a covered close method
+or shut down the pool.
+
+Avoid shutting down the pool or database from a listener. Pool shutdown closes the pool and
+logs the committing session's refusal to close. The pool call returns normally. After a direct
+commit, close the session that refused shutdown to release its storage resources. The closed pool
+does not cause this close to fail. The session can still report its own close failure. Gremlin
+closes the session for the completed transaction, not one opened for a newer transaction.
+
+Shutdown from another thread is not rejected. Session teardown can wait until the commit ends.
+Database shutdown can close sessions during delivery.
 
 ## Thresholds and tracking values
 

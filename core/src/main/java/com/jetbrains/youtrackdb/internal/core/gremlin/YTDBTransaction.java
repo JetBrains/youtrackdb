@@ -144,6 +144,7 @@ public final class YTDBTransaction extends AbstractTransaction {
 
   /** Opens a transaction without making strategy inspection a caller operation. */
   public void readWriteForTraversalStrategy() {
+    checkCommitOutcomeListenerAccess();
     if (isOpen()) {
       return;
     }
@@ -163,12 +164,24 @@ public final class YTDBTransaction extends AbstractTransaction {
   }
 
   public void markTransactionControlBegin() {
+    checkCommitOutcomeListenerAccess();
     if (isOpen()) {
       transactionRole = TransactionRole.CALLER_ACTIVE;
     }
   }
 
+  public void checkCommitOutcomeListenerAccess() {
+    var session = activeSession;
+    if (session == null) {
+      session = graph.cachedSession(this);
+    }
+    if (session != null) {
+      session.checkCommitOutcomeListenerAccess();
+    }
+  }
+
   private void enterHelperScope() {
+    checkCommitOutcomeListenerAccess();
     helperScopeDepth++;
     if (isOpen()) {
       transactionRole = TransactionRole.CALLER_ACTIVE;
@@ -221,15 +234,23 @@ public final class YTDBTransaction extends AbstractTransaction {
 
   @Override
   protected void doClose() {
+    checkCommitOutcomeListenerAccess();
     closeConsumerInternal.accept(this);
   }
 
   @Override
   protected void doReadWrite() {
+    checkCommitOutcomeListenerAccess();
     readWriteConsumerInternal.accept(this);
     if (!strategyInspection && isOpen()) {
       transactionRole = TransactionRole.CALLER_ACTIVE;
     }
+  }
+
+  @Override
+  public void open() {
+    checkCommitOutcomeListenerAccess();
+    super.open();
   }
 
   @Override

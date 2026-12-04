@@ -288,6 +288,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   // subsequent volatile status read then observes that same transaction's current state. Owner-
   // thread reads are unaffected (program order); the write is tx-boundary-rare, so the cost is nil.
   private volatile FrontendTransaction currentTx;
+  private volatile Thread commitOutcomeListenerThread;
 
   private SharedContext sharedContext;
 
@@ -457,6 +458,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public void init(YouTrackDBConfigImpl config, SharedContext sharedContext) {
+    checkCommitOutcomeListenerAccess();
     this.sharedContext = sharedContext;
     activateOnCurrentThread();
     this.config = config;
@@ -770,6 +772,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public ResultSet query(String query, Object... args) {
+    checkCommitOutcomeListenerAccess();
     checkOpenness();
 
     assert assertIfNotActive();
@@ -780,7 +783,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
               "please move it to the afterCallbackXXX method");
     }
     try {
-      beginReadOnly();
+      beginReadOnlyAfterAdmission();
       currentTx.preProcessRecordsAndExecuteCallCallbacks();
       getSharedContext().getYouTrackDB().startCommand(null);
       try {
@@ -806,6 +809,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   public ResultSet query(String query, boolean syncTx, @SuppressWarnings("rawtypes") Map args)
       throws CommandSQLParsingException, CommandExecutionException {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -817,7 +821,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
               "please move it to the afterCallbackXXX method");
     }
 
-    beginReadOnly();
+    beginReadOnlyAfterAdmission();
     try {
       if (syncTx) {
         currentTx.preProcessRecordsAndExecuteCallCallbacks();
@@ -1893,6 +1897,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
       SQLStatement parsedStatement,
       Object args) {
 
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -1941,6 +1946,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public ResultSet computeScript(String language, String script, Object... args) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2001,6 +2007,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public ResultSet computeScript(String language, String script, Map<String, ?> args) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2046,6 +2053,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public ResultSet query(ExecutionPlan plan, Map<Object, Object> params) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2098,6 +2106,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public Blob newBlob(byte[] bytes) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2112,6 +2121,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public Blob newBlob() {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2132,6 +2142,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
    * @return new instance of entity.
    */
   public EntityImpl newInstance(final String className) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2162,6 +2173,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public EntityImpl newInternalInstance() {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2181,6 +2193,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public EdgeEntityImpl newEdgeInternal(final String className) {
+    checkCommitOutcomeListenerAccess();
     var cls = getMetadata().getImmutableSchemaSnapshot().getClass(className);
     if (cls == null) {
       throw new IllegalArgumentException("Class " + className + " not found");
@@ -2256,6 +2269,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public Edge newEdge(Vertex from, Vertex to, String type) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2470,6 +2484,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   @SuppressWarnings("unused")
   public Edge newRegularEdge(String iClassName, Vertex from, Vertex to) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2484,6 +2499,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public EmbeddedEntity newEmbeddedEntity(SchemaClass schemaClass) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2492,6 +2508,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public Vertex newVertex(final String className) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2516,6 +2533,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public EmbeddedEntity newEmbeddedEntity(String schemaClass) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2524,6 +2542,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public EmbeddedEntity newEmbeddedEntity() {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2544,12 +2563,14 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public void setNoTxMode() {
+    checkCommitOutcomeListenerAccess();
     if (!(currentTx instanceof FrontendTransactionNoTx)) {
       currentTx = new FrontendTransactionNoTx(this);
     }
   }
 
   public FrontendTransactionImpl begin() {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2559,11 +2580,16 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
       return (FrontendTransactionImpl) currentTx;
     }
 
-    begin(newTxInstance(FrontendTransactionImpl.generateTxId()));
+    beginAfterAdmission(newTxInstance(FrontendTransactionImpl.generateTxId()));
     return (FrontendTransactionImpl) currentTx;
   }
 
   public void beginReadOnly() {
+    checkCommitOutcomeListenerAccess();
+    beginReadOnlyAfterAdmission();
+  }
+
+  private void beginReadOnlyAfterAdmission() {
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2572,7 +2598,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
       return;
     }
 
-    begin(newReadOnlyTxInstance(FrontendTransactionImpl.generateTxId()));
+    beginAfterAdmission(newReadOnlyTxInstance(FrontendTransactionImpl.generateTxId()));
   }
 
   private void init() {
@@ -2594,6 +2620,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
    * @param record record to delete
    */
   public void delete(@Nonnull DBRecord record) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -2930,6 +2957,11 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public boolean executeExists(@Nonnull RID rid) {
+    checkCommitOutcomeListenerAccess();
+    return executeExistsAfterAdmission(rid);
+  }
+
+  private boolean executeExistsAfterAdmission(RID rid) {
     assert assertIfNotActive();
 
     checkOpenness();
@@ -3738,6 +3770,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
    * must have an open transaction; seeding loads records that ride the open user transaction.
    */
   public TxSchemaState ensureTxSchemaState() {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
     var tx = getTransactionInternal();
     assert tx.isActive()
@@ -4370,6 +4403,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   @Override
   public void close() {
+    checkCommitOutcomeListenerAccess();
     internalClose(false);
   }
 
@@ -4517,6 +4551,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   @Nonnull
   @SuppressWarnings({"unchecked", "TypeParameterUnusedInFormals"}) // Intentional convenience cast API
   public <RET extends DBRecord> RET load(final RID recordId) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -4525,11 +4560,37 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public boolean exists(RID rid) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
 
+    if (currentTx instanceof FrontendTransactionImpl tx) {
+      return existsAfterAdmission(tx, rid);
+    }
     return currentTx.exists(rid);
+  }
+
+  public boolean exists(FrontendTransactionImpl tx, RID rid) {
+    checkCommitOutcomeListenerAccess();
+    return existsAfterAdmission(tx, rid);
+  }
+
+  private boolean existsAfterAdmission(FrontendTransactionImpl tx, RID rid) {
+    tx.checkRecordLookupState(this);
+    final DBRecord txRecord = tx.getRecord(rid);
+    if (tx.isDeletedInTx(rid)) {
+      // If the record is marked as deleted in tx, getRecord returns null per its contract
+      assert txRecord == null
+          : "getRecord must return null for a record deleted in tx. RID: " + rid;
+      return false;
+    }
+
+    if (txRecord != null) {
+      return true;
+    }
+
+    return executeExistsAfterAdmission(rid);
   }
 
   public BinarySerializerFactory getSerializerFactory() {
@@ -4638,6 +4699,11 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   @SuppressWarnings("UnusedReturnValue")
   public int begin(FrontendTransactionImpl transaction) {
+    checkCommitOutcomeListenerAccess();
+    return beginAfterAdmission(transaction);
+  }
+
+  private int beginAfterAdmission(FrontendTransactionImpl transaction) {
     assert assertIfNotActive();
 
     // CHECK IT'S NOT INSIDE A HOOK
@@ -4679,6 +4745,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   @SuppressWarnings("TypeParameterUnusedInFormals") // Intentional convenience cast API
   public <T extends DBRecord> T createOrLoadRecordFromJson(String json) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -4688,6 +4755,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public Entity createOrLoadEntityFromJson(String json) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -4740,6 +4808,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   public RecordIteratorClass browseClass(@Nonnull String className, boolean iPolymorphic,
       boolean forwardDirection) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -4755,6 +4824,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   @SuppressWarnings("unused")
   public RecordIteratorClass browseClass(@Nonnull SchemaClass clz) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -4766,6 +4836,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   public <REC extends RecordAbstract> RecordIteratorCollection<REC> browseCollection(
       final String iCollectionName) {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -4904,6 +4975,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public Map<RID, RID> commit() {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -5004,6 +5076,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   }
 
   public void rollback() {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     checkOpenness();
@@ -5235,33 +5308,39 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   public <X extends Exception> void executeInTx(
       @Nonnull TxConsumer<Transaction, X> code) throws X {
+    checkCommitOutcomeListenerAccess();
     executeInTxInternal(code::accept);
   }
 
   @Nullable public <R, X extends Exception> R computeInTx(
       TxFunction<Transaction, R, X> supplier) throws X {
+    checkCommitOutcomeListenerAccess();
     return computeInTxInternal(supplier::apply);
   }
 
   public <T, X extends Exception> void executeInTxBatches(
       @Nonnull Iterator<T> iterator, int batchSize,
       TxBiConsumer<Transaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     executeInTxBatchesInternal(iterator, batchSize, consumer::accept);
   }
 
   public <T, X extends Exception> void executeInTxBatches(Iterator<T> iterator,
       TxBiConsumer<Transaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     executeInTxBatchesInternal(iterator, consumer::accept);
   }
 
   @SuppressWarnings("unused")
   public <T, X extends Exception> void executeInTxBatches(Stream<T> stream,
       TxBiConsumer<Transaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     executeInTxBatchesInternal(stream, consumer::accept);
   }
 
   public <X extends Exception> void executeInTxInternal(
       @Nonnull TxConsumer<FrontendTransactionImpl, X> code) throws X {
+    checkCommitOutcomeListenerAccess();
     if (currentTx.getStatus() == TXSTATUS.COMMITTING ||
         currentTx.getStatus() == TXSTATUS.ROLLBACKING) {
       throw new TransactionException(getDatabaseName(),
@@ -5280,11 +5359,13 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   public <T, X extends Exception> void executeInTxBatches(
       Iterable<T> iterable, int batchSize, TxBiConsumer<Transaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     executeInTxBatches(iterable.iterator(), batchSize, consumer);
   }
 
   public <T, X extends Exception> void forEachInTx(Iterator<T> iterator,
       TxBiConsumer<Transaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
     forEachInTx(iterator, (db, t) -> {
       consumer.accept(db, t);
@@ -5295,6 +5376,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   @SuppressWarnings("unused")
   public <T, X extends Exception> void forEachInTx(Iterable<T> iterable,
       TxBiConsumer<Transaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     forEachInTx(iterable.iterator(), consumer);
@@ -5303,6 +5385,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   @SuppressWarnings("unused")
   public <T, X extends Exception> void forEachInTx(Stream<T> stream,
       TxBiConsumer<Transaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     try (var s = stream) {
@@ -5312,6 +5395,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   public <T, X extends Exception> void forEachInTx(Iterator<T> iterator,
       TxBiFunction<Transaction, T, Boolean, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     var ok = false;
     assert assertIfNotActive();
 
@@ -5336,6 +5420,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   @SuppressWarnings("unused")
   public <T, X extends Exception> void forEachInTx(Iterable<T> iterable,
       TxBiFunction<Transaction, T, Boolean, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     forEachInTx(iterable.iterator(), consumer);
@@ -5344,6 +5429,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   @SuppressWarnings("unused")
   public <T, X extends Exception> void forEachInTx(Stream<T> stream,
       TxBiFunction<Transaction, T, Boolean, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     try (stream) {
@@ -5368,6 +5454,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   public <T, X extends Exception> void executeInTxBatchesInternal(
       @Nonnull Iterator<T> iterator, int batchSize,
       TxBiConsumer<FrontendTransaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     var ok = false;
     assert assertIfNotActive();
     var counter = 0;
@@ -5392,6 +5479,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   public <T, X extends Exception> void executeInTxBatchesInternal(
       Iterator<T> iterator, TxBiConsumer<FrontendTransaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     executeInTxBatchesInternal(
@@ -5402,6 +5490,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   public <T, X extends Exception> void executeInTxBatches(
       Iterable<T> iterable, TxBiConsumer<Transaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
     executeInTxBatches(
         iterable,
@@ -5412,6 +5501,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   @SuppressWarnings("unused")
   public <T, X extends Exception> void executeInTxBatches(
       Stream<T> stream, int batchSize, TxBiConsumer<Transaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     try (stream) {
@@ -5421,6 +5511,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   public <T, X extends Exception> void executeInTxBatchesInternal(Stream<T> stream,
       TxBiConsumer<FrontendTransaction, T, X> consumer) throws X {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
 
     try (stream) {
@@ -5430,6 +5521,7 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   public <R, X extends Exception> R computeInTxInternal(TxFunction<FrontendTransaction, R, X> code)
       throws X {
+    checkCommitOutcomeListenerAccess();
     assert assertIfNotActive();
     var ok = false;
     begin();
@@ -6319,6 +6411,23 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
 
   public boolean isTxActive() {
     return activeTxCount() > 0;
+  }
+
+  public void beginCommitOutcomeListenerDispatch() {
+    commitOutcomeListenerThread = Thread.currentThread();
+  }
+
+  public void endCommitOutcomeListenerDispatch() {
+    commitOutcomeListenerThread = null;
+  }
+
+  /** Rejects work that could re-enter this session from one of its write-commit callbacks. */
+  public void checkCommitOutcomeListenerAccess() {
+    var dispatchThread = commitOutcomeListenerThread;
+    if (dispatchThread != null && dispatchThread == Thread.currentThread()) {
+      throw new IllegalStateException(
+          "Cannot use the committing session from a write-commit outcome listener");
+    }
   }
 
   // --- Default methods migrated from DatabaseSessionEmbedded ---

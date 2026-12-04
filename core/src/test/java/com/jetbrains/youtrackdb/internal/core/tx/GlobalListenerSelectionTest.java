@@ -186,8 +186,15 @@ public class GlobalListenerSelectionTest extends DbTestBase {
   }
 
   @Test
-  public void beginInsideWriteCommitCallbackKeepsTheOuterCapture() {
-    assertTrue(YourTracks.registerGlobalQueryListener(firstQuery));
+  public void beginInsideWriteCommitCallbackIsRejectedWithoutChangingTheOuterCapture() {
+    checkRejectedBegin(false);
+    checkRejectedBegin(true);
+  }
+
+  private void checkRejectedBegin(boolean withGlobalQueryListener) {
+    if (withGlobalQueryListener) {
+      assertTrue(YourTracks.registerGlobalQueryListener(firstQuery));
+    }
     var before = GlobalMetricsListeners.snapshot();
     var callbackSession = spy(session);
     var storage = mock(AbstractStorage.class);
@@ -200,7 +207,7 @@ public class GlobalListenerSelectionTest extends DbTestBase {
     tx.setCustomData(DatabaseSessionEmbedded.TX_SCHEMA_STATE_KEY, new Object());
     doNothing().when(callbackSession).internalCommit(tx);
     record CallbackState(FrontendTransaction.TXSTATUS status, int nesting, boolean removed,
-        FrontendTransaction begun, GlobalMetricsListeners.Snapshot snapshot) {
+        RuntimeException rejection, GlobalMetricsListeners.Snapshot snapshot) {
     }
     var observed = new AtomicReference<CallbackState>();
     var listener = new TransactionMetricsListener() {
@@ -210,11 +217,16 @@ public class GlobalListenerSelectionTest extends DbTestBase {
         var status = tx.getStatus();
         var nesting = tx.amountOfNestedTxs();
         var removed = YourTracks.removeGlobalQueryListener(firstQuery);
-        var begun = callbackSession.begin();
-        observed.set(new CallbackState(status, nesting, removed, begun,
+        RuntimeException rejection = null;
+        try {
+          callbackSession.begin();
+          // Balance an incorrectly admitted begin so the outer commit can finish cleanup.
+          tx.txStartCounter--;
+        } catch (RuntimeException failure) {
+          rejection = failure;
+        }
+        observed.set(new CallbackState(status, nesting, removed, rejection,
             tx.globalListenerSnapshot()));
-        // Balance the reentrant begin so the original commit can finish its normal close.
-        tx.txStartCounter--;
       }
     };
 
@@ -228,8 +240,11 @@ public class GlobalListenerSelectionTest extends DbTestBase {
     var state = observed.get();
     assertEquals(FrontendTransaction.TXSTATUS.COMMITTING, state.status());
     assertEquals(0, state.nesting());
-    assertTrue(state.removed());
-    assertSame(tx, state.begun());
+    assertEquals(withGlobalQueryListener, state.removed());
+    assertTrue("the callback begin must be rejected", state.rejection() != null);
+    assertSame(IllegalStateException.class, state.rejection().getClass());
+    assertEquals("Cannot use the committing session from a write-commit outcome listener",
+        state.rejection().getMessage());
     assertSame(before, state.snapshot());
     assertSame(GlobalMetricsListeners.EMPTY, tx.globalListenerSnapshot());
   }

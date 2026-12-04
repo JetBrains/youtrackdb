@@ -558,22 +558,15 @@ public class FrontendTransactionImpl implements
 
   @Override
   public boolean exists(@Nonnull RID rid) {
+    return session.exists(this, rid);
+  }
+
+  public void checkRecordLookupState(DatabaseSessionEmbedded caller) {
+    if (caller != session) {
+      throw new IllegalArgumentException("Transaction belongs to another database session");
+    }
     assertOnOwningThread();
     checkTransactionValid();
-
-    final DBRecord txRecord = getRecord(rid);
-    if (isDeletedInTx(rid)) {
-      // If the record is marked as deleted in tx, getRecord returns null per its contract
-      assert txRecord == null
-          : "getRecord must return null for a record deleted in tx. RID: " + rid;
-      return false;
-    }
-
-    if (txRecord != null) {
-      return true;
-    }
-
-    return session.executeExists(rid);
   }
 
   @Override
@@ -894,8 +887,13 @@ public class FrontendTransactionImpl implements
     var endNanos = monitor.mode() == QueryMonitoringMode.LIGHTWEIGHT
         ? ticker().approximateNanoTime() : System.nanoTime();
     var durationNanos = endNanos - monitor.startNanos();
-    notifyCommitListeners(monitor.globals(), monitor, durationNanos, cause);
-    notifyCommitListeners(monitor.locals(), monitor, durationNanos, cause);
+    session.beginCommitOutcomeListenerDispatch();
+    try {
+      notifyCommitListeners(monitor.globals(), monitor, durationNanos, cause);
+      notifyCommitListeners(monitor.locals(), monitor, durationNanos, cause);
+    } finally {
+      session.endCommitOutcomeListenerDispatch();
+    }
   }
 
   private void notifyCommitListeners(List<TransactionMetricsListener> listeners,
@@ -1755,6 +1753,7 @@ public class FrontendTransactionImpl implements
   @Override
   @Nonnull
   public final DatabaseSessionEmbedded getDatabaseSession() {
+    session.checkCommitOutcomeListenerAccess();
     return session;
   }
 
@@ -2186,16 +2185,23 @@ public class FrontendTransactionImpl implements
   @Override
   public ResultSet computeScript(String language, String script, Object... args)
       throws CommandExecutionException, CommandScriptException {
+    session.checkCommitOutcomeListenerAccess();
     return session.computeScript(language, script, args);
   }
 
   @Override
   public ResultSet computeScript(String language, String script, Map<String, ?> args)
       throws CommandExecutionException, CommandScriptException {
+    session.checkCommitOutcomeListenerAccess();
     return session.computeScript(language, script, args);
   }
 
   private void checkIfActive() {
+    session.checkCommitOutcomeListenerAccess();
+    requireActiveHandle();
+  }
+
+  private void requireActiveHandle() {
     if (!isActive()) {
       throw new TransactionException(session,
           "Transaction is not active and can not be used.");
@@ -2229,7 +2235,7 @@ public class FrontendTransactionImpl implements
 
   @Override
   public int activeTxCount() {
-    checkIfActive();
+    requireActiveHandle();
     return amountOfNestedTxs();
   }
 

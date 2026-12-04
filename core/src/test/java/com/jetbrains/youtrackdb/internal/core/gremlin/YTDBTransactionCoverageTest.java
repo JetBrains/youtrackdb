@@ -21,6 +21,7 @@ import static org.mockito.Mockito.withSettings;
 
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.exception.ConcurrentModificationException;
+import com.jetbrains.youtrackdb.api.gremlin.YTDBGraphTraversalSource;
 import com.jetbrains.youtrackdb.api.gremlin.tokens.YTDBQueryConfigParam;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.profiler.Ticker;
@@ -74,6 +75,117 @@ import org.junit.experimental.categories.Category;
  * monitoring API.
  */
 public class YTDBTransactionCoverageTest extends GraphBaseTest {
+
+  @Test
+  public void rollbackStatusListenerCanWriteButOutcomeCannotUseCachedSession() {
+    var tx = ytdbTx();
+    var events = new ArrayList<Transaction.Status>();
+    var attempts = new ArrayList<RuntimeException>();
+    tx.addTransactionListener(status -> {
+      events.add(status);
+      if (status == Transaction.Status.ROLLBACK) {
+        var cached = ((YTDBGraphImplAbstract) graph).getUnderlyingDatabaseSession();
+        var frontend = cached.begin();
+        var settings = new TransactionMonitoringSettings();
+        settings.addTransactionListener(new TransactionMetricsListener() {
+          @Override
+          public void writeTransactionCommitted(TransactionDetails details, long start,
+              long duration) {
+            attempts.add(captureCommitCallbackFailure(tx::readWrite));
+            attempts.add(captureCommitCallbackFailure(tx::close));
+            attempts.add(captureCommitCallbackFailure(tx::commit));
+          }
+        });
+        frontend.setMonitoringSettings(settings);
+        cached.newVertex("V");
+        cached.commit();
+      }
+    });
+    tx.onReadWrite(ignored -> {
+    });
+    tx.onClose(ignored -> {
+    });
+    tx.open();
+    tx.rollback();
+    assertEquals(List.of(Transaction.Status.ROLLBACK), events);
+    assertEquals(3, attempts.size());
+    for (var failure : attempts) {
+      assertNotNull(failure);
+      assertEquals("Cannot use the committing session from a write-commit outcome listener",
+          failure.getMessage());
+    }
+  }
+
+  @Test
+  public void preparedTraversalFirstAccessRejectsWithoutArmingSteps() throws Exception {
+    var tx = ytdbTx();
+    var id = graph.addVertex().id();
+    tx.commit();
+    for (var fail : List.of(false, true)) {
+      tx.open();
+      var db = tx.getDatabaseSession();
+      var data = graph.traversal().V(id).asAdmin();
+      var pure = graph.traversal().inject(7).asAdmin();
+      data.applyStrategies();
+      pure.applyStrategies();
+      var context = new com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext(db);
+      var plan =
+          new com.jetbrains.youtrackdb.internal.core.sql.executor.SelectExecutionPlan(context);
+      var match =
+          new com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep<>(
+              data, org.apache.tinkerpop.gremlin.structure.Vertex.class, plan, "v",
+              com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOutputType.ELEMENT);
+      var metrics = new YTDBQueryMetricsStep<>(data, tx, null,
+          YouTrackDBEnginesManager.instance().getTicker());
+      var started = YTDBQueryMetricsStep.class.getDeclaredField("hasStarted");
+      started.setAccessible(true);
+      var arming = match.getClass().getSuperclass().getDeclaredField("armingGraph");
+      arming.setAccessible(true);
+      var attempts = new ArrayList<RuntimeException>();
+      var values = new ArrayList<Integer>();
+      Runnable probe = () -> {
+        attempts.add(captureCommitCallbackFailure(data::next));
+        attempts.add(captureCommitCallbackFailure(metrics::hasNext));
+        attempts.add(captureCommitCallbackFailure(match::hasNext));
+        values.add(pure.next());
+      };
+      tx.withTransactionListener(new TransactionMetricsListener() {
+        @Override
+        public void writeTransactionCommitted(TransactionDetails details, long start,
+            long duration) {
+          probe.run();
+        }
+
+        @Override
+        public void writeTransactionFailed(TransactionDetails details, long start, long duration,
+            Exception cause) {
+          probe.run();
+        }
+      });
+      graph.traversal().V(id).property("age", fail ? 2 : 1).iterate();
+      if (fail) {
+        graph.withSuspendedTransaction(() -> {
+          graph.traversal().V(id).property("age", 3).iterate();
+          graph.tx().commit();
+          return null;
+        });
+        assertThrows(ConcurrentModificationException.class, tx::commit);
+      } else {
+        tx.commit();
+      }
+      assertEquals(List.of(7), values);
+      assertEquals(3, attempts.size());
+      for (var rejection : attempts) {
+        assertNotNull(rejection);
+        assertEquals("Cannot use the committing session from a write-commit outcome listener",
+            rejection.getMessage());
+      }
+      assertFalse("metrics step must not start", started.getBoolean(metrics));
+      assertNull("MATCH must not claim the arming graph", arming.get(match));
+      assertFalse(match.isExecutionPlanBound());
+      assertSame(plan, match.getPlan());
+    }
+  }
 
   private YTDBTransaction ytdbTx() {
     return (YTDBTransaction) graph.tx();
@@ -316,19 +428,31 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     var session = tx.getDatabaseSession();
     var completed = tx.monitoringSettings();
     graph.traversal().V(id).property("age", 1).iterate();
-    record ObservedSettings(TransactionMonitoringSettings wrapper,
-        TransactionMonitoringSettings frontend, String trackingId, Duration thresholdOverride) {
+    record ObservedSettings(TransactionMonitoringSettings wrapper, boolean active,
+        boolean activeSessionRetained, String trackingId, Duration thresholdOverride,
+        RuntimeException rejection) {
     }
     var observed = new ArrayList<ObservedSettings>();
     doAnswer(invocation -> {
-      if (reopenThroughWrapper) {
-        tx.open();
-      } else {
-        session.begin();
+      RuntimeException rejection = null;
+      try {
+        if (reopenThroughWrapper) {
+          tx.open();
+        } else {
+          session.begin();
+        }
+      } catch (RuntimeException failure) {
+        rejection = failure;
       }
-      var replacement = session.getActiveTransaction();
-      observed.add(new ObservedSettings(tx.monitoringSettings(), replacement.monitoringSettings(),
-          tx.getTrackingId(), completed.slowQueryThresholdOverride()));
+      boolean activeSessionRetained;
+      try {
+        activeSessionRetained = tx.getDatabaseSession() == session;
+      } catch (RuntimeException failure) {
+        activeSessionRetained = false;
+      }
+      observed.add(new ObservedSettings(tx.monitoringSettings(), session.isTxActive(),
+          activeSessionRetained, tx.getTrackingId(), completed.slowQueryThresholdOverride(),
+          rejection));
       return null;
     }).when(commitListener).writeTransactionFailed(any(), anyLong(), anyLong(), any());
 
@@ -339,8 +463,18 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     });
     assertThrows(ConcurrentModificationException.class, tx::commit);
     verify(commitListener).writeTransactionFailed(any(), anyLong(), anyLong(), any());
-    assertEquals(List.of(new ObservedSettings(completed, completed, "completed", threshold)),
-        observed);
+    assertEquals(1, observed.size());
+    var state = observed.getFirst();
+    assertNotNull("the callback reopen must be rejected", state.rejection());
+    assertSame(IllegalStateException.class, state.rejection().getClass());
+    assertEquals("Cannot use the committing session from a write-commit outcome listener",
+        state.rejection().getMessage());
+    assertSame(completed, state.wrapper());
+    assertFalse(state.active());
+    assertTrue("a rejected reopen preserves the current session binding",
+        state.activeSessionRetained());
+    assertEquals("completed", state.trackingId());
+    assertEquals(threshold, state.thresholdOverride());
     assertFalse(tx.isOpen());
     var sessionClosed = session.isClosed();
 
@@ -349,9 +483,7 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     assertSame("The next wrapper transaction must not inherit completed settings",
         TransactionMonitoringSettings.EMPTY, settings);
     assertSame(settings, tx.getDatabaseSession().getActiveTransaction().monitoringSettings());
-    if (!reopenThroughWrapper) {
-      assertTrue(sessionClosed);
-    }
+    assertTrue("a failed commit closes the unchanged borrowed session", sessionClosed);
     assertNull(settings.getExplicitTrackingId());
     assertTrue(settings.queryListeners().isEmpty());
     assertTrue(settings.transactionListeners().isEmpty());
@@ -361,6 +493,165 @@ public class YTDBTransactionCoverageTest extends GraphBaseTest {
     verify(queryListener).queryFinished(any(), anyLong(), anyLong());
     verify(commitListener, times(0)).writeTransactionCommitted(any(), anyLong(), anyLong());
     verify(commitListener).writeTransactionFailed(any(), anyLong(), anyLong(), any());
+  }
+
+  @Test
+  public void firstGremlinQueryAdvanceDuringFailedCommitIsRejected() {
+    var tx = ytdbTx();
+    var id = graph.addVertex().id();
+    tx.commit();
+
+    var observations = new ArrayList<RuntimeException>();
+    var gremlinOperations = new ArrayList<RuntimeException>();
+    var events = new ArrayList<String>();
+    var commitListener = new TransactionMetricsListener() {
+      @Override
+      public void writeTransactionFailed(TransactionDetails details, long start, long duration,
+          Exception cause) {
+        gremlinOperations.add(captureCommitCallbackFailure(tx::readWrite));
+        gremlinOperations.add(captureCommitCallbackFailure(tx::open));
+        gremlinOperations.add(captureCommitCallbackFailure(tx::commit));
+        gremlinOperations.add(captureCommitCallbackFailure(tx::rollback));
+        gremlinOperations.add(captureCommitCallbackFailure(tx::close));
+        gremlinOperations.add(captureCommitCallbackFailure(tx::markTransactionControlBegin));
+        gremlinOperations
+            .add(captureCommitCallbackFailure(() -> YTDBTransaction.executeInTX(source -> {
+            }, (YTDBGraphTraversalSource) graph.traversal())));
+        gremlinOperations.add(captureCommitCallbackFailure(
+            () -> ((YTDBGraphImplAbstract) graph).executeCommand("BEGIN", Map.of())));
+        gremlinOperations.add(captureCommitCallbackFailure(
+            () -> graph.traversal().yql("BEGIN").iterate()));
+        try {
+          var query = graph.traversal().V(id);
+          query.hasNext();
+          observations.add(null);
+        } catch (RuntimeException failure) {
+          observations.add(failure);
+        }
+        events.add("query attempt");
+      }
+    };
+    var laterListener = new TransactionMetricsListener() {
+      @Override
+      public void writeTransactionFailed(TransactionDetails details, long start, long duration,
+          Exception cause) {
+        events.add("later");
+      }
+    };
+    tx.withQueryListener((details, start, duration) -> {
+    }).withTransactionListener(commitListener).withTransactionListener(laterListener).open();
+    graph.traversal().V(id).property("age", 1).iterate();
+
+    graph.withSuspendedTransaction(() -> {
+      graph.traversal().V(id).property("age", 2).iterate();
+      graph.tx().commit();
+      return null;
+    });
+    assertThrows(ConcurrentModificationException.class, tx::commit);
+
+    assertEquals(List.of("query attempt", "later"), events);
+    assertEquals(1, observations.size());
+    assertNotNull(observations.getFirst());
+    assertSame(IllegalStateException.class, observations.getFirst().getClass());
+    assertEquals("Cannot use the committing session from a write-commit outcome listener",
+        observations.getFirst().getMessage());
+    assertEquals(9, gremlinOperations.size());
+    for (var failure : gremlinOperations) {
+      assertNotNull(failure);
+      assertSame(IllegalStateException.class, failure.getClass());
+      assertEquals("Cannot use the committing session from a write-commit outcome listener",
+          failure.getMessage());
+    }
+    assertFalse(tx.isOpen());
+    tx.open();
+    assertSame(TransactionMonitoringSettings.EMPTY, tx.monitoringSettings());
+    graph.tx().rollback();
+  }
+
+  @Test
+  public void successfulGremlinCommitRejectsWrapperAndQueryReentry() {
+    var tx = ytdbTx();
+    var rejections = new ArrayList<RuntimeException>();
+    var allowedFailures = new ArrayList<RuntimeException>();
+    var events = new ArrayList<String>();
+    var callbackTransactionListener = new TransactionMetricsListener() {
+    };
+    tx.withQueryListener((details, start, duration) -> {
+    }).withTransactionListener(new TransactionMetricsListener() {
+      @Override
+      public void writeTransactionCommitted(TransactionDetails details, long start, long duration) {
+        rejections.add(captureCommitCallbackFailure(tx::open));
+        rejections.add(captureCommitCallbackFailure(tx::readWrite));
+        rejections.add(captureCommitCallbackFailure(tx::commit));
+        rejections.add(captureCommitCallbackFailure(tx::rollback));
+        rejections.add(captureCommitCallbackFailure(tx::close));
+        rejections.add(captureCommitCallbackFailure(tx::markTransactionControlBegin));
+        rejections.add(captureCommitCallbackFailure(() -> YTDBTransaction.executeInTX(source -> {
+        }, (YTDBGraphTraversalSource) graph.traversal())));
+        rejections.add(captureCommitCallbackFailure(
+            () -> ((YTDBGraphImplAbstract) graph).executeCommand("BEGIN", Map.of())));
+        rejections.add(captureCommitCallbackFailure(
+            () -> graph.traversal().yql("BEGIN").iterate()));
+        rejections.add(captureCommitCallbackFailure(() -> {
+          var query = graph.traversal().V();
+          query.hasNext();
+        }));
+        allowedFailures.add(captureCommitCallbackFailure(() -> tx.withTrackingId("callback")));
+        allowedFailures.add(captureCommitCallbackFailure(
+            () -> tx.withQueryMonitoringMode(QueryMonitoringMode.EXACT)));
+        allowedFailures.add(captureCommitCallbackFailure(
+            () -> tx.withQueryListener((queryDetails, queryStart, queryDuration) -> {
+            })));
+        allowedFailures.add(captureCommitCallbackFailure(
+            () -> tx.withTransactionListener(callbackTransactionListener)));
+        allowedFailures.add(captureCommitCallbackFailure(
+            () -> tx.withSlowQueryThresholdOverride(Duration.ofMillis(1))));
+        allowedFailures.add(captureCommitCallbackFailure(() -> {
+          tx.isOpen();
+          tx.isTransactionMetricsEnabled();
+          tx.getQueryMonitoringMode();
+          tx.monitoringSettings();
+          tx.getTrackingId();
+          tx.getDatabaseSession();
+          tx.getDatabaseSession().isTxActive();
+        }));
+        events.add("commit callback");
+      }
+    }).open();
+    tx.addTransactionListener(status -> events.add("status " + status));
+    graph.traversal().addV().property("callbackGuard", "success").iterate();
+
+    tx.commit();
+
+    assertTrue(events.contains("commit callback"));
+    assertTrue(events.contains("status COMMIT"));
+    assertEquals(10, rejections.size());
+    assertEquals(6, allowedFailures.size());
+    for (var failure : allowedFailures) {
+      assertNull(failure);
+    }
+    for (var failure : rejections) {
+      assertNotNull(failure);
+      assertSame(IllegalStateException.class, failure.getClass());
+      assertEquals("Cannot use the committing session from a write-commit outcome listener",
+          failure.getMessage());
+    }
+    assertFalse(tx.isOpen());
+    tx.open();
+    assertSame(TransactionMonitoringSettings.EMPTY, tx.monitoringSettings());
+    try (var rows = session.query("select from V where callbackGuard = 'success'")) {
+      assertTrue(rows.hasNext());
+    }
+    tx.rollback();
+  }
+
+  private static RuntimeException captureCommitCallbackFailure(Runnable operation) {
+    try {
+      operation.run();
+      return null;
+    } catch (RuntimeException failure) {
+      return failure;
+    }
   }
 
   @Test

@@ -264,6 +264,7 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
 
   private boolean bindOnFirstAdvance() {
     if (!hasStarted) {
+      ytdbTx.checkCommitOutcomeListenerAccess();
       hasStarted = true;
       var frontend = ytdbTx.activeFrontendForQuery();
       var global = frontend == null ? GlobalMetricsListeners.snapshot()
