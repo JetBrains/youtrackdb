@@ -283,11 +283,11 @@ public class RuntimeRidStartStepTest extends DbTestBase {
         return invocation.callRealMethod();
       }).when(db).load(any(RID.class));
       var expected = expiresAfterLoad(() -> filteredLiteralFetch(a, b, filter, ctx, budget),
-          ctx, loadEntered);
+          ctx, loadEntered, budget);
       assertEquals("Timeout expired", expected.getMessage());
       var actual = expiresAfterLoad(
           () -> new RuntimeRidStartStep(descriptor, filter, ctx, false).start(ctx),
-          ctx, loadEntered);
+          ctx, loadEntered, budget);
       assertEquals(expected.getClass(), actual.getClass());
       assertEquals(expected.getMessage(), actual.getMessage());
     } finally {
@@ -333,14 +333,21 @@ public class RuntimeRidStartStepTest extends DbTestBase {
   }
 
   private static TimeoutException expiresAfterLoad(Supplier<ExecutionStream> start,
-      CommandContext ctx, AtomicBoolean loadEntered) {
-    for (int attempt = 0; attempt < 5; attempt++) {
+      CommandContext ctx, AtomicBoolean loadEntered, long budget) {
+    int maxAttempts = 20;
+    for (int attempt = 0; attempt < maxAttempts; attempt++) {
       loadEntered.set(false);
+      long t0 = System.currentTimeMillis();
       var stream = start.get();
       try {
         boolean hasNext = stream.hasNext(ctx);
-        // A pause after start can expire the filter deadline before the load is entered.
+        long t1 = System.currentTimeMillis();
         if (!hasNext && !loadEntered.get()) {
+          // The deadline is set at or after t0. A correct stream can expire before the load
+          // only if t1 - t0 is above the budget.
+          long elapsed = t1 - t0;
+          assertTrue("Stream ended before its deadline: first hasNext returned false before the "
+              + "load after " + elapsed + " ms with a " + budget + " ms budget", elapsed > budget);
           continue;
         }
         assertTrue(hasNext);
@@ -349,8 +356,8 @@ public class RuntimeRidStartStepTest extends DbTestBase {
         stream.close(ctx);
       }
     }
-    throw new AssertionError("Filter deadline ended the stream before the load in all five "
-        + "attempts. The test thread may have paused before the first pull.");
+    throw new AssertionError("The machine could not run the test: all " + maxAttempts
+        + " attempts paused longer than the " + budget + " ms budget before the first pull.");
   }
 
   /** A subclass is accepted, while a different collection is rejected before any load. */
