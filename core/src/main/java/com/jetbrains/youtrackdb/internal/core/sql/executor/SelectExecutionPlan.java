@@ -51,7 +51,7 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
   protected CommandContext ctx;
 
   /** Ordered list of all steps in the chain (index 0 = source, last = terminal). */
-  protected List<ExecutionStepInternal> steps = new ArrayList<>();
+  protected List<ExecutionStepInternal> steps;
 
   /** Reference to the last step in the chain (the one whose start() kicks off execution). */
   private ExecutionStepInternal lastStep = null;
@@ -71,7 +71,7 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
   public record OrderReport(boolean fullOrderCovered, boolean ridOrderWithinEqualKeys) {
   }
 
-  private OrderReport orderReport = new OrderReport(false, false);
+  private OrderReport orderReport;
 
   public OrderReport getOrderReport() {
     return orderReport;
@@ -82,7 +82,18 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
   }
 
   public SelectExecutionPlan(CommandContext ctx) {
+    this(ctx, new ArrayList<>());
+    orderReport = new OrderReport(false, false);
+  }
+
+  // The shared run delegates its order report to the template.
+  SelectExecutionPlan(CommandContext ctx, List<ExecutionStepInternal> steps) {
     this.ctx = ctx;
+    this.steps = steps;
+  }
+
+  ExecutionStream startWithContext(CommandContext runContext) {
+    return lastStep.start(runContext);
   }
 
   @Override
@@ -294,6 +305,11 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
     copy.location = this.location;
     copy.statement = this.statement;
     copy.orderReport = this.orderReport;
+  }
+
+  // The SQL statement assigns text after publication. Generic text is reset by copyOn.
+  boolean hasUnpublishedLookupMetadata() {
+    return location == null && statement == null;
   }
 
   @Override

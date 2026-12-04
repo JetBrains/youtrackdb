@@ -10,11 +10,15 @@ import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.exception.CommandSQLParsingException;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.query.ResultSet;
+import com.jetbrains.youtrackdb.internal.core.sql.ResolvedOrderByNullsPlacement;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.ResultInternal;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.SelectExecutionPlanner;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.SelectExecutionPlan;
+import java.io.StringReader;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -333,11 +337,215 @@ public class SQLSelectStatement extends SQLStatement {
 
   @Override
   public InternalExecutionPlan createExecutionPlan(CommandContext ctx, boolean enableProfiling) {
-    var planner = new SelectExecutionPlanner(this);
+    var planner = new LookupPublishingPlanner(this);
     var result = planner.createExecutionPlan(ctx, enableProfiling, true);
     result.setStatement(this.originalStatement);
     result.setGenericStatement(this.toGenericStatement());
     return result;
+  }
+
+  /** The only planner authorized to publish a shared lookup. */
+  public static final class LookupPublishingPlanner extends SelectExecutionPlanner {
+
+    private final SQLSelectStatement select;
+
+    private LookupPublishingPlanner(SQLSelectStatement select) {
+      super(select);
+      this.select = select;
+    }
+
+    @Override
+    protected void publishPlan(String key, SelectExecutionPlan plan, DatabaseSessionEmbedded session,
+        long generation, ResolvedOrderByNullsPlacement placements) {
+      var cache = YqlExecutionPlanCache.instance(session);
+      if (!cache.canPublishPlan(key, session)) {
+        return;
+      }
+      if (cache.getGeneration() != generation) {
+        super.publishPlan(key, plan, session, generation, placements);
+        return;
+      }
+      var condition = select.lookupCondition();
+      if (condition == null) {
+        super.publishPlan(key, plan, session, generation, placements);
+        return;
+      }
+      var property = condition.getLeft().getDefaultAlias().getStringValue();
+      var targetClass = select.target.item.getSchemaClass(session);
+      var schemaProperty = targetClass == null ? null : targetClass.getProperty(property);
+      if (schemaProperty == null || schemaProperty.getType() != PropertyType.STRING) {
+        super.publishPlan(key, plan, session, generation, placements);
+        return;
+      }
+      // Publication checks the planner's references before detaching either node.
+      publishLookupPlan(key, plan, session, generation, placements, select.target.item.identifier,
+          property, condition, select.limit);
+    }
+  }
+
+  private SQLBinaryCondition lookupCondition() {
+    if (getClass() != SQLSelectStatement.class || projection != null || groupBy != null
+        || orderBy != null || unwind != null || skip != null || fetchPlan != null || letClause != null
+        || timeout != null || Boolean.TRUE.equals(parallel) || Boolean.TRUE.equals(noCache)
+        || target == null || target.getClass() != SQLFromClause.class || !plainClass(target.item)
+        || whereClause == null || whereClause.getClass() != SQLWhereClause.class
+        || !lookupLimit(limit)) {
+      return null;
+    }
+    var expression = whereClause.baseExpression;
+    while (expression != null) {
+      if (expression.getClass() == SQLAndBlock.class
+          && ((SQLAndBlock) expression).subBlocks.size() == 1) {
+        expression = ((SQLAndBlock) expression).subBlocks.getFirst();
+      } else if (expression.getClass() == SQLOrBlock.class
+          && ((SQLOrBlock) expression).getSubBlocks().size() == 1) {
+        expression = ((SQLOrBlock) expression).getSubBlocks().getFirst();
+      } else if (expression.getClass() == SQLNotBlock.class
+          && !((SQLNotBlock) expression).isNegate()) {
+        expression = ((SQLNotBlock) expression).getSub();
+      } else {
+        break;
+      }
+    }
+    if (expression == null || expression.getClass() != SQLBinaryCondition.class) {
+      return null;
+    }
+    var equality = (SQLBinaryCondition) expression;
+    if (equality.operator == null || equality.operator.getClass() != SQLEqualsOperator.class) {
+      return null;
+    }
+    var left = lookupOperand(equality.left);
+    var right = lookupOperand(equality.right);
+    if (left == null || right == null || (left.getIdentifier() == null) == (right.getIdentifier() == null)) {
+      return null;
+    }
+    var propertySide = left.getIdentifier() == null ? equality.right : equality.left;
+    var valueSide = left.getIdentifier() == null ? equality.left : equality.right;
+    return copyLookupEquality(propertySide, (SQLEqualsOperator) equality.operator, valueSide);
+  }
+
+  /** Checks the exact planned operands before comparing their values with the source proof. */
+  public static boolean sameLookupEquality(SQLBinaryCondition planned, SQLBinaryCondition source) {
+    return lookupOperand(planned.left) != null && lookupOperand(planned.right) != null
+        && planned.operator != null && planned.operator.getClass() == SQLEqualsOperator.class
+        && ((SQLEqualsOperator) planned.operator).doubleEquals
+            == ((SQLEqualsOperator) source.operator).doubleEquals
+        && source.left.equals(planned.left) && source.right.equals(planned.right);
+  }
+
+  /** Copies a proved lookup equality without retaining writable operator or identifier nodes. */
+  public static SQLBinaryCondition copyLookupEquality(SQLBinaryCondition equality) {
+    return copyLookupEquality(equality.left, (SQLEqualsOperator) equality.operator, equality.right);
+  }
+
+  private static SQLBinaryCondition copyLookupEquality(SQLExpression property,
+      SQLEqualsOperator operator, SQLExpression value) {
+    var copy = new SQLBinaryCondition(-1);
+    var detachedOperator = new SQLEqualsOperator(-1);
+    detachedOperator.doubleEquals = operator.doubleEquals;
+    var detachedProperty = property.copy();
+    var suffix = ((SQLBaseExpression) detachedProperty.mathExpression).getIdentifier().getSuffix();
+    suffix.identifier = copyLookupIdentifier(suffix.identifier);
+    copy.setLeft(detachedProperty);
+    copy.setOperator(detachedOperator);
+    copy.setRight(value.copy());
+    return copy;
+  }
+
+  public static SQLIdentifier copyLookupIdentifier(SQLIdentifier identifier) {
+    return new SQLIdentifier(identifier, identifier.quoted);
+  }
+
+  private static boolean plainClass(SQLFromItem item) {
+    return item != null && item.getClass() == SQLFromItem.class
+        && plainIdentifier(item.identifier) && lookupClassSpelling(item.identifier)
+        && item.metadata == null && item.statement == null && item.inputParam == null
+        && item.functionCall == null && item.modifier == null
+        && (item.rids == null || item.rids.isEmpty())
+        && (item.inputParams == null || item.inputParams.isEmpty());
+  }
+
+  private static boolean plainIdentifier(SQLIdentifier id) {
+    return id != null && id.getClass() == SQLIdentifier.class && !id.internalAlias
+        && id.value != null && !id.value.startsWith("$") && !id.value.startsWith("@");
+  }
+
+  private static SQLBaseExpression lookupOperand(SQLExpression expr) {
+    if (expr == null || expr.getClass() != SQLExpression.class
+        || !(expr.mathExpression instanceof SQLBaseExpression base)
+        || base.modifier != null || base.number != null
+        || base.childExpressions != null || base.operators != null) {
+      return null;
+    }
+    // Wrapper equality also checks the private literal slot. The blank wrapper proves that
+    // no alternative expression arm is present. Math child lists are checked above because
+    // base expression equality does not compare them.
+    var plain = new SQLExpression(-1);
+    plain.mathExpression = base;
+    plain.singleQuotes = expr.singleQuotes;
+    plain.doubleQuotes = expr.doubleQuotes;
+    if (!plain.equals(expr)) {
+      return null;
+    }
+    var identifier = base.getIdentifier();
+    if (identifier != null) {
+      if (identifier.getClass() != SQLBaseIdentifier.class || identifier.getLevelZero() != null) {
+        return null;
+      }
+      var suffix = identifier.getSuffix();
+      return suffix != null && suffix.getClass() == SQLSuffixIdentifier.class && !suffix.star
+          && suffix.recordAttribute == null && plainIdentifier(suffix.identifier)
+          && base.string == null && base.inputParam == null ? base : null;
+    }
+    return base.string == null ? (lookupParameter(base.inputParam) ? base : null)
+        : base.inputParam == null && base.getStringLiteralValue() != null ? base : null;
+  }
+
+  private static boolean lookupLimit(SQLLimit limit) {
+    // The parser assigns slots across the whole SQL text, including enclosing queries.
+    // Keep the judged LIMIT's binding rather than inferring its slot from the local WHERE.
+    return limit == null || limit.getClass() == SQLLimit.class
+        && (limit.num == null ? lookupParameter(limit.inputParam)
+            && (!(limit.inputParam instanceof SQLNamedParameter named)
+                || lookupLimitName(named.paramName))
+            : limit.inputParam == null && limit.num.getClass() == SQLInteger.class
+                && (limit.num.getValue() instanceof Integer || limit.num.getValue() instanceof Long));
+  }
+
+  private static boolean lookupClassSpelling(SQLIdentifier id) {
+    var parser = lookupSpellingParser(id.toString());
+    try {
+      var parsed = parser.Identifier();
+      return id.quoted == parsed.quoted && id.value.equals(parsed.value)
+          && parser.getNextToken().kind == YouTrackDBSqlConstants.EOF;
+    } catch (ParseException | TokenMgrError ignored) {
+      return false;
+    }
+  }
+
+  private static boolean lookupLimitName(String name) {
+    if (name == null) {
+      return false;
+    }
+    var parser = lookupSpellingParser(":" + name);
+    try {
+      return name.equals(parser.NamedParameter().paramName)
+          && parser.getNextToken().kind == YouTrackDBSqlConstants.EOF;
+    } catch (ParseException | TokenMgrError ignored) {
+      return false;
+    }
+  }
+
+  // Use the grammar to judge quoting and reserved words without duplicating its token rules.
+  private static YouTrackDBSql lookupSpellingParser(String spelling) {
+    // Token images already contain decoded Unicode escapes. Preserve literal backslashes.
+    var encoded = spelling.replace("\\", "\\u005c");
+    return new YouTrackDBSql(new JavaCharStream(new StringReader(encoded)));
+  }
+
+  private static boolean lookupParameter(SQLInputParameter param) {
+    return param != null && (param.getClass() == SQLNamedParameter.class
+        || param.getClass() == SQLPositionalParameter.class);
   }
 
   @Override

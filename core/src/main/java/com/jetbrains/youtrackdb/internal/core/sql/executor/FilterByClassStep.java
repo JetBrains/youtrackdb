@@ -49,6 +49,10 @@ public class FilterByClassStep extends AbstractExecutionStep {
     this.className = identifier.getStringValue();
   }
 
+  SQLIdentifier getIdentifier() {
+    return identifier;
+  }
+
   public String getClassName() {
     return className;
   }

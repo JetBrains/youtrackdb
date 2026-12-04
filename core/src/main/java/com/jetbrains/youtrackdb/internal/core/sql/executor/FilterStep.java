@@ -48,6 +48,10 @@ public class FilterStep extends AbstractExecutionStep {
     this.timeoutMillis = timeoutMillis;
   }
 
+  long getTimeoutMillis() {
+    return timeoutMillis;
+  }
+
   /** Read-only planning evidence. Callers must not mutate the returned AST. */
   public SQLWhereClause getWhereClause() {
     return whereClause;
@@ -59,17 +63,21 @@ public class FilterStep extends AbstractExecutionStep {
       throw new IllegalStateException("filter step requires a previous step");
     }
 
-    // Register the WHERE expression so that upstream LET steps can check whether
-    // a variable is referenced by the WHERE clause (via ctx.getParentWhereExpressions()).
-    // This enables GlobalLetQueryStep to decide if the subquery result must be
-    // materialized into a List for repeated iteration.
-    ctx.registerBooleanExpression(whereClause.getBaseExpression());
+    registerWhere(ctx);
     var resultSet = prev.start(ctx);
     resultSet = resultSet.filter(this::filterMap);
     if (timeoutMillis > 0) {
       resultSet = new ExpireResultSet(resultSet, timeoutMillis, this::sendTimeout);
     }
     return resultSet;
+  }
+
+  void registerWhere(CommandContext ctx) {
+    // Register the WHERE expression so that upstream LET steps can check whether
+    // a variable is referenced by the WHERE clause (via ctx.getParentWhereExpressions()).
+    // This enables GlobalLetQueryStep to decide if the subquery result must be
+    // materialized into a List for repeated iteration.
+    ctx.registerBooleanExpression(whereClause.getBaseExpression());
   }
 
   @Nullable private Result filterMap(Result result, CommandContext ctx) {
