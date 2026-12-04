@@ -68,6 +68,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
@@ -730,6 +731,119 @@ public class IndexHistogramDurabilityTest {
   // ═══════════════════════════════════════════════════════════════
 
   @Test
+  public void saveStartedBeforeClearWritesOnlyThePostClearImage() throws Exception {
+    saveAcrossClear(false);
+  }
+
+  @Test
+  public void clearRollbackKeepsTheSavedImageButResetsMemoryAndUnsavedChanges() throws Exception {
+    saveAcrossClear(true);
+  }
+
+  @Test
+  public void saveWaitingForStatisticsManagerLockWritesPostClearImage() throws Exception {
+    var dbName = "saveWaitingForStatisticsManagerLock";
+    var config = YouTrackDBConfig.builder()
+        .addGlobalConfigurationParameter(
+            GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL, Integer.MAX_VALUE)
+        .build();
+    ytdb.create(dbName, DatabaseType.DISK, config, ADMIN, ADMIN_PWD, "admin");
+    try (var session = ytdb.open(dbName, ADMIN, ADMIN_PWD)) {
+      createSchemaAndData(session, 2);
+      var engine = (BTreeIndexEngine) IndexEngineTestSupport.engine(session, "TestClassvalIdx");
+      var manager = engine.getHistogramManager();
+      manager.setBackgroundExecutor(null);
+      manager.flushIfDirtyOrFail();
+      manager.setDirtyMutationsForTest(3);
+
+      Worker save;
+      // Hold the lock on this thread so clear can take it again while the admitted save waits.
+      manager.lockExclusive();
+      try {
+        save = start("save waiting for the statistics manager lock", () -> {
+          manager.flushIfDirtyOrFail();
+          return null;
+        });
+        awaitStack(save, "executeInsideComponentOperation", "StorageComponent.lockExclusive",
+            "LockSupport.park");
+        assertEquals("The admitted save must not claim before it holds the lock", 3,
+            manager.getDirtyMutations());
+        session.getStorage()
+            .clearIndex(IndexEngineTestSupport.externalIdentifier(session, "TestClassvalIdx"));
+        createSchemaAndData(session, 1);
+        assertTrue("The save must have post-clear work to write", manager.getDirtyMutations() > 0);
+      } finally {
+        manager.unlockExclusive();
+      }
+      save.result().get(10, TimeUnit.SECONDS);
+      assertEquals("The save must claim the post-clear work", 0, manager.getDirtyMutations());
+    }
+
+    ytdb.internal.forceDatabaseClose(dbName);
+    try (var session = ytdb.open(dbName, ADMIN, ADMIN_PWD)) {
+      assertEquals(1, getHistogramManager(session, "TestClassvalIdx").getStatistics().totalCount());
+    }
+  }
+
+  private void saveAcrossClear(boolean rollback) throws Exception {
+    var dbName = "saveAcrossClear";
+    var config = YouTrackDBConfig.builder()
+        .addGlobalConfigurationParameter(
+            GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL, Integer.MAX_VALUE)
+        .build();
+    ytdb.create(dbName, DatabaseType.DISK, config, ADMIN, ADMIN_PWD, "admin");
+    try (var session = ytdb.open(dbName, ADMIN, ADMIN_PWD)) {
+      createSchemaAndData(session, 2);
+      var storage = (DiskStorage) session.getStorage();
+      var engine = (BTreeIndexEngine) IndexEngineTestSupport.engine(session, "TestClassvalIdx");
+      var manager = engine.getHistogramManager();
+      manager.setBackgroundExecutor(null);
+      manager.flushIfDirtyOrFail();
+      manager.setDirtyMutationsForTest(3);
+      var ops = storage.getAtomicOperationsManager();
+      if (rollback) {
+        ops.executeInsideAtomicOperation(op -> {
+          engine.clear(storage, op);
+          op.rollbackInProgress();
+        });
+        assertEquals(0, manager.getStatistics().totalCount());
+        assertEquals(0, manager.getDirtyMutations());
+      } else {
+        var started = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        ops.setBeforeTimestampActionForTesting(() -> {
+          started.countDown();
+          await(resume);
+        });
+        try {
+          var save = start("save before clear", () -> {
+            manager.flushIfDirtyOrFail();
+            return null;
+          });
+          await(started);
+          assertEquals("A save before the manager lock must not claim", 3,
+              manager.getDirtyMutations());
+          storage.clearIndex(IndexEngineTestSupport.externalIdentifier(session, "TestClassvalIdx"));
+          createSchemaAndData(session, 1);
+          assertTrue("The save must have post-clear work to write",
+              manager.getDirtyMutations() > 0);
+          resume.countDown();
+          save.result().get(10, TimeUnit.SECONDS);
+          assertEquals(0, manager.getDirtyMutations());
+        } finally {
+          resume.countDown();
+          ops.clearTestActions();
+        }
+      }
+    }
+    ytdb.internal.forceDatabaseClose(dbName);
+    try (var session = ytdb.open(dbName, ADMIN, ADMIN_PWD)) {
+      var stored = getHistogramManager(session, "TestClassvalIdx").getStatistics();
+      assertEquals(rollback ? 2 : 1, stored.totalCount());
+    }
+  }
+
+  @Test
   public void fillLocksTreesBeforeStatisticsWhileSameIndexCommitWaitsAndFlushes() throws Exception {
     overlap("fill", true, false, false, false);
   }
@@ -781,6 +895,8 @@ public class IndexHistogramDurabilityTest {
     var scanClosed = new CountDownLatch(1);
     var finishScan = new CountDownLatch(1);
     var publishedUnderLock = new AtomicBoolean();
+    var commitPublishing = new CountDownLatch(1);
+    var finishPublishing = new CountDownLatch(1);
     var commitThread = new AtomicReference<Thread>();
     var buildThread = new AtomicReference<Thread>();
     try {
@@ -791,6 +907,8 @@ public class IndexHistogramDurabilityTest {
       }));
       manager.setPrePublicationTestHook(() -> {
         if (Thread.currentThread() == commitThread.get()) {
+          commitPublishing.countDown();
+          await(finishPublishing, 45);
           manager.setDirtyMutationsForTest(
               GlobalConfiguration.QUERY_STATS_PERSIST_BATCH_SIZE.getValueAsInteger());
         } else if (Thread.currentThread() == buildThread.get()) {
@@ -814,12 +932,9 @@ public class IndexHistogramDurabilityTest {
       });
       await(held);
       var commit = start("commit", () -> commitOne(dbName, commitThread, false, null));
-      awaitStack(commit, "applyHistogramDeltas", "StorageComponent.lockExclusive",
-          "LockSupport.park");
+      // Let checkpoint check for dirty work before the commit publishes its delta.
+      await(commitPublishing);
       assertEquals(0L, manager.getDirtyMutations());
-      var beforeBuild = manager.getSnapshot();
-      assertNotNull(beforeBuild);
-
       ops.setFreezeRegisteredActionForTesting(frozen::countDown);
       var checkpoint = start("checkpoint", () -> {
         storage.synch();
@@ -827,6 +942,12 @@ public class IndexHistogramDurabilityTest {
       });
       await(frozen);
       awaitStack(checkpoint, "doSynch", "OperationsFreezer.freezeOperations", "Thread.yield");
+      finishPublishing.countDown();
+      awaitStack(commit, "applyHistogramDeltas", "StorageComponent.lockExclusive",
+          "LockSupport.park");
+      assertTrue("The waiting save must not claim", manager.getDirtyMutations() > 0);
+      var beforeBuild = manager.getSnapshot();
+      assertNotNull(beforeBuild);
 
       finishScan.countDown();
       awaitStack(build, "doRebalance", "OperationsFreezer.startOperation", "LockSupport.park");
@@ -845,6 +966,7 @@ public class IndexHistogramDurabilityTest {
       storage.checkErrorState();
     } finally {
       finishScan.countDown();
+      finishPublishing.countDown();
       release.countDown();
       manager.setPrePublicationTestHook(null);
       manager.setKeyStreamSupplier(engine::rawKeyStreamForHistogram);
@@ -967,12 +1089,13 @@ public class IndexHistogramDurabilityTest {
       assertEquals(1, engine.getNullCount(null));
     }
     var ops = storage.getAtomicOperationsManager();
-    var manager = engine.getHistogramManager();
+    var originalManager = engine.getHistogramManager();
+    var manager = !fill && !drop ? spy(originalManager) : originalManager;
     var stem = AbstractStorage.indexEngineFileStem(engine.getFileBaseId());
     var trees = List.of(stem + BTreeMultiValueIndexEngine.DATA_FILE_EXTENSION,
         stem + AbstractStorage.NULL_TREE_SUFFIX + BTreeMultiValueIndexEngine.DATA_FILE_EXTENSION);
     var held = new AtomicReference<List<String>>();
-    var holderReady = new CountDownLatch(1);
+    var holderReady = new CompletableFuture<Void>();
     var release = new CountDownLatch(1);
     var admission = new CountDownLatch(1);
     var flush = new CountDownLatch(1);
@@ -983,7 +1106,7 @@ public class IndexHistogramDurabilityTest {
       var names = new ArrayList<String>();
       op.lockedComponents().forEach(component -> names.add(component.getLockName()));
       held.set(names);
-      holderReady.countDown();
+      holderReady.complete(null);
       await(release);
     };
     var hooksActive = new AtomicBoolean(true);
@@ -991,6 +1114,31 @@ public class IndexHistogramDurabilityTest {
     Worker contender;
     Worker sync = null;
     try {
+      if (!fill && !drop) {
+        doAnswer(call -> {
+          var op = holderOp.get();
+          if (op != null) {
+            try {
+              assertFalse("Clear must not already hold the statistics manager lock",
+                  manager.isExclusiveOwner());
+              var acquired = new ArrayList<String>();
+              for (var component : op.lockedComponents()) {
+                if (trees.contains(component.getLockName())) {
+                  assertTrue(component.isExclusiveOwner());
+                  acquired.add(component.getLockName());
+                }
+              }
+              assertEquals("Clear must take both tree locks before the statistics manager lock",
+                  trees, acquired);
+            } catch (AssertionError failure) {
+              holderReady.completeExceptionally(failure);
+              throw failure;
+            }
+          }
+          return call.callRealMethod();
+        }).when(manager).lockExclusive();
+        engine.setHistogramManager(manager);
+      }
       manager.setPrePublicationTestHook(() -> {
         if (Thread.currentThread() == commitThread.get()) {
           if (fill) {
@@ -1013,6 +1161,13 @@ public class IndexHistogramDurabilityTest {
             dropCommitCounts.set(List.of(engine.getTotalCount(null), engine.getNullCount(null)));
           }
         } else if (holderOp.get() != null) {
+          assertTrue("Publication must hold the statistics manager lock",
+              manager.isExclusiveOwner());
+          for (var component : holderOp.get().lockedComponents()) {
+            if (trees.contains(component.getLockName())) {
+              assertTrue("The tree lock must precede publication", component.isExclusiveOwner());
+            }
+          }
           pause.accept(holderOp.get());
         }
       });
@@ -1029,6 +1184,8 @@ public class IndexHistogramDurabilityTest {
                     engine.buildInitialHistogram(op);
                   } else {
                     engine.clear(storage, op);
+                    assertFalse("Clear must release the statistics manager lock after reset",
+                        manager.isExclusiveOwner());
                   }
                 } finally {
                   holderOp.set(null);
@@ -1042,7 +1199,7 @@ public class IndexHistogramDurabilityTest {
           return null;
         });
       }
-      await(holderReady);
+      holderReady.get(10, TimeUnit.SECONDS);
       var expected = new ArrayList<>(trees);
       if (fill) {
         expected.add(manager.getLockName());
@@ -1093,6 +1250,9 @@ public class IndexHistogramDurabilityTest {
       synchronized (hooksActive) {
         hooksActive.set(false);
         manager.setPrePublicationTestHook(null);
+        if (!fill && !drop) {
+          engine.setHistogramManager(originalManager);
+        }
         ops.clearTestActions();
       }
     }
