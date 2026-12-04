@@ -26,6 +26,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -320,23 +321,9 @@ public final class AsyncFile implements File {
       do {
         buffer.position(read);
         final var readFuture = fileChannel.read(buffer, offset + HEADER_SIZE + read);
-        final int bytesRead;
-        try {
-          bytesRead = readFuture.get();
-        } catch (java.lang.InterruptedException e) {
-          throw BaseException.wrapException(
-              new ThreadInterruptedException("File write was interrupted"), e, dbName);
-        } catch (ExecutionException e) {
-          throw BaseException.wrapException(
-              new StorageException(dbName, "Error during read operation from the file " + osFile),
-              e, dbName);
-        }
+        final int bytesRead = awaitRead(readFuture, throwOnEof);
 
         if (bytesRead == -1) {
-          if (throwOnEof) {
-            throw new EOFException("End of file " + osFile + " is reached.");
-          }
-
           break;
         }
 
@@ -346,6 +333,54 @@ public final class AsyncFile implements File {
       lock.sharedUnlock();
       diskReadMeter.record(read);
     }
+  }
+
+  private int awaitRead(Future<Integer> readFuture, boolean throwOnEof) throws EOFException {
+    InterruptedException interrupted = null;
+    ExecutionException readFailure = null;
+    int bytesRead = 0;
+    try {
+      while (true) {
+        try {
+          bytesRead = readFuture.get();
+          break;
+        } catch (InterruptedException e) {
+          // The caller can release the buffer when we return. Keep waiting for this read.
+          if (interrupted == null) {
+            interrupted = e;
+          }
+        }
+      }
+    } catch (ExecutionException e) {
+      readFailure = e;
+    }
+
+    // A future that completes as the interrupt arrives can return without clearing the flag.
+    if (interrupted == null && Thread.currentThread().isInterrupted()) {
+      interrupted = new InterruptedException();
+    }
+    final var eof = bytesRead == -1 && throwOnEof
+        ? new EOFException("End of file " + osFile + " is reached.") : null;
+    if (interrupted != null) {
+      Thread.currentThread().interrupt();
+      final var failure = BaseException.wrapException(
+          new ThreadInterruptedException("File read was interrupted"), interrupted, dbName);
+      if (readFailure != null) {
+        failure.addSuppressed(readFailure.getCause());
+      } else if (eof != null) {
+        failure.addSuppressed(eof);
+      }
+      throw failure;
+    }
+    if (readFailure != null) {
+      throw BaseException.wrapException(
+          new StorageException(dbName, "Error during read operation from the file " + osFile),
+          readFailure, dbName);
+    }
+    if (eof != null) {
+      throw eof;
+    }
+    return bytesRead;
   }
 
   @Override

@@ -20,6 +20,8 @@
 package com.jetbrains.youtrackdb.internal.core.storage.cache.local;
 
 import com.jetbrains.youtrackdb.internal.common.concur.lock.PartitionedLockManager;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
@@ -68,6 +70,32 @@ final class CachedPageCoverage {
           files.remove(fileId);
         }
       }
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  // The first entry at or above upper also counts as a visit. It proves the range is complete
+  // without a second tree seek or an uncharged lookahead at the visit limit.
+  List<Long> scanThrough(int fileId, LogicalPageFileTable.Extents token, long from, long upper,
+      long limit) {
+    final var lock = locks.acquireSharedLock(fileId);
+    try {
+      final var coverage = files.get(fileId);
+      if (coverage == null || coverage.token() != token) {
+        return List.of();
+      }
+
+      final var pages = new ArrayList<Long>();
+      final var iterator = coverage.pages().tailSet(from, true).iterator();
+      while (pages.size() < limit && iterator.hasNext()) {
+        final long page = iterator.next();
+        pages.add(page);
+        if (page >= upper) {
+          break;
+        }
+      }
+      return pages;
     } finally {
       lock.unlock();
     }
