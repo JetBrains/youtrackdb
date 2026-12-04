@@ -2368,14 +2368,22 @@ public class MatchExecutionPlanner {
    * Returns the source alias of an edge traversal (the alias that is already matched).
    */
   private static String sourceAlias(EdgeTraversal edge) {
-    return edge.out ? edge.edge.out.alias : edge.edge.in.alias;
+    return scheduledSource(edge).alias;
   }
 
   /**
    * Returns the target alias of an edge traversal (the alias being traversed to).
    */
   private static String targetAlias(EdgeTraversal edge) {
-    return edge.out ? edge.edge.in.alias : edge.edge.out.alias;
+    return scheduledTarget(edge).alias;
+  }
+
+  private static PatternNode scheduledSource(EdgeTraversal edge) {
+    return edge.out ? edge.edge.out : edge.edge.in;
+  }
+
+  private static PatternNode scheduledTarget(EdgeTraversal edge) {
+    return edge.out ? edge.edge.in : edge.edge.out;
   }
 
   /**
@@ -5484,7 +5492,7 @@ public class MatchExecutionPlanner {
     Map<String, Integer> targetAliasToEdgeIndex = new HashMap<>();
     for (var i = 0; i < schedule.size(); i++) {
       var et = schedule.get(i);
-      var targetAlias = et.out ? et.edge.in.alias : et.edge.out.alias;
+      var targetAlias = targetAlias(et);
       if (targetAlias != null) {
         targetAliasToEdgeIndex.put(targetAlias, i);
       }
@@ -5499,8 +5507,8 @@ public class MatchExecutionPlanner {
     Set<String> boundAliases = new HashSet<>();
     for (var j = 0; j < schedule.size(); j++) {
       var edgeJ = schedule.get(j);
-      var sourceAliasJ = edgeJ.out ? edgeJ.edge.out.alias : edgeJ.edge.in.alias;
-      var targetAliasJ = edgeJ.out ? edgeJ.edge.in.alias : edgeJ.edge.out.alias;
+      var sourceAliasJ = sourceAlias(edgeJ);
+      var targetAliasJ = targetAlias(edgeJ);
 
       // Source alias is bound before this edge executes (it is either
       // the root alias or the target of a preceding edge).
@@ -5586,14 +5594,15 @@ public class MatchExecutionPlanner {
               var producingEdgeIdx = targetAliasToEdgeIndex.get(sourceAliasJ);
               if (producingEdgeIdx != null) {
                 var edgeI = schedule.get(producingEdgeIdx);
-                edgeI.addIntersectionDescriptor(
-                    new RidFilterDescriptor.EdgeRidLookup(
-                        edgeClass, edgeDirection, ridExpr, collectEdgeRids));
-                logger.debug(
-                    "MATCH pre-filter: EdgeRidLookup on edge[{}] "
-                        + "({}({}) back-ref from alias '{}', edgeRids={})",
-                    producingEdgeIdx, edgeDirection, edgeClass, targetAliasJ,
-                    collectEdgeRids);
+                var lookup = plainBackReferenceLookup(edgeI, edgeJ, ridExpr);
+                if (lookup != null) {
+                  edgeI.addIntersectionDescriptor(lookup);
+                  logger.debug(
+                      "MATCH pre-filter: EdgeRidLookup on edge[{}] "
+                          + "({}({}) back-ref from alias '{}', edgeRids={})",
+                      producingEdgeIdx, lookup.traversalDirection(), lookup.edgeClassName(),
+                      targetAliasJ, lookup.collectEdgeRids());
+                }
               }
               // --- Pattern B: outE('E').inV() chain semi-join ---
               // When edge class was propagated from the preceding edge, also
@@ -5666,6 +5675,103 @@ public class MatchExecutionPlanner {
       boundAliases.add(targetAliasJ);
     }
     return hasIndexLookup;
+  }
+
+  /**
+   * Admits one earlier-edge lookup for an ordinary traversal. This also governs the
+   * traversals reused by nested-loop fallbacks. Join selection and the target's own
+   * descriptors do not use this decision.
+   */
+  @Nullable static RidFilterDescriptor.EdgeRidLookup plainBackReferenceLookup(
+      EdgeTraversal producer, EdgeTraversal join, SQLExpression ridExpression) {
+    // The optional-step guard reads the written right node. This is the scheduled
+    // target for a forward hop and the scheduled source for a reversed hop.
+    if (scheduledTarget(join).isOptionalNode() || scheduledSource(join).isOptionalNode()
+        || isRecursive(join.edge.item.getFilter())) {
+      return null;
+    }
+    var producerFilter = producer.edge.item.getFilter();
+    if (isRecursive(producerFilter) && !(producer.out
+        && producerFilter.getWhileCondition() == null
+        && Integer.valueOf(1).equals(producerFilter.getMaxDepth()))) {
+      return null;
+    }
+    // At depth one the prefilter prunes only terminal neighbors. The traversal
+    // still emits and tests the depth-zero record independently of the lookup.
+
+    var producerMethod = scheduledMethod(producer);
+    var joinMethod = scheduledMethod(join);
+    var collectEdgeRids = true;
+    String direction;
+    if ("oute".equals(producerMethod) && "inv".equals(joinMethod)) {
+      direction = "out";
+    } else if ("ine".equals(producerMethod) && "outv".equals(joinMethod)) {
+      direction = "in";
+    } else if (!"oute".equals(producerMethod) && !"ine".equals(producerMethod)
+        && !"bothe".equals(producerMethod)
+        && ("out".equals(joinMethod) || "in".equals(joinMethod) || "both".equals(joinMethod))) {
+      direction = joinMethod;
+      collectEdgeRids = false;
+    } else {
+      return null;
+    }
+    var label = collectEdgeRids ? pairedEdgeLiteralLabel(producer, join) : literalEdgeLabel(join);
+    return label == null ? null
+        : new RidFilterDescriptor.EdgeRidLookup(label, direction, ridExpression, collectEdgeRids);
+  }
+
+  @Nullable private static String pairedEdgeLiteralLabel(EdgeTraversal producer,
+      EdgeTraversal join) {
+    // Forward inV/outV ignores its label. The reverse traverser checks the written
+    // inE/outE label on the starting edge. The producer's scheduled inE/outE honors
+    // its label in either direction, so it can supply the constraint on its own.
+    var joinLabel = join.out ? null : literalEdgeLabel(join);
+    return joinLabel != null ? joinLabel : literalEdgeLabel(producer);
+  }
+
+  /** Reads one unmodified string literal without evaluating the label expression. */
+  @Nullable private static String literalEdgeLabel(EdgeTraversal edge) {
+    // The caller has already identified a graph method on this edge.
+    var params = edge.edge.item.getMethod().getParams();
+    if (params == null || params.size() != 1
+        || !(params.getFirst().getMathExpression() instanceof SQLBaseExpression base)
+        || base.getModifier() != null) {
+      return null;
+    }
+    return normalizeEdgeLabel(base.getStringLiteralValue());
+  }
+
+  /** Strips one matching quote pair and accepts only a valid edge class identifier. */
+  @Nullable private static String normalizeEdgeLabel(@Nullable String label) {
+    if (label == null || label.isEmpty()) {
+      return null;
+    }
+    if (label.length() >= 2
+        && ((label.charAt(0) == '\'' && label.charAt(label.length() - 1) == '\'')
+            || (label.charAt(0) == '"' && label.charAt(label.length() - 1) == '"'))) {
+      label = label.substring(1, label.length() - 1);
+    }
+    // Reject characters that would break SQL string interpolation.
+    return VALID_EDGE_LABEL.matcher(label).matches() ? label : null;
+  }
+
+  /** Mirrors the method dispatch of SQLMethodCall.executeReverse for plain traversal. */
+  @Nullable private static String scheduledMethod(EdgeTraversal edge) {
+    var method = getMethodName(edge);
+    if (method == null || edge.out) {
+      return method;
+    }
+    return switch (method) {
+      case "out" -> "in";
+      case "in" -> "out";
+      case "oute" -> "outv";
+      case "outv" -> "oute";
+      case "ine" -> "inv";
+      case "inv" -> "ine";
+      case "bothe" -> "bothv";
+      case "bothv" -> "bothe";
+      default -> method;
+    };
   }
 
   /**
@@ -6552,24 +6658,7 @@ public class MatchExecutionPlanner {
       return null;
     }
     var value = base.execute((Result) null, new BasicCommandContext());
-    if (value instanceof String s && !s.isEmpty()) {
-      // Strip surrounding quotes if present (defensive — execute() typically
-      // returns the unquoted string, but some AST paths may retain quotes)
-      var label = s;
-      if (label.length() >= 2
-          && ((label.charAt(0) == '\'' && label.charAt(label.length() - 1) == '\'')
-              || (label.charAt(0) == '"' && label.charAt(label.length() - 1) == '"'))) {
-        label = label.substring(1, label.length() - 1);
-      }
-      // Validate: edge class names must be valid identifiers. Reject anything
-      // containing characters that could break SQL string interpolation (e.g.,
-      // single quotes from escaped literals in the MATCH parser).
-      if (!VALID_EDGE_LABEL.matcher(label).matches()) {
-        return null;
-      }
-      return label;
-    }
-    return null;
+    return value instanceof String s ? normalizeEdgeLabel(s) : null;
   }
 
   /**
@@ -6684,7 +6773,7 @@ public class MatchExecutionPlanner {
       @Nullable IndexOrderedPlanner.IndexOrderedCandidate candidate,
       boolean profilingEnabled) {
     if (first) {
-      var patternNode = edge.out ? edge.edge.out : edge.edge.in;
+      var patternNode = scheduledSource(edge);
       if (runtimeRidStarts.containsKey(patternNode.alias)) {
         plan.chain(runtimeStartStep(patternNode.alias, context, profilingEnabled));
       } else if (prefetchedAliases.contains(patternNode.alias)) {

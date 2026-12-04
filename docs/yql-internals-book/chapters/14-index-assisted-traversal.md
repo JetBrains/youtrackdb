@@ -144,30 +144,38 @@ Its `passesSelectivityCheck` always returns `true`: a single-RID filter is free 
 can never be counter-productive.
 
 **`EdgeRidLookup`** (`RidFilterDescriptor.java:181`) covers back-reference intersection.
-When the target alias's WHERE clause contains `@rid = $matched.X.@rid`, the set of matching
-vertices is exactly the set of neighbours that alias `X` is connected to via the reverse
-edge. `resolve` loads the target vertex (the already-bound `X`), reads its reverse link bag
-for the given edge class — for `out('HAS_CREATOR')`, that is the `in_HAS_CREATOR` field on
-the target — and collects vertex RIDs into a `RidSet`. A fourth record component,
-`collectEdgeRids`, switches the collector between vertex RIDs (for `out()`/`in()`) and edge
-RIDs (for `outE()`/`inE()`, where the adjacency iterator filters on the edge record itself).
-`estimatedSize` reads the reverse link-bag size via
-`TraversalPreFilterHelper.reverseLinkBagSize`, which is an O(1) stored-field read. `cacheKey`
+For an eligible hop with `@rid = $matched.X.@rid`, the lookup finds the records
+that can reach `X` through that hop. `resolve` loads the vertex already bound to `X`.
+It reads the reverse link fields selected by the traversal's schema rule. These include the edge class and its
+subclasses. For `E`, they include the bare direction prefix and the fields of the current
+schema subclasses. A `both()` lookup reads both directions. MATCH uses the current session schema snapshot to select the fields. If a selected field
+contains something other than a `LinkBag` (the collection of links stored on the vertex),
+MATCH skips this lookup and checks the original condition. The `collectEdgeRids` flag switches the collector
+between vertex RIDs (for `out()`/`in()`) and edge RIDs (for `outE()`/`inE()`).
+
+The cap counts entries across all selected fields with saturating arithmetic. Before building,
+the lookup rejects estimates above the overlap ratio limit. For `in` and `out`, the estimate
+is the directional total. For `both`, it is the larger directional total. After building,
+the check uses the distinct RID count. A plain MATCH step clears stored RID sets when the
+plan restarts, including inside container sub-plans. SELECT with `expand()` uses a separate
+single-field mode.
+
+`cacheKey`
 returns the resolved target RID, so the cache entry is reused across all source vertices that
-share the same `$matched.X` binding. Its `passesSelectivityCheck` (`RidFilterDescriptor.java:195`)
+share the same `$matched.X` binding. Its `passesSelectivityCheck` (`RidFilterDescriptor.java:282`)
 is an *overlap ratio* test — the first of the two admission paths — described in detail later.
 
-**`IndexLookup`** (`RidFilterDescriptor.java:257`) covers field conditions that can be
+**`IndexLookup`** (`RidFilterDescriptor.java:371`) covers field conditions that can be
 served by an index — equality, range, membership. `resolve` calls
 `TraversalPreFilterHelper.resolveIndexToRidSet`, which runs the index scan and accumulates
 results. `estimatedSize` returns a histogram-based estimate from the index descriptor.
 `cacheKey` returns a fingerprint of the index and its condition: because the query parameters
 are literals or named parameters (never `$matched` references), the index result is the same
 for every source vertex in the query, and a single resolve suffices for the entire execution.
-Its `passesSelectivityCheck` (`RidFilterDescriptor.java:278`) is a *class-level selectivity*
+Its `passesSelectivityCheck` (`RidFilterDescriptor.java:392`) is a *class-level selectivity*
 test — the second admission path — which ignores the per-vertex link-bag size entirely.
 
-**`Composite`** (`RidFilterDescriptor.java:335`) combines two or more descriptors by
+**`Composite`** (`RidFilterDescriptor.java:449`) combines two or more descriptors by
 intersecting their results. `resolve` resolves each child and intersects the resulting
 `RidSet`s at the bitmap level via `TraversalPreFilterHelper.intersect`. `estimatedSize`
 returns the minimum of child estimates, since an intersection is bounded by its smallest
@@ -177,7 +185,7 @@ intersection is bounded by its most selective child, so one selective input is e
 justify the work.
 
 The following code snippet shows the exact shape of the interface as implemented, including
-the `record` syntax used for each variant:
+the descriptor variants:
 
 ```java
 // RidFilterDescriptor.java:29
@@ -190,10 +198,7 @@ public sealed interface RidFilterDescriptor {
   record DirectRid(SQLExpression ridExpression)
       implements RidFilterDescriptor { ... }
 
-  record EdgeRidLookup(
-      String edgeClassName, String traversalDirection,
-      SQLExpression targetRidExpression, boolean collectEdgeRids)
-      implements RidFilterDescriptor { ... }
+  final class EdgeRidLookup implements RidFilterDescriptor { ... }
 
   record IndexLookup(IndexSearchDescriptor indexDescriptor)
       implements RidFilterDescriptor { ... }
@@ -210,59 +215,60 @@ public sealed interface RidFilterDescriptor {
 Pre-filter attachment is a post-scheduling pass. After the planner's topological scheduler
 returns the ordered list of `EdgeTraversal` objects (Chapter 10), the method
 `MatchExecutionPlanner.optimizeScheduleWithIntersections` makes a single left-to-right sweep
-over that list (`MatchExecutionPlanner.java:3254`). As it walks, it maintains a
+over that list (`MatchExecutionPlanner.java:5470`). As it walks, it maintains a
 `boundAliases` set — the aliases that have already been produced by earlier edges and are
 therefore available to back-reference expressions.
 
 The method returns a `boolean`, `hasIndexLookup`, which is `true` when at least one
-`IndexLookup` descriptor was attached during the sweep (`MatchExecutionPlanner.java:3459`).
-The caller (`MatchExecutionPlanner.java:1806`) uses that flag to gate a later forecast pass:
+`IndexLookup` descriptor was attached during the sweep (`MatchExecutionPlanner.java:5662`).
+The caller (`MatchExecutionPlanner.java:3219`) uses that flag to gate a later forecast pass:
 `IndexLookup` is the only descriptor whose runtime admission consults per-query row-count
 forecasts, so when the sweep attached none, the planner skips that bookkeeping entirely.
-What the sweep no longer does is *reject* a descriptor on an estimated hit count. An earlier
-version compared the index's global hit estimate against a cap and refused to attach when it
-was too large; that gate was deliberately removed, because a globally large index result can
-still be highly selective once intersected with a single vertex's small link bag, and the
-link-bag size is unknown at plan time. Admission is therefore a *runtime* decision now, made
-per source vertex by the two paths described in the next section.
+The sweep does not reject a descriptor based on estimated index hits. Even a large index
+result can narrow a single vertex's link bag. The executor decides whether to build the
+filter once it knows the link-bag size.
 
 For each edge whose target alias carries a `WHERE` clause, the pass checks three cases in
 sequence:
 
 **Case 1 — RID equality in the WHERE clause.** The pass calls
-`targetFilter.findRidEquality()` (`MatchExecutionPlanner.java:3303`). If the expression
+`targetFilter.findRidEquality()` (`MatchExecutionPlanner.java:5519`). If the expression
 references a bound alias via `$matched.X.@rid`, the pass checks whether the back-reference
 pattern qualifies for the semi-join hash-table path described in Chapter 13. If it does, a
 `SingleEdgeSemiJoin` descriptor is attached instead of a `RidFilterDescriptor`, and the
-`EdgeRidLookup` path is skipped. If it does not qualify for a semi-join, an `EdgeRidLookup`
-descriptor is attached to the producing edge (`MatchExecutionPlanner.java:3367`) so that the
-forward adjacency list is intersected with the reverse-edge set of the referenced alias.
-When the RID expression is a literal or parameter with no alias reference, a `DirectRid`
-descriptor is attached directly to the current edge (`MatchExecutionPlanner.java:3399`).
+`EdgeRidLookup` path is skipped. On the plain traversal path, the planner checks whether
+a back-reference lookup can filter an earlier edge. Let **J** be the hop into the alias
+with the RID condition. Let **P** be the earlier edge that supplies the source alias of J.
+If the check passes, the planner attaches an `EdgeRidLookup` to P. If it fails, MATCH
+checks the original condition at J.
+
+The planner checks each lookup before combining descriptors on P. A rejected lookup
+does not affect other descriptors. When the RID expression is a literal or parameter
+with no alias reference, the planner attaches a `DirectRid` to the current edge.
 
 **Case 2 — NOT IN anti-semi-join.** If no semi-join descriptor was attached in Case 1, the
-pass calls `detectNotInAntiJoin` (`MatchExecutionPlanner.java:3414`). A pattern of the form
+pass calls `detectNotInAntiJoin` (`MatchExecutionPlanner.java:5630`). A pattern of the form
 `$currentMatch NOT IN $matched.X.out('E')` produces an `AntiSemiJoin` descriptor, which is
 the domain of the `BackRefHashJoinStep` covered in Chapter 13.
 
 **Case 3 — Index-eligible field condition.** After the back-reference and anti-join checks,
 the pass looks for an index. It calls `targetFilter.splitByMatchedReference()`
-(`MatchExecutionPlanner.java:3435`) to isolate the portion of the WHERE clause that does not
+(`MatchExecutionPlanner.java:5685`) to isolate the portion of the WHERE clause that does not
 reference `$matched` — only that portion can be served by a static index lookup. The
 non-`$matched` fragment is handed to `TraversalPreFilterHelper.findIndexForFilter`
-(`MatchExecutionPlanner.java:3444`), which normalises the clause and delegates to
+(`MatchExecutionPlanner.java:5690`), which normalises the clause and delegates to
 `SelectExecutionPlanner.findBestIndexFor` to select the best available index. If a usable
 index is found, an `IndexLookup` descriptor is attached via `addIntersectionDescriptor`
-(`MatchExecutionPlanner.java:3447`).
+(`MatchExecutionPlanner.java:5651`).
 
 When `addIntersectionDescriptor` is called a second time on the same edge, the existing
 descriptor and the new one are folded into a single *flat* `Composite`
-(`EdgeTraversal.java:429`). The flattening matters: if either side is already a `Composite`,
+(`EdgeTraversal.java:487`). The flattening matters: if either side is already a `Composite`,
 its children are spliced in rather than nested, so a later scan for the `IndexLookup` child
 — which the runtime admission path needs — always finds every leaf in one pass:
 
 ```java
-// EdgeTraversal.java:429
+// EdgeTraversal.java:487
 public void addIntersectionDescriptor(RidFilterDescriptor descriptor) {
   if (intersectionDescriptor == null) {
     intersectionDescriptor = descriptor;
@@ -281,10 +287,10 @@ deliberate simplification: an OR-based RID union across different index types ca
 become more expensive than the original adjacency scan.
 
 The class filter is attached in a separate pass, `stampEdgeMetadata`
-(`MatchExecutionPlanner.java:2604`), which walks the schedule once more and stamps two kinds
+(`MatchExecutionPlanner.java:4237`), which walks the schedule once more and stamps two kinds
 of plan-time metadata on each edge. For every edge whose target alias has a known class it
 calls `TraversalPreFilterHelper.collectionIdsForClass(schemaClass)`
-(`TraversalPreFilterHelper.java:90`), which collects all collection IDs owned by that class
+(`TraversalPreFilterHelper.java:93`), which collects all collection IDs owned by that class
 and its subclasses via `SchemaClass.getPolymorphicCollectionIds()`, and stores the resulting
 `IntSet` as `EdgeTraversal.acceptedCollectionIds`. The same pass also stamps the per-query
 row-count forecasts that the index-lookup admission path consults — but only when the earlier
@@ -295,7 +301,7 @@ sweep reported `hasIndexLookup`, since no other descriptor reads them.
 For the class filter and the index filter to engage, the target alias's class must be known at
 plan time. The class may be stated explicitly (`class: Post`) or inferred from the edge
 schema. Inference is performed by `MatchExecutionPlanner.inferClassFromEdgeSchema`
-(`MatchExecutionPlanner.java:4974`):
+(`MatchExecutionPlanner.java:7447`):
 
 - `out('X')` / `in('X')`: the target vertex class is read from the LINK-type property on
   edge class `X` — the `in` property for `out('X')`, the `out` property for `in('X')`.
@@ -313,7 +319,7 @@ optimisation is applied, and execution falls back to standard post-load filterin
 ## What happens at runtime
 
 The class filter and the RID-set filter are applied inside
-`MatchEdgeTraverser.applyPreFilter` (`MatchEdgeTraverser.java:557`), called immediately after
+`MatchEdgeTraverser.applyPreFilter` (`MatchEdgeTraverser.java:731`), called immediately after
 the graph method (`out()`, `in()`, `both()`) returns the raw adjacency object.
 
 The method first checks whether the result is a `PreFilterableLinkBagIterable`. If it is not
@@ -322,7 +328,7 @@ returns the object unchanged. The pre-filter is silently a no-op in that case.
 
 When the result is a `PreFilterableLinkBagIterable`, the class filter goes first, because it
 is unconditional and free. If `edge.getAcceptedCollectionIds()` is non-null,
-`pfli.withClassFilter(collectionIds)` is applied immediately (`MatchEdgeTraverser.java:566`).
+`pfli.withClassFilter(collectionIds)` is applied immediately (`MatchEdgeTraverser.java:741`).
 This requires no descriptor and costs no I/O — the collection ID is embedded in the RID, so
 narrowing the iterator to the target class is a single integer comparison per entry.
 
@@ -335,7 +341,7 @@ everything else.
 Walking five neighbours raw is cheaper than resolving an index and running five set-membership
 tests. So the traverser reads the forward link-bag size and, if it is below
 `TraversalPreFilterHelper.minLinkBagSize()`, records the skip and moves on
-(`MatchEdgeTraverser.java:585`). The threshold is
+(`EdgeTraversal.java:600`). The threshold is
 `GlobalConfiguration.QUERY_PREFILTER_MIN_LINKBAG_SIZE`, default 50. Tiny adjacency lists never
 reach the admission logic at all — there the optimisation would add overhead rather than
 remove it.
@@ -343,30 +349,24 @@ remove it.
 ### The absolute cap
 
 Once the link bag is large enough, the traverser calls `EdgeTraversal.resolveWithCache`
-(`EdgeTraversal.java:683`). Before it runs either admission test, it enforces one absolute
-ceiling shared by both paths.
+(`EdgeTraversal.java:774`). Before running either admission test, it compares the size
+against `TraversalPreFilterHelper.maxRidSetSize()` (`EdgeTraversal.java:905`).
 
-That ceiling is the **absolute cap**. `resolveWithCache` first obtains the cheap size estimate
-and compares it against `TraversalPreFilterHelper.maxRidSetSize()` (`EdgeTraversal.java:769`).
-Unlike the fixed 100 000 of earlier versions, this cap is now *heap-adaptive*: half a percent
-of the maximum heap, clamped to the range [100 000, 10 000 000]
-(`GlobalConfiguration.java:1389`). A larger heap tolerates a larger materialised set.
-A small heap is protected from a set that would dwarf it. When the estimate exceeds the cap the build
-is abandoned before it starts, recorded as `CAP_EXCEEDED`, and the `null` is cached so later
-vertices sharing the same key do not re-estimate. Because the estimate can under-count, the
-same ceiling is re-checked *during* materialisation: both `resolveIndexToRidSet` and
-`resolveReverseEdgeLookup` test their running count against the cap every 1024 elements
-(bitmask `0x3FF`, `TraversalPreFilterHelper.java:79`; the checks sit at
-`TraversalPreFilterHelper.java:138` and `:245`) and abort early if the intermediate result
-outgrows it. An over-budget descriptor does not stall the query; it returns `null` and the
-traverser falls back to post-load evaluation for that vertex.
+This **absolute cap** defaults to half a percent of the maximum heap, with a minimum of
+100 000 and a maximum of 10 000 000 (`GlobalConfiguration.java:1447`). If the size
+exceeds the cap, the executor records `CAP_EXCEEDED` and caches a null result under
+that key. Later vertices with the same key skip the size check and the build.
+
+An index estimate can undercount. The index builder checks its running count every
+1024 entries (`TraversalPreFilterHelper.java:82` and `TraversalPreFilterHelper.java:141`).
+A reverse lookup rereads the selected fields at build time. It counts all bag entries,
+including repeats, and stops before adding an entry beyond the cap. If the build returns
+`null`, MATCH checks the original condition on the records it loads.
 
 ### Two admission paths, one per expensive descriptor
 
-Past the cap, the single ratio guard of earlier versions has been replaced by *two* distinct
-admission tests — one for each kind of expensive descriptor. Which test runs is decided by the
-descriptor's own `passesSelectivityCheck`, and the two answers are computed from entirely
-different inputs.
+After the cap check, MATCH uses an overlap ratio for reverse lookups and a break-even
+check for index lookups.
 
 #### Path A — the edge-lookup overlap ratio
 
@@ -375,7 +375,7 @@ reverse edge. Its value depends entirely on how much of the *current* adjacency 
 covers: if the reverse set already contains four out of every five forward neighbours,
 intersecting the two barely narrows anything, and the membership tests are pure overhead.
 
-So `EdgeRidLookup.passesSelectivityCheck` (`RidFilterDescriptor.java:195`) is an overlap
+So `EdgeRidLookup.passesSelectivityCheck` (`RidFilterDescriptor.java:282`) is an overlap
 ratio. It keeps the filter only when
 
 ```
@@ -383,12 +383,12 @@ resolvedSize / linkBagSize <= edgeLookupMaxRatio()
 ```
 
 where `edgeLookupMaxRatio()` is `GlobalConfiguration.QUERY_PREFILTER_EDGE_LOOKUP_MAX_RATIO`,
-default 0.8 (`GlobalConfiguration.java:1362`). A reverse set covering more than 80 % of the
+default 0.8 (`GlobalConfiguration.java:1458`). A reverse set covering more than 80 % of the
 adjacency list is rejected. The test is cheap and per-vertex, so it runs twice: once inside
-`resolveWithCache` against the estimated size, and once in `applyPreFilter`
-(`MatchEdgeTraverser.java:607`) against the actual `ridSet.size()`, because the two inputs can
+`resolveWithCache` against the estimated size, and once in `EdgeTraversal.resolvePreFilter`
+(`EdgeTraversal.java:594`) against the actual `ridSet.size()`, because the two inputs can
 disagree — the real set may turn out larger than the estimate. A failure on the actual size is
-recorded as `OVERLAP_RATIO_TOO_HIGH` (`MatchEdgeTraverser.java:620`).
+recorded as `OVERLAP_RATIO_TOO_HIGH` (`EdgeTraversal.java:616`).
 
 #### Path B — the index-lookup amortization
 
@@ -398,22 +398,22 @@ the vertices that consult it. A per-vertex overlap ratio is the wrong question; 
 question is whether that build will pay for itself.
 
 That reasoning lives in `EdgeTraversal.checkIndexLookupAmortization`
-(`EdgeTraversal.java:1019`), and it runs in two stages. First, selectivity. The method reads
+(`EdgeTraversal.java:1182`), and it runs in two stages. First, selectivity. The method reads
 the index's class-level selectivity — the fraction of the class the condition matches. If that
 statistic is unavailable it rejects immediately and records `STATS_UNAVAILABLE`
-(`EdgeTraversal.java:1037`): without a known selectivity the build cost cannot be bounded, and
+(`EdgeTraversal.java:1200`): without a known selectivity the build cost cannot be bounded, and
 the design refuses to gamble. If the selectivity is known but exceeds
 `TraversalPreFilterHelper.indexLookupMaxSelectivity()` — default 0.95, from
 `GlobalConfiguration.QUERY_PREFILTER_INDEX_LOOKUP_MAX_SELECTIVITY`
-(`GlobalConfiguration.java:1370`) — the index matches almost the whole class and cannot narrow
-anything, so it is rejected as `SELECTIVITY_TOO_LOW` (`EdgeTraversal.java:1049`). Note that
+(`GlobalConfiguration.java:1466`) — the index matches almost the whole class and cannot narrow
+anything, so it is rejected as `SELECTIVITY_TOO_LOW` (`EdgeTraversal.java:1212`). Note that
 this is a *class-level* selectivity, not a per-vertex ratio: `IndexLookup`'s
 `passesSelectivityCheck` ignores the link-bag size entirely, because the set of matching
 records is a property of the condition and the class, identical for every source vertex.
 
 Second, break-even. When the selectivity clears the threshold, the method computes the minimum
 number of neighbours that must be scanned before the build amortises, in
-`computeMinNeighborsForBuild` (`EdgeTraversal.java:1174`):
+`computeMinNeighborsForBuild` (`EdgeTraversal.java:1337`):
 
 ```
 m = estimatedSize / (loadToScanRatio · (1 − s))
@@ -422,26 +422,34 @@ m = estimatedSize / (loadToScanRatio · (1 − s))
 Here `s` is the selectivity, `estimatedSize` the expected set size, and `loadToScanRatio` the
 modelled cost of a random record load relative to a single set-scan entry —
 `GlobalConfiguration.QUERY_PREFILTER_LOAD_TO_SCAN_RATIO`, default 100.0
-(`GlobalConfiguration.java:1387`), reflecting that a cold random load is roughly two orders of
+(`GlobalConfiguration.java:1483`), reflecting that a cold random load is roughly two orders of
 magnitude more expensive than a membership test. If the planner's row-count forecast for this
 edge already exceeds `m`, the traverser commits to the build on the first vertex
 (`BUILD_EAGER`). If it does not — or if the forecast is untrustworthy because the root sample
 was too small — the traverser defers instead, accumulating observed link-bag sizes across
 vertices and building only once the running total crosses the break-even (`DEFERRED_WITH_NET`).
 While it is still deferring, the skip is recorded as `BUILD_NOT_AMORTIZED`
-(`EdgeTraversal.java:1121`).
+(`EdgeTraversal.java:1284`).
 
 ### The descriptor cache and the vocabulary of skips
 
+MATCH measures the selected fields before it builds a reverse lookup. It reads only the
+needed property for a single-field lookup. For a lookup that reads both directions, MATCH
+groups the field names once per schema snapshot. A saved preparation holds only the measured
+sizes and any forward bag size that it rejected. A larger forward bag can trigger a
+build. The build uses the current link fields, not the bags from the measurement. A
+`Composite` also retains the estimates for its child descriptors. Index verification
+belongs to the lookup key. A new execution or plan restart clears this state.
+
 `resolveWithCache` memoises successful resolutions in a fixed-capacity map keyed by
 `descriptor.cacheKey()`. The capacity is 64 entries (`CACHE_CAPACITY`,
-`EdgeTraversal.java:339`); once full, new entries are silently dropped, because the number of
-distinct descriptor keys in a single query is small enough that no eviction policy is needed.
+`EdgeTraversal.java:397`). Once the cache fills, it no longer stores results for new keys.
 Rejections are cached too — a `CAP_EXCEEDED`, `STATS_UNAVAILABLE`, or `SELECTIVITY_TOO_LOW`
 verdict stores a `null` under the key so later vertices short-circuit instead of re-deciding.
 And if `resolve()` returns `null` after passing every up-front guard — a mid-materialisation
 cap abort, or a missing reverse-edge target vertex — the traverser records `BUILD_FAILED`
-(`EdgeTraversal.java:881`) and caches that too.
+(`EdgeTraversal.java:1027`) and caches that too. Ratio rejections share this same capacity.
+A key occupies one slot whether it holds a ratio rejection or a resolved result.
 
 Each of those outcomes is a constant of the `PreFilterSkipReason` enum
 (`core/src/main/java/com/jetbrains/youtrackdb/internal/core/sql/executor/match/PreFilterSkipReason.java`):
@@ -478,8 +486,8 @@ objects and unify aliases across expressions (Chapter 6).
 `optimizeScheduleWithIntersections` examines the `Post` node's filter
 `(timestamp > :lastWeek)`. Case 1 finds no RID equality. Case 2 finds no NOT-IN pattern. Case
 3 finds that `Post` has a `timestamp` index. `TraversalPreFilterHelper.findIndexForFilter`
-returns an `IndexLookup` descriptor wrapping that index. The descriptor is attached to the
-`EdgeTraversal` via `addIntersectionDescriptor`.
+returns an `IndexSearchDescriptor`. The planner wraps it in an `IndexLookup` and attaches
+that lookup to the `EdgeTraversal` via `addIntersectionDescriptor`.
 
 `stampEdgeMetadata` then calls `collectionIdsForClass` for the `Post` class and stores
 the resulting `IntSet` as `acceptedCollectionIds` on the same `EdgeTraversal`.
@@ -629,22 +637,26 @@ for repricing. An unsupported field representation requires the LinkBag load pat
 
 ## When the planner can apply this optimisation
 
-The eligibility conditions reduce to three requirements:
+An `IndexLookup` requires a known target class and an index that serves the target
+condition. Equality, range, and membership predicates can use an index. A literal or
+parameter RID equality can use `DirectRid` without a known target class.
 
-1. **The target alias must have a known class.** Either stated explicitly in the MATCH pattern
-   or inferred from the edge schema by `inferClassFromEdgeSchema`. Without a class, neither
-   the class filter nor the index pre-filter can be constructed.
+For an earlier-edge `EdgeRidLookup` in plain MATCH, the planner checks these conditions:
 
-2. **The WHERE clause must be indexable or match one of the recognised RID-equality patterns.**
-   Equality, range, and membership predicates on indexed fields produce `IndexLookup`
-   descriptors. `@rid = literal` produces `DirectRid`. `@rid = $matched.X.@rid` produces
-   `EdgeRidLookup` (when it does not qualify for a semi-join).
+- The source and target aliases of J are required. When J runs in reverse, the written
+  left node is its target and the written right node is its source.
+- The planner reads P and J in their scheduled directions. It accepts two hop shapes:
+  - For a vertex-to-vertex hop, J uses `in()`, `out()`, or `both()` with one literal edge label.
+  - After an edge step, J reaches the opposite endpoint. In execution order, `outE()`
+    pairs with `inV()`, and `inE()` pairs with `outV()`. A `bothE()` step cannot supply this lookup.
+    A reversed J can supply one literal label because it checks the starting edge.
+    Otherwise, the planner uses one literal label enforced by P.
+    A forward `inV()` or `outV()` does not restrict the edge label.
+- J has neither `WHILE` nor `maxDepth`. P also has neither, except that it can have
+  `maxDepth: 1` with no `WHILE` when it runs in its written direction.
 
-3. **The runtime admission must pass for the given source vertex.** Even when a descriptor
-   exists at plan time, the filter is skipped at runtime if the link bag is smaller than
-   `minLinkBagSize()`, if the estimated set exceeds the heap-adaptive cap, or if the
-   descriptor's own admission test fails — the overlap ratio for an `EdgeRidLookup`, or the
-   selectivity-and-amortization check for an `IndexLookup`.
+A planned filter still has to pass the runtime size and cost checks. These include the
+minimum link-bag size, the RID-set cap, and the check for the descriptor type.
 
 ---
 
@@ -652,9 +664,9 @@ The eligibility conditions reduce to three requirements:
 
 A few cases fall outside the current scope of index pre-filtering:
 
-**Recursive `WHILE` patterns.** Each depth of a recursive traversal is its own adjacency
-read. The pre-filter helper does not attach per-depth descriptors; recursive patterns fall
-back to post-load filtering at every depth.
+**Recursive back-references.** Pruning intermediate neighbors can hide matches deeper in
+a recursive path. The depth-one exception only prunes terminal neighbors. The lookup
+does not test the depth-zero record. MATCH still checks the original condition at J.
 
 **Small adjacency lists.** When the forward link-bag size is below `minLinkBagSize()` (default
 50), the RID-set filter is skipped entirely. Loading a handful of records is cheaper than
@@ -695,8 +707,8 @@ Two control null placement during plan construction, when `SelectExecutionPlanne
 | `youtrackdb.query.prefilter.loadToScanRatio` | 100.0 | Path B: modelled cost of a random record load relative to one set-scan entry, used in the amortization break-even `m` |
 
 The five pre-filter keys start at
-`core/src/main/java/com/jetbrains/youtrackdb/api/config/GlobalConfiguration.java:1389`.
-The two null-placement keys start at line 1463.
+`core/src/main/java/com/jetbrains/youtrackdb/api/config/GlobalConfiguration.java:1447`.
+The two null-placement keys start at line 1521 of the same file.
 
 ---
 
@@ -717,33 +729,33 @@ are engaged — a spaced-repetition pass over the entire engine.
 
 - `core/src/main/java/com/jetbrains/youtrackdb/internal/core/sql/executor/RidFilterDescriptor.java:29`
   — the sealed interface and its four implementations (`DirectRid` line 129, `EdgeRidLookup`
-  line 181, `IndexLookup` line 257, `Composite` line 335), plus the `passesSelectivityCheck`
+  line 181, `IndexLookup` line 371, `Composite` line 449), plus the `passesSelectivityCheck`
   admission test (line 123) whose per-variant bodies drive the two runtime paths.
 - `core/src/main/java/com/jetbrains/youtrackdb/internal/core/sql/executor/TraversalPreFilterHelper.java`
-  — centralised utilities: `maxRidSetSize` (line 33), `edgeLookupMaxRatio` (line 42),
-  `indexLookupMaxSelectivity` (line 52), `minLinkBagSize` (line 62),
-  `collectionIdsForClass` (line 90), `resolveIndexToRidSet` (line 114),
-  `resolveReverseEdgeLookup` (line 184), `findIndexForFilter` (line 314).
+  — centralised utilities: `maxRidSetSize` (line 36), `edgeLookupMaxRatio` (line 45),
+  `indexLookupMaxSelectivity` (line 55), `minLinkBagSize` (line 65),
+  `collectionIdsForClass` (line 93), `resolveIndexToRidSet` (line 117),
+  `resolveReverseEdgeLookup` (line 187), `findIndexForFilter` (line 389).
 - `core/src/main/java/com/jetbrains/youtrackdb/internal/core/sql/executor/match/EdgeTraversal.java`
-  — `addIntersectionDescriptor` (line 429), `resolveWithCache` (line 683),
-  `checkIndexLookupAmortization` (line 1019), `computeMinNeighborsForBuild` (line 1174), and
-  the descriptor cache (`CACHE_CAPACITY = 64`, line 339).
+  — `addIntersectionDescriptor` (line 487), `resolveWithCache` (line 774),
+  `checkIndexLookupAmortization` (line 1182), `computeMinNeighborsForBuild` (line 1337), and
+  the descriptor cache (`CACHE_CAPACITY = 64`, line 397). The link-bag guard is at line 600.
+  The overlap check against the built set is at line 615.
 - `core/src/main/java/com/jetbrains/youtrackdb/internal/core/sql/executor/match/MatchEdgeTraverser.java`
-  — `applyPreFilter` (line 557), the link-bag guard (line 585), and the per-vertex overlap
-  re-check (line 607).
+  — `applyPreFilter` (line 731), which applies the class and RID-set filters.
 - `core/src/main/java/com/jetbrains/youtrackdb/internal/core/sql/executor/match/MatchExecutionPlanner.java`
-  — `optimizeScheduleWithIntersections` (line 3254), `stampEdgeMetadata` (line 2604),
-  `inferClassFromEdgeSchema` (line 4974).
+  — `optimizeScheduleWithIntersections` (line 5470), `stampEdgeMetadata` (line 4237),
+  `inferClassFromEdgeSchema` (line 7447).
 - `core/src/main/java/com/jetbrains/youtrackdb/internal/core/sql/executor/match/PreFilterSkipReason.java`
   — the eight-constant enum of per-edge skip reasons, surfaced in `PROFILE` output.
 - `core/src/main/java/com/jetbrains/youtrackdb/internal/core/record/impl/PreFilterableLinkBagIterable.java`
   — the shared interface for filterable link-bag iterables.
-- `core/src/main/java/com/jetbrains/youtrackdb/api/config/GlobalConfiguration.java:1389`
+- `core/src/main/java/com/jetbrains/youtrackdb/api/config/GlobalConfiguration.java:1447`
   — the pre-filter configuration block: `QUERY_PREFILTER_MAX_RIDSET_SIZE`,
-  `QUERY_PREFILTER_EDGE_LOOKUP_MAX_RATIO` (line 1400),
-  `QUERY_PREFILTER_INDEX_LOOKUP_MAX_SELECTIVITY` (line 1408),
-  `QUERY_PREFILTER_MIN_LINKBAG_SIZE` (line 1417),
-  `QUERY_PREFILTER_LOAD_TO_SCAN_RATIO` (line 1425).
+  `QUERY_PREFILTER_EDGE_LOOKUP_MAX_RATIO` (line 1458),
+  `QUERY_PREFILTER_INDEX_LOOKUP_MAX_SELECTIVITY` (line 1466),
+  `QUERY_PREFILTER_MIN_LINKBAG_SIZE` (line 1475),
+  `QUERY_PREFILTER_LOAD_TO_SCAN_RATIO` (line 1483).
 - `core/src/test/java/com/jetbrains/youtrackdb/internal/core/sql/executor/MatchPreFilterComprehensiveTest.java`
   — end-to-end tests for the index-assisted traversal path.
 - Chapter 8 — cost estimation and fan-out estimates that inform scheduling decisions made

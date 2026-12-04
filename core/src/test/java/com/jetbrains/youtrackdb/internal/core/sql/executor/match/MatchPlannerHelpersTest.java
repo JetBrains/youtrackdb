@@ -16,6 +16,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.MetadataDefault;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.ImmutableSchema;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaPropertyInternal;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.RidFilterDescriptor.EdgeRidLookup;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.TraversalPreFilterHelper;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.Pattern;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLExpression;
@@ -94,6 +95,163 @@ public class MatchPlannerHelpersTest {
     GlobalConfiguration.QUERY_STATS_DEFAULT_SELECTIVITY.setValue(savedSelectivity);
     GlobalConfiguration.QUERY_MATCH_HASH_JOIN_THRESHOLD.setValue(savedHashJoinThreshold);
     GlobalConfiguration.QUERY_MATCH_HASH_JOIN_UPSTREAM_MIN.setValue(savedUpstreamMin);
+  }
+
+  /** The scheduled endpoints must both be required in either direction. */
+  @Test
+  public void plainBackReferenceRequiresBothScheduledEndpoints() throws Exception {
+    var producer = lookupHop("out('H')", "", true, false, false);
+    for (boolean forward : List.of(true, false)) {
+      assertThat(plainLookup(producer, lookupHop("both('L')", "", forward, false, false)))
+          .isNotNull();
+      assertThat(plainLookup(producer, lookupHop("out('L')", "", forward, false, true)))
+          .isNull();
+      assertThat(plainLookup(producer, lookupHop("out('L')", "", forward, true, false)))
+          .isNull();
+      var directional = plainLookup(producer, lookupHop("out('L')", "", forward, false, false));
+      assertThat(directional.traversalDirection()).isEqualTo(forward ? "out" : "in");
+    }
+  }
+
+  /** Only a forward P at depth one without WHILE can use an earlier-edge lookup. */
+  @Test
+  public void plainBackReferenceLimitsRecursion() throws Exception {
+    var producer = lookupHop("out('H')", "", true, false, false);
+    for (boolean forwardJoin : List.of(true, false)) {
+      var join = lookupHop("out('L')", "", forwardJoin, false, false);
+      assertThat(plainLookup(lookupHop("out('H')", ",maxDepth:1", true, false, false), join))
+          .isNotNull();
+      assertThat(plainLookup(lookupHop("out('H')", ",maxDepth:1", false, false, false), join))
+          .isNull();
+      for (var recursion : List.of(",maxDepth:0", ",maxDepth:2", ",while:(true),maxDepth:1",
+          ",while:(true)")) {
+        assertThat(plainLookup(lookupHop("out('H')", recursion, true, false, false), join))
+            .isNull();
+        assertThat(plainLookup(producer, lookupHop("out('L')", recursion, forwardJoin, false,
+            false))).isNull();
+      }
+      assertThat(plainLookup(producer, lookupHop("out('L')", ",maxDepth:1", forwardJoin, false,
+          false))).isNull();
+    }
+  }
+
+  /** Opposite endpoints normalize to the join direction and collect edge identities. */
+  @Test
+  public void plainBackReferencePairsScheduledEdgeMethods() throws Exception {
+    for (boolean forward : List.of(true, false)) {
+      var outProducer = lookupHop(forward ? "outE('K')" : "outV()", "", forward, false, false);
+      var inProducer = lookupHop(forward ? "inE('K')" : "inV()", "", forward, false, false);
+      var intoIn = lookupHop(forward ? "inV()" : "inE('K')", "", forward, false, false);
+      var intoOut = lookupHop(forward ? "outV()" : "outE('K')", "", forward, false, false);
+      var outgoing = plainLookup(outProducer, intoIn);
+      var incoming = plainLookup(inProducer, intoOut);
+      assertThat(outgoing.traversalDirection()).isEqualTo("out");
+      assertThat(incoming.traversalDirection()).isEqualTo("in");
+      assertThat(outgoing.collectEdgeRids()).isTrue();
+      assertThat(incoming.collectEdgeRids()).isTrue();
+      assertThat(plainLookup(outProducer, intoOut)).isNull();
+      assertThat(plainLookup(inProducer, intoIn)).isNull();
+      var both = lookupHop(forward ? "bothE('K')" : "bothV()", "", forward, false, false);
+      assertThat(plainLookup(both, intoIn)).isNull();
+      assertThat(plainLookup(both, intoOut)).isNull();
+    }
+  }
+
+  /** A paired lookup uses only labels enforced on the edge, for both scheduled directions. */
+  @Test
+  public void pairedBackReferenceUsesEnforcedLiteralLabels() throws Exception {
+    for (boolean outbound : List.of(true, false)) {
+      for (boolean forwardProducer : List.of(true, false)) {
+        for (boolean forwardJoin : List.of(true, false)) {
+          for (boolean labeledProducer : List.of(true, false)) {
+            for (boolean labeledJoin : List.of(true, false)) {
+              var producerMethod = (outbound ? "out" : "in") + (forwardProducer ? "E" : "V");
+              var joinMethod = (outbound ? "in" : "out") + (forwardJoin ? "V" : "E");
+              var producer = lookupHop(producerMethod + (labeledProducer ? "('P')" : "()"),
+                  "", forwardProducer, false, false);
+              var join = lookupHop(joinMethod + (labeledJoin ? "('J')" : "()"),
+                  "", forwardJoin, false, false);
+              var lookup = plainLookup(producer, join);
+              var context = "P=" + producerMethod + ", forward=" + forwardProducer
+                  + ", labeled=" + labeledProducer + ", J=" + joinMethod
+                  + ", forward=" + forwardJoin + ", labeled=" + labeledJoin;
+              var label = labeledJoin && !forwardJoin ? "J" : labeledProducer ? "P" : null;
+              if (label == null) {
+                assertThat(lookup).as(context).isNull();
+              } else {
+                assertThat(lookup).as(context).isNotNull();
+                assertThat(lookup.edgeClassName()).as(context).isEqualTo(label);
+                assertThat(lookup.traversalDirection()).as(context)
+                    .isEqualTo(outbound ? "out" : "in");
+                assertThat(lookup.collectEdgeRids()).as(context).isTrue();
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** An unsupported J direction or a missing label cannot produce a lookup. */
+  @Test
+  public void plainBackReferenceRequiresDirectionalLabeledJoin() throws Exception {
+    var producer = lookupHop("both('H')", "", false, false, false);
+    for (boolean forward : List.of(true, false)) {
+      assertThat(plainLookup(producer, lookupHop("outE('L')", "", forward, false, false)))
+          .isNull();
+      assertThat(plainLookup(producer, lookupHop("out()", "", forward, false, false))).isNull();
+      var lookup = plainLookup(producer, lookupHop("in('L')", "", forward, false, false));
+      assertThat(lookup.collectEdgeRids()).isFalse();
+    }
+  }
+
+  /** Both readers accept the same identifiers from literals and reject the same invalid labels. */
+  @Test
+  public void plainBackReferenceLiteralLabelsMatchLegacyReader() throws Exception {
+    var producer = lookupHop("out('H')", "", true, false, false);
+    assertLiteralLabel(producer, "'L'", "L");
+    assertLiteralLabel(producer, "\"'L'\"", "L");
+    assertLiteralLabel(producer, "'\"L\"'", "L");
+    assertLiteralLabel(producer, "\"'L'X'\"", null);
+    assertLiteralLabel(producer, "''", null);
+    assertLiteralLabel(producer, "'L X'", null);
+  }
+
+  /** Admission declines a property, multiple labels, and a literal with a modifier. */
+  @Test
+  public void plainBackReferenceDeclinesOtherLabelExpressions() throws Exception {
+    var producer = lookupHop("out('H')", "", true, false, false);
+    for (var args : List.of("kind", "'L','M'", "'L'.toLowerCase()")) {
+      var join = lookupHop("both(" + args + ")", "", true, false, false);
+      assertThat(plainLookup(producer, join)).as(args).isNull();
+    }
+  }
+
+  private static void assertLiteralLabel(EdgeTraversal producer, String literal, String expected)
+      throws Exception {
+    var join = lookupHop("both(" + literal + ")", "", true, false, false);
+    var legacyLabel = MatchExecutionPlanner.getEdgeClassName(join);
+    assertThat(legacyLabel).as(literal).isEqualTo(expected);
+    var lookup = plainLookup(producer, join);
+    assertThat(lookup == null ? null : lookup.edgeClassName()).as(literal).isEqualTo(legacyLabel);
+  }
+
+  private static EdgeRidLookup plainLookup(EdgeTraversal producer, EdgeTraversal join) {
+    return MatchExecutionPlanner.plainBackReferenceLookup(producer, join,
+        mock(SQLExpression.class));
+  }
+
+  private static EdgeTraversal lookupHop(String method, String constraints, boolean forward,
+      boolean leftOptional, boolean rightOptional) throws Exception {
+    var expression = parseExpression("{as:a}." + method + "{as:b" + constraints + "}");
+    var left = new PatternNode();
+    left.alias = "a";
+    left.optional = leftOptional;
+    var right = new PatternNode();
+    right.alias = "b";
+    right.optional = rightOptional;
+    left.addEdge(expression.getItems().getFirst(), right);
+    return new EdgeTraversal(left.out.iterator().next(), forward);
   }
 
   // ── notPatternDependsOnMatched ──────────────────────────────────────────
