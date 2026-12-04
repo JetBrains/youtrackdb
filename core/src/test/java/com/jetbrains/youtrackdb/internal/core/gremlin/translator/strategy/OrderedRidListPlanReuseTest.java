@@ -17,6 +17,7 @@ import com.jetbrains.youtrackdb.api.config.OrderByNullsPlacement;
 import com.jetbrains.youtrackdb.api.gremlin.tokens.YTDBQueryConfigParam;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.db.SharedContext;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.exception.SecurityAccessException;
 import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
@@ -173,6 +174,103 @@ public class OrderedRidListPlanReuseTest extends GraphBaseTest {
 
   private static List<Object> rows(GraphTraversal<Vertex, Vertex> traversal) {
     return traversal.toList().stream().map(Vertex::id).toList();
+  }
+
+  @Test
+  public void fullAndZeroListSharesUsePrivatePlansWithoutBlockingOrdinaryReuse() throws Exception {
+    var a = add("Page", "z");
+    var b = add("Page", "a");
+    var c = add("Page", null);
+    graph.tx().commit();
+    var context = session.getSharedContext();
+    var field = SharedContext.class.getDeclaredField("gremlinPlanCache");
+    field.setAccessible(true);
+    var original = cache();
+    var small = new GremlinPlanCache(10);
+    field.set(context, small);
+    try {
+      var resident = checkedPage(null, false, true, b, a);
+      assertThat(checkedPage(null, true, true, a, b)).isSameAs(resident);
+      var firstPrivate = checkedPage(null, false, false, c, b, a);
+      assertThat(checkedPage(null, false, false, b, a, c)).isNotSameAs(firstPrivate);
+      assertThat(small.size()).as("only the two-member list is resident").isEqualTo(1);
+
+      var ordinary = checkedPage("Page", false, true);
+      assertThat(checkedPage("Page", true, true)).isSameAs(ordinary);
+      assertThat(small.listCount(false)).isEqualTo(1);
+      small.invalidate();
+      var admitted = checkedPage(null, false, true, c, b, a);
+      assertThat(checkedPage(null, true, true, b, a, c)).isSameAs(admitted);
+
+      var zeroShare = new GremlinPlanCache(9);
+      field.set(context, zeroShare);
+      var zeroPrivate = checkedPage(null, false, false, b, a);
+      assertThat(checkedPage(null, false, false, a, b)).isNotSameAs(zeroPrivate);
+      assertThat(zeroShare.size()).isZero();
+      assertThat(zeroShare.listCount(false)).isZero();
+    } finally {
+      field.set(context, original);
+    }
+  }
+
+  private InternalExecutionPlan checkedPage(String label, boolean hit, boolean shared,
+      Object... ids) throws Exception {
+    var cache = cache();
+    cache.setRuntimeRidStartEnabled(false);
+    var control = configuredPage(graph, ids.length == 0, label, Order.asc, 3,
+        OrderByNullsPlacement.LAST, ids);
+    if (ids.length != 0) {
+      prepareLiteral(control);
+    }
+    var expected = rows(control);
+    cache.setRuntimeRidStartEnabled(true);
+
+    var query = page(graph, label, Order.asc, 3, OrderByNullsPlacement.LAST, ids);
+    var walks = new AtomicInteger();
+    var walker = new GremlinToMatchStrategy.TraversalTranslator() {
+      @Override
+      public GremlinToMatchTranslator.TranslationResult translate(Traversal.Admin<?, ?> traversal) {
+        throw new AssertionError("expected resolved translation settings");
+      }
+
+      @Override
+      public GremlinToMatchTranslator.TranslationResult translate(Traversal.Admin<?, ?> traversal,
+          Boolean missing, ResolvedOrderByNullsPlacement nulls, Boolean polymorphic,
+          TranslationEnvironment environment, RuntimeRidStartEligibility.EligibleStart start) {
+        walks.incrementAndGet();
+        return GremlinStepWalker.production().walk(traversal, GremlinStepWalker.NO_CHILD_SCOPE,
+            missing, nulls, polymorphic, true, start, environment);
+      }
+    };
+    var acquisition = new AtomicReference<GremlinPlanCache.Entry<InternalExecutionPlan>>();
+    var fingerprint = new AtomicReference<String>();
+    query.asAdmin().getStrategies().addStrategies(new GremlinToMatchStrategy(walker,
+        (db, translation, scope) -> {
+          fingerprint.set(GremlinPlanFingerprint.fingerprint(translation.inputs(),
+              translation.shaping()));
+          var result = GremlinToMatchStrategy.buildPlanEntry(db, translation, scope);
+          acquisition.set(result);
+          return result;
+        }));
+    var plans = new AtomicInteger();
+    cache.beforeUncachedPlanning = (inputs, ctx) -> plans.incrementAndGet();
+    if (ids.length == 0) {
+      GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.set(true);
+    }
+    try {
+      var plan = ids.length == 0 ? prepareLiteral(query) : prepareList(query, hit, ids);
+      assertThat(walks.get()).as("walker calls").isEqualTo(1);
+      assertThat(plans.get()).as("uncached planner calls").isEqualTo(hit ? 0 : 1);
+      assertThat(acquisition.get().sharedPlanTemplate).as("boundary plan is shared")
+          .isEqualTo(shared);
+      assertThat(acquisition.get().value).isSameAs(plan);
+      assertThat(cache.peekStored(fingerprint.get())).isSameAs(shared ? plan : null);
+      assertThat(rows(query)).isEqualTo(expected);
+      return plan;
+    } finally {
+      GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.remove();
+      cache.beforeUncachedPlanning = null;
+    }
   }
 
   @Test

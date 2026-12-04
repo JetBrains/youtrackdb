@@ -6,6 +6,7 @@ import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.PlainPlanDecision;
 import java.util.List;
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.structure.Element;
 
 /**
@@ -42,8 +43,18 @@ sealed interface GremlinTranslationTemplate {
       int bindingCount,
       @Nonnull List<HasBindingContext.Contribution> hasContributions,
       @Nonnull PlainPlanDecision decision,
-      int runtimeRidSlot)
+      int runtimeRidSlot,
+      @Nullable RuntimeRidStart runtimeRidList)
       implements GremlinTranslationTemplate {
+
+    Translate(InternalExecutionPlan planTemplate, String boundaryAlias,
+        BoundaryOutputType outputType, Class<? extends Element> returnClass,
+        ResultShaping shaping, int bindingCount,
+        List<HasBindingContext.Contribution> hasContributions, PlainPlanDecision decision,
+        int runtimeRidSlot) {
+      this(planTemplate, boundaryAlias, outputType, returnClass, shaping, bindingCount,
+          hasContributions, decision, runtimeRidSlot, null);
+    }
 
     Translate(InternalExecutionPlan planTemplate, String boundaryAlias,
         BoundaryOutputType outputType, Class<? extends Element> returnClass,

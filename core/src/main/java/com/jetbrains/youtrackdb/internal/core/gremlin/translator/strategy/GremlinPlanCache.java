@@ -2,6 +2,7 @@ package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.RemovalNotification;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.CoreMetrics;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.MetricDefinition;
@@ -18,8 +19,10 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ViewI
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.MatchPlanInputs;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiConsumer;
+import java.util.function.IntConsumer;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
@@ -42,6 +45,7 @@ public final class GremlinPlanCache
     @Nullable final ViewIdentity view;
     // Provenance survives removal from the cache. A query never takes ownership of a template.
     final boolean sharedPlanTemplate;
+    final boolean list;
 
     Entry(T value, long generation) {
       this(value, generation, null, false);
@@ -53,13 +57,59 @@ public final class GremlinPlanCache
     }
 
     Entry(T value, long generation, @Nullable ViewIdentity view, boolean sharedPlanTemplate) {
+      this(value, generation, view, sharedPlanTemplate, false);
+    }
+
+    Entry(T value, long generation, @Nullable ViewIdentity view, boolean sharedPlanTemplate,
+        boolean list) {
       this.value = value;
       this.generation = generation;
       this.view = view;
       this.sharedPlanTemplate = sharedPlanTemplate;
+      this.list = list;
     }
   }
 
+  private static final class ListShare {
+
+    private final int limit;
+    private final AtomicInteger count = new AtomicInteger();
+    @Nullable private volatile IntConsumer afterReadForNewReservation;
+
+    private ListShare(int limit) {
+      this.limit = limit;
+    }
+
+    private boolean reserve(@Nullable Entry<?> previous) {
+      if (previous != null && previous.list) {
+        // The old holder's removal notification balances this increment.
+        count.incrementAndGet();
+        return true;
+      }
+      int current = count.get();
+      var hook = afterReadForNewReservation;
+      if (hook != null && current < limit) {
+        hook.accept(current);
+      }
+      while (current < limit) {
+        if (count.compareAndSet(current, current + 1)) {
+          return true;
+        }
+        current = count.get();
+      }
+      return false;
+    }
+
+    private void release(RemovalNotification<?, ? extends Entry<?>> notification) {
+      var holder = notification.getValue();
+      if (holder != null && holder.list) {
+        count.decrementAndGet();
+      }
+    }
+  }
+
+  private final ListShare planLists;
+  private final ListShare translationLists;
   private volatile long lastGlobalTimeout = GlobalConfiguration.COMMAND_TIMEOUT.getValueAsLong();
   @Nullable private final Cache<Object, Entry<GremlinTranslationTemplate>> translationCache;
   private final LongAdder translationHits = new LongAdder();
@@ -93,9 +143,33 @@ public final class GremlinPlanCache
   }
 
   GremlinPlanCache(int size, @Nullable Runnable beforeClear) {
-    super(size);
-    this.translationCache = size > 0 ? CacheBuilder.newBuilder().maximumSize(size).build() : null;
+    this(size, beforeClear, new ListShare(size / 10));
+  }
+
+  private GremlinPlanCache(int size, @Nullable Runnable beforeClear, ListShare planLists) {
+    super(size, planLists.limit > 0 ? planLists::release : null);
+    this.planLists = planLists;
+    this.translationLists = new ListShare(size / 10);
+    this.translationCache = size <= 0 ? null : translationLists.limit == 0
+        ? CacheBuilder.newBuilder().maximumSize(size).build()
+        : CacheBuilder.newBuilder().maximumSize(size).removalListener(translationLists::release)
+            .build();
     this.beforeClear = beforeClear;
+  }
+
+  // Test hook runs once after the first eligible count read and before the first CAS.
+  void afterReadForNewListReservation(boolean translation, @Nullable IntConsumer hook) {
+    (translation ? translationLists : planLists).afterReadForNewReservation = hook;
+  }
+
+  // Test inspection is meaningful only after concurrent map operations settle.
+  int listCount(boolean translation) {
+    return (translation ? translationLists : planLists).count.get();
+  }
+
+  long residentLists(boolean translation) {
+    var map = translation ? translationCache : cache;
+    return map == null ? 0 : map.asMap().values().stream().filter(entry -> entry.list).count();
   }
 
   boolean isEnabled() {
@@ -167,8 +241,20 @@ public final class GremlinPlanCache
 
   void putInternal(
       String fingerprint, ExecutionPlan plan, DatabaseSessionEmbedded db, CacheScope scope) {
+    putInternal(fingerprint, plan, db, scope, false);
+  }
+
+  void putInternal(String fingerprint, ExecutionPlan plan, DatabaseSessionEmbedded db,
+      CacheScope scope, boolean list) {
     if (fingerprint == null || !cacheEnabled() || !scope.currentView(db)) {
       return;
+    }
+    if (list && planLists.count.get() >= planLists.limit) {
+      // Refuse a new key without inspecting the plan. Compute checks replacements again.
+      var previous = planLists.limit == 0 ? null : cache.asMap().get(fingerprint);
+      if (previous == null || !previous.list) {
+        return;
+      }
     }
     var internal = (InternalExecutionPlan) plan;
     // Session-specific count and security decisions must not enter the shared cache.
@@ -177,9 +263,9 @@ public final class GremlinPlanCache
     }
     var copy = internal.copy(new BasicCommandContext(db));
     copy.close();
-    var entry = new Entry<InternalExecutionPlan>(copy, scope.generation, scope.view, true);
+    var entry = new Entry<InternalExecutionPlan>(copy, scope.generation, scope.view, true, list);
     cache.asMap().compute(fingerprint,
-        (key, previous) -> replacement(previous, entry, db, scope));
+        (key, previous) -> replacement(previous, entry, db, scope, planLists));
     var hook = afterPlanPublication;
     if (hook != null) {
       hook.run();
@@ -247,10 +333,12 @@ public final class GremlinPlanCache
   }
 
   @Nullable private static <T> Entry<T> replacement(@Nullable Entry<T> previous, Entry<T> entry,
-      DatabaseSessionEmbedded db, CacheScope scope) {
+      DatabaseSessionEmbedded db, CacheScope scope, ListShare share) {
     // Recheck under the map update so a late writer cannot displace a newer view.
-    return (previous == null || previous.generation <= entry.generation) && scope.currentView(db)
-        ? entry : previous;
+    if ((previous != null && previous.generation > entry.generation) || !scope.currentView(db)) {
+      return previous;
+    }
+    return !entry.list || share.reserve(previous) ? entry : previous;
   }
 
   @Nullable GremlinTranslationTemplate getTranslationInternal(
@@ -283,15 +371,19 @@ public final class GremlinPlanCache
     if (shapeKey == null || translationCache == null || !scope.currentView(db)) {
       return null;
     }
-    var entry = new Entry<>(template, scope.generation, scope.view, false);
-    translationCache.asMap().compute(shapeKey,
-        (key, previous) -> replacement(previous, entry, db, scope));
-    var hook = afterTranslationPublication;
-    if (hook != null) {
-      hook.run();
-    }
-    if (!canUse(db, scope)) {
-      translationCache.asMap().remove(shapeKey, entry);
+    var list = template instanceof GremlinTranslationTemplate.Translate translated
+        && translated.runtimeRidList() != null && translated.runtimeRidList().listLength() > 0;
+    if (!list || translationLists.limit > 0) {
+      var entry = new Entry<>(template, scope.generation, scope.view, false, list);
+      translationCache.asMap().compute(shapeKey,
+          (key, previous) -> replacement(previous, entry, db, scope, translationLists));
+      var hook = afterTranslationPublication;
+      if (hook != null) {
+        hook.run();
+      }
+      if (!canUse(db, scope)) {
+        translationCache.asMap().remove(shapeKey, entry);
+      }
     }
     var resident = translationCache.getIfPresent(shapeKey);
     return valid(resident, db, scope) ? resident.value : null;
