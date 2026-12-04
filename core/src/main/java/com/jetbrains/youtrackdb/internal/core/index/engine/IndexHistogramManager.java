@@ -23,11 +23,13 @@ package com.jetbrains.youtrackdb.internal.core.index.engine;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.comparator.DefaultComparator;
 import com.jetbrains.youtrackdb.internal.common.hash.MurmurHash3;
+import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.BinarySerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.ShortSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.UTF8Serializer;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
@@ -371,12 +373,13 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   /**
-   * Opens the .ixs file and loads the statistics page into the CHM cache.
-   * Called by the engine during index load.
+   * Opens the .ixs file and publishes its statistics. A file without pages uses new-index
+   * statistics.
    */
-  public void openStatsFile(AtomicOperation op) throws IOException {
+  public void openStatsFile(AtomicOperation op, boolean removeUnusablePage) throws IOException {
     fileId = openFile(op, getFullName(), identity);
-    var snapshot = readSnapshotFromPage(op);
+    var snapshot = physicalSize(op, fileId, PhysicalReadIntent.DEFENSIVE_PRESENCE) == 0
+        ? createEmptySnapshot() : readSnapshotFromPage(op, removeUnusablePage);
     cache.put(engineId, snapshot);
 
     // Proactively check if rebalance is needed after loading
@@ -1926,15 +1929,24 @@ public class IndexHistogramManager extends StorageComponent {
    * Reads the snapshot from the .ixs file. Reads page 0 first; if the
    * HLL page-1 flag is set, also reads page 1 to load the HLL registers.
    */
-  private HistogramSnapshot readSnapshotFromPage(AtomicOperation op)
+  private HistogramSnapshot readSnapshotFromPage(AtomicOperation op, boolean removeUnusablePage)
       throws IOException {
-    HistogramSnapshot snapshot;
+    HistogramSnapshot snapshot = null;
     var cacheEntry = loadPageForRead(op, fileId, 0);
     try {
       var page = new HistogramStatsPage(cacheEntry);
-      snapshot = page.readSnapshot(keySerializer, serializerFactory);
+      // A cached page can carry a failure that recovery reported before this load.
+      if (!removeUnusablePage
+          || (!storage.pageFailedVerificationAtOpen(writeCache.fileNameById(fileId), 0)
+              && !page.hasNoStatisticsImage())) {
+        snapshot = page.readSnapshot(keySerializer, serializerFactory);
+      }
     } finally {
       releasePageFromRead(op, cacheEntry);
+    }
+    if (snapshot == null) {
+      removeFirstPageAtOpen();
+      return createEmptySnapshot();
     }
 
     // Defensive physical-presence probe for the optional HLL page 1. Pages 0 and 1
@@ -1974,6 +1986,21 @@ public class IndexHistogramManager extends StorageComponent {
     }
 
     return snapshot;
+  }
+
+  private void removeFirstPageAtOpen() {
+    var fileName = writeCache.nativeFileNameById(fileId);
+    try {
+      readCache.shrinkFile(fileId, 0, writeCache);
+    } catch (IOException | RuntimeException cause) {
+      var failure = new StorageException(storage.getName(),
+          "Could not remove the first statistics page from file '" + fileName + "'.");
+      failure.initCause(cause);
+      throw failure;
+    }
+    LogManager.instance().warn(this, storage.getName(),
+        "Removed the first statistics page from file '%s' of index '%s'.",
+        fileName, getDisplayName());
   }
 
   /**

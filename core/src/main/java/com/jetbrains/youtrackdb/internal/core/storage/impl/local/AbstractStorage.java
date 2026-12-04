@@ -109,6 +109,7 @@ import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.impl.index.CompositeKeySerializer;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.record.RecordSerializer;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.stream.StreamSerializerRID;
+import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.IdentifiableStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.PhysicalPosition;
 import com.jetbrains.youtrackdb.internal.core.storage.RawBuffer;
@@ -440,6 +441,10 @@ public abstract class AbstractStorage
    */
   private final ConcurrentHashMap<Integer, HistogramSnapshot> histogramSnapshotCache =
       new ConcurrentHashMap<>();
+
+  // A new map for each physical open. Verification can report from the loading thread.
+  @Nullable private volatile Map<String, Set<Long>> openPageFailures;
+  private boolean openChecksumAllowsStatisticsPageRemoval;
 
   /**
    * Executor reference for histogram managers. Must NOT be the ioExecutor
@@ -946,6 +951,7 @@ public abstract class AbstractStorage
           // from an earlier open are not resources of this attempt.
           prepareOpenResources();
           physicalOpenStarted = true;
+          openPageFailures = new ConcurrentHashMap<>();
           // This call is the single admission decision of storage open. Admission runs before
           // write-ahead log initialization and before recovery, so a rejected image never reaches
           // recovery. A write-ahead log records a change before that change reaches its final file.
@@ -954,6 +960,11 @@ public abstract class AbstractStorage
           metadataOpened = true;
           readIv();
 
+          // Use the same settings as the cache. Loading stored configuration can change them.
+          openChecksumAllowsStatisticsPageRemoval = this instanceof DiskStorage
+              && contextConfiguration.getValueAsEnum(
+                  GlobalConfiguration.STORAGE_CHECKSUM_MODE, ChecksumMode.class)
+                  == ChecksumMode.StoreAndSwitchReadOnlyMode;
           initWalAndDiskCacheOnOpen(contextConfiguration);
 
           // Register all PageOperation types so recovery can deserialize logical WAL records.
@@ -1048,6 +1059,9 @@ public abstract class AbstractStorage
           }
           throw primary;
         } finally {
+          if (physicalOpenStarted) {
+            openPageFailures = null;
+          }
           stateLock.writeLock().unlock();
         }
 
@@ -5810,7 +5824,9 @@ public abstract class AbstractStorage
           btreeEngine, engineData, atomicOperation);
       if (mgr.statsFileExists(atomicOperation)) {
         // Normal path: .ixs file exists, load from it
-        mgr.openStatsFile(atomicOperation);
+        boolean removeUnusablePage = status == STATUS.CLOSED
+            && openChecksumAllowsStatisticsPageRemoval;
+        mgr.openStatsFile(atomicOperation, removeUnusablePage);
       } else {
         // Migration path: no .ixs file, create with counters from B-tree
         long totalCount = btreeEngine.getTotalCount(atomicOperation);
@@ -5824,7 +5840,7 @@ public abstract class AbstractStorage
             atomicOperation, totalCount, distinctCount, nullCount);
       }
     } catch (IOException e) {
-      // Histogram manager failure must not prevent database open.
+      // Recoverable statistics I/O leaves the engine without a histogram manager.
       // Clean up any partially-populated cache entry and null out the
       // partially-wired manager to avoid broken state (fileId == -1, no
       // snapshot in cache) causing issues on onPut/onRemove.
@@ -7657,6 +7673,10 @@ public abstract class AbstractStorage
             pageIndex);
 
     if (status == STATUS.CLOSED) {
+      var failures = openPageFailures;
+      if (failures != null) {
+        failures.computeIfAbsent(fileName, ignored -> ConcurrentHashMap.newKeySet()).add(pageIndex);
+      }
       return;
     }
 
@@ -7666,6 +7686,19 @@ public abstract class AbstractStorage
       makeStorageDirty();
     } catch (final IOException e) {
       // ignore
+    }
+  }
+
+  /** Reports a verification failure even when the page was loaded earlier in this open. */
+  public final boolean pageFailedVerificationAtOpen(String fileName, long pageIndex) {
+    var failures = openPageFailures;
+    return failures != null && failures.getOrDefault(fileName, Set.of()).contains(pageIndex);
+  }
+
+  private void forgetOpenPageFailures(String fileName) {
+    var failures = openPageFailures;
+    if (failures != null) {
+      failures.remove(fileName);
     }
   }
 
@@ -10108,7 +10141,9 @@ public abstract class AbstractStorage
             continue;
           }
           if (writeCache.exists(fileDeletedWALRecord.getFileId())) {
+            var fileName = writeCache.fileNameById(fileDeletedWALRecord.getFileId());
             readCache.deleteFile(fileDeletedWALRecord.getFileId(), writeCache);
+            forgetOpenPageFailures(fileName);
           }
         }
         case FileCreatedWALRecord fileCreatedCreatedWALRecord -> {
@@ -10122,6 +10157,7 @@ public abstract class AbstractStorage
                 fileCreatedCreatedWALRecord.getFileName(),
                 fileCreatedCreatedWALRecord.getFileId(),
                 writeCache);
+            forgetOpenPageFailures(fileCreatedCreatedWALRecord.getFileName());
           }
         }
         case UpdatePageRecord updatePageRecord -> {
@@ -10328,6 +10364,7 @@ public abstract class AbstractStorage
           && writeCache.internalFileId(fileCreated.getFileId()) == internalId
           && !writeCache.exists(fileCreated.getFileName())) {
         readCache.addFile(fileCreated.getFileName(), fileCreated.getFileId(), writeCache);
+        forgetOpenPageFailures(fileCreated.getFileName());
         return true;
       }
     }
@@ -10341,6 +10378,7 @@ public abstract class AbstractStorage
 
     final var fileName = writeCache.restoreFileById(fileId);
     if (fileName != null) {
+      forgetOpenPageFailures(fileName);
       LogManager.instance()
           .warn(
               this,
