@@ -1925,7 +1925,8 @@ public class ComponentIdAllocationTest {
           if (record.getLsn().compareTo(dependency) >= 0) {
             break;
           }
-          if (record instanceof com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord file
+          if (record instanceof com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord file
+              && file.getPageIndex() == 0
               && file.getOperationUnitId() == end.getOperationUnitId()
               && AbstractWriteCache.extractFileId(file.getFileId()) == identity.internalId()) {
             created = true;
@@ -1952,7 +1953,7 @@ public class ComponentIdAllocationTest {
         }
         cursor = batch.getLast().getLsn();
       }
-      assertTrue("creating file record must precede its dependency", created);
+      assertTrue("page-zero declaration must precede its creating dependency", created);
       assertTrue("counter configuration changes must precede the same unit end", counterPages);
     }
   }

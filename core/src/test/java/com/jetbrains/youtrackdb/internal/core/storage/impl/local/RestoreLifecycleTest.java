@@ -2218,21 +2218,47 @@ public class RestoreLifecycleTest {
           StorageFormat.LAYOUT_28)) {
         createSourceDatabase(manager);
       }
-      var storage = storageOf(manager, SOURCE);
+      var storage = (DiskStorage) storageOf(manager, SOURCE);
+      var seed = new PageFileIdentity(PageFileRole.RECORD_DATA, 12012);
+      writeBackupPages(manager, storage, seed, true, 1);
       storage.fullBackup(backupPath);
-      var increment = storage.backup(backupPath);
-      // Model creation during the increment's fuzzy scan, after its file inventory was sampled.
-      // The file has no archive entry or creation record. Only the increment's WAL can create it.
-      var segments = backupWalSegments(wal -> {
-        wal.log(new AtomicUnitStartRecord(false, BACKUP_UNIT));
-        wal.log(new PageAllocatedWALRecord(0, BACKUP_FILE.internalId(), BACKUP_UNIT));
-        backupUpdate(wal);
-        wal.log(new AtomicUnitEndRecord(BACKUP_UNIT, false, null));
+      // A changed baseline page guarantees that the incremental scan reads a page.
+      writeBackupPages(manager, storage, seed, false, 2);
+      var created = new java.util.concurrent.atomic.AtomicBoolean();
+      var original = storage.readCache;
+      var delegate = delegatesTo(original);
+      // The file inventory is fixed before the first archived page is read. Commit a real
+      // creation there so only the increment's unmodified writer WAL can supply the new file.
+      storage.readCache = mock(ReadCache.class, call -> {
+        if (call.getMethod().getName().equals("silentLoadForRead")
+            && created.compareAndSet(false, true)) {
+          var wal = storage.getWALInstance();
+          var before = wal.end();
+          long id = writeBackupPages(manager, storage, BACKUP_FILE, true, 0x12345678);
+          wal.flush();
+          var records = wal.next(before, 1_000);
+          assertFalse("Real layout 28 WAL must omit creation records",
+              records.stream().anyMatch(FileCreatedWALRecord.class::isInstance));
+          assertTrue("Real writer WAL must retain page-zero allocation",
+              records.stream().anyMatch(record -> record instanceof PageAllocatedWALRecord page
+                  && page.getPageIndex() == 0
+                  && storage.getWriteCache().fileIdsAreEqual(id, page.getFileId())));
+        }
+        return delegate.answer(call);
       });
+      final String increment;
+      try {
+        increment = storage.backup(backupPath);
+      } finally {
+        storage.readCache = original;
+      }
+      assertTrue("Creation must run inside the incremental scan", created.get());
       com.jetbrains.youtrackdb.internal.core.storage.disk.BackupUnitFiles.rewriteZipEntries(
           backupPath.resolve(increment), entries -> {
-            entries.keySet().removeIf(name -> name.endsWith(".wal"));
-            entries.putAll(segments);
+            assertFalse("The new file must not have archive admission",
+                entries.containsKey(PageFileNames.layout28(BACKUP_FILE)));
+            assertTrue("The increment must contain the real writer WAL",
+                entries.keySet().stream().anyMatch(name -> name.endsWith(".wal")));
           });
       internalOf(manager).restore(target, backupPath.toString(), null, null);
       assertRestoredLayoutAndData(manager, target, StorageFormat.LAYOUT_28);
@@ -2242,14 +2268,9 @@ public class RestoreLifecycleTest {
       var storage = session.getStorage();
       var cache = storage.getWriteCache();
       assertTrue(cache.admitExpectedFile(BACKUP_FILE));
-      var page = storage.getReadCache().loadForRead(
-          cache.externalFileId(BACKUP_FILE.internalId()), 0, cache, false);
-      try {
-        assertEquals(0x12345678, page.getCachePointer().getBuffer().getInt(
-            com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage.NEXT_FREE_POSITION));
-      } finally {
-        storage.getReadCache().releaseFromRead(page);
-      }
+      assertEquals("The new file must retain its real page-operation payload", 0x12345678,
+          readBackupPageValue(manager, (DiskStorage) storage,
+              cache.externalFileId(BACKUP_FILE.internalId()), 0));
     }
   }
 

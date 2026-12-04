@@ -1329,7 +1329,9 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
         final boolean nonDurable = nonDurableFlags.get(fileId);
 
         hasFileLifecycleChanges |= fileChanges.isNew;
-        if (fileChanges.isNew && !nonDurable) {
+        // Identity-aware recovery derives creation authority from page-zero allocation evidence.
+        // Legacy caches still need the name and ID carried by the creation record.
+        if (fileChanges.isNew && !nonDurable && !writeCache.supportsIdentityRecovery()) {
           if (!walUnitStarted) {
             startLSN = emitWalUnitStart(writeAheadLog, commitTs);
             walUnitStarted = true;

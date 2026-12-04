@@ -50,9 +50,9 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.MemoryWriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import java.io.IOException;
@@ -1245,13 +1245,15 @@ public class WOWCacheLogicalFileStateTest {
           gate.get(10, TimeUnit.SECONDS);
         }
 
-        // Match the end record to the unit that logged this file's creation.
+        // Match the end record to the unit that declared this file's page zero.
         final var endLsn = worker.submit(() -> {
           wal.flush();
           final var records = wal.next(beforeCommit, 32);
-          final var creation = records.stream().filter(FileCreatedWALRecord.class::isInstance)
-              .map(FileCreatedWALRecord.class::cast)
-              .filter(record -> record.getFileName().equals(PageFileNames.layout28(durable)))
+          final var creation = records.stream().filter(PageAllocatedWALRecord.class::isInstance)
+              .map(PageAllocatedWALRecord.class::cast)
+              .filter(record -> record.getPageIndex() == 0
+                  && cache.fileIdsAreEqual(record.getFileId(),
+                      cache.externalFileId(durable.internalId())))
               .findFirst().orElseThrow();
           return records.stream().filter(AtomicUnitEndRecord.class::isInstance)
               .map(AtomicUnitEndRecord.class::cast)

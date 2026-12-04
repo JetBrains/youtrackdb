@@ -25,6 +25,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.A
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.UpdatePageRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecord;
@@ -349,10 +350,16 @@ public class LostFileCreationWALRecoveryTest {
 
   private static void assertCopiedCreatingUnit(DiskStorage storage, Path source, Path image,
       List<? extends WALRecord> records, String name, int pageCount) throws IOException {
-    var creation = records.stream().filter(FileCreatedWALRecord.class::isInstance)
-        .map(FileCreatedWALRecord.class::cast)
-        .filter(record -> name.equals(record.getFileName()))
-        .findFirst().orElseThrow(() -> new AssertionError("Missing file creation in WAL"));
+    long fileId = storage.getWriteCache().fileIdByName(name);
+    assertTrue("This fixture must use identity recovery",
+        storage.getWriteCache().supportsIdentityRecovery());
+    assertFalse("Real layout 28 writer output must omit every creation record",
+        records.stream().anyMatch(FileCreatedWALRecord.class::isInstance));
+    var creation = records.stream().filter(PageAllocatedWALRecord.class::isInstance)
+        .map(PageAllocatedWALRecord.class::cast)
+        .filter(record -> record.getPageIndex() == 0
+            && storage.getWriteCache().fileIdsAreEqual(record.getFileId(), fileId))
+        .findFirst().orElseThrow(() -> new AssertionError("Missing page-zero declaration in WAL"));
     long unitId = creation.getOperationUnitId();
     var start = records.stream().filter(AtomicUnitStartRecord.class::isInstance)
         .map(AtomicUnitStartRecord.class::cast)
@@ -364,6 +371,9 @@ public class LostFileCreationWALRecoveryTest {
         .findFirst().orElseThrow(() -> new AssertionError("Missing creating unit commit in WAL"));
     assertTrue("The WAL must have forced the complete creating unit",
         storage.getWALInstance().getFlushedLsn().compareTo(end.getLsn()) >= 0);
+    assertTrue("The unit start must precede page-zero evidence",
+        start.getLsn().compareTo(creation.getLsn()) < 0);
+    var allocatedPages = new HashSet<Long>();
     var loggedPages = new HashSet<Long>();
     var unitSegments = new HashSet<Long>();
     // WAL records in the same unit can compare equal. Use positions to delimit the unit.
@@ -373,12 +383,18 @@ public class LostFileCreationWALRecoveryTest {
         continue;
       }
       unitSegments.add(lsn.getSegment());
+      if (record instanceof PageAllocatedWALRecord allocation
+          && allocation.getOperationUnitId() == unitId
+          && storage.getWriteCache().fileIdsAreEqual(allocation.getFileId(), fileId)) {
+        allocatedPages.add(allocation.getPageIndex());
+      }
       if (record instanceof PageOperation page && page.getOperationUnitId() == unitId
           && storage.getWriteCache().fileIdsAreEqual(page.getFileId(), creation.getFileId())) {
         loggedPages.add(page.getPageIndex());
       }
     }
     for (long index = 0; index < pageCount; index++) {
+      assertTrue("The creating unit must declare page " + index, allocatedPages.contains(index));
       assertTrue("The creating unit must log the changes for page " + index,
           loggedPages.contains(index));
     }
@@ -468,7 +484,7 @@ public class LostFileCreationWALRecoveryTest {
             }
           }
           assertFalse("The first commit must create a new file family", newFiles.isEmpty());
-          assertReplayOrder(wal, beforeA, afterA, newFiles.keySet());
+          assertReplayOrder(storage, beforeA, afterA, newFiles.keySet());
 
           // Drain blank-page initialization tasks as well as periodic writes before the raw copy.
           cache.pauseBackgroundFlush();
@@ -544,8 +560,12 @@ public class LostFileCreationWALRecoveryTest {
     });
   }
 
-  private static void assertReplayOrder(WriteAheadLog wal, LogSequenceNumber beforeA,
+  private static void assertReplayOrder(DiskStorage storage, LogSequenceNumber beforeA,
       LogSequenceNumber afterA, Set<String> newFiles) throws Exception {
+    var wal = storage.getWALInstance();
+    var cache = storage.getWriteCache();
+    var newIds = new HashSet<Long>();
+    newFiles.forEach(name -> newIds.add(cache.fileIdByName(name)));
     var records = new ArrayList<WALRecord>();
     var batch = wal.next(beforeA, 1_000);
     while (!batch.isEmpty()) {
@@ -555,7 +575,8 @@ public class LostFileCreationWALRecoveryTest {
     var firstPage = new HashMap<Long, Map<Long, LogSequenceNumber>>();
     var creatingUnits = new HashSet<Long>();
     var completedUnits = new HashSet<Long>();
-    var pageBeforeCreate = false;
+    var pageBeforeEvidence = false;
+    int creationRecords = 0;
     var laterCommit = false;
     for (var record : records) {
       if (record instanceof PageOperation page) {
@@ -566,18 +587,31 @@ public class LostFileCreationWALRecoveryTest {
             .putIfAbsent(page.getFileId(), page.getLsn());
       } else if (record instanceof FileCreatedWALRecord create
           && newFiles.contains(create.getFileName())) {
+        creationRecords++;
+        assertFalse("Identity-aware output must omit creation records",
+            cache.supportsIdentityRecovery());
         creatingUnits.add(create.getOperationUnitId());
         var page = firstPage.getOrDefault(create.getOperationUnitId(), Map.of())
             .get(create.getFileId());
-        pageBeforeCreate |= page != null && page.compareTo(create.getLsn()) < 0;
+        pageBeforeEvidence |= page != null && page.compareTo(create.getLsn()) < 0;
+      } else if (record instanceof PageAllocatedWALRecord allocation
+          && cache.supportsIdentityRecovery() && allocation.getPageIndex() == 0
+          && newIds.stream().anyMatch(id -> cache.fileIdsAreEqual(id, allocation.getFileId()))) {
+        creatingUnits.add(allocation.getOperationUnitId());
+        var page = firstPage.getOrDefault(allocation.getOperationUnitId(), Map.of())
+            .get(allocation.getFileId());
+        pageBeforeEvidence |= page != null && page.compareTo(allocation.getLsn()) < 0;
       } else if (record instanceof AtomicUnitEndRecord end) {
         completedUnits.add(end.getOperationUnitId());
         laterCommit |= end.getLsn().compareTo(afterA) > 0;
       }
     }
-    assertFalse("The new file family must have WAL create records", creatingUnits.isEmpty());
-    assertTrue("A page redo must precede its own file create in a committed unit",
-        pageBeforeCreate);
+    if (!cache.supportsIdentityRecovery()) {
+      assertTrue("Legacy writer output must retain creation records", creationRecords > 0);
+    }
+    assertFalse("The new file family must have creating-unit evidence", creatingUnits.isEmpty());
+    assertTrue("Page redo must precede its lifecycle evidence in a committed unit",
+        pageBeforeEvidence);
     assertTrue("Every file-creating unit must have a durable end", completedUnits.containsAll(
         creatingUnits));
     assertTrue("A later committed unit must follow transaction A", laterCommit);

@@ -231,6 +231,34 @@ public class CrashRecoveryAuthorizationTest {
     }
   }
 
+  /** A transitional creation record is harmless when complete page-zero evidence authorizes redo. */
+  @Test
+  public void transitionalCreationWithPageZeroStillRecovers() throws Exception {
+    Path root = snapshot(wal -> {
+      begin(wal, UNIT);
+      wal.log(new FileCreatedWALRecord(UNIT, NAME, FILE));
+      update(wal, UNIT, FILE);
+      wal.log(new PageAllocatedWALRecord(0, FILE, UNIT));
+      end(wal, UNIT);
+    });
+    open(root);
+    assertTrue(Files.isRegularFile(root.resolve("copy").resolve(DISK_NAME)));
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString());
+        var session = manager.open("copy", "admin", "admin")) {
+      var storage = session.getStorage();
+      var cache = storage.getWriteCache();
+      assertTrue(cache.admitExpectedFile(IDENTITY));
+      var page = storage.getReadCache().loadForRead(
+          cache.externalFileId(IDENTITY.internalId()), 0, cache, false);
+      try {
+        assertEquals(0x12345678,
+            page.getCachePointer().getBuffer().getInt(DurablePage.NEXT_FREE_POSITION));
+      } finally {
+        storage.getReadCache().releaseFromRead(page);
+      }
+    }
+  }
+
   /** An incomplete drop supplies no skip, and a creation record supplies no permission. */
   @Test
   public void incompleteDropAndTransitionalCreateDoNotAuthorize() throws Exception {
