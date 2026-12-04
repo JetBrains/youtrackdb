@@ -979,6 +979,11 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     super.close();
   }
 
+  FetchFromIndexStep lookupCopy(IndexSearchDescriptor descriptor, CommandContext context) {
+    // Ordinary plan copies also drop the optional range callback.
+    return new FetchFromIndexStep(descriptor, orderAsc, nullsFirst, context, false);
+  }
+
   public String getIndexName() {
     return desc.getIndex().getName();
   }

@@ -8,7 +8,9 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.ResolvedOrderByNullsPlacement;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
+import java.util.Objects;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
@@ -44,9 +46,10 @@ public class YqlExecutionPlanCache
    * no placement change can invalidate.
    */
   record StampedPlan(
-      @Nonnull InternalExecutionPlan plan,
+      @Nullable InternalExecutionPlan plan,
       long generation,
-      @Nullable ResolvedOrderByNullsPlacement placements) {
+      @Nullable ResolvedOrderByNullsPlacement placements,
+      @Nullable Function<CommandContext, InternalExecutionPlan> binder) {
 
   }
 
@@ -139,24 +142,41 @@ public class YqlExecutionPlanCache
       DatabaseSessionEmbedded db,
       long buildGeneration,
       @Nullable ResolvedOrderByNullsPlacement placements) {
-    if (statement == null || !cacheEnabled()) {
-      return;
-    }
-    if (db.getTxSchemaState() != null) {
-      // The mirror of the getInternal bypass: a plan built during a schema- or index-changing
-      // transaction is shaped by the tx-local schema view and must not be published to other
-      // sessions through the shared cache.
+    putInternal(statement, plan, db, buildGeneration, placements, null);
+  }
+
+  /** Checks the publication bypasses before the planner prepares a shared template. */
+  boolean canPublishPlan(String statement, DatabaseSessionEmbedded db) {
+    // Plans built against a transaction-local schema must not reach other sessions.
+    return statement != null && cacheEnabled() && db.getTxSchemaState() == null;
+  }
+
+  /** Accepts lookup publications only from the parser's built-in publisher. */
+  public final void putLookup(SQLSelectStatement.LookupPublishingPlanner publisher, String statement,
+      ExecutionPlan plan, DatabaseSessionEmbedded db, long buildGeneration,
+      @Nullable ResolvedOrderByNullsPlacement placements,
+      @Nullable Function<CommandContext, InternalExecutionPlan> binder) {
+    Objects.requireNonNull(publisher);
+    putInternal(statement, plan, db, buildGeneration, placements, binder);
+  }
+
+  private void putInternal(String statement, ExecutionPlan plan, DatabaseSessionEmbedded db,
+      long buildGeneration, @Nullable ResolvedOrderByNullsPlacement placements,
+      @Nullable Function<CommandContext, InternalExecutionPlan> binder) {
+    if (!canPublishPlan(statement, db)) {
       return;
     }
 
     // Copy the plan outside the cache data structure — no lock contention on copy()
-    var internal = (InternalExecutionPlan) plan;
-    var ctx = new BasicCommandContext();
-    ctx.setDatabaseSession(db);
-    internal = internal.copy(ctx);
-    // this copy is never used, so it has to be closed to free resources
-    internal.close();
-    var entry = new StampedPlan(internal, buildGeneration, placements);
+    InternalExecutionPlan internal = null;
+    if (binder == null) {
+      var ctx = new BasicCommandContext();
+      ctx.setDatabaseSession(db);
+      internal = ((InternalExecutionPlan) plan).copy(ctx);
+      // This copy is never executed.
+      internal.close();
+    }
+    var entry = new StampedPlan(internal, buildGeneration, placements, binder);
     // Compare inside the map operation. An old publisher must not overwrite a newer build.
     // There is no post-insert cleanup: a late stale entry misses until a fresh build replaces it.
     cache.asMap().compute(statement, (key, previous) ->
@@ -212,7 +232,8 @@ public class YqlExecutionPlanCache
         return null;
       }
       recordHit();
-      return result.plan().copy(ctx);
+      var binder = result.binder();
+      return binder == null ? result.plan().copy(ctx) : binder.apply(ctx);
     }
     recordMiss();
     return null;

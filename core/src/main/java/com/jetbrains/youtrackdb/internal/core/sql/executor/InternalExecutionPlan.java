@@ -5,6 +5,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLSelectStatement;
 import javax.annotation.Nullable;
 
 /**
@@ -97,6 +98,11 @@ public interface InternalExecutionPlan extends ExecutionPlan {
    */
   @Nullable default String getGenericStatement() {
     return null;
+  }
+
+  /** Supplies the SELECT that provides the generic SQL text for this execution. */
+  default void setGenericStatementFrom(SQLSelectStatement statement) {
+    setGenericStatement(statement.toGenericStatement());
   }
 
   /** Stores the generic (parameterized) SQL statement. */
