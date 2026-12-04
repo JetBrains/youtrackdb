@@ -1,7 +1,10 @@
-# Manual write benchmark
+# Manual JMH benchmarks
 
-This module runs only by hand. Normal builds compile it but never execute it or publish it.
-It uses one embedded instance and fresh disk databases in a system temporary directory.
+Run the benchmarks by hand. Normal builds compile them and run the refill smoke test.
+The build does not publish this module.
+
+The write benchmark uses one embedded instance and fresh disk databases in a system
+temporary directory.
 Trial teardown drops the databases and removes that directory.
 Developer-machine results are working checks, not performance measurements.
 
@@ -337,3 +340,31 @@ Keep this setting the same across compared runs.
 A loss report anywhere in a single-chunk dump makes file figures unavailable.
 All accepted markers must be present in that chunk.
 This check cannot detect silent loss within the chunk if all accepted markers survive.
+
+## Index cursor refill benchmark
+
+Build the jar and set `JAR` and `JAVA_OPTS` as shown in [Run](#run).
+This benchmark creates its own disk database in the system temporary directory.
+
+```bash
+for batch in 10 64; do
+    for readers in 1 32; do
+        java "${JAVA_OPTS[@]}" "-Dyoutrackdb.index.stream.prefetchSize=$batch" \
+            -jar "$JAR" '^.*IndexCursorRefillBenchmark\..*$' \
+            -t "$readers" -f 1 -p "expectedBatch=$batch" -foe true
+    done
+done
+```
+
+Each command runs both writer settings and seeds one database per iteration.
+Keep JMH iteration synchronization enabled so setup stays outside the iteration timer.
+
+The workloads measure first-result latency for a multi-value key, latency for the leftmost
+51 unique entries, and long-scan throughput. The descending right-end scan is a replay control.
+Each measurement iteration prints one line with the writer rate, reader count, and summed
+reader-only refill counts by outcome. Readers use the start and stop flags at invocation entry
+to bound their counts. The counts can include one call per reader that JMH made just before
+that reader entered its scored loop.
+A reader that observes the start flag releases the writer once per iteration.
+The writer rate covers the time from when the writer begins work after release to the last
+writer commit counted before the stop signal.
