@@ -295,6 +295,12 @@ public final class OptimisticReadScope {
     return entries[index];
   }
 
+  /** Returns the optimistic stamp recorded for the page at this index. */
+  public long getStamp(int index) {
+    assert index >= 0 && index < count : "Index out of bounds: " + index;
+    return stamps[index];
+  }
+
   private void grow() {
     int newCapacity = frames.length * 2;
     frames = Arrays.copyOf(frames, newCapacity);
