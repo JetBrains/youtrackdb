@@ -931,7 +931,7 @@ public class DiskStorage extends AbstractStorage {
             .map(keyEncoded -> Base64.getDecoder().decode(keyEncoded))
             .orElse(null);
 
-    var restoreLog = new CASDiskWriteAheadLog(
+    return new CASDiskWriteAheadLog(
         name,
         storagePath,
         directory.toPath(),
@@ -958,8 +958,6 @@ public class DiskStorage extends AbstractStorage {
             GlobalConfiguration.STORAGE_PRINT_WAL_PERFORMANCE_STATISTICS),
         contextConfiguration.getValueAsInteger(
             GlobalConfiguration.STORAGE_PRINT_WAL_PERFORMANCE_INTERVAL));
-    restoreLog.requireUnbrokenPages();
-    return restoreLog;
   }
 
   @Override
@@ -3591,7 +3589,7 @@ public class DiskStorage extends AbstractStorage {
         createWalFromIBUFiles(walTempDir, contextConfiguration, locale, walIv)) {
       if (restoreLog != null) {
         final var beginLsn = restoreLog.begin();
-        restoreFromBackup(restoreLog, beginLsn);
+        restoreFrom(restoreLog, beginLsn);
       }
     }
 

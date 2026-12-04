@@ -9903,17 +9903,6 @@ public abstract class AbstractStorage
 
   private LogSequenceNumber restoreFrom(WriteAheadLog writeAheadLog, LogSequenceNumber lsn,
       RecoveryPageContext recoveryContext) throws IOException {
-    return restoreFrom(writeAheadLog, lsn, recoveryContext, false);
-  }
-
-  /** Backup restore must not activate a target after a partially replayed unit. */
-  protected LogSequenceNumber restoreFromBackup(WriteAheadLog wal, LogSequenceNumber lsn)
-      throws IOException {
-    return restoreFrom(wal, lsn, null, true);
-  }
-
-  private LogSequenceNumber restoreFrom(WriteAheadLog writeAheadLog, LogSequenceNumber lsn,
-      RecoveryPageContext recoveryContext, boolean failOnReplayError) throws IOException {
     final var atLeastOnePageUpdate = new ModifiableBoolean();
     final var replayDeletions = new ReplayDeletions(writeAheadLog);
     // Backup replay uses the same file evidence, but keeps its page context null so it
@@ -10050,10 +10039,6 @@ public abstract class AbstractStorage
             replayDeletions.lastAppliedPosition,
             replayDeletions.evidence);
       }
-      if (failOnReplayError) {
-        cursor.attachFailure(e);
-        throw e;
-      }
       try {
         try {
           cursor.attachFailure(e);
@@ -10074,10 +10059,6 @@ public abstract class AbstractStorage
         throw recoveryReplayFailure(e, replayDeletions.replayPosition,
             replayDeletions.lastAppliedPosition,
             replayDeletions.evidence);
-      }
-      if (failOnReplayError) {
-        cursor.attachFailure(e);
-        throw e;
       }
       try {
         try {

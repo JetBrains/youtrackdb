@@ -15,15 +15,19 @@ import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YouTrackDB;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
+import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
+import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseLifecycleListener;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.SharedContext;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPage;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.BackupUnitFiles;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
@@ -37,14 +41,19 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.UpdatePageRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageChangesPortion;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.CASWALPage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -52,15 +61,21 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
 import javax.annotation.Nonnull;
 import org.apache.commons.configuration2.BaseConfiguration;
 import org.junit.After;
@@ -2166,33 +2181,29 @@ public class RestoreLifecycleTest {
   /** A replay exception stops backup restore, while the same-process clean retry succeeds. */
   @Test
   public void walReplayErrorReleasesRestoreTarget() throws Exception {
-    try (var manager = openManager();
-        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
-            StorageFormat.LAYOUT_28)) {
-      createSourceDatabase(manager);
-      var storage = storageOf(manager, SOURCE);
-      var goodBackup = Files.createDirectory(root.resolve("good"));
-      storage.fullBackup(goodBackup);
-      var unit = backupPath.resolve(storage.fullBackup(backupPath));
-      var walPath = Files.createDirectory(root.resolve("bad-wal"));
-      try (var wal =
-          new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog(
-              "fixture", walPath, walPath, "fixture", 100, 64, null, null,
-              Integer.MAX_VALUE, Integer.MAX_VALUE, 20, true, java.util.Locale.US, -1, 1000,
-              false, false, false, 10)) {
-        wal.log(new AtomicUnitStartRecord(false, 1));
-        wal.log(new FileCreatedWALRecord(1, "wrong.pcl", 12030));
-        wal.log(new AtomicUnitEndRecord(1, false, null));
-      }
-      var walBytes = Files.readAllBytes(walPath.resolve("fixture.1.wal"));
-      BackupUnitFiles.rewriteArchive(unit, entries -> {
-        entries.keySet().removeIf(name -> name.endsWith(".wal"));
-        entries.put("fixture.1.wal", walBytes);
+    try (var manager = openManager()) {
+      prepareBackupWal(manager, wal -> {
+        wal.log(new AtomicUnitStartRecord(false, BACKUP_UNIT));
+        wal.log(new PageAllocatedWALRecord(0, BACKUP_FILE.internalId(), BACKUP_UNIT));
+        backupUpdate(wal);
+        wal.log(new AtomicUnitEndRecord(BACKUP_UNIT, false, null));
+      }, entries -> {
       });
-      var failure = assertThrows(IllegalArgumentException.class,
-          () -> internalOf(manager).restore(target, backupPath.toString(), null, null));
-      assertTrue(failure.getMessage(),
-          failure.getMessage().contains("Not a canonical layout 28 logical name: wrong.pcl"));
+      var goodBackup = Files.createDirectory(root.resolve("good"));
+      storageOf(manager, SOURCE).fullBackup(goodBackup);
+      var injected = new IllegalStateException("injected backup replay failure");
+      try (var identities = org.mockito.Mockito.mockStatic(PageFileIdentity.class,
+          org.mockito.Mockito.CALLS_REAL_METHODS)) {
+        identities.when(() -> PageFileIdentity.decode(BACKUP_FILE.internalId()))
+            .thenThrow(injected);
+        var failure = assertThrows(StorageException.class,
+            () -> internalOf(manager).restore(target, backupPath.toString(), null, null));
+        var replayFailure = failure.getCause();
+        assertTrue(String.valueOf(replayFailure), replayFailure instanceof IOException);
+        assertTrue(replayFailure.getMessage(),
+            replayFailure.getMessage().contains("WAL replay failed at record"));
+        assertSame(injected, replayFailure.getCause());
+      }
       assertInterruptedRestoreAndRetry(manager, goodBackup);
     }
   }
@@ -2281,11 +2292,21 @@ public class RestoreLifecycleTest {
           org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.same(internal));
       engineField.set(internal, wrapper);
       try {
-        var failure = assertThrows(
-            com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageBrokenException.class,
+        var failure = assertThrows(StorageException.class,
             () -> internal.restore(target, backupPath.toString(), null, null));
-        assertTrue(failure.getMessage().contains("Broken backup WAL page"));
+        var readFailure = failure.getCause();
+        assertTrue(String.valueOf(readFailure),
+            readFailure instanceof RecoveryWALEvidence.ReadFailure);
+        assertTrue(readFailure.getMessage(),
+            readFailure.getMessage().contains("Cannot read WAL evidence at"));
+        assertTrue(readFailure.getMessage(),
+            readFailure.getMessage().contains("last readable record"));
+        var cause = readFailure.getCause();
+        assertNotNull(cause);
+        assertTrue(cause.getMessage(), cause.getMessage().contains("BROKEN_PAGE"));
         assertEquals(Arrays.toString(failure.getSuppressed()), 0, failure.getSuppressed().length);
+        assertEquals(Arrays.toString(readFailure.getSuppressed()), 0,
+            readFailure.getSuppressed().length);
         var failed = captured.get();
         assertNotNull(failed);
         assertTrue("abort must not enter checkpoints: " + checkpointEntries,
@@ -2372,6 +2393,13 @@ public class RestoreLifecycleTest {
   private static final PageFileIdentity BACKUP_FILE =
       new PageFileIdentity(PageFileRole.RECORD_DATA, 100000);
   private static final long BACKUP_UNIT = 1000000;
+  private static final String PREFIX_FILE = "restore-prefix.dat";
+  private static final String INCREMENT_CLASS = "IncrementClass";
+  /** A fresh collection page stores this value at the offset that the WAL update changes. */
+  private static final int ARCHIVED_VALUE = -1;
+  private static final int WAL_ONLY_VALUE = 0x12345678;
+  /** The record limit of one replay fetch in AbstractStorage.RecoveryWALCursor. */
+  private static final int REPLAY_FETCH_LIMIT = 1_000;
 
   @FunctionalInterface
   private interface BackupRecords {
@@ -2406,12 +2434,7 @@ public class RestoreLifecycleTest {
 
   private java.util.Map<String, byte[]> backupWalSegments(BackupRecords records) throws Exception {
     var directory = Files.createDirectory(root.resolve("wal-" + UUID.randomUUID()));
-    try (var wal =
-        new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog(
-            "backupEvidence", directory, directory,
-            com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration.WAL_DEFAULT_NAME,
-            100, 64, null, null, Integer.MAX_VALUE, Integer.MAX_VALUE, 20, true,
-            java.util.Locale.US, -1, 1000, false, false, false, 10)) {
+    try (var wal = openBackupWal(directory)) {
       records.append(wal);
     }
     var segments = new java.util.LinkedHashMap<String, byte[]>();
@@ -2421,6 +2444,12 @@ public class RestoreLifecycleTest {
       }
     }
     return segments;
+  }
+
+  private static CASDiskWriteAheadLog openBackupWal(Path directory) throws IOException {
+    return new CASDiskWriteAheadLog("backupEvidence", directory, directory,
+        ContextConfiguration.WAL_DEFAULT_NAME, 100, 64, null, null, Integer.MAX_VALUE,
+        Integer.MAX_VALUE, 20, true, java.util.Locale.US, -1, 1000, false, false, false, 10);
   }
 
   private static void backupUpdate(WriteAheadLog wal) throws Exception {
@@ -2834,6 +2863,268 @@ public class RestoreLifecycleTest {
         }
         assertTrue("the original runtime cause must remain attached", found);
       }
+    }
+  }
+
+  /**
+   * Layout 27 restore keeps the readable prefix of a write-ahead log (WAL) read batch.
+   * The full unit's WAL holds one committed page update, and the next WAL page is damaged.
+   * No page image in the chain holds the updated value, so only the kept prefix supplies it.
+   * Restore returns normally, logs the broken page, applies the incremental unit and
+   * activates the target.
+   */
+  @Test
+  public void layout27RestoreKeepsSameBatchPrefixBeforeBrokenWalPage() throws Exception {
+    try (var manager = openManager()) {
+      var chain = layout27BackupChain(manager);
+      var image = readLayout27PageImage(chain);
+
+      var fileId = LongSerializer.deserializeLiteral(image, 0);
+      var pageLsn = DurablePage.getLogSequenceNumber(2 * Long.BYTES, image);
+      var positions = new LogSequenceNumber[2];
+      var segments = backupWalSegments(wal -> {
+        // Replay skips an update that is not newer than the archived page.
+        wal.moveLsnAfter(pageLsn);
+        positions[0] = appendCommittedBackupUpdate(wal, BACKUP_UNIT, fileId, pageLsn);
+        wal.appendNewSegment();
+        positions[1] = wal.log(new AtomicUnitStartRecord(false, BACKUP_UNIT + 1));
+      });
+      var brokenSegment = backupWalName(positions[1]);
+      var brokenPage = segments.get(brokenSegment);
+      assertNotNull(brokenPage);
+      // The damaged page is page zero of the segment that follows the committed update.
+      assertEquals(CASWALPage.DEFAULT_PAGE_SIZE, brokenPage.length);
+      brokenPage[CASWALPage.MAGIC_NUMBER_OFFSET] ^= 1;
+      assertOneFetchReturnsCommitAndReachesBrokenPage(segments, positions[0], brokenSegment);
+      replaceBackupWal(chain.full(), segments);
+
+      assertLayout27PageImagesUnchanged(chain, image, fileId);
+
+      try (var log = new RestoreLogCapture(CASDiskWriteAheadLog.class)) {
+        manager.restore(target, backupPath.toString());
+        assertTrue(log.messages().toString(), log.records.stream().anyMatch(
+            record -> record.getMessage().endsWith(brokenWalPageMessage(brokenSegment))));
+      }
+      assertLayout27ChainActive(manager);
+      assertLayout27PageValue(manager, WAL_ONLY_VALUE);
+    }
+  }
+
+  private static byte[] readLayout27PageImage(BackupChain chain) throws IOException {
+    var image = BackupUnitFiles.archiveEntries(chain.full()).get(PREFIX_FILE);
+    assertNotNull(image);
+    // The entry holds the file id and exactly one page record, page zero with the old value.
+    assertEquals(2 * Long.BYTES + DurablePage.MAX_PAGE_SIZE_BYTES, image.length);
+    var imageBytes = ByteBuffer.wrap(image).order(ByteOrder.nativeOrder());
+    assertEquals(0, imageBytes.getLong(Long.BYTES));
+    assertEquals(ARCHIVED_VALUE,
+        imageBytes.getInt(2 * Long.BYTES + DurablePage.NEXT_FREE_POSITION));
+    return image;
+  }
+
+  private static void assertLayout27PageImagesUnchanged(BackupChain chain, byte[] image,
+      long fileId) throws IOException {
+    // The full unit has the old value. The increment carries only the file id.
+    org.junit.Assert.assertArrayEquals(image,
+        BackupUnitFiles.archiveEntries(chain.full()).get(PREFIX_FILE));
+    var incrementEntry = BackupUnitFiles.archiveEntries(chain.increment()).get(PREFIX_FILE);
+    assertNotNull(incrementEntry);
+    assertEquals(Long.BYTES, incrementEntry.length);
+    assertEquals(fileId, LongSerializer.deserializeLiteral(incrementEntry, 0));
+  }
+
+  private void assertLayout27PageValue(YouTrackDBImpl manager, int expectedValue)
+      throws Exception {
+    try (var session = manager.open(target, ADMIN, PASSWORD)) {
+      var storage = session.getStorage();
+      var cache = storage.getWriteCache();
+      var page = storage.getReadCache().loadForRead(cache.fileIdByName(PREFIX_FILE), 0, cache,
+          true);
+      assertNotNull(page);
+      try {
+        assertEquals(expectedValue,
+            page.getCachePointer().getBuffer().getInt(DurablePage.NEXT_FREE_POSITION));
+      } finally {
+        storage.getReadCache().releaseFromRead(page);
+      }
+    }
+  }
+
+  /**
+   * Reads the damaged log once with the record limit of a replay fetch. That single read
+   * returns the committed update and also reaches the broken page, so both share one batch.
+   */
+  private void assertOneFetchReturnsCommitAndReachesBrokenPage(Map<String, byte[]> segments,
+      LogSequenceNumber commit, String brokenSegment) throws Exception {
+    try (var wal = openBackupWal(copyBackupWalSegments(segments));
+        var log = new RestoreLogCapture(CASDiskWriteAheadLog.class)) {
+      var records = wal.readForRecovery(wal.begin(), REPLAY_FETCH_LIMIT);
+      assertTrue(log.messages().toString(), log.records.stream().anyMatch(
+          record -> record.getMessage().endsWith(brokenWalPageMessage(brokenSegment))));
+      // The read ended at the broken page, not at the record limit.
+      assertTrue(records.size() < REPLAY_FETCH_LIMIT);
+      assertTrue(records.getLast() instanceof AtomicUnitEndRecord);
+      assertEquals(commit, records.getLast().getLsn());
+      assertTrue(records.stream().anyMatch(record -> record instanceof UpdatePageRecord update
+          && update.getOperationUnitId() == BACKUP_UNIT));
+    }
+  }
+
+  private static String brokenWalPageMessage(String segment) {
+    return "WAL page 0 of segment " + segment + " is broken, read of records will be stopped";
+  }
+
+  /**
+   * Layout 27 restore logs a runtime replay failure and skips the next committed update
+   * in the same WAL fetch. The target keeps the full unit's page image, receives the
+   * incremental unit's data and becomes active.
+   */
+  @Test
+  public void layout27RestoreContinuesAfterRuntimeReplayFailure() throws Exception {
+    try (var manager = openManager()) {
+      var chain = layout27BackupChain(manager);
+      var image = readLayout27PageImage(chain);
+      var fileId = LongSerializer.deserializeLiteral(image, 0);
+      var pageLsn = DurablePage.getLogSequenceNumber(2 * Long.BYTES, image);
+      int missingId = Integer.MAX_VALUE - 1;
+      var sourceCache = storageOf(manager, SOURCE).getWriteCache();
+      assertFalse(sourceCache.exists(sourceCache.externalFileId(missingId)));
+
+      var commits = new LogSequenceNumber[2];
+      var segments = backupWalSegments(wal -> {
+        // The log holds no create or deletion that could let replay handle the missing file.
+        wal.moveLsnAfter(pageLsn);
+        commits[0] = appendCommittedBackupUpdate(wal, BACKUP_UNIT, missingId,
+            new LogSequenceNumber(0, 0));
+        commits[1] = appendCommittedBackupUpdate(wal, BACKUP_UNIT + 1, fileId, pageLsn);
+      });
+      try (var wal = openBackupWal(copyBackupWalSegments(segments))) {
+        var records = wal.readForRecovery(wal.begin(), REPLAY_FETCH_LIMIT);
+        assertEquals(List.of(commits[0], commits[1]), records.stream()
+            .filter(AtomicUnitEndRecord.class::isInstance)
+            .map(record -> record.getLsn())
+            .toList());
+      }
+      replaceBackupWal(chain.full(), segments);
+      assertLayout27PageImagesUnchanged(chain, image, fileId);
+
+      try (var log = new RestoreLogCapture(DiskStorage.class)) {
+        manager.restore(target, backupPath.toString());
+        assertTrue(log.messages().toString(), log.records.stream().anyMatch(record -> record
+            .getMessage().endsWith("Data restore was paused because of exception. The rest of"
+                + " changes will be rolled back.")
+            && record.getThrown() instanceof StorageException failure
+            && failure.getMessage().contains(
+                "File with id " + missingId + " was deleted from storage")));
+      }
+      assertLayout27ChainActive(manager);
+      assertLayout27PageValue(manager, ARCHIVED_VALUE);
+    }
+  }
+
+  private Path copyBackupWalSegments(Map<String, byte[]> segments) throws IOException {
+    var directory = Files.createDirectory(root.resolve("wal-" + UUID.randomUUID()));
+    for (var segment : segments.entrySet()) {
+      Files.write(directory.resolve(segment.getKey()), segment.getValue());
+    }
+    return directory;
+  }
+
+  private record BackupChain(Path full, Path increment) {
+  }
+
+  /**
+   * Creates a layout 27 source and takes a full backup and then an incremental backup. The
+   * entity of the increment class exists only in the incremental unit.
+   */
+  private BackupChain layout27BackupChain(YouTrackDBImpl manager) throws Exception {
+    try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+        StorageFormat.LAYOUT_27)) {
+      createSourceDatabase(manager);
+    }
+    try (var session = manager.open(SOURCE, ADMIN, PASSWORD)) {
+      session.getMetadata().getSchema().createClass(INCREMENT_CLASS);
+      var storage = (DiskStorage) session.getStorage();
+      storage.getAtomicOperationsManager().executeInsideAtomicOperation(operation -> {
+        var id = operation.addFile(PREFIX_FILE, false);
+        try (var page = operation.allocatePageForWrite(id, 0)) {
+          // A commit accepts a durable page change only with a registered page operation.
+          new CollectionPage(page).init();
+        }
+      });
+      var full = storage.fullBackup(backupPath);
+      session.begin();
+      session.newEntity(INCREMENT_CLASS).setProperty("value", "increment");
+      session.commit();
+      return new BackupChain(backupPath.resolve(full),
+          backupPath.resolve(storage.backup(backupPath)));
+    }
+  }
+
+  /** Logs one committed update of page zero and returns the position of its end record. */
+  private static LogSequenceNumber appendCommittedBackupUpdate(WriteAheadLog wal, long unitId,
+      long fileId, LogSequenceNumber pageLsn) throws IOException {
+    var changes = new WALPageChangesPortion();
+    changes.setIntValue(null, WAL_ONLY_VALUE, DurablePage.NEXT_FREE_POSITION);
+    wal.log(new AtomicUnitStartRecord(false, unitId));
+    wal.log(new UpdatePageRecord(0, fileId, unitId, changes, pageLsn));
+    return wal.log(new AtomicUnitEndRecord(unitId, false, null));
+  }
+
+  private static String backupWalName(LogSequenceNumber position) {
+    return ContextConfiguration.WAL_DEFAULT_NAME + "." + position.getSegment() + ".wal";
+  }
+
+  private static void replaceBackupWal(Path unit, Map<String, byte[]> segments) throws IOException {
+    BackupUnitFiles.rewriteArchive(unit, entries -> {
+      entries.keySet().removeIf(name -> name.endsWith(".wal"));
+      entries.putAll(segments);
+    });
+  }
+
+  /**
+   * Checks the active layout 27 target, the record of the full unit and the record that only
+   * the incremental unit supplies.
+   */
+  private void assertLayout27ChainActive(YouTrackDBImpl manager) throws Exception {
+    assertRestoredLayoutAndData(manager, target, StorageFormat.LAYOUT_27);
+    try (var session = manager.open(target, ADMIN, PASSWORD);
+        var rows = session.query("select from " + INCREMENT_CLASS)) {
+      assertEquals("increment", rows.next().getProperty("value"));
+      assertFalse(rows.hasNext());
+    }
+  }
+
+  /** Captures only log records from the synchronous restore call on this thread. */
+  private static final class RestoreLogCapture extends Handler implements AutoCloseable {
+
+    private final List<LogRecord> records = new ArrayList<>();
+    private final long threadId = Thread.currentThread().threadId();
+    private final Logger logger;
+
+    private RestoreLogCapture(Class<?> owner) {
+      logger = Logger.getLogger(owner.getName());
+      logger.addHandler(this);
+    }
+
+    @Override
+    public void publish(LogRecord record) {
+      if (record.getLongThreadID() == threadId) {
+        records.add(record);
+      }
+    }
+
+    private List<String> messages() {
+      return records.stream().map(LogRecord::getMessage).toList();
+    }
+
+    @Override
+    public void flush() {
+    }
+
+    @Override
+    public void close() {
+      logger.removeHandler(this);
     }
   }
 

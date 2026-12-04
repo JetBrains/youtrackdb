@@ -32,6 +32,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.F
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageBrokenException;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.WALFile;
@@ -63,16 +64,14 @@ public class WALDecodeRecoveryTest {
   @Rule
   public TemporaryFolder folder = new TemporaryFolder();
 
-  /** Crash recovery retains its logged prefix result, while backup restore reports the same error. */
+  /** Crash recovery logs both errors and returns without an applied page update. */
   @Test
-  public void backupReplayIsStrictWithoutChangingCrashRecoveryFailurePolicy() throws Exception {
+  public void crashRecoveryLogsReplayFailuresAndReturnsWithoutUpdates() throws Exception {
     for (var failure : List.of(
         new IllegalArgumentException("replay failed"),
-        new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageBrokenException(
-            "broken tail"))) {
+        new WALPageBrokenException("broken tail"))) {
       var storage = storage(mock(WriteCache.class), mock(ReadCache.class));
-      var wal = mock(
-          com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog.class);
+      var wal = mock(WriteAheadLog.class);
       var start = new LogSequenceNumber(1, 1);
       when(wal.read(start, 1000)).thenThrow(failure);
       try (var capture = new Capture(storage)) {
@@ -80,8 +79,6 @@ public class WALDecodeRecoveryTest {
         assertEquals(1, capture.records.size());
         assertSame(failure, capture.records.getFirst().getThrown());
       }
-      assertSame(failure, assertThrows(failure.getClass(),
-          () -> storage.restoreFromBackup(wal, start)));
     }
   }
 

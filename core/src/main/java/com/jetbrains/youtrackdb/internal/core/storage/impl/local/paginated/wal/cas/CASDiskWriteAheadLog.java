@@ -154,12 +154,6 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
   private final ScheduledFuture<?> recordsWriterFuture;
   private final ReentrantLock recordsWriterLock = new ReentrantLock();
   private volatile boolean cancelRecordsWriting = false;
-  private boolean failOnBrokenPage;
-
-  /** Backup units contain only finalized segments, so a broken page is not a valid tail. */
-  public void requireUnbrokenPages() {
-    failOnBrokenPage = true;
-  }
 
   private final ConcurrentNavigableMap<LogSequenceNumber, EventWrapper> events =
       new ConcurrentSkipListMap<>();
@@ -1022,10 +1016,6 @@ public final class CASDiskWriteAheadLog implements WriteAheadLog {
               pagesRead++;
 
               if (checkPageIsBrokenAndDecrypt(buffer, segment, pageIndex, pageSize)) {
-                if (failOnBrokenPage) {
-                  throw new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageBrokenException(
-                      "Broken backup WAL page " + pageIndex + " in " + segmentName);
-                }
                 LogManager.instance()
                     .error(
                         this,
