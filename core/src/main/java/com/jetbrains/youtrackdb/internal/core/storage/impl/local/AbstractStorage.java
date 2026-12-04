@@ -10224,7 +10224,7 @@ public abstract class AbstractStorage
   private void restoreAtomicUnit(final List<WALRecord> atomicUnit,
       final ModifiableBoolean atLeastOnePageUpdate, RecoveryPageContext recoveryContext)
       throws IOException {
-    // Standalone replay has no WAL to read forward and retains its existing fallback behavior.
+    // Standalone replay cannot authorize layout 28 creation without whole-range page-0 evidence.
     restoreAtomicUnit(atomicUnit, atLeastOnePageUpdate, recoveryContext, null);
   }
 
@@ -10331,31 +10331,16 @@ public abstract class AbstractStorage
           }
         }
         case FileCreatedWALRecord fileCreatedCreatedWALRecord -> {
-          if (replayDeletions != null && replayDeletions.evidence != null) {
-            continue; // Transitional records carry no authorization in evidence-based recovery.
+          if ((replayDeletions != null && replayDeletions.evidence != null)
+              || writeCache.supportsIdentityRecovery()) {
+            continue; // Layout 28 transitional records carry no creation authorization.
           }
           // Skip re-creating non-durable files that were deleted during crash recovery
           if (deletedNonDurableFileIds.contains(
               writeCache.internalFileId(fileCreatedCreatedWALRecord.getFileId()))) {
             continue;
           }
-          if (writeCache.supportsIdentityRecovery()) {
-            final var fileName = fileCreatedCreatedWALRecord.getFileName();
-            final var fileId = fileCreatedCreatedWALRecord.getFileId();
-            final var completeCreatingUnit = atomicUnit.getFirst() instanceof AtomicUnitStartRecord;
-            final var permission = completeCreatingUnit
-                ? WriteCache.RecoveryFilePermission.REPLAY_CREATE
-                : WriteCache.RecoveryFilePermission.OPEN_ONLY;
-            final var fileResolved = writeCache.resolveRecoveryFile(fileName, fileId, permission);
-            if (!fileResolved) {
-              final var deletedLater = replayDeletions != null && replayDeletions.deletedAfter(
-                  writeCache.internalFileId(fileId), walRecord.getLsn());
-              if (deletedLater) {
-                continue;
-              }
-              throw new IOException("Missing replay file without a complete creating unit");
-            }
-          } else if (!writeCache.exists(fileCreatedCreatedWALRecord.getFileName())) {
+          if (!writeCache.exists(fileCreatedCreatedWALRecord.getFileName())) {
             readCache.addFile(
                 fileCreatedCreatedWALRecord.getFileName(),
                 fileCreatedCreatedWALRecord.getFileId(),
@@ -10524,11 +10509,12 @@ public abstract class AbstractStorage
    * <ol>
    *   <li><b>Existing file.</b> Resolve computed disk presence for layout 28, otherwise legacy
    *       existence. Return true without consulting deletion evidence.</li>
-   *   <li><b>Pending-create consult.</b> Scan the current unit for a matching
-   *       {@link FileCreatedWALRecord}, comparing internal file ids because backup restore rewrites
-   *       external high bits. If its file name is absent, materialize the file through
-   *       {@code readCache.addFile(name, id, writeCache)} and return true. The unit's later create
-   *       record then replays as an idempotent no-op.</li>
+   *   <li><b>Layout 27 pending-create consult.</b> Only caches without identity recovery scan the
+   *       current unit for a matching {@link FileCreatedWALRecord}, comparing internal file ids
+   *       because backup restore rewrites external high bits. If its file name is absent,
+   *       materialize the file through {@code readCache.addFile(name, id, writeCache)} and return
+   *       true. Layout 28 ignores creation records and cannot create a missing file without
+   *       whole-range page-0 evidence.</li>
    *   <li><b>Later committed deletion.</b> If this recovery call has a counted deletion after the
    *       page change, log the skip and return false without restoring the missing file.</li>
    *   <li><b>{@code restoreFileById} fallback.</b> If no skip applies, attempt to restore the missing
@@ -10572,18 +10558,7 @@ public abstract class AbstractStorage
     }
 
     final var internalId = writeCache.internalFileId(fileId);
-    if (identityRecovery) {
-      // Page redo precedes file creation in WAL. The complete unit supplies creation evidence.
-      if (atomicUnit.getFirst() instanceof AtomicUnitStartRecord) {
-        for (final var record : atomicUnit) {
-          if (record instanceof FileCreatedWALRecord creation
-              && writeCache.internalFileId(creation.getFileId()) == internalId) {
-            return writeCache.resolveRecoveryFile(creation.getFileName(), fileId,
-                WriteCache.RecoveryFilePermission.REPLAY_CREATE);
-          }
-        }
-      }
-    } else {
+    if (!identityRecovery) {
       for (final var record : atomicUnit) {
         // The !exists(name) guard before addFile is the same idiom the FileCreatedWALRecord replay
         // branch uses: it assumes the name's nameIdMap entry and its physical file are consistent.

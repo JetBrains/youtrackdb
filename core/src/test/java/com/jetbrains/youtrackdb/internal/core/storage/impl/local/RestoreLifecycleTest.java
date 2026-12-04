@@ -1594,7 +1594,7 @@ public class RestoreLifecycleTest {
     }
   }
 
-  /** Complete creation evidence admits logical membership and resolves page redo without maps. */
+  /** Whole-range page-0 evidence admits a missing file and makes repeated replay idempotent. */
   @Test
   public void identityReplayCreatesOnlyWithEvidenceAndIsIdempotent() throws Exception {
     try (var manager = openManager();
@@ -1609,16 +1609,68 @@ public class RestoreLifecycleTest {
       assertNull(cache.registeredFileId(name));
       var allocation = new PageAllocatedWALRecord(0, id, 1);
       allocation.setLsn(new LogSequenceNumber(1, 10));
-      List<WALRecord> unit = List.of(new AtomicUnitStartRecord(false, 1), allocation,
-          new FileCreatedWALRecord(1, name, id), new AtomicUnitEndRecord(1, false, null));
-      storage.restoreAtomicUnit(unit, new ModifiableBoolean());
-      storage.restoreAtomicUnit(unit, new ModifiableBoolean());
+      var records = new ArrayList<WriteableWALRecord>(List.of(
+          new AtomicUnitStartRecord(false, 1), allocation,
+          new AtomicUnitEndRecord(1, false, null)));
+      for (int i = 0; i < records.size(); i++) {
+        records.get(i).setLsn(new LogSequenceNumber(1, i + 1));
+      }
+      for (int replay = 0; replay < 2; replay++) {
+        var wal = mockReplayWal(records);
+        when(wal.read(records.getFirst().getLsn(), 1000)).thenReturn(records);
+        when(wal.next(records.getLast().getLsn(), 1000)).thenReturn(List.of());
+        assertEquals(records.getLast().getLsn(),
+            storage.restoreFrom(wal, records.getFirst().getLsn()));
+      }
       assertEquals(1, cache.getFilledUpTo(id));
       assertEquals(Integer.valueOf(identity.internalId()), cache.registeredFileId(name));
       storage.restoreAtomicUnit(List.of(new FileDeletedWALRecord(2, id),
           new AtomicUnitEndRecord(2, false, null)), new ModifiableBoolean());
       assertFalse(Files.exists(databasesPath.resolve(SOURCE)
           .resolve(PageFileNames.layout28DiskName(identity))));
+    }
+  }
+
+  /**
+   * Without whole-range evidence, a transitional creation cannot create or admit a missing file.
+   * Nonzero allocations fail even when the unit has a start and a matching creation record,
+   * regardless of record order.
+   */
+  @Test
+  public void identityStandaloneCreationDoesNotAuthorizeMissingFile() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var storage = storageOf(manager, SOURCE);
+      var cache = storage.getWriteCache();
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12013);
+      var name = PageFileNames.layout28(identity);
+      long id = cache.externalFileId(identity.internalId());
+      var path = databasesPath.resolve(SOURCE).resolve(PageFileNames.layout28DiskName(identity));
+      var creation = new FileCreatedWALRecord(1, name, id);
+      var start = new AtomicUnitStartRecord(false, 1);
+      var end = new AtomicUnitEndRecord(1, false, null);
+      storage.restoreAtomicUnit(List.of(start, creation, end), new ModifiableBoolean());
+      assertFalse("a creation record alone must not create the file", Files.exists(path));
+      assertNull("a creation record must not admit logical membership",
+          cache.registeredFileId(name));
+
+      var allocation = new PageAllocatedWALRecord(1, id, 1);
+      allocation.setLsn(new LogSequenceNumber(1, 10));
+      for (var unit : List.of(List.<WALRecord>of(start, allocation, creation, end),
+          List.<WALRecord>of(start, creation, allocation, end))) {
+        assertThrows(IOException.class,
+            () -> storage.restoreAtomicUnit(unit, new ModifiableBoolean()));
+        assertFalse("pending creation must not create the file", Files.exists(path));
+        assertNull(cache.registeredFileId(name));
+      }
+
+      // Once the file exists, the same transitional record must not prevent page replay.
+      assertTrue(cache.resolveRecoveryFile(name, id, WriteCache.RecoveryFilePermission.RESTORE));
+      storage.restoreAtomicUnit(List.of(start, creation, allocation, end), new ModifiableBoolean());
+      assertEquals(2, cache.getFilledUpTo(id));
+      cache.deleteFile(id);
     }
   }
 
@@ -1705,9 +1757,9 @@ public class RestoreLifecycleTest {
     }
   }
 
-  /** A retained creation without its start may skip only with a later committed deletion. */
+  /** A transitional creation without its start has no effect, with or without a later drop. */
   @Test
-  public void identityCutCreationRequiresLaterCommittedDrop() throws Exception {
+  public void identityCutCreationIgnoredWithOrWithoutLaterCommittedDrop() throws Exception {
     try (var manager = openManager();
         var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
             StorageFormat.LAYOUT_28)) {
@@ -1719,8 +1771,10 @@ public class RestoreLifecycleTest {
       var end = new AtomicUnitEndRecord(1, false, null);
       creation.setLsn(new LogSequenceNumber(1, 1));
       end.setLsn(new LogSequenceNumber(1, 2));
-      assertThrows(IOException.class, () -> storage.restoreAtomicUnit(
-          List.of(creation, end), new ModifiableBoolean()));
+      storage.restoreAtomicUnit(List.of(creation, end), new ModifiableBoolean());
+      assertNull(storage.getWriteCache().registeredFileId(PageFileNames.layout28(identity)));
+      assertFalse(Files.exists(databasesPath.resolve(SOURCE)
+          .resolve(PageFileNames.layout28DiskName(identity))));
       var records = new ArrayList<WriteableWALRecord>(List.of(creation, end,
           new AtomicUnitStartRecord(false, 2), new FileDeletedWALRecord(2, id),
           new AtomicUnitEndRecord(2, false, null)));
@@ -1952,7 +2006,7 @@ public class RestoreLifecycleTest {
     }
   }
 
-  /** Creation replay of a present page preserves its bytes through the storage caller. */
+  /** A transitional creation leaves present bytes and logical membership unchanged. */
   @Test
   public void identityCreationReplayPreservesPresentContentWithoutHydration() throws Exception {
     try (var manager = openManager();
@@ -1976,10 +2030,13 @@ public class RestoreLifecycleTest {
       List<WALRecord> unit = List.of(new AtomicUnitStartRecord(false, 1),
           new FileCreatedWALRecord(1, name, id), new AtomicUnitEndRecord(1, false, null));
       storage.restoreAtomicUnit(unit, new ModifiableBoolean());
-      assertEquals("creation dispatch must admit the physical extent", 1, cache.getFilledUpTo(id));
-      assertEquals(id, cache.loadFile(name));
+      assertNull("creation dispatch must not admit the physical extent",
+          cache.registeredFileId(name));
       storage.restoreAtomicUnit(unit, new ModifiableBoolean());
       assertTrue(Arrays.equals(before, Files.readAllBytes(path)));
+      assertTrue(cache.admitExpectedFile(identity));
+      assertEquals(1, cache.getFilledUpTo(id));
+      assertEquals(id, cache.loadFile(name));
       cache.deleteFile(id);
     }
   }
