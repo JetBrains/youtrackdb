@@ -1,0 +1,23 @@
+{
+  "modules": {
+    "core": 29795,
+    "docker-tests": 1893,
+    "embedded": 1932,
+    "examples": 6,
+    "gremlin-annotations": 30,
+    "gremlin-console": 42,
+    "gremlin-core": 7443,
+    "gremlin-driver": 86,
+    "gremlin-groovy": 3272,
+    "gremlin-language": 46,
+    "gremlin-server": 9677,
+    "gremlin-test": 5,
+    "gremlin-util": 556,
+    "jmh-ldbc": 154,
+    "jmh-telemetry": 12,
+    "server": 5538,
+    "tests": 1167,
+    "tinkergraph-gremlin": 18624
+  },
+  "total": 80278
+}
