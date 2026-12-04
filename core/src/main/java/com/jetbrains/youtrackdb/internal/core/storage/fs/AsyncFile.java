@@ -13,6 +13,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.CompletionHandler;
 import java.nio.file.Files;
 import java.nio.file.OpenOption;
@@ -29,6 +30,8 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import javax.annotation.Nullable;
 
 public final class AsyncFile implements File {
 
@@ -404,15 +407,24 @@ public final class AsyncFile implements File {
 
   @Override
   public void synch() {
+    synch(null);
+  }
+
+  @Override
+  public void synch(@Nullable Consumer<Throwable> forceFailureRecorder) {
     lock.sharedLock();
     try {
-      doSynch();
+      doSynch(forceFailureRecorder);
     } finally {
       lock.sharedUnlock();
     }
   }
 
   private void doSynch() {
+    doSynch(null);
+  }
+
+  private void doSynch(@Nullable Consumer<Throwable> forceFailureRecorder) {
     // Drain in-flight writes even when fsync is disabled because close relies on this barrier.
     syncSemaphore.acquireUninterruptibly(Integer.MAX_VALUE);
     try {
@@ -423,9 +435,17 @@ public final class AsyncFile implements File {
             try {
               fileChannel.force(true);
             } catch (final IOException e) {
+              if (forceFailureRecorder != null && !(e instanceof ClosedByInterruptException)) {
+                forceFailureRecorder.accept(e);
+              }
               // Keep the dirty count so the next synchronization tries this file again.
               throw BaseException.wrapException(
                   new StorageException(dbName, "Error synchronizing file " + osFile), e, dbName);
+            } catch (RuntimeException | Error failure) {
+              if (forceFailureRecorder != null) {
+                forceFailureRecorder.accept(failure);
+              }
+              throw failure;
             }
 
             dirtyCounter.addAndGet(-dirtyCounterValue);

@@ -69,6 +69,19 @@ public class ChangedPageTrackerCheckpointTest {
 
   private static final LogSequenceNumber COVERAGE = new LogSequenceNumber(2, 32);
 
+  /** An ordered checkpoint without its recorder cannot fall back to legacy cut conditions. */
+  @Test
+  public void orderedCheckpointRequiresForceRecorderBeforeAttemptingCut() throws Exception {
+    var tracker = new ChangedPageTracker();
+    var wal = mock(WriteAheadLog.class);
+    var sideFile = folder.getRoot().toPath().resolve(ChangedPageTrackerFile.FILE_NAME);
+    assertThrows(NullPointerException.class,
+        () -> tracker.checkpointOrdered(sideFile, wal, new CutPreflight(true, 2, COVERAGE),
+            true, null));
+    verify(wal, never()).cutAllSegmentsSmallerThan(anyLong());
+    assertFalse(Files.exists(sideFile));
+  }
+
   @Rule
   public final TemporaryFolder folder = new TemporaryFolder();
 

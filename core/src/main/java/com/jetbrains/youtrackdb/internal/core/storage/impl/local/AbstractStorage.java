@@ -2723,6 +2723,12 @@ public abstract class AbstractStorage
     }
   }
 
+  protected final void recordRequiredForceFailure(OrderedCheckpointForceException failure) {
+    // The first required force takes precedence over ordinary errors for this open storage.
+    error.updateAndGet(
+        previous -> previous instanceof OrderedCheckpointForceException ? previous : failure);
+  }
+
   private void setInError(final Throwable e) {
     // Defense-in-depth: skip AssertionError so a stray dev/test invariant violation
     // does not flip the storage into permanent error state. Safe because (i) the JVM
@@ -2739,7 +2745,8 @@ public abstract class AbstractStorage
     if (e instanceof AssertionError) {
       return;
     }
-    error.set(e);
+    error.updateAndGet(
+        previous -> previous instanceof OrderedCheckpointForceException ? previous : e);
     // Postcondition: the AssertionError guard above is the only path that can
     // leave error.get() != e for a non-null AssertionError argument. A future
     // refactor that reordered or removed the guard would surface here (with
@@ -7962,15 +7969,29 @@ public abstract class AbstractStorage
   }
 
   public void checkErrorState() {
-    if (this.error.get() != null) {
-      throw BaseException.wrapException(
-          new StorageException(name,
-              "Internal error happened in storage "
-                  + name
-                  + " please restart the server or re-open the storage to undergo the restore"
-                  + " process and fix the error."),
-          this.error.get(), name);
+    final var failure = error.get();
+    if (failure != null) {
+      throw storageError(failure);
     }
+  }
+
+  public final void checkRequiredForceFailureAtAdmission() {
+    if (usesOrderedCheckpoint()) {
+      final var failure = error.get();
+      if (failure instanceof OrderedCheckpointForceException) {
+        throw storageError(failure);
+      }
+    }
+  }
+
+  private RuntimeException storageError(Throwable failure) {
+    return BaseException.wrapException(
+        new StorageException(name,
+            "Internal error happened in storage "
+                + name
+                + " please restart the server or re-open the storage to undergo the restore"
+                + " process and fix the error."),
+        failure, name);
   }
 
   public final void makeFuzzyCheckpoint() {
@@ -8362,13 +8383,13 @@ public abstract class AbstractStorage
   }
 
   /**
-   * Reports a failed or short WAL force, or a failed data file force, of an ordered checkpoint
-   * step. An interruption and a file handle error never use this type.
+   * Reports a failed required force in an ordered checkpoint. The storage error reference
+   * uses this type to identify the first such failure.
    */
   protected static final class OrderedCheckpointForceException extends IOException {
 
-    public OrderedCheckpointForceException(Exception cause) {
-      super("Ordered checkpoint WAL or data force failed", cause);
+    public OrderedCheckpointForceException(Throwable cause) {
+      super("Required ordered checkpoint force failed", cause);
     }
   }
 

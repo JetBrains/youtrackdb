@@ -123,6 +123,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 import java.util.zip.CRC32;
 import javax.annotation.Nullable;
 import javax.crypto.BadPaddingException;
@@ -1933,7 +1934,8 @@ public final class WOWCache extends AbstractWriteCache
    * @param rotateDwl true on the partial checkpoint and on the WAL cleanup, which keep the
    *     double-write log checkpoint bracket around the pass. The full flush passes false.
    */
-  public void syncCheckpointDataFiles(final boolean rotateDwl) throws IOException {
+  public void syncCheckpointDataFiles(final boolean rotateDwl,
+      Consumer<Throwable> forceFailureRecorder) throws IOException {
     filesLock.acquireReadLock();
     try {
       checkForClose();
@@ -1942,7 +1944,7 @@ public final class WOWCache extends AbstractWriteCache
         doubleWriteLog.startCheckpoint();
       }
       try {
-        forceCheckpointDataFiles();
+        forceCheckpointDataFiles(forceFailureRecorder);
       } finally {
         if (rotateDwl) {
           doubleWriteLog.endCheckpoint();
@@ -1959,7 +1961,8 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   // The caller holds filesLock. Keep the file selection equal to syncDataFiles().
-  private void forceCheckpointDataFiles() throws IOException, java.lang.InterruptedException {
+  private void forceCheckpointDataFiles(Consumer<Throwable> forceFailureRecorder)
+      throws IOException, java.lang.InterruptedException {
     if (!callFsync) {
       return;
     }
@@ -1974,7 +1977,7 @@ public final class WOWCache extends AbstractWriteCache
             "Published data file " + intId + " has no handle for the checkpoint data pass");
       }
       try {
-        entry.get().synch();
+        entry.get().synch(forceFailureRecorder);
       } catch (final RuntimeException forceFailure) {
         throw new CheckpointDataForceException(intId, forceFailure);
       } finally {

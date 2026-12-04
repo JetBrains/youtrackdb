@@ -187,6 +187,7 @@ public class AtomicOperationsManager {
     try {
       writeOperationsFreezer.startOperation(schemaArmed, schemaGate);
       freezerEntered = true;
+      storage.checkRequiredForceFailureAtAdmission();
       // Checkpoint clearing excludes admitted writers. Do not enter another freezer or
       // acquire the storage state lock here: either could self-wait during shutdown.
       try {

@@ -94,6 +94,7 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.Charset;
@@ -173,6 +174,8 @@ public class DiskStorage extends AbstractStorage {
   private final AtomicReference<IOException> indicationFailureForTesting = new AtomicReference<>();
   private final AtomicReference<Runnable> beforeIndicationTestAction = new AtomicReference<>();
   private final AtomicReference<Runnable> beforeFinalFloorTestAction = new AtomicReference<>();
+
+  private static final int WAL_FORCE_CAUSE_LIMIT = 64;
 
   private static final String BACKUP_LOCK = "backup.ibl";
 
@@ -1297,28 +1300,56 @@ public class DiskStorage extends AbstractStorage {
           Thread.currentThread().interrupt();
           throw failure;
         }
-        throw new OrderedCheckpointForceException(failure);
+        if (walForceWasInterrupted(failure)) {
+          // The WAL worker was interrupted, not the caller waiting for it.
+          throw new OrderedCheckpointForceException(failure);
+        }
+        throw recordCheckpointForceFailure(failure);
+      } catch (Error failure) {
+        if (!walForceWasInterrupted(failure)) {
+          recordCheckpointForceFailure(failure);
+        }
+        throw failure;
       }
       var flushed = writeAheadLog.getFlushedLsn();
       if (end == null || flushed == null || flushed.compareTo(end) < 0) {
-        throw new OrderedCheckpointForceException(
+        throw recordCheckpointForceFailure(
             new IOException("WAL flush did not reach checkpoint end " + end + ": " + flushed));
       }
       // The data pass follows the WAL confirmation. The full flush repeats the file pass of its
       // preparation here, because a write can complete between that pass and the fixed limit.
       try {
-        cache.syncCheckpointDataFiles(!full);
+        cache.syncCheckpointDataFiles(!full, this::recordCheckpointForceFailure);
       } catch (WOWCache.CheckpointDataForceException failure) {
         throw new OrderedCheckpointForceException(failure);
       }
       changedPageTracker.checkpointOrdered(changedPageSideFile(), writeAheadLog, preflight,
-          cache.callsFsync());
+          cache.callsFsync(), this::recordCheckpointForceFailure);
       if (writeCleanMarker) {
         clearStorageDirty();
       }
     } finally {
       orderedCheckpointLock.unlock();
     }
+  }
+
+  private static boolean walForceWasInterrupted(Throwable failure) {
+    var cause = failure;
+    // A cycle or a deeper chain is not evidence of interruption.
+    for (var depth = 0; depth < WAL_FORCE_CAUSE_LIMIT && cause != null; depth++) {
+      if (cause instanceof java.lang.InterruptedException
+          || cause instanceof ClosedByInterruptException) {
+        return true;
+      }
+      cause = cause.getCause();
+    }
+    return false;
+  }
+
+  private OrderedCheckpointForceException recordCheckpointForceFailure(Throwable cause) {
+    var failure = new OrderedCheckpointForceException(cause);
+    recordRequiredForceFailure(failure);
+    return failure;
   }
 
   @Override
