@@ -1,4 +1,4 @@
-package com.jetbrains.youtrackdb.benchmarks.index;
+package com.jetbrains.youtrackdb.benchmarks.manual;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -6,9 +6,9 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
-import com.jetbrains.youtrackdb.benchmarks.index.IndexCursorRefillBenchmark.Fixture;
-import com.jetbrains.youtrackdb.benchmarks.index.IndexCursorRefillBenchmark.Reader;
-import com.jetbrains.youtrackdb.benchmarks.index.IndexCursorRefillBenchmark.WriterSample;
+import com.jetbrains.youtrackdb.benchmarks.manual.IndexCursorRefillBenchmark.Fixture;
+import com.jetbrains.youtrackdb.benchmarks.manual.IndexCursorRefillBenchmark.Reader;
+import com.jetbrains.youtrackdb.benchmarks.manual.IndexCursorRefillBenchmark.WriterSample;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters;

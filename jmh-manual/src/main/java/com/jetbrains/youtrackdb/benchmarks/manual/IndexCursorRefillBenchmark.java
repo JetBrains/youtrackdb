@@ -1,4 +1,4 @@
-package com.jetbrains.youtrackdb.benchmarks.index;
+package com.jetbrains.youtrackdb.benchmarks.manual;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;

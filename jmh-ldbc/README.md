@@ -522,33 +522,6 @@ java "${LDBC_JAVA_OPTS[@]}" -jar "$LDBC_JAR" -t 16 "LdbcMultiThread.*"
 java "${LDBC_JAVA_OPTS[@]}" -jar "$LDBC_JAR" -rf json -rff results.json
 ```
 
-## Index Cursor Refills
-
-Use the [two-step launcher](#two-steps-package--dskiptests-then-java--jar) to build the
-jar and set the Java options. This benchmark creates its own disk database in the system
-temporary directory. It does not need the LDBC dataset.
-
-```bash
-for batch in 10 64; do
-    for readers in 1 32; do
-        java "${LDBC_JAVA_OPTS[@]}" "-Dyoutrackdb.index.stream.prefetchSize=$batch" \
-            -jar "$LDBC_JAR" '^.*IndexCursorRefillBenchmark\..*$' \
-            -t "$readers" -si false -f 1 -p "expectedBatch=$batch" -foe true
-    done
-done
-```
-
-Each command runs both writer settings and seeds one database per iteration.
-Several readers require `-si false` so JMH calls the benchmark only in the scored loop.
-With this option, the iteration time budget includes setup. Set `-w` and `-r` long enough
-to leave time for the writer to commit.
-
-The workloads measure first-result latency for a multi-value key, latency for the leftmost
-51 unique entries, and long-scan throughput. The descending right-end scan is a replay control.
-Each measurement iteration prints one line with the writer rate, reader count, and summed
-reader-only refill counts by outcome. The writer rate covers the time from the first reader
-invocation through the last writer commit counted before the stop signal.
-
 ## Database Tool
 
 The `LdbcDatabaseTool` utility supports export/import and backup/restore operations on the benchmark database. This is useful for pre-building a database snapshot to share or for migrating between machines.
