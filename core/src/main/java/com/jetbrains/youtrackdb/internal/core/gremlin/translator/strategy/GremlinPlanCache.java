@@ -13,6 +13,8 @@ import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.AbstractMetadataUpdateCache;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.CacheScope;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ViewIdentity;
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.MatchPlanInputs;
@@ -23,8 +25,8 @@ import javax.annotation.Nullable;
 
 /**
  * Bounded physical-plan and translation caches for Gremlin-to-MATCH compilation. Both maps share
- * the base metadata generation. Reads require both the captured and live generations. Publication
- * cannot replace a newer generation and stale cleanup removes only its own identity holder.
+ * the base metadata generation. Reads also match the session's schema view. Only the current
+ * committed view can publish. Stale cleanup removes only its own identity holder.
  *
  * <p>Physical entries own closed templates. Boundaries copy before execution and never run or close
  * a shared template. Schema transactions bypass both maps without recording hits or misses.
@@ -37,21 +39,23 @@ public final class GremlinPlanCache
   static final class Entry<T> {
     final T value;
     final long generation;
+    @Nullable final ViewIdentity view;
     // Provenance survives removal from the cache. A query never takes ownership of a template.
     final boolean sharedPlanTemplate;
 
     Entry(T value, long generation) {
-      this(value, generation, false);
+      this(value, generation, null, false);
     }
 
     /** Explicit ownership for a fresh private plan or fixture. */
     static <T> Entry<T> owned(T value, long generation) {
-      return new Entry<>(value, generation, false);
+      return new Entry<>(value, generation);
     }
 
-    Entry(T value, long generation, boolean sharedPlanTemplate) {
+    Entry(T value, long generation, @Nullable ViewIdentity view, boolean sharedPlanTemplate) {
       this.value = value;
       this.generation = generation;
+      this.view = view;
       this.sharedPlanTemplate = sharedPlanTemplate;
     }
   }
@@ -103,12 +107,12 @@ public final class GremlinPlanCache
     return getInvalidationCounter();
   }
 
-  /** Returns true only for a currently valid physical entry. */
+  /** Checks the physical map's generation without a session view. */
   public boolean contains(String fingerprint) {
     return peekStored(fingerprint) != null;
   }
 
-  /** Returns true only for a currently valid translation or decline entry. */
+  /** Checks the translation map's generation without a session view. */
   public boolean containsTranslation(Object shapeKey) {
     var entry = translationCache == null ? null : translationCache.getIfPresent(shapeKey);
     return entry != null && entry.generation == getInvalidationCounter();
@@ -144,16 +148,14 @@ public final class GremlinPlanCache
     if (db == null || shapeKey == null) {
       return null;
     }
-    var cache = instance(db);
-    cache.prepare(db);
-    return cache.getTranslationInternal(shapeKey, db, cache.getInvalidationCounter());
+    return instance(db).getTranslationInternal(shapeKey, db);
   }
 
   @Nullable static GremlinTranslationTemplate putTranslation(
       Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
-      long generation) {
+      CacheScope scope) {
     if (db != null && shapeKey != null && template != null) {
-      return instance(db).putTranslationInternal(shapeKey, template, db, generation);
+      return instance(db).putTranslationInternal(shapeKey, template, db, scope);
     }
     return null;
   }
@@ -164,8 +166,8 @@ public final class GremlinPlanCache
   }
 
   void putInternal(
-      String fingerprint, ExecutionPlan plan, DatabaseSessionEmbedded db, long generation) {
-    if (db.getTxSchemaState() != null || fingerprint == null || !cacheEnabled()) {
+      String fingerprint, ExecutionPlan plan, DatabaseSessionEmbedded db, CacheScope scope) {
+    if (fingerprint == null || !cacheEnabled() || !scope.currentView(db)) {
       return;
     }
     var internal = (InternalExecutionPlan) plan;
@@ -175,15 +177,14 @@ public final class GremlinPlanCache
     }
     var copy = internal.copy(new BasicCommandContext(db));
     copy.close();
-    var entry = new Entry<InternalExecutionPlan>(copy, generation, true);
+    var entry = new Entry<InternalExecutionPlan>(copy, scope.generation, scope.view, true);
     cache.asMap().compute(fingerprint,
-        (key, previous) -> previous == null || previous.generation <= generation ? entry
-            : previous);
+        (key, previous) -> replacement(previous, entry, db, scope));
     var hook = afterPlanPublication;
     if (hook != null) {
       hook.run();
     }
-    if (getInvalidationCounter() != generation) {
+    if (!canUse(db, scope)) {
       cache.asMap().remove(fingerprint, entry);
     }
   }
@@ -199,11 +200,11 @@ public final class GremlinPlanCache
       return null;
     }
     prepare(db);
-    var entry = planEntry(fingerprint, db, getInvalidationCounter());
+    var entry = planEntry(fingerprint, db, new CacheScope(getGeneration(), true, db));
     return entry == null ? null : entry.value;
   }
 
-  /** Returns only a current closed template, without recording a hit or miss. */
+  /** Inspects a closed template by generation only. Does not record a hit or miss. */
   @Nullable InternalExecutionPlan peekStored(String fingerprint) {
     var entry = getCached(fingerprint);
     return entry != null && entry.generation == getInvalidationCounter() ? entry.value : null;
@@ -211,7 +212,7 @@ public final class GremlinPlanCache
 
   /** The captured value precedes parameter harvesting; a newer entry cannot serve old bindings. */
   @Nullable Entry<InternalExecutionPlan> planEntry(
-      String fingerprint, DatabaseSessionEmbedded db, long captured) {
+      String fingerprint, DatabaseSessionEmbedded db, CacheScope scope) {
     if (db.getTxSchemaState() != null) {
       return null;
     }
@@ -220,7 +221,7 @@ public final class GremlinPlanCache
       return null;
     }
     var entry = getCached(fingerprint);
-    if (valid(entry, captured)) {
+    if (valid(entry, db, scope)) {
       recordHit();
       recordProfilerRate(CoreMetrics.GREMLIN_PLAN_CACHE_HIT_RATE);
       return entry;
@@ -230,24 +231,36 @@ public final class GremlinPlanCache
     return null;
   }
 
-  @Nullable Entry<InternalExecutionPlan> peekEntry(String fingerprint, long captured) {
+  @Nullable Entry<InternalExecutionPlan> peekEntry(
+      String fingerprint, DatabaseSessionEmbedded db, CacheScope scope) {
     var entry = getCached(fingerprint);
-    return valid(entry, captured) ? entry : null;
+    return valid(entry, db, scope) ? entry : null;
   }
 
-  private boolean valid(@Nullable Entry<?> entry, long captured) {
-    return entry != null && entry.generation == captured
-        && entry.generation == getInvalidationCounter();
+  boolean canUse(DatabaseSessionEmbedded db, CacheScope scope) {
+    return scope.generation == getInvalidationCounter() && scope.currentView(db);
+  }
+
+  private boolean valid(@Nullable Entry<?> entry, DatabaseSessionEmbedded db, CacheScope scope) {
+    return entry != null && entry.generation == scope.generation && entry.view == scope.view
+        && canUse(db, scope);
+  }
+
+  @Nullable private static <T> Entry<T> replacement(@Nullable Entry<T> previous, Entry<T> entry,
+      DatabaseSessionEmbedded db, CacheScope scope) {
+    // Recheck under the map update so a late writer cannot displace a newer view.
+    return (previous == null || previous.generation <= entry.generation) && scope.currentView(db)
+        ? entry : previous;
   }
 
   @Nullable GremlinTranslationTemplate getTranslationInternal(
       Object shapeKey, DatabaseSessionEmbedded db) {
     prepare(db);
-    return getTranslationInternal(shapeKey, db, getInvalidationCounter());
+    return getTranslationInternal(shapeKey, db, new CacheScope(getGeneration(), true, db));
   }
 
   @Nullable GremlinTranslationTemplate getTranslationInternal(
-      Object shapeKey, DatabaseSessionEmbedded db, long captured) {
+      Object shapeKey, DatabaseSessionEmbedded db, CacheScope scope) {
     if (db.getTxSchemaState() != null) {
       return null;
     }
@@ -256,7 +269,7 @@ public final class GremlinPlanCache
       return null;
     }
     var entry = translationCache.getIfPresent(shapeKey);
-    if (valid(entry, captured)) {
+    if (valid(entry, db, scope)) {
       translationHits.increment();
       return entry.value;
     }
@@ -266,23 +279,22 @@ public final class GremlinPlanCache
 
   @Nullable GremlinTranslationTemplate putTranslationInternal(
       Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
-      long generation) {
-    if (db.getTxSchemaState() != null || shapeKey == null || translationCache == null) {
+      CacheScope scope) {
+    if (shapeKey == null || translationCache == null || !scope.currentView(db)) {
       return null;
     }
-    var entry = new Entry<GremlinTranslationTemplate>(template, generation);
+    var entry = new Entry<>(template, scope.generation, scope.view, false);
     translationCache.asMap().compute(shapeKey,
-        (key, previous) -> previous == null || previous.generation <= generation ? entry
-            : previous);
+        (key, previous) -> replacement(previous, entry, db, scope));
     var hook = afterTranslationPublication;
     if (hook != null) {
       hook.run();
     }
-    if (getInvalidationCounter() != generation) {
+    if (!canUse(db, scope)) {
       translationCache.asMap().remove(shapeKey, entry);
     }
     var resident = translationCache.getIfPresent(shapeKey);
-    return valid(resident, generation) ? resident.value : null;
+    return valid(resident, db, scope) ? resident.value : null;
   }
 
   @Override

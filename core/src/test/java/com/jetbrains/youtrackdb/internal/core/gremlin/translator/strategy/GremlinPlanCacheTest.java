@@ -17,6 +17,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOu
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MultiPlanMatchStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.CacheScope;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.CartesianProductStep;
@@ -80,13 +81,16 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     var first = new GremlinTranslationTemplate.Decline();
     var second = new GremlinTranslationTemplate.Decline();
     var generation = cache.getGeneration();
-    cache.putTranslationInternal(firstKey, first, graphSession(), generation);
-    cache.putTranslationInternal(secondKey, second, graphSession(), generation);
+    cache.putTranslationInternal(firstKey, first, graphSession(),
+        new CacheScope(generation, true, graphSession()));
+    cache.putTranslationInternal(secondKey, second, graphSession(),
+        new CacheScope(generation, true, graphSession()));
     assertThat(cache.containsTranslation(firstKey)).isFalse();
     assertThat(cache.getTranslationInternal(firstKey, graphSession())).isNull();
     assertThat(cache.getTranslationInternal(secondKey, graphSession())).isSameAs(second);
     var rebuilt = new GremlinTranslationTemplate.Decline();
-    assertThat(cache.putTranslationInternal(firstKey, rebuilt, graphSession(), generation))
+    assertThat(cache.putTranslationInternal(firstKey, rebuilt, graphSession(),
+        new CacheScope(generation, true, graphSession())))
         .isSameAs(rebuilt);
     assertThat(cache.getTranslationInternal(firstKey, graphSession())).isSameAs(rebuilt);
     assertThat(cache.containsTranslation(secondKey)).isFalse();
@@ -99,10 +103,13 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     var generation = cache.getGeneration();
     var rejected = new GremlinTranslationTemplate.Decline();
     var fresh = new GremlinTranslationTemplate.Decline();
-    GremlinPlanCache.putTranslation(repairKey, rejected, graphSession(), generation);
-    assertThat(GremlinPlanCache.putTranslation(repairKey, fresh, graphSession(), generation))
+    GremlinPlanCache.putTranslation(repairKey, rejected, graphSession(),
+        new CacheScope(generation, true, graphSession()));
+    assertThat(GremlinPlanCache.putTranslation(repairKey, fresh, graphSession(),
+        new CacheScope(generation, true, graphSession())))
         .isSameAs(fresh);
-    assertThat(GremlinPlanCache.putTranslation(repairKey, fresh, graphSession(), generation))
+    assertThat(GremlinPlanCache.putTranslation(repairKey, fresh, graphSession(),
+        new CacheScope(generation, true, graphSession())))
         .isSameAs(fresh);
     assertThat(GremlinPlanCache.getTranslation(repairKey, graphSession())).isSameAs(fresh);
   }
@@ -113,11 +120,14 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     var cache = GremlinPlanCache.instance(graphSession());
     var generation = cache.getGeneration();
     var rejected = new GremlinTranslationTemplate.Decline();
-    GremlinPlanCache.putTranslation(repairKey, rejected, graphSession(), generation);
+    GremlinPlanCache.putTranslation(repairKey, rejected, graphSession(),
+        new CacheScope(generation, true, graphSession()));
     var winner = new GremlinTranslationTemplate.Decline();
-    GremlinPlanCache.putTranslation(repairKey, winner, graphSession(), generation);
+    GremlinPlanCache.putTranslation(repairKey, winner, graphSession(),
+        new CacheScope(generation, true, graphSession()));
     var later = new GremlinTranslationTemplate.Decline();
-    assertThat(GremlinPlanCache.putTranslation(repairKey, later, graphSession(), generation))
+    assertThat(GremlinPlanCache.putTranslation(repairKey, later, graphSession(),
+        new CacheScope(generation, true, graphSession())))
         .isSameAs(later);
     assertThat(GremlinPlanCache.getTranslation(repairKey, graphSession())).isSameAs(later);
   }
@@ -128,15 +138,16 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     var cache = GremlinPlanCache.instance(graphSession());
     var generation = cache.getGeneration();
     GremlinPlanCache.putTranslation(repairKey, new GremlinTranslationTemplate.Decline(),
-        graphSession(), generation);
+        graphSession(), new CacheScope(generation, true, graphSession()));
     cache.invalidate();
     assertThat(GremlinPlanCache.putTranslation(repairKey, new GremlinTranslationTemplate.Decline(),
-        graphSession(), generation)).isNull();
+        graphSession(), new CacheScope(generation, true, graphSession()))).isNull();
     assertThat(cache.containsTranslation(repairKey)).isFalse();
     var current = new GremlinTranslationTemplate.Decline();
-    GremlinPlanCache.putTranslation(repairKey, current, graphSession(), cache.getGeneration());
+    GremlinPlanCache.putTranslation(repairKey, current, graphSession(),
+        new CacheScope(cache.getGeneration(), true, graphSession()));
     assertThat(GremlinPlanCache.putTranslation(repairKey, new GremlinTranslationTemplate.Decline(),
-        graphSession(), generation)).isNull();
+        graphSession(), new CacheScope(generation, true, graphSession()))).isNull();
     assertThat(GremlinPlanCache.getTranslation(repairKey, graphSession())).isSameAs(current);
   }
 
@@ -393,8 +404,10 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     var publisher = mock(InternalExecutionPlan.class);
     when(publisher.canBeCached()).thenReturn(true);
     when(publisher.copy(any())).thenReturn(template);
-    cache.putInternal("unionCopyFixture", publisher, session, cache.getGeneration());
-    var holder = cache.peekEntry("unionCopyFixture", cache.getGeneration());
+    cache.putInternal("unionCopyFixture", publisher, session,
+        new CacheScope(cache.getGeneration(), true, session));
+    var holder = cache.peekEntry("unionCopyFixture", session,
+        new CacheScope(cache.getGeneration(), true, session));
     org.mockito.Mockito.clearInvocations(template);
     var strategy = new GremlinToMatchStrategy(ignored -> translation,
         (db, result, scope) -> holder);
@@ -404,7 +417,7 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     method.setAccessible(true);
     assertThat(
         (List<InternalExecutionPlan>) method.invoke(strategy, graphSession(), translation,
-            new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true)))
+            new CacheScope(cache.getGeneration(), true, session)))
         .containsExactly(copy);
     for (boolean system : new boolean[] {false, true}) {
       for (Object value : new Object[] {"seeded", null}) {
@@ -417,7 +430,7 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
         when(template.getContext()).thenReturn(dirty);
         assertThatExceptionOfType(InvocationTargetException.class)
             .isThrownBy(() -> method.invoke(strategy, graphSession(), translation,
-                new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true)))
+                new CacheScope(cache.getGeneration(), true, session)))
             .withCauseInstanceOf(IllegalStateException.class);
       }
     }
@@ -895,7 +908,8 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     assertThat(GremlinPlanCache.template(fp, session)).isNull();
     var ctx = new BasicCommandContext(session);
     assertThat(GremlinPlanCache.get(fp, ctx, session)).isNull();
-    cache.putInternal(newFp, stored, session, cache.getInvalidationCounter());
+    cache.putInternal(newFp, stored, session,
+        new CacheScope(cache.getInvalidationCounter(), true, session));
     assertThat(cache.contains(newFp)).as("direct tx publication must be refused").isFalse();
     assertThat(cache.getHits()).isEqualTo(hits);
     assertThat(cache.getMisses()).isEqualTo(misses);
@@ -930,7 +944,8 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     assertThat(session.getTxSchemaState()).isNotNull();
     assertThat(GremlinPlanCache.getTranslation(shape, session)).isNull();
     GremlinPlanCache.putTranslation(
-        newShape, GremlinTranslationTemplate.DECLINE, session, cache.getInvalidationCounter());
+        newShape, GremlinTranslationTemplate.DECLINE, session,
+        new CacheScope(cache.getInvalidationCounter(), true, session));
     assertThat(cache.containsTranslation(newShape))
         .as("direct tx publication must not write a decline template")
         .isFalse();
@@ -962,7 +977,7 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
 
     session.getMetadata().getSchema().createClass("TxPeekOnly");
     var txPlan = GremlinToMatchStrategy.buildPlanEntry(session, translation,
-        new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), false)).value;
+        new CacheScope(cache.getGeneration(), false, session)).value;
     assertThat(txPlan).as("the tx builder must not return the uncounted stored plan")
         .isNotSameAs(stored);
     assertThat(cache.getHits()).isEqualTo(hits);
@@ -1360,7 +1375,7 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     var cache = GremlinPlanCache.instance(db);
     var ctx = new BasicCommandContext(db);
     var ordered = GremlinToMatchStrategy.buildPlanEntry(db, walk(orderedTraversal()),
-        new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), false)).value;
+        new CacheScope(cache.getGeneration(), false, db)).value;
     var product = new CartesianProductStep(ctx, false);
     product.addSubPlan(ordered);
     var subquery = new SubQueryStep(ordered, ctx, ctx, false);
@@ -1370,7 +1385,7 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
       assertThat(outer.canBeCached()).isTrue();
       var explain = outer.prettyPrint(0, 2);
       var key = "nested-" + step.getClass().getSimpleName();
-      cache.putInternal(key, outer, db, cache.getGeneration());
+      cache.putInternal(key, outer, db, new CacheScope(cache.getGeneration(), true, db));
       var stored = cache.peekStored(key);
       assertThat(stored).isNotNull().isNotSameAs(outer);
       assertThat(cache.peekStored(key)).isSameAs(stored);
@@ -1438,16 +1453,19 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     var cache = GremlinPlanCache.instance(session);
     cache.prepare(session);
     var old = cache.getInvalidationCounter();
-    cache.putTranslationInternal("before", GremlinTranslationTemplate.DECLINE, session, old);
-    assertThat(cache.getTranslationInternal("before", session, old)).isNotNull();
+    cache.putTranslationInternal("before", GremlinTranslationTemplate.DECLINE, session,
+        new CacheScope(old, true, session));
+    assertThat(cache.getTranslationInternal("before", session, new CacheScope(old, true, session)))
+        .isNotNull();
     cache.invalidate();
     assertThat(cache.containsTranslation("before")).isFalse();
-    cache.putTranslationInternal("after", GremlinTranslationTemplate.DECLINE, session, old);
+    cache.putTranslationInternal("after", GremlinTranslationTemplate.DECLINE, session,
+        new CacheScope(old, true, session));
     assertThat(cache.containsTranslation("after")).isFalse();
     cache.putTranslationInternal("after", GremlinTranslationTemplate.DECLINE, session,
-        cache.getInvalidationCounter());
+        new CacheScope(cache.getInvalidationCounter(), true, session));
     assertThat(cache.containsTranslation("after")).isTrue();
-    assertThat(cache.getTranslationInternal("after", session, old))
+    assertThat(cache.getTranslationInternal("after", session, new CacheScope(old, true, session)))
         .as("old bindings must reject even a new live entry").isNull();
   }
 
@@ -1533,16 +1551,19 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     when(plan.copy(any())).thenAnswer(invocation -> mock(InternalExecutionPlan.class));
     cache.afterPlanPublication = () -> {
       assertThat(cache.size()).isEqualTo(1);
-      assertThat(cache.planEntry("pending", session, old)).isNull();
+      assertThat(cache.planEntry("pending", session, new CacheScope(old, true, session))).isNull();
     };
     cache.afterTranslationPublication = () -> {
       assertThat(cache.containsTranslation("pending")).isFalse();
-      assertThat(cache.getTranslationInternal("pending", session, old)).isNull();
+      assertThat(
+          cache.getTranslationInternal("pending", session, new CacheScope(old, true, session)))
+          .isNull();
     };
     try {
-      cache.putInternal("pending", plan, session, old);
+      cache.putInternal("pending", plan, session, new CacheScope(old, true, session));
       assertThat(cache.size()).as("stale physical holder is removed").isZero();
-      cache.putTranslationInternal("pending", GremlinTranslationTemplate.DECLINE, session, old);
+      cache.putTranslationInternal("pending", GremlinTranslationTemplate.DECLINE, session,
+          new CacheScope(old, true, session));
       assertThat(rawTranslationContains(cache, "pending"))
           .as("stale translation holder is removed").isFalse();
     } finally {
@@ -1565,7 +1586,7 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
         graph.traversal().V().has("age", 30).asAdmin(), session).key();
     var generation = cache.getInvalidationCounter();
     var seeded = GremlinToMatchStrategy.buildPlanEntry(session, translation,
-        new GremlinToMatchStrategy.CacheScope(generation, true));
+        new CacheScope(generation, true, session));
     assertThat(cache.peekStored(fingerprint(translation))).isSameAs(seeded.value);
     assertThat(cache.containsTranslation(shape)).isFalse();
     var planHits = cache.getHits();
@@ -1593,7 +1614,8 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     assertThat(reachedPublication.get()).isTrue();
     assertThat(cache.getHits()).isEqualTo(planHits + 1);
     assertThat(cache.containsTranslation(shape)).isFalse();
-    assertThat(cache.getTranslationInternal(shape, session, cache.getInvalidationCounter()))
+    assertThat(cache.getTranslationInternal(shape, session,
+        new CacheScope(cache.getInvalidationCounter(), true, session)))
         .isNull();
   }
 
@@ -1620,7 +1642,7 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     });
     worker.start();
     try {
-      cache.putInternal("parked", plan, session, captured);
+      cache.putInternal("parked", plan, session, new CacheScope(captured, true, session));
       assertThat(cache.contains("parked")).isFalse();
       assertThat(cache.getInvalidationCounter()).isEqualTo(captured + 1);
     } finally {
@@ -1631,13 +1653,15 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     assertThat(worker.isAlive()).isFalse();
     // Force a late builder to publish under the old generation, then show that a fresh
     // builder can publish this same fingerprint without being removed by that stale store.
-    cache.putInternal("parked", plan, session, captured);
+    cache.putInternal("parked", plan, session, new CacheScope(captured, true, session));
     assertThat(cache.contains("parked")).isFalse();
     var fresh = cache.getInvalidationCounter();
-    cache.putInternal("parked", plan, session, fresh);
+    cache.putInternal("parked", plan, session, new CacheScope(fresh, true, session));
     assertThat(cache.contains("parked")).isTrue();
-    assertThat(cache.planEntry("parked", session, captured)).isNull();
-    assertThat(cache.planEntry("parked", session, fresh)).isNotNull();
+    assertThat(cache.planEntry("parked", session, new CacheScope(captured, true, session)))
+        .isNull();
+    assertThat(cache.planEntry("parked", session, new CacheScope(fresh, true, session)))
+        .isNotNull();
   }
 
   /** A stale plan writer cannot remove a replacement published between its put and its check. */
@@ -1656,13 +1680,14 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
       cache.afterPlanPublication = null;
       // A is published with the old generation. B replaces it before A's guarded removal.
       assertThat(cache.size()).isEqualTo(1);
-      cache.putInternal("replacement", plan, session, fresh);
+      cache.putInternal("replacement", plan, session, new CacheScope(fresh, true, session));
       replacement.set(cache.peekStored("replacement"));
     };
     try {
-      cache.putInternal("replacement", plan, session, old);
+      cache.putInternal("replacement", plan, session, new CacheScope(old, true, session));
       assertThat(cache.peekStored("replacement")).isSameAs(replacement.get());
-      assertThat(cache.planEntry("replacement", session, fresh).value)
+      assertThat(
+          cache.planEntry("replacement", session, new CacheScope(fresh, true, session)).value)
           .isSameAs(replacement.get());
     } finally {
       cache.afterPlanPublication = null;
@@ -1680,12 +1705,15 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     cache.afterTranslationPublication = () -> {
       cache.afterTranslationPublication = null;
       assertThat(cache.containsTranslation("decline")).isFalse();
-      cache.putTranslationInternal("decline", GremlinTranslationTemplate.DECLINE, session, fresh);
+      cache.putTranslationInternal("decline", GremlinTranslationTemplate.DECLINE, session,
+          new CacheScope(fresh, true, session));
     };
     try {
-      cache.putTranslationInternal("decline", GremlinTranslationTemplate.DECLINE, session, old);
+      cache.putTranslationInternal("decline", GremlinTranslationTemplate.DECLINE, session,
+          new CacheScope(old, true, session));
       assertThat(cache.containsTranslation("decline")).isTrue();
-      assertThat(cache.getTranslationInternal("decline", session, fresh))
+      assertThat(
+          cache.getTranslationInternal("decline", session, new CacheScope(fresh, true, session)))
           .isSameAs(GremlinTranslationTemplate.DECLINE);
     } finally {
       cache.afterTranslationPublication = null;
@@ -1719,9 +1747,10 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
       var plan = mock(InternalExecutionPlan.class);
       when(plan.canBeCached()).thenReturn(true);
       when(plan.copy(any())).thenAnswer(invocation -> mock(InternalExecutionPlan.class));
-      cache.putInternal("during", plan, session, old);
+      cache.putInternal("during", plan, session, new CacheScope(old, true, session));
       assertThat(cache.size()).as("stale physical holder is removed before clear").isZero();
-      cache.putTranslationInternal("during", GremlinTranslationTemplate.DECLINE, session, old);
+      cache.putTranslationInternal("during", GremlinTranslationTemplate.DECLINE, session,
+          new CacheScope(old, true, session));
       assertThat(rawTranslationContains(cache, "during"))
           .as("stale translation holder is removed before clear").isFalse();
       assertThat(cache.contains("during")).isFalse();
@@ -1774,24 +1803,28 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     try {
       assertThat(firstIncremented.await(10, TimeUnit.SECONDS)).isTrue();
       assertThat(cache.getInvalidationCounter()).isEqualTo(before + 1);
-      cache.putInternal("first", plan, session, before);
+      cache.putInternal("first", plan, session, new CacheScope(before, true, session));
       cache.putTranslationInternal("first", GremlinTranslationTemplate.DECLINE, session,
-          before);
-      assertThat(cache.planEntry("first", session, before)).isNull();
-      assertThat(cache.getTranslationInternal("first", session, before)).isNull();
+          new CacheScope(before, true, session));
+      assertThat(cache.planEntry("first", session, new CacheScope(before, true, session))).isNull();
+      assertThat(
+          cache.getTranslationInternal("first", session, new CacheScope(before, true, session)))
+          .isNull();
       b.start();
       b.join(TimeUnit.SECONDS.toMillis(10));
       assertThat(b.isAlive()).isFalse();
       assertThat(cache.getInvalidationCounter()).isEqualTo(before + 2);
-      cache.putInternal("second", plan, session, before + 1);
+      cache.putInternal("second", plan, session, new CacheScope(before + 1, true, session));
       cache.putTranslationInternal("second", GremlinTranslationTemplate.DECLINE, session,
-          before + 1);
-      assertThat(cache.planEntry("second", session, before + 1)).isNull();
-      assertThat(cache.getTranslationInternal("second", session, before + 1)).isNull();
+          new CacheScope(before + 1, true, session));
+      assertThat(cache.planEntry("second", session, new CacheScope(before + 1, true, session)))
+          .isNull();
+      assertThat(cache.getTranslationInternal("second", session,
+          new CacheScope(before + 1, true, session))).isNull();
       // The second invalidation has cleared. A live store now precedes the first clear.
-      cache.putInternal("fresh", plan, session, before + 2);
+      cache.putInternal("fresh", plan, session, new CacheScope(before + 2, true, session));
       cache.putTranslationInternal("fresh", GremlinTranslationTemplate.DECLINE, session,
-          before + 2);
+          new CacheScope(before + 2, true, session));
       assertThat(cache.contains("fresh")).isTrue();
       assertThat(cache.containsTranslation("fresh")).isTrue();
     } finally {
@@ -1806,10 +1839,15 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
     assertThat(cache.getInvalidationCounter()).isEqualTo(before + 2);
     assertThat(cache.contains("fresh")).isFalse();
     assertThat(cache.containsTranslation("fresh")).isFalse();
-    assertThat(cache.planEntry("first", session, before)).isNull();
-    assertThat(cache.planEntry("second", session, before + 1)).isNull();
-    assertThat(cache.getTranslationInternal("first", session, before)).isNull();
-    assertThat(cache.getTranslationInternal("second", session, before + 1)).isNull();
+    assertThat(cache.planEntry("first", session, new CacheScope(before, true, session))).isNull();
+    assertThat(cache.planEntry("second", session, new CacheScope(before + 1, true, session)))
+        .isNull();
+    assertThat(
+        cache.getTranslationInternal("first", session, new CacheScope(before, true, session)))
+        .isNull();
+    assertThat(
+        cache.getTranslationInternal("second", session, new CacheScope(before + 1, true, session)))
+        .isNull();
   }
 
   /** Bypass generation-filtered reads so cleanup assertions observe physical map membership. */
