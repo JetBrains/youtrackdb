@@ -7,6 +7,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBEdgeImpl;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphInternal;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBVertexImpl;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.query.StreamQueryHandle;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
@@ -296,6 +297,13 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
 
   private State state = State.NEW;
 
+  // A mixed boundary supplies only the current element, once per logical row.
+  private final boolean mixed;
+
+  public final boolean isMixedBoundary() {
+    return mixed;
+  }
+
   // Monitoring must not inspect a template or a copy before transaction admission and binding.
   private boolean executionPlanBound;
 
@@ -330,7 +338,15 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
       @Nonnull BoundaryOutputType outputType,
       @Nonnull Map<Object, Object> inputParameters,
       @Nonnull ResultShaping shaping) {
+    this(traversal, returnClass, boundaryAlias, outputType, inputParameters, shaping, false);
+  }
+
+  protected AbstractMatchPlanStep(
+      Traversal.Admin<S, E> traversal, Class<E> returnClass, String boundaryAlias,
+      BoundaryOutputType outputType, Map<Object, Object> inputParameters, ResultShaping shaping,
+      boolean mixed) {
     super(traversal);
+    this.mixed = mixed;
     this.returnClass = returnClass;
     this.boundaryAlias = boundaryAlias;
     this.outputType = outputType;
@@ -463,8 +479,11 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
         releaseStream();
         throw FastNoSuchElementException.instance();
       }
-      return getTraversal().getTraverserGenerator().generate(shapedPayloads.next(), (Step) this,
-          1L);
+      var payload = shapedPayloads.next();
+      if (mixed && !returnClass.isInstance(payload)) {
+        throw wrongMixedElement();
+      }
+      return getTraversal().getTraverserGenerator().generate(payload, (Step) this, 1L);
     } catch (FastNoSuchElementException e) {
       throw e;
     } catch (RuntimeException | Error e) {
@@ -710,6 +729,9 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
       // Decorate before publishing a fully close-capable owner.
       var rowDedupAlias = shaping.rowDedupAlias();
       if (rowDedupAlias != null) {
+        if (mixed) {
+          openStream = openStream.map(this::validateMixedDedupRow);
+        }
         openStream = PostConcatStreams.dedup(openStream, rowDedupAlias);
       }
       state = State.OPEN;
@@ -1385,9 +1407,43 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
       return new YTDBEdgeImpl(graph, entity.asEdge());
     }
     if (raw instanceof RID rid) {
+      if (mixed && shaping.rowDedupAlias() == null) {
+        var schemaClass = collectionClass(rid, planContext());
+        if (schemaClass == null || !schemaClass.isEdgeType()) {
+          throw wrongMixedElement();
+        }
+      }
       return new YTDBEdgeImpl(graph, rid);
     }
     return null;
+  }
+
+  private Result validateMixedDedupRow(Result row, CommandContext context) {
+    // Check the element before the filter can discard it. Do not resolve a duplicate record.
+    Object raw = row.getProperty(boundaryAlias);
+    boolean edge = Edge.class.isAssignableFrom(returnClass);
+    boolean valid = switch (raw) {
+      case Entity entity -> edge ? entity.isEdge() : entity.isVertex();
+      case RID rid -> {
+        var schemaClass = collectionClass(rid, context);
+        yield schemaClass != null && (edge ? schemaClass.isEdgeType() : schemaClass.isVertexType());
+      }
+      case null, default -> false;
+    };
+    if (!valid || !returnClass.isAssignableFrom(edge ? YTDBEdgeImpl.class : YTDBVertexImpl.class)) {
+      throw wrongMixedElement();
+    }
+    return row;
+  }
+
+  private static @Nullable SchemaClass collectionClass(RID rid, CommandContext context) {
+    var session = (DatabaseSessionEmbedded) context.getDatabaseSession();
+    var schema = session.getMetadata().getImmutableSchemaSnapshot();
+    return schema == null ? null : schema.getClassByCollectionId(rid.getCollectionId());
+  }
+
+  private static IllegalStateException wrongMixedElement() {
+    return new IllegalStateException("Mixed MATCH row lacks the expected element");
   }
 
   /**
