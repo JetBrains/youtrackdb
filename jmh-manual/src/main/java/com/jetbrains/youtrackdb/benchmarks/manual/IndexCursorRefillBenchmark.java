@@ -61,9 +61,6 @@ public class IndexCursorRefillBenchmark {
   record WriterSample(long commits, long elapsedNanos) {
   }
 
-  private record WriterStart(Control control, long nanos) {
-  }
-
   @State(Scope.Thread)
   public static class Reader {
 
@@ -100,7 +97,7 @@ public class IndexCursorRefillBenchmark {
         endSample();
       } else {
         if (fixture.writers) {
-          fixture.startWriter(control);
+          fixture.releaseWriter(control);
         }
         for (var outcome : OUTCOMES) {
           counts[outcome.ordinal()] = RefillOutcomeCounters.count(outcome);
@@ -148,7 +145,7 @@ public class IndexCursorRefillBenchmark {
     private final long[] totals = new long[OUTCOMES.length];
     private int readers;
     private int completedReaders;
-    private CompletableFuture<WriterStart> writerStart;
+    private CompletableFuture<Control> writerStart;
     private FutureTask<WriterSample> writer;
 
     @Setup(Level.Iteration)
@@ -203,10 +200,10 @@ public class IndexCursorRefillBenchmark {
       }
     }
 
-    private void startWriter(Control control) {
+    private void releaseWriter(Control control) {
       if (writerAwaitingStart()) {
-        // Only the first completion publishes its control and timestamp to the writer.
-        writerStart.complete(new WriterStart(control, System.nanoTime()));
+        // Readers share one completion that lets the writer start work.
+        writerStart.complete(control);
       }
     }
 
@@ -246,12 +243,12 @@ public class IndexCursorRefillBenchmark {
     }
 
     private WriterSample appendWhileReading() throws IOException {
-      var start = writerStart.join();
-      if (start == null) {
+      var control = writerStart.join();
+      if (control == null) {
         return new WriterSample(0, 0);
       }
-      var control = start.control();
-      long startNanos = start.nanos();
+      // The rate starts when the released writer begins work.
+      long startNanos = System.nanoTime();
       var manager = storage.getAtomicOperationsManager();
       long commits = 0;
       long endNanos = startNanos;
@@ -272,7 +269,7 @@ public class IndexCursorRefillBenchmark {
     }
 
     WriterSample stopWriter() throws Exception {
-      // Release the writer even if the harness never entered the reader loop.
+      // If no reader signaled start, unblock the writer without letting it append.
       writerStart.complete(null);
       return writer.get();
     }
@@ -293,7 +290,7 @@ public class IndexCursorRefillBenchmark {
       if (writers) {
         var sample = stopWriter();
         if (sample.commits() == 0) {
-          throw new IllegalStateException("No writer commits in the reader interval");
+          throw new IllegalStateException("No writer commits counted in the iteration");
         }
         rate = sample.commits() * 1e9 / sample.elapsedNanos();
       }

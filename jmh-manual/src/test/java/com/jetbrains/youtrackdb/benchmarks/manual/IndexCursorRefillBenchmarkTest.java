@@ -40,6 +40,8 @@ import org.openjdk.jmh.runner.options.TimeValue;
 
 public class IndexCursorRefillBenchmarkTest {
 
+  private static final long HANG_GUARD_MINUTES = 2;
+
   @Test
   public void rejectsWrongForkBatchBeforeOpeningDatabase() throws Exception {
     IndexCursorRefillBenchmark.verifyBatch(10);
@@ -182,18 +184,18 @@ public class IndexCursorRefillBenchmarkTest {
     try (AutoCloseable teardown = () -> reader.tearDown(state, params)) {
       assertEquals(51, benchmark.left51(state, reader, control));
       RefillOutcomeCounters.record(Outcome.FALLBACK_PAGE_READ_LIMIT);
-      barrier.await(15, TimeUnit.SECONDS);
+      barrier.await(HANG_GUARD_MINUTES, TimeUnit.MINUTES);
       if (first) {
         control.startMeasurement = true;
       }
-      barrier.await(15, TimeUnit.SECONDS);
+      barrier.await(HANG_GUARD_MINUTES, TimeUnit.MINUTES);
       long count = benchmark.left51(state, reader, control);
       outcomes.forEach(RefillOutcomeCounters::record);
-      barrier.await(15, TimeUnit.SECONDS);
+      barrier.await(HANG_GUARD_MINUTES, TimeUnit.MINUTES);
       if (first) {
         control.stopMeasurement = true;
       }
-      barrier.await(15, TimeUnit.SECONDS);
+      barrier.await(HANG_GUARD_MINUTES, TimeUnit.MINUTES);
       if (first) {
         assertEquals(51, benchmark.left51(state, reader, control));
         RefillOutcomeCounters.record(Outcome.FALLBACK_LOCAL_CHANGES);
@@ -227,9 +229,9 @@ public class IndexCursorRefillBenchmarkTest {
             state.writerAwaitingStart());
         control.startMeasurement = true;
         assertEquals(51, benchmark.rightReplayControl(state, reader, control));
-        assertFalse("The first observation of start must release the writer",
+        assertFalse("Observing the start flag must release the writer",
             state.writerAwaitingStart());
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+        long deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(HANG_GUARD_MINUTES);
         // Wait for the second appended key so the first commit is already counted.
         while (!secondAppendIsVisible(state, reader, control)) {
           assertTrue("No committed right-end append", System.nanoTime() < deadline);

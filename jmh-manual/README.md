@@ -365,5 +365,6 @@ Each measurement iteration prints one line with the writer rate, reader count, a
 reader-only refill counts by outcome. Readers use the start and stop flags at invocation entry
 to bound their counts. The counts can include one call per reader that JMH made just before
 that reader entered its scored loop.
-The writer rate covers the time from the first reader start observation through the last writer
-commit counted before the stop signal.
+A reader that observes the start flag releases the writer once per iteration.
+The writer rate covers the time from when the writer begins work after release to the last
+writer commit counted before the stop signal.
