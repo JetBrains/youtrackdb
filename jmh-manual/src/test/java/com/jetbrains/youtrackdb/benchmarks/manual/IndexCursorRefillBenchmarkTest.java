@@ -21,6 +21,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
@@ -32,6 +33,7 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.infra.BenchmarkParams;
 import org.openjdk.jmh.infra.Control;
 import org.openjdk.jmh.infra.IterationParams;
+import org.openjdk.jmh.runner.FailureAssistException;
 import org.openjdk.jmh.runner.IterationType;
 import org.openjdk.jmh.runner.WorkloadParams;
 import org.openjdk.jmh.runner.options.TimeValue;
@@ -45,15 +47,8 @@ public class IndexCursorRefillBenchmarkTest {
     state.expectedBatch = 64;
     var failure = assertThrows(IllegalStateException.class, () -> state.setup(params()));
     assertTrue(failure.getMessage().contains("Expected B-tree refill batch 64 but got 10"));
-  }
-
-  @Test
-  public void rejectsSynchronizedIterationsForSeveralReadersBeforeSeeding() {
-    var state = new Fixture();
-    state.expectedBatch = 10;
-    var failure = assertThrows(IllegalArgumentException.class,
-        () -> state.setup(params(2, true)));
-    assertEquals("Several readers require -si false", failure.getMessage());
+    assertThrows("Other JMH workers must not try to read an unopened database",
+        FailureAssistException.class, () -> new Reader().setup(state));
   }
 
   @Test
@@ -117,32 +112,60 @@ public class IndexCursorRefillBenchmarkTest {
       runReaders(state, IterationType.MEASUREMENT,
           List.of(Outcome.SUCCESS, Outcome.FALLBACK_VALIDATION),
           List.of(Outcome.SUCCESS, Outcome.SUCCESS, Outcome.LOCKED_FILE_NOT_READY));
-      var expected = new StringBuilder("writer commits/s=0.000 | readers=2 | reader refills:");
-      for (var outcome : Outcome.values()) {
-        int count = switch (outcome) {
-          case SUCCESS -> 3;
-          case FALLBACK_VALIDATION, LOCKED_FILE_NOT_READY -> 1;
-          default -> 0;
-        };
-        expected.append(' ').append(outcome).append('=').append(count);
-      }
+      var expected = expectedReport(2,
+          List.of(Outcome.SUCCESS, Outcome.SUCCESS, Outcome.SUCCESS,
+              Outcome.FALLBACK_VALIDATION, Outcome.LOCKED_FILE_NOT_READY));
       assertEquals("Measurement must print one report with both readers and their exact deltas",
-          List.of(expected.toString()), reports.lines());
+          List.of(expected), reports.lines());
     }
+  }
+
+  @Test
+  public void firstInvocationWithBothFlagsSetReportsNoOutcomes() throws Exception {
+    var state = new Fixture();
+    state.expectedBatch = 10;
+    state.setup(params());
+    var control = new Control();
+    control.startMeasurement = true;
+    control.stopMeasurement = true;
+    var reader = new Reader();
+    reader.setup(state);
+    try (var reports = new Reports()) {
+      try (AutoCloseable teardown = () -> reader.tearDown(state,
+          iteration(IterationType.MEASUREMENT))) {
+        assertEquals(51, new IndexCursorRefillBenchmark().left51(state, reader, control));
+        RefillOutcomeCounters.record(Outcome.SUCCESS);
+      }
+      assertEquals(List.of(expectedReport(1, List.of())), reports.lines());
+    }
+    assertFalse(Files.exists(state.directory));
+  }
+
+  private static String expectedReport(int readers, List<Outcome> outcomes) {
+    var expected = new StringBuilder("writer commits/s=0.000 | readers=")
+        .append(readers).append(" | reader refills:");
+    for (var outcome : Outcome.values()) {
+      long count = outcomes.stream().filter(observed -> observed == outcome).count();
+      expected.append(' ').append(outcome).append('=').append(count);
+    }
+    return expected.toString();
   }
 
   private static void runReaders(Fixture state, IterationType type, List<Outcome> firstOutcomes,
       List<Outcome> secondOutcomes) throws Exception {
-    state.setup(params(2, false));
+    state.setup(params(2));
     var seededDirectory = state.directory;
     var benchmark = new IndexCursorRefillBenchmark();
     var control = new Control();
+    var barrier = new CyclicBarrier(2);
     var params = iteration(type);
     // The fixture owner is not a reader. Its counts must not appear in the report.
     RefillOutcomeCounters.record(Outcome.FALLBACK_LOCAL_CHANGES);
     try (var pool = Executors.newFixedThreadPool(2)) {
-      var first = pool.submit(() -> runReader(state, benchmark, control, params, firstOutcomes));
-      var second = pool.submit(() -> runReader(state, benchmark, control, params, secondOutcomes));
+      var first = pool.submit(
+          () -> runReader(state, benchmark, control, barrier, params, firstOutcomes, true));
+      var second = pool.submit(
+          () -> runReader(state, benchmark, control, barrier, params, secondOutcomes, false));
       assertEquals(51L, first.get().longValue());
       assertEquals(51L, second.get().longValue());
     }
@@ -151,14 +174,34 @@ public class IndexCursorRefillBenchmarkTest {
   }
 
   private static long runReader(Fixture state, IndexCursorRefillBenchmark benchmark,
-      Control control,
-      IterationParams params, List<Outcome> outcomes) throws Exception {
+      Control control, CyclicBarrier barrier, IterationParams params, List<Outcome> outcomes,
+      boolean first) throws Exception {
     RefillOutcomeCounters.record(Outcome.SUCCESS);
     var reader = new Reader();
     reader.setup(state);
     try (AutoCloseable teardown = () -> reader.tearDown(state, params)) {
+      assertEquals(51, benchmark.left51(state, reader, control));
+      RefillOutcomeCounters.record(Outcome.FALLBACK_PAGE_READ_LIMIT);
+      barrier.await(15, TimeUnit.SECONDS);
+      if (first) {
+        control.startMeasurement = true;
+      }
+      barrier.await(15, TimeUnit.SECONDS);
+      long count = benchmark.left51(state, reader, control);
       outcomes.forEach(RefillOutcomeCounters::record);
-      return benchmark.left51(state, reader, control);
+      barrier.await(15, TimeUnit.SECONDS);
+      if (first) {
+        control.stopMeasurement = true;
+      }
+      barrier.await(15, TimeUnit.SECONDS);
+      if (first) {
+        assertEquals(51, benchmark.left51(state, reader, control));
+        RefillOutcomeCounters.record(Outcome.FALLBACK_LOCAL_CHANGES);
+        assertEquals(51, benchmark.left51(state, reader, control));
+        RefillOutcomeCounters.record(Outcome.SUCCESS);
+      }
+      // The second reader samples in teardown without a call after stop.
+      return count;
     }
   }
 
@@ -180,6 +223,12 @@ public class IndexCursorRefillBenchmarkTest {
         reader.tearDown(state, iteration(IterationType.MEASUREMENT));
       }) {
         assertEquals(51, benchmark.rightReplayControl(state, reader, control));
+        assertTrue("Writer must wait for a reader to observe the start flag",
+            state.writerAwaitingStart());
+        control.startMeasurement = true;
+        assertEquals(51, benchmark.rightReplayControl(state, reader, control));
+        assertFalse("The first observation of start must release the writer",
+            state.writerAwaitingStart());
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
         // Wait for the second appended key so the first commit is already counted.
         while (!secondAppendIsVisible(state, reader, control)) {
@@ -217,11 +266,11 @@ public class IndexCursorRefillBenchmarkTest {
   }
 
   private static BenchmarkParams params() {
-    return params(1, true);
+    return params(1);
   }
 
-  private static BenchmarkParams params(int threads, boolean sync) {
-    return new BenchmarkParams(IndexCursorRefillBenchmark.class.getName(), "", sync,
+  private static BenchmarkParams params(int threads) {
+    return new BenchmarkParams(IndexCursorRefillBenchmark.class.getName(), "", true,
         threads, new int[] {1}, List.of(), 1, 0, iteration(IterationType.WARMUP),
         iteration(IterationType.MEASUREMENT), Mode.AverageTime, new WorkloadParams(),
         TimeUnit.MICROSECONDS, 1, "", List.of(), "", "", "", "", TimeValue.minutes(5));

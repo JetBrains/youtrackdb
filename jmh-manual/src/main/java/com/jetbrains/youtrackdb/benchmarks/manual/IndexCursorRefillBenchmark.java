@@ -38,6 +38,7 @@ import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.infra.BenchmarkParams;
 import org.openjdk.jmh.infra.Control;
 import org.openjdk.jmh.infra.IterationParams;
+import org.openjdk.jmh.runner.FailureAssistException;
 import org.openjdk.jmh.runner.IterationType;
 
 @BenchmarkMode(Mode.AverageTime)
@@ -66,28 +67,64 @@ public class IndexCursorRefillBenchmark {
   @State(Scope.Thread)
   public static class Reader {
 
-    private final long[] before = new long[OUTCOMES.length];
-    private boolean startWriter;
+    // Holds the baseline until the end sample converts it to a delta.
+    private final long[] counts = new long[OUTCOMES.length];
+    private boolean baselineTaken;
+    private boolean stopped;
 
     @Setup(Level.Iteration)
     public void setup(Fixture fixture) {
-      for (var outcome : OUTCOMES) {
-        before[outcome.ordinal()] = RefillOutcomeCounters.count(outcome);
+      if (fixture.storage == null) {
+        // A JMH worker can leave the shared setup wait after another worker fails.
+        throw new FailureAssistException();
       }
-      startWriter = fixture.writers;
+      baselineTaken = false;
+      stopped = false;
     }
 
     AtomicOperation snapshot(Fixture fixture, Control control) {
-      if (startWriter) {
-        fixture.startWriter(control);
-        startWriter = false;
+      boolean start = control.startMeasurement;
+      boolean stop = control.stopMeasurement;
+      // Use both observed flags in one branch. Sampling runs only at the window boundaries.
+      if (stop | (start & !baselineTaken)) {
+        observeWindow(fixture, control, stop);
       }
       return fixture.storage.getAtomicOperationsManager().startAtomicOperation();
     }
 
+    private void observeWindow(Fixture fixture, Control control, boolean stop) {
+      if (stopped) {
+        return;
+      }
+      if (stop) {
+        endSample();
+      } else {
+        if (fixture.writers) {
+          fixture.startWriter(control);
+        }
+        for (var outcome : OUTCOMES) {
+          counts[outcome.ordinal()] = RefillOutcomeCounters.count(outcome);
+        }
+        baselineTaken = true;
+      }
+    }
+
+    private void endSample() {
+      if (baselineTaken) {
+        for (var outcome : OUTCOMES) {
+          int slot = outcome.ordinal();
+          counts[slot] = RefillOutcomeCounters.count(outcome) - counts[slot];
+        }
+      }
+      stopped = true;
+    }
+
     @TearDown(Level.Iteration)
     public void tearDown(Fixture fixture, IterationParams params) throws Exception {
-      if (fixture.collect(before)) {
+      if (!stopped) {
+        endSample();
+      }
+      if (fixture.collect(baselineTaken ? counts : null)) {
         fixture.finishIteration(params);
       }
     }
@@ -117,10 +154,6 @@ public class IndexCursorRefillBenchmark {
     @Setup(Level.Iteration)
     public void setup(BenchmarkParams params) throws Exception {
       readers = params.getThreads();
-      // JMH can invoke the benchmark outside the scored loop when readers synchronize.
-      if (readers > 1 && params.shouldSynchIterations()) {
-        throw new IllegalArgumentException("Several readers require -si false");
-      }
       completedReaders = 0;
       for (var outcome : OUTCOMES) {
         totals[outcome.ordinal()] = 0;
@@ -171,18 +204,24 @@ public class IndexCursorRefillBenchmark {
     }
 
     private void startWriter(Control control) {
-      if (!writerStart.isDone()) {
+      if (writerAwaitingStart()) {
         // Only the first completion publishes its control and timestamp to the writer.
         writerStart.complete(new WriterStart(control, System.nanoTime()));
       }
     }
 
-    private synchronized boolean collect(long[] before) {
+    boolean writerAwaitingStart() {
+      return !writerStart.isDone();
+    }
+
+    private synchronized boolean collect(long[] delta) {
       // JMH does not wait for all thread teardowns before it runs shared teardown.
       // Let the last reader report and close the fixture.
-      for (var outcome : OUTCOMES) {
-        int slot = outcome.ordinal();
-        totals[slot] += RefillOutcomeCounters.count(outcome) - before[slot];
+      if (delta != null) {
+        for (var outcome : OUTCOMES) {
+          int slot = outcome.ordinal();
+          totals[slot] += delta[slot];
+        }
       }
       return ++completedReaders == readers;
     }
@@ -272,6 +311,7 @@ public class IndexCursorRefillBenchmark {
           instance.close();
         }
       } finally {
+        storage = null;
         try (var paths = Files.walk(directory)) {
           for (var path : paths.sorted(Comparator.reverseOrder()).toList()) {
             Files.delete(path);

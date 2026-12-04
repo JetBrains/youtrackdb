@@ -351,18 +351,19 @@ for batch in 10 64; do
     for readers in 1 32; do
         java "${JAVA_OPTS[@]}" "-Dyoutrackdb.index.stream.prefetchSize=$batch" \
             -jar "$JAR" '^.*IndexCursorRefillBenchmark\..*$' \
-            -t "$readers" -si false -f 1 -p "expectedBatch=$batch" -foe true
+            -t "$readers" -f 1 -p "expectedBatch=$batch" -foe true
     done
 done
 ```
 
 Each command runs both writer settings and seeds one database per iteration.
-Several readers require `-si false` so JMH calls the benchmark only in the scored loop.
-With this option, the iteration time budget includes setup. Set `-w` and `-r` long enough
-to leave time for the writer to commit.
+Keep JMH iteration synchronization enabled so setup stays outside the iteration timer.
 
 The workloads measure first-result latency for a multi-value key, latency for the leftmost
 51 unique entries, and long-scan throughput. The descending right-end scan is a replay control.
 Each measurement iteration prints one line with the writer rate, reader count, and summed
-reader-only refill counts by outcome. The writer rate covers the time from the first reader
-invocation through the last writer commit counted before the stop signal.
+reader-only refill counts by outcome. Readers use the start and stop flags at invocation entry
+to bound their counts. The counts can include one call per reader that JMH made just before
+that reader entered its scored loop.
+The writer rate covers the time from the first reader start observation through the last writer
+commit counted before the stop signal.
