@@ -44,6 +44,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Supplier;
 import org.junit.Test;
 
 /** Direct tests for the runtime MATCH source, without planner or translator wiring. */
@@ -271,17 +273,21 @@ public class RuntimeRidStartStepTest extends DbTestBase {
       // Cross the budget inside hasNext's load, not by waiting between pulls.
       long budget = 250L;
       configuration.setValue(key, budget);
+      var loadEntered = new AtomicBoolean();
       doAnswer(invocation -> {
+        loadEntered.set(true);
         long begin = System.nanoTime();
         while (System.nanoTime() - begin <= (budget + 2) * 1_000_000) {
           Thread.onSpinWait();
         }
         return invocation.callRealMethod();
       }).when(db).load(any(RID.class));
-      var expected = expires(filteredLiteralFetch(a, b, filter, ctx, budget), ctx);
+      var expected = expiresAfterLoad(() -> filteredLiteralFetch(a, b, filter, ctx, budget),
+          ctx, loadEntered);
       assertEquals("Timeout expired", expected.getMessage());
-      var list = new RuntimeRidStartStep(descriptor, filter, ctx, false);
-      var actual = expires(list.start(ctx), ctx);
+      var actual = expiresAfterLoad(
+          () -> new RuntimeRidStartStep(descriptor, filter, ctx, false).start(ctx),
+          ctx, loadEntered);
       assertEquals(expected.getClass(), actual.getClass());
       assertEquals(expected.getMessage(), actual.getMessage());
     } finally {
@@ -324,6 +330,27 @@ public class RuntimeRidStartStepTest extends DbTestBase {
     } finally {
       stream.close(ctx);
     }
+  }
+
+  private static TimeoutException expiresAfterLoad(Supplier<ExecutionStream> start,
+      CommandContext ctx, AtomicBoolean loadEntered) {
+    for (int attempt = 0; attempt < 5; attempt++) {
+      loadEntered.set(false);
+      var stream = start.get();
+      try {
+        boolean hasNext = stream.hasNext(ctx);
+        // A pause after start can expire the filter deadline before the load is entered.
+        if (!hasNext && !loadEntered.get()) {
+          continue;
+        }
+        assertTrue(hasNext);
+        return assertThrows(TimeoutException.class, () -> stream.next(ctx));
+      } finally {
+        stream.close(ctx);
+      }
+    }
+    throw new AssertionError("Filter deadline ended the stream before the load in all five "
+        + "attempts. The test thread may have paused before the first pull.");
   }
 
   /** A subclass is accepted, while a different collection is rejected before any load. */
