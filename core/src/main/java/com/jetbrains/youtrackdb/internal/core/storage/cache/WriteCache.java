@@ -464,6 +464,28 @@ public interface WriteCache {
   void deleteFile(long fileId) throws IOException;
 
   /**
+   * Redoes a committed drop in an identity-based layout. The default calls the ordinary delete.
+   * A normal return does not guarantee that the cache physically removed the file.
+   */
+  default void deleteFileForReplay(long fileId) throws IOException {
+    deleteFile(fileId);
+  }
+
+  /** Whether a commit-time drop with an end record position hides a file instead of unlinking it. */
+  default boolean supportsCommitDropHide() {
+    return false;
+  }
+
+  /**
+   * Applies a drop during commit. The position is the log sequence number of the end record
+   * of the dropping atomic unit. A null position requests immediate deletion. A non-null
+   * position hides the file in the layout 28 disk cache. Other caches delete immediately.
+   */
+  default void deleteFile(long fileId, LogSequenceNumber dropEndLsn) throws IOException {
+    deleteFile(fileId);
+  }
+
+  /**
    * Reduces allocated extent to a page-aligned byte target and drops cached tail pages.
    * Canonical layout 28 disk files use logical allocation, including cache-only pages.
    * Legacy disk files use their existing allocated size. The memory implementation does not

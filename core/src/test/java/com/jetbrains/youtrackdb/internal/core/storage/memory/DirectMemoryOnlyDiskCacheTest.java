@@ -14,6 +14,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -53,6 +54,15 @@ public class DirectMemoryOnlyDiskCacheTest {
         com.jetbrains.youtrackdb.api.config.GlobalConfiguration.DISK_CACHE_COMMIT_PAGE_LIMIT
             .getDefValue(),
         Integer.valueOf(cache.commitPageLimit()));
+  }
+
+  @Test
+  public void commitDropWithEndPositionStillDeletesImmediately() throws Exception {
+    long id = cache.addFile("drop.dat");
+    assertTrue(cache.exists(id));
+    cache.deleteFile(id, cache, new LogSequenceNumber(1, 10));
+    assertFalse(cache.exists(id));
+    assertFalse(cache.exists("drop.dat"));
   }
 
   // ---------------------------------------------------------------------------

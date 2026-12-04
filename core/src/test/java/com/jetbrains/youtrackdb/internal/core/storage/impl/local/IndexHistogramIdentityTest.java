@@ -235,8 +235,8 @@ public class IndexHistogramIdentityTest {
     }
   }
 
-  // A real missing disk file becomes a deletion entry on cold open. Reconstruction must
-  // preserve the encoded name/id, restore counters from the tree, and remain droppable.
+  // Remove the histogram file after a clean close. Cold open must rebuild the histogram at
+  // the same identity, restore its count from the tree, and allow a logical drop.
   @Test
   public void diskColdOpenReconstructsMissingHistogramUnderTheSameIdentity() throws Exception {
     create(DatabaseType.DISK, StorageFormat.LAYOUT_28);
@@ -257,13 +257,15 @@ public class IndexHistogramIdentityTest {
       var storage = session.getStorage();
       assertHistogram(storage, id);
       var cache = storage.getWriteCache();
-      cache.flush(cache.fileIdByName(PageFileNames.layout28(
-          new PageFileIdentity(PageFileRole.HISTOGRAM, id))));
+      final var fileName = PageFileNames.layout28(new PageFileIdentity(PageFileRole.HISTOGRAM, id));
+      final long fileId = cache.fileIdByName(fileName);
+      cache.flush(fileId);
       assertTrue(Files.exists(diskFile));
       assertEquals(1, engine(storage).getHistogramManager().getStatistics().totalCount());
       session.execute("drop index Hist.value").close();
       assertFalse(storage.engineFilesPresent(id));
-      assertFalse(Files.exists(diskFile));
+      assertFalse(cache.exists(fileName));
+      assertFalse(cache.exists(fileId));
     }
   }
 

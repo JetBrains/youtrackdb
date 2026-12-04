@@ -1062,6 +1062,24 @@ public final class LockFreeReadCache implements ReadCache {
   }
 
   @Override
+  public void deleteFileForReplay(long fileId, WriteCache writeCache) throws IOException {
+    fileId = AbstractWriteCache.checkFileIdCompatibility(writeCache.getId(), fileId);
+
+    clearFile(fileId, writeCache);
+    writeCache.deleteFileForReplay(fileId);
+  }
+
+  @Override
+  public void deleteFile(long fileId, WriteCache writeCache, LogSequenceNumber dropEndLsn)
+      throws IOException {
+    fileId = AbstractWriteCache.checkFileIdCompatibility(writeCache.getId(), fileId);
+    final boolean hide = dropEndLsn != null && writeCache.supportsCommitDropHide();
+    // The ordered hide purges these pages from the write cache. Do not flush them first.
+    clearFile(fileId, 0, writeCache, !hide);
+    writeCache.deleteFile(fileId, dropEndLsn);
+  }
+
+  @Override
   public void deleteStorage(final WriteCache writeCache) throws IOException {
     drainAllEntries(writeCache);
     writeCache.delete();
@@ -1181,7 +1199,7 @@ public final class LockFreeReadCache implements ReadCache {
    * <p>Sweeps the range even if flushing the read batch or draining the buffers fails.
    * Attempts to account for each removed entry once.
    * Reinserts pinned entries and records only the first refusal.
-   * Checks overflow after each completed release until the first failure.
+   * When enabled, checks overflow after each completed release until the first failure.
    * A pin refusal does not stop overflow checks.
    * After unlocking, reports the first failure with distinct later failures suppressed in order.
    * Adds the pin refusal last, or throws it alone if no other step failed.
@@ -1206,6 +1224,11 @@ public final class LockFreeReadCache implements ReadCache {
    */
   private void clearFile(
       final long fileId, final int minPageIndex, final WriteCache writeCache) {
+    clearFile(fileId, minPageIndex, writeCache, true);
+  }
+
+  private void clearFile(long fileId, int minPageIndex, WriteCache writeCache,
+      boolean checkOverflow) {
     FileCleanupFailures failures = null;
     StorageException pinnedRefusal = null;
     try {
@@ -1245,7 +1268,7 @@ public final class LockFreeReadCache implements ReadCache {
           // A frozen entry leaves the size count even if policy removal fails.
           cacheSize.decrementAndGet();
           policy.onRemove(cacheEntry);
-          if (failures == null) {
+          if (checkOverflow && failures == null) {
             try {
               writeCache.checkCacheOverflow();
             } catch (final java.lang.InterruptedException e) {
