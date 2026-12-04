@@ -17,6 +17,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOutputType;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.RuntimeRidListBinding;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.RuntimeRidStartTestFactory;
 import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
@@ -136,7 +137,7 @@ public class RuntimeRidStartPlannerTest extends DbTestBase {
   }
 
   static List<RID> runListPlan(InternalExecutionPlan template, DatabaseSessionEmbedded db,
-      List<? extends RID> binding) {
+      RuntimeRidListBinding binding) {
     var context = new BasicCommandContext(db);
     context.setInputParameters(Map.of(0, binding));
     var copy = template.copy(context);
@@ -193,7 +194,8 @@ public class RuntimeRidStartPlannerTest extends DbTestBase {
       try (var literal = session.query(literalListQuery("ListStart", binding, suffix))) {
         var expected = literal.stream().map(row -> row.<RID>getProperty("rid")).toList();
         assertThat(literal.getExecutionPlan().prettyPrint(0, 2)).contains("FETCH FROM RIDs");
-        assertThat(runListPlan(template, session, binding)).isEqualTo(expected);
+        var proven = RuntimeRidStartTestFactory.bindList(session, "ListStart", binding.toArray());
+        assertThat(runListPlan(template, session, proven)).isEqualTo(expected);
         assertThat(expected).containsSubsequence(laterTie, earlierTie);
         if (order.startsWith("ASC")) {
           assertThat(expected).contains(missing).containsSubsequence(upper, lower);
@@ -207,12 +209,12 @@ public class RuntimeRidStartPlannerTest extends DbTestBase {
   }
 
   @Test
-  public void listSlotPreservesRepeatedMemberOrder() {
+  public void listSlotPreservesRepeatedMemberOrder() throws ReflectiveOperationException {
     session.createVertexClass("ListStart");
     session.begin();
     var first = namedStart("ListStart", "first");
     var second = namedStart("ListStart", "second");
-    var binding = List.of(first, second, first);
+    var binding = RuntimeRidStartTestFactory.repeatedMembers(first, second, first);
     var template = listPlan(session, "MATCH {as:s} RETURN s.@rid AS rid", "ListStart", 3);
     try {
       assertThat(runListPlan(template, session, binding)).containsExactly(first, second, first);
@@ -244,9 +246,11 @@ public class RuntimeRidStartPlannerTest extends DbTestBase {
     var left = new BasicCommandContext(session);
     var right = new BasicCommandContext(session);
     var mutableRid = new ChangeableRecordId(second);
-    var mutableList = new ArrayList<RID>(List.of(first, mutableRid));
-    left.setInputParameters(Map.of(0, mutableList));
-    right.setInputParameters(Map.of(0, List.of(second, third)));
+    var mutableIds = new Object[] {first, mutableRid};
+    left.setInputParameters(Map.of(0,
+        RuntimeRidStartTestFactory.bindList(session, "ListStart", mutableIds)));
+    right.setInputParameters(Map.of(0,
+        RuntimeRidStartTestFactory.bindList(session, "ListStart", second, third)));
     var leftPlan = template.copy(left);
     var rightPlan = template.copy(right);
     assertThat(leftPlan.getSteps().getFirst()).isInstanceOf(RuntimeRidStartStep.class)
@@ -256,7 +260,7 @@ public class RuntimeRidStartPlannerTest extends DbTestBase {
     try {
       assertThat(leftRows.next(left).<RID>getProperty("rid")).isEqualTo(first);
       assertThat(rightRows.next(right).<RID>getProperty("rid")).isEqualTo(second);
-      mutableList.set(1, first);
+      mutableIds[1] = first;
       mutableRid.setCollectionPosition(third.getCollectionPosition());
       assertThat(leftRows.next(left).<RID>getProperty("rid")).isEqualTo(second);
       assertThat(rightRows.next(right).<RID>getProperty("rid")).isEqualTo(third);

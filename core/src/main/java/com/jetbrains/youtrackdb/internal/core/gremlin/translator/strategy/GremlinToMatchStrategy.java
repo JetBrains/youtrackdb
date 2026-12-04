@@ -489,6 +489,13 @@ public final class GremlinToMatchStrategy
         ? RuntimeRidStartEligibility.evaluate(traversal, true) : null;
     var eligible = session.getTxSchemaState() == null && cache.isEnabled();
     var cacheScope = new CacheScope(generation, eligible, session);
+    int idCount = ((GraphStep<?, ?>) traversal.getStartStep()).getIds().length;
+    if (runtimeStartEnabled && eligible && idCount >= 2 && idCount <= 128) {
+      runtimeStart = RuntimeRidStartEligibility.evaluateList(
+          traversal, () -> session.getMetadata().getImmutableSchemaSnapshot());
+    }
+    // List plans can be reused without retaining either a positive or a negative translation.
+    boolean listStart = runtimeStart != null && runtimeStart.list() != null;
     // Resolve all order settings once for this compilation. The shape key below and the walk
     // further down both read these values. Two independent reads could straddle a runtime flip
     // and file a plan built under one setting under the other setting's key, in a cache that is
@@ -530,7 +537,7 @@ public final class GremlinToMatchStrategy
         extraction = extraction == null ? emitted.extraction() : extraction;
         extractionObserver.accept(extraction);
       }
-      if (populateTranslationCache && eligible
+      if (!listStart && populateTranslationCache && eligible
           && (emitted == null ? extraction.complete() : emitted.complete())) {
         var lookupKey = emitted == null ? extraction.lookupKey() : emitted.lookupKey();
         var cached = cache.getTranslationInternal(lookupKey, session, cacheScope);
@@ -574,14 +581,41 @@ public final class GremlinToMatchStrategy
           translator.translate(traversal, orderIncludesMissingKey, orderByNullsPlacements,
               polymorphic, environment, runtimeStart);
       if (translation == null) {
-        if (populateTranslationCache && eligible && extraction.complete()) {
+        if (!listStart && populateTranslationCache && eligible && extraction.complete()) {
           GremlinPlanCache.putTranslation(
               extraction.key(), new GremlinTranslationTemplate.Decline(), session, cacheScope);
         }
         metrics.recordDeclineTraversal(traversal);
         return;
       }
-      if (applyTranslation(traversal, session, translation, cacheScope, extraction, polymorphic)) {
+      if (listStart && !matchingListStart(runtimeStart, extraction, translation)) {
+        reportAgreementFailure("Cold RID list binding agreement failed", session);
+        retryLiteral(traversal);
+        return;
+      }
+      GremlinPlanCache.Entry<InternalExecutionPlan> listPlan = null;
+      if (listStart) {
+        if (!cache.canUse(session, cacheScope)) {
+          retryLiteral(traversal);
+          return;
+        }
+        listPlan = planBuilder.buildPlanEntry(session, translation, cacheScope);
+        // Keep cleanup responsibility until the view check permits handing off to applyTranslation.
+        boolean current = false;
+        try {
+          current = cache.canUse(session, cacheScope);
+        } finally {
+          if (!current && !listPlan.sharedPlanTemplate) {
+            listPlan.value.close();
+          }
+        }
+        if (!current) {
+          retryLiteral(traversal);
+          return;
+        }
+      }
+      if (applyTranslation(traversal, session, translation, cacheScope, extraction, polymorphic,
+          listPlan)) {
         metrics.recordSuccess();
       } else {
         metrics.recordRuleNative();
@@ -592,6 +626,25 @@ public final class GremlinToMatchStrategy
       }
     }
 
+  }
+
+  private static boolean matchingListStart(RuntimeRidStartEligibility.EligibleStart admitted,
+      GremlinShapeExtractor.Extraction extraction,
+      GremlinToMatchTranslator.TranslationResult translation) {
+    if (translation.isMultiPlan() || extraction.runtimeListOwner() != admitted.startStep()) {
+      return false;
+    }
+    var alias = StartStepRecogniser.BOUNDARY_ALIAS;
+    var starts = requireInputs(translation).runtimeRidStarts();
+    var list = admitted.list();
+    // Both routes must nominate the one binding built from the entire written sequence.
+    // Equality of coordinates cannot prove that the slot belongs to this start.
+    int slot = extraction.runtimeRidSlot();
+    return slot >= 0 && starts.size() == 1
+        && RuntimeRidStart.forList(alias, admitted.listClass(), slot, list.size())
+            .equals(starts.get(alias))
+        && extraction.bindings().get(slot) == list
+        && translation.inputParameters().get(slot) == list;
   }
 
   /** The complete contribution boundary, gate, fold mode and every slot role must agree. */
@@ -773,13 +826,15 @@ public final class GremlinToMatchStrategy
       DatabaseSessionEmbedded session,
       GremlinToMatchTranslator.TranslationResult translation,
       CacheScope cacheScope,
-      GremlinShapeExtractor.Extraction extraction, boolean polymorphic) {
+      GremlinShapeExtractor.Extraction extraction, boolean polymorphic,
+      @Nullable GremlinPlanCache.Entry<InternalExecutionPlan> listPlan) {
     if (translation.isMultiPlan()) {
       var plans = buildChildPlans(session, translation, cacheScope);
       replaceAllStepsWithBoundary(traversal, plans, translation);
       return true;
     }
-    var planned = planBuilder.buildPlanEntry(session, translation, cacheScope);
+    var planned = listPlan == null
+        ? planBuilder.buildPlanEntry(session, translation, cacheScope) : listPlan;
     InternalExecutionPlan plan = planned.value;
     var copyOnOpen = planned.sharedPlanTemplate;
     boolean transferred = false;
@@ -792,7 +847,8 @@ public final class GremlinToMatchStrategy
       if (!absenceAgrees) {
         reportAgreementFailure("Ordered expand contradicts extraction absence", session);
       }
-      boolean retentionEligible = populateTranslationCache && cacheScope.eligible
+      boolean retentionEligible = listPlan == null && populateTranslationCache
+          && cacheScope.eligible
           && planned.generation == cacheScope.generation && planned.view == cacheScope.view
           && copyOnOpen && extraction.complete() && absenceAgrees;
       boolean bindingsAgree = false;

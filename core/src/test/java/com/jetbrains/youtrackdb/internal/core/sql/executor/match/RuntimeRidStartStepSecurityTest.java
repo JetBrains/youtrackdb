@@ -94,9 +94,10 @@ public class RuntimeRidStartStepSecurityTest extends DbTestBase {
       var template = RuntimeRidStartPlannerTest.listPlan(
           session, "MATCH {as:s}" + suffix, label, binding.size());
       assertTrue(template.canBeCached());
+      var proven = RuntimeRidStartTestFactory.bindList(session, label, binding.toArray());
       session.begin();
       assertEquals(List.of(allowed, denied),
-          RuntimeRidStartPlannerTest.runListPlan(template, session, binding));
+          RuntimeRidStartPlannerTest.runListPlan(template, session, proven));
       session.rollback();
       try (var readerSession = openDatabase("reader", READER_PASSWORD)) {
         readerSession.begin();
@@ -107,13 +108,13 @@ public class RuntimeRidStartStepSecurityTest extends DbTestBase {
           // The SQL query rolls back on a permission error. Start a new read for the copy.
           readerSession.begin();
           var actual = assertThrows(SecurityException.class,
-              () -> RuntimeRidStartPlannerTest.runListPlan(template, readerSession, binding));
+              () -> RuntimeRidStartPlannerTest.runListPlan(template, readerSession, proven));
           assertEquals(expected.getMessage(), actual.getMessage());
         } else {
           var expected = queryRids(readerSession, literal);
           assertEquals(denial.equals("Record") ? List.of(allowed) : List.of(), expected);
           assertEquals(expected,
-              RuntimeRidStartPlannerTest.runListPlan(template, readerSession, binding));
+              RuntimeRidStartPlannerTest.runListPlan(template, readerSession, proven));
         }
         readerSession.rollback();
       } finally {

@@ -1,21 +1,22 @@
 package com.jetbrains.youtrackdb.internal.core.sql.executor.match;
 
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.internal.common.concur.TimeoutException;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.DBRecord;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.RuntimeRidListBinding;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.RuntimeRidStart;
-import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.AbstractExecutionStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.ExecutionStepInternal;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.ResultInternal;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExpireResultSet;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.TimeoutResultSet;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLWhereClause;
-import java.util.Arrays;
-import java.util.List;
 import java.util.Objects;
 
 /** Direct MATCH source for persistent RIDs supplied by the current execution. */
@@ -23,15 +24,24 @@ public final class RuntimeRidStartStep extends AbstractExecutionStep {
 
   private final RuntimeRidStart start;
   private final SQLWhereClause remainingFilter;
+  private final long listTimeoutMillis;
 
   public RuntimeRidStartStep(
       RuntimeRidStart start,
       SQLWhereClause remainingFilter,
       CommandContext ctx,
       boolean profilingEnabled) {
+    this(start, remainingFilter, ctx, profilingEnabled, start.listLength() == 0 ? 0
+        : ctx.getDatabaseSession().getConfiguration().getValueAsLong(
+            GlobalConfiguration.COMMAND_TIMEOUT));
+  }
+
+  private RuntimeRidStartStep(RuntimeRidStart start, SQLWhereClause remainingFilter,
+      CommandContext ctx, boolean profilingEnabled, long listTimeoutMillis) {
     super(ctx, profilingEnabled);
     this.start = Objects.requireNonNull(start);
     this.remainingFilter = remainingFilter;
+    this.listTimeoutMillis = listTimeoutMillis;
   }
 
   @Override
@@ -43,7 +53,7 @@ public final class RuntimeRidStartStep extends AbstractExecutionStep {
     var parameters = ctx.getInputParameters();
     var value = parameters == null ? null : parameters.get(start.parameterSlot());
     if (start.listLength() > 0) {
-      return startList(value, ctx);
+      return startList(value);
     }
     if (!(value instanceof RID rid) || !rid.isPersistent()) {
       throw new IllegalStateException("runtime RID start requires a persistent RID for alias "
@@ -76,47 +86,28 @@ public final class RuntimeRidStartStep extends AbstractExecutionStep {
     });
   }
 
-  private ExecutionStream startList(Object value, CommandContext ctx) {
-    if (!(value instanceof List<?> list) || list.size() != start.listLength()) {
-      throw invalidList("expected a list of length " + start.listLength());
+  private ExecutionStream startList(Object value) {
+    if (!(value instanceof RuntimeRidListBinding list) || list.size() != start.listLength()) {
+      throw invalidList("expected a proven RID list binding of length " + start.listLength());
     }
 
-    var schema = ctx.getDatabaseSession().getMetadata().getImmutableSchemaSnapshot();
-    var aliasClass = schema.getClassInternal(start.aliasClass());
-    var snapshot = new RID[start.listLength()];
-    var members = list.iterator();
-    // Validate the entire binding before opening the loader. Resolve the alias class once and
-    // reuse immutable coordinates. Mutable RIDs cannot change what the loader sees.
-    for (int i = 0; i < snapshot.length; i++) {
-      if (!members.hasNext()) {
-        throw invalidList("length changed while binding");
-      }
-      if (!(members.next() instanceof RID rid)) {
-        throw invalidList("expected a persistent RID at index " + i);
-      }
-      var coordinate = switch (rid) {
-        case RecordId immutable -> immutable;
-        // Read both coordinates from the same atomic backing value.
-        case ChangeableRecordId changeable -> changeable.copy();
-        default -> new RecordId(rid);
-      };
-      if (!coordinate.isPersistent()) {
-        throw invalidList("expected a persistent RID at index " + i);
-      }
-      if (aliasClass == null
-          || !aliasClass.hasPolymorphicCollectionId(coordinate.getCollectionId())) {
-        throw invalidList("RID collection is outside the alias class at index " + i);
-      }
-      snapshot[i] = coordinate;
-    }
-    if (members.hasNext()) {
-      throw invalidList("length changed while binding");
-    }
-
-    var records = ExecutionStream.loadIterator(Arrays.asList(snapshot).iterator(), true);
+    // Like a literal RID fetch, loading uses the admitted coordinates even if the class is renamed
+    // between preparation and the first pull. The executing session still enforces access.
+    var records = ExecutionStream.loadIterator(list.iterator(), true);
     if (remainingFilter != null) {
       records = records.filter(
           (record, context) -> remainingFilter.matchesFilters(record, context) ? record : null);
+    }
+    if (listTimeoutMillis > 0) {
+      // Match the literal SELECT: the filter deadline runs inside the accumulating timeout.
+      // Cache invalidation tracks configuration changes.
+      if (remainingFilter != null) {
+        records = new ExpireResultSet(records, listTimeoutMillis, this::sendTimeout);
+      }
+      records = new TimeoutResultSet(records, listTimeoutMillis, () -> {
+        sendTimeout();
+        throw new TimeoutException("Timeout expired");
+      });
     }
     return records.map((record, context) -> {
       var row = new ResultInternal(context.getDatabaseSession());
@@ -140,7 +131,8 @@ public final class RuntimeRidStartStep extends AbstractExecutionStep {
   @Override
   public ExecutionStep copy(CommandContext ctx) {
     return new RuntimeRidStartStep(
-        start, remainingFilter == null ? null : remainingFilter.copy(), ctx, profilingEnabled);
+        start, remainingFilter == null ? null : remainingFilter.copy(), ctx, profilingEnabled,
+        listTimeoutMillis);
   }
 
   @Override
