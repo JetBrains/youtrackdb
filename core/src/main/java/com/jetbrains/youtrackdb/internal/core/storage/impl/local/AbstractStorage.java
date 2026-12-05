@@ -33,6 +33,7 @@ import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedExc
 import com.jetbrains.youtrackdb.internal.common.io.YTIOException;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.CoreMetrics;
+import com.jetbrains.youtrackdb.internal.common.profiler.metrics.Counter;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.Stopwatch;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.BinarySerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
@@ -136,6 +137,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileKind;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
@@ -507,6 +509,9 @@ public abstract class AbstractStorage
   private final Stopwatch dropDuration;
   private final Stopwatch synchDuration;
   private final Stopwatch shutdownDuration;
+  private final Counter walVacuumRunCount;
+  private final Counter walVacuumTimeNanos;
+  private final Counter walVacuumRemovalRunCount;
 
   // Per-thread holder for the minimum active operation timestamp (tsMin).
   // Used by the low-water-mark GC to determine which snapshot index entries are safe to evict.
@@ -647,6 +652,11 @@ public abstract class AbstractStorage
     shutdownDuration = YouTrackDBEnginesManager.instance()
         .getMetricsRegistry()
         .databaseMetric(CoreMetrics.DATABASE_SHUTDOWN_DURATION, this.name);
+    var metrics = YouTrackDBEnginesManager.instance().getMetricsRegistry();
+    walVacuumRunCount = metrics.databaseMetric(CoreMetrics.WAL_VACUUM_RUN_COUNT, this.name);
+    walVacuumTimeNanos = metrics.databaseMetric(CoreMetrics.WAL_VACUUM_TIME_NANOS, this.name);
+    walVacuumRemovalRunCount =
+        metrics.databaseMetric(CoreMetrics.WAL_VACUUM_REMOVAL_RUN_COUNT, this.name);
   }
 
   protected static String normalizeName(String name) {
@@ -844,7 +854,7 @@ public abstract class AbstractStorage
   }
 
   private static void checkPageSizeAndRelatedParametersInGlobalConfiguration(String dbName) {
-    final var pageSize = GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() << 10;
+    final var pageSize = ProcessPageSize.bytes();
     var maxKeySize = GlobalConfiguration.BTREE_MAX_KEY_SIZE.getValueAsInteger();
     var bTreeMaxKeySize = (int) (pageSize * 0.3);
 
@@ -884,6 +894,7 @@ public abstract class AbstractStorage
   }
 
   public final void open(final ContextConfiguration contextConfiguration) {
+    ProcessPageSize.checkConfiguration(contextConfiguration);
     try {
       stateLock.readLock().lock();
       try {
@@ -1715,6 +1726,7 @@ public abstract class AbstractStorage
   protected void doCreate(ContextConfiguration contextConfiguration,
       @Nullable StorageFormat sourceFormat)
       throws IOException, java.lang.InterruptedException {
+    ProcessPageSize.checkConfiguration(contextConfiguration);
     checkPageSizeAndRelatedParametersInGlobalConfiguration(name);
 
     if (name == null) {
@@ -1835,7 +1847,7 @@ public abstract class AbstractStorage
           ((CollectionBasedStorageConfiguration) configuration)
               .setPageSize(
                   atomicOperation,
-                  GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() << 10);
+                  ProcessPageSize.bytes());
           ((CollectionBasedStorageConfiguration) configuration)
               .setMaxKeySize(
                   atomicOperation, GlobalConfiguration.BTREE_MAX_KEY_SIZE.getValueAsInteger());
@@ -2146,7 +2158,7 @@ public abstract class AbstractStorage
   protected abstract void initIv() throws IOException;
 
   private void checkPageSizeAndRelatedParameters(AtomicOperation atomicOperation) {
-    final var pageSize = GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() << 10;
+    final var pageSize = ProcessPageSize.bytes();
     final var maxKeySize = GlobalConfiguration.BTREE_MAX_KEY_SIZE.getValueAsInteger();
 
     if (configuration.getPageSize(atomicOperation) != -1
@@ -5198,9 +5210,8 @@ public abstract class AbstractStorage
     for (var entry : holder.getDeltas().int2ObjectEntrySet()) {
       int engineId = entry.getIntKey();
       var delta = entry.getValue();
-      // indexEngines is a plain ArrayList. Ordinary transaction commits retain the state read lock
-      // and index tree component lock through Hook B. The histogram rebuild tail retains state
-      // read protection through its callIndexEngine callback, but not the tree component lock.
+      // The storage state lock protects indexEngines through Hook B. Transaction commits and
+      // the fill tail also retain the index tree locks through this hook.
       if (engineId >= 0 && engineId < indexEngines.size()) {
         var engine = indexEngines.get(engineId);
         if (engine instanceof BTreeIndexEngine btreeEngine) {
@@ -5269,9 +5280,7 @@ public abstract class AbstractStorage
     for (var entry : holder.getDeltas().entrySet()) {
       var engineId = entry.getKey();
       var delta = entry.getValue();
-      // indexEngines is a plain ArrayList. Ordinary transaction commits retain the state read lock
-      // and index tree component lock through Hook B. The histogram rebuild tail retains state
-      // read protection through its callIndexEngine callback, but not the tree component lock.
+      // The commit retains the storage state lock and its index tree locks through Hook B.
       if (engineId < indexEngines.size()) {
         var engine = indexEngines.get(engineId);
         if (engine instanceof BTreeIndexEngine btreeEngine) {
@@ -10301,7 +10310,7 @@ public abstract class AbstractStorage
   private void restoreAtomicUnit(final List<WALRecord> atomicUnit,
       final ModifiableBoolean atLeastOnePageUpdate, RecoveryPageContext recoveryContext)
       throws IOException {
-    // Standalone replay has no WAL to read forward and retains its existing fallback behavior.
+    // Standalone replay cannot authorize layout 28 creation without whole-range page-0 evidence.
     restoreAtomicUnit(atomicUnit, atLeastOnePageUpdate, recoveryContext, null);
   }
 
@@ -10408,31 +10417,16 @@ public abstract class AbstractStorage
           }
         }
         case FileCreatedWALRecord fileCreatedCreatedWALRecord -> {
-          if (replayDeletions != null && replayDeletions.evidence != null) {
-            continue; // Transitional records carry no authorization in evidence-based recovery.
+          if ((replayDeletions != null && replayDeletions.evidence != null)
+              || writeCache.supportsIdentityRecovery()) {
+            continue; // Layout 28 transitional records carry no creation authorization.
           }
           // Skip re-creating non-durable files that were deleted during crash recovery
           if (deletedNonDurableFileIds.contains(
               writeCache.internalFileId(fileCreatedCreatedWALRecord.getFileId()))) {
             continue;
           }
-          if (writeCache.supportsIdentityRecovery()) {
-            final var fileName = fileCreatedCreatedWALRecord.getFileName();
-            final var fileId = fileCreatedCreatedWALRecord.getFileId();
-            final var completeCreatingUnit = atomicUnit.getFirst() instanceof AtomicUnitStartRecord;
-            final var permission = completeCreatingUnit
-                ? WriteCache.RecoveryFilePermission.REPLAY_CREATE
-                : WriteCache.RecoveryFilePermission.OPEN_ONLY;
-            final var fileResolved = writeCache.resolveRecoveryFile(fileName, fileId, permission);
-            if (!fileResolved) {
-              final var deletedLater = replayDeletions != null && replayDeletions.deletedAfter(
-                  writeCache.internalFileId(fileId), walRecord.getLsn());
-              if (deletedLater) {
-                continue;
-              }
-              throw new IOException("Missing replay file without a complete creating unit");
-            }
-          } else if (!writeCache.exists(fileCreatedCreatedWALRecord.getFileName())) {
+          if (!writeCache.exists(fileCreatedCreatedWALRecord.getFileName())) {
             readCache.addFile(
                 fileCreatedCreatedWALRecord.getFileName(),
                 fileCreatedCreatedWALRecord.getFileId(),
@@ -10601,11 +10595,12 @@ public abstract class AbstractStorage
    * <ol>
    *   <li><b>Existing file.</b> Resolve computed disk presence for layout 28, otherwise legacy
    *       existence. Return true without consulting deletion evidence.</li>
-   *   <li><b>Pending-create consult.</b> Scan the current unit for a matching
-   *       {@link FileCreatedWALRecord}, comparing internal file ids because backup restore rewrites
-   *       external high bits. If its file name is absent, materialize the file through
-   *       {@code readCache.addFile(name, id, writeCache)} and return true. The unit's later create
-   *       record then replays as an idempotent no-op.</li>
+   *   <li><b>Layout 27 pending-create consult.</b> Only caches without identity recovery scan the
+   *       current unit for a matching {@link FileCreatedWALRecord}, comparing internal file ids
+   *       because backup restore rewrites external high bits. If its file name is absent,
+   *       materialize the file through {@code readCache.addFile(name, id, writeCache)} and return
+   *       true. Layout 28 ignores creation records and cannot create a missing file without
+   *       whole-range page-0 evidence.</li>
    *   <li><b>Later committed deletion.</b> If this recovery call has a counted deletion after the
    *       page change, log the skip and return false without restoring the missing file.</li>
    *   <li><b>{@code restoreFileById} fallback.</b> If no skip applies, attempt to restore the missing
@@ -10649,18 +10644,7 @@ public abstract class AbstractStorage
     }
 
     final var internalId = writeCache.internalFileId(fileId);
-    if (identityRecovery) {
-      // Page redo precedes file creation in WAL. The complete unit supplies creation evidence.
-      if (atomicUnit.getFirst() instanceof AtomicUnitStartRecord) {
-        for (final var record : atomicUnit) {
-          if (record instanceof FileCreatedWALRecord creation
-              && writeCache.internalFileId(creation.getFileId()) == internalId) {
-            return writeCache.resolveRecoveryFile(creation.getFileName(), fileId,
-                WriteCache.RecoveryFilePermission.REPLAY_CREATE);
-          }
-        }
-      }
-    } else {
+    if (!identityRecovery) {
       for (final var record : atomicUnit) {
         // The !exists(name) guard before addFile is the same idiom the FileCreatedWALRecord replay
         // branch uses: it assumes the name's nameIdMap entry and its physical file are consistent.
@@ -11232,6 +11216,10 @@ public abstract class AbstractStorage
 
   void runWALVacuum() {
     observeCheckpointEntryForTesting("runWALVacuum");
+    final var start = System.nanoTime();
+    walVacuumRunCount.add(1);
+    final var removed = new boolean[1];
+    WriteAheadLog observedWal = null;
     var coordinatorStarted = false;
     stateLock.readLock().lock();
     try {
@@ -11240,6 +11228,9 @@ public abstract class AbstractStorage
         return;
       }
 
+      // Bind observation to the WAL protected by this lock, including after a reopen.
+      observedWal = writeAheadLog;
+      observedWal.setSegmentRemovalListener(() -> removed[0] = true);
       final var nonActiveSegments = writeAheadLog.nonActiveSegments();
       if (nonActiveSegments.length == 0) {
         return;
@@ -11313,8 +11304,18 @@ public abstract class AbstractStorage
             e, name);
       }
     } finally {
-      stateLock.readLock().unlock();
-      walVacuumInProgress.set(false);
+      try {
+        if (observedWal != null) {
+          observedWal.setSegmentRemovalListener(null);
+        }
+        if (removed[0]) {
+          walVacuumRemovalRunCount.add(1);
+        }
+        walVacuumTimeNanos.add(System.nanoTime() - start);
+      } finally {
+        stateLock.readLock().unlock();
+        walVacuumInProgress.set(false);
+      }
     }
   }
 

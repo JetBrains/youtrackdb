@@ -204,6 +204,34 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
     assertThat(result).isEqualTo(loggedRecords.get(4).getLsn());
   }
 
+  /** Identity-aware caches omit creation records, but commit still starts and ends page WAL. */
+  @Test
+  public void identityAwareCreationStartsWalBeforePageZeroWithoutCreationRecord()
+      throws IOException {
+    when(writeCache.supportsIdentityRecovery()).thenReturn(true);
+    var op = createOperationWithWAL();
+    long fileId = setupNewFileWithPage(op, "identity.dat", false);
+    var pageOp = mock(PageOperation.class, CALLS_REAL_METHODS);
+    when(pageOp.getFileId()).thenReturn(fileId);
+    when(pageOp.getPageIndex()).thenReturn(0L);
+    op.registerPageOperation(fileId, 0, pageOp);
+    mockLoadOrAddForWrite(fileId, 0);
+
+    var end = op.commitChanges(42L, wal);
+
+    assertThat(loggedRecords).hasSize(4);
+    assertThat(loggedRecords.get(0)).isNull(); // start record placeholder
+    assertThat(loggedRecords.get(1)).isSameAs(pageOp);
+    assertThat(loggedRecords.get(2)).isInstanceOf(PageAllocatedWALRecord.class);
+    var allocation = (PageAllocatedWALRecord) loggedRecords.get(2);
+    assertThat(allocation.getPageIndex()).isZero();
+    assertThat(allocation.getFileId()).isEqualTo(fileId);
+    assertThat(loggedRecords.get(3)).isInstanceOf(AtomicUnitEndRecord.class);
+    assertThat(end).isEqualTo(loggedRecords.get(3).getLsn());
+    verify(wal, never()).log(any(FileCreatedWALRecord.class));
+    verify(readCache).addFile(eq("identity.dat"), eq(fileId), eq(writeCache), eq(false), eq(end));
+  }
+
   /**
    * When PageOperations are registered but NOT flushed before commitChanges
    * (the standalone atomic operation path, e.g., histogram snapshot flush),

@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -8,17 +9,20 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YouTrackDB;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
+import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseLifecycleListener;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.SharedContext;
@@ -26,21 +30,26 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPage;
+import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.BackupUnitFiles;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.BootstrapMetadataTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBootstrapMetadata;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.WalTestUtils;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
@@ -76,7 +85,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import java.util.stream.Stream;
 import javax.annotation.Nonnull;
+import org.apache.commons.collections4.IteratorUtils;
 import org.apache.commons.configuration2.BaseConfiguration;
 import org.junit.After;
 import org.junit.Before;
@@ -1478,10 +1489,10 @@ public class RestoreLifecycleTest {
         try (var units = Files.list(backup)) {
           for (var unit : units.toList()) {
             var bytes = Files.readAllBytes(unit);
-            var tail = bytes.length - 122;
+            var tail = bytes.length - 126;
             java.nio.ByteBuffer.wrap(bytes).putInt(bytes.length - 16, 25);
             java.nio.ByteBuffer.wrap(bytes).putLong(tail,
-                DiskStorage.XX_HASH_64.hash(bytes, tail + 8, 106, 0x4D45544144415441L));
+                DiskStorage.XX_HASH_64.hash(bytes, tail + 8, 110, 0x4D45544144415441L));
             java.nio.ByteBuffer.wrap(bytes).putLong(bytes.length - 8,
                 DiskStorage.XX_HASH_64.hash(bytes, 0, bytes.length - 8, DiskStorage.XX_HASH_SEED));
             Files.write(unit, bytes);
@@ -1599,7 +1610,7 @@ public class RestoreLifecycleTest {
     }
   }
 
-  /** Complete creation evidence admits logical membership and resolves page redo without maps. */
+  /** Whole-range page-0 evidence admits a missing file and makes repeated replay idempotent. */
   @Test
   public void identityReplayCreatesOnlyWithEvidenceAndIsIdempotent() throws Exception {
     try (var manager = openManager();
@@ -1614,16 +1625,68 @@ public class RestoreLifecycleTest {
       assertNull(cache.registeredFileId(name));
       var allocation = new PageAllocatedWALRecord(0, id, 1);
       allocation.setLsn(new LogSequenceNumber(1, 10));
-      List<WALRecord> unit = List.of(new AtomicUnitStartRecord(false, 1), allocation,
-          new FileCreatedWALRecord(1, name, id), new AtomicUnitEndRecord(1, false, null));
-      storage.restoreAtomicUnit(unit, new ModifiableBoolean());
-      storage.restoreAtomicUnit(unit, new ModifiableBoolean());
+      var records = new ArrayList<WriteableWALRecord>(List.of(
+          new AtomicUnitStartRecord(false, 1), allocation,
+          new AtomicUnitEndRecord(1, false, null)));
+      for (int i = 0; i < records.size(); i++) {
+        records.get(i).setLsn(new LogSequenceNumber(1, i + 1));
+      }
+      for (int replay = 0; replay < 2; replay++) {
+        var wal = mockReplayWal(records);
+        when(wal.read(records.getFirst().getLsn(), 1000)).thenReturn(records);
+        when(wal.next(records.getLast().getLsn(), 1000)).thenReturn(List.of());
+        assertEquals(records.getLast().getLsn(),
+            storage.restoreFrom(wal, records.getFirst().getLsn()));
+      }
       assertEquals(1, cache.getFilledUpTo(id));
       assertEquals(Integer.valueOf(identity.internalId()), cache.registeredFileId(name));
       storage.restoreAtomicUnit(List.of(new FileDeletedWALRecord(2, id),
           new AtomicUnitEndRecord(2, false, null)), new ModifiableBoolean());
       assertFalse(Files.exists(databasesPath.resolve(SOURCE)
           .resolve(PageFileNames.layout28DiskName(identity))));
+    }
+  }
+
+  /**
+   * Without whole-range evidence, a transitional creation cannot create or admit a missing file.
+   * Nonzero allocations fail even when the unit has a start and a matching creation record,
+   * regardless of record order.
+   */
+  @Test
+  public void identityStandaloneCreationDoesNotAuthorizeMissingFile() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var storage = storageOf(manager, SOURCE);
+      var cache = storage.getWriteCache();
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12013);
+      var name = PageFileNames.layout28(identity);
+      long id = cache.externalFileId(identity.internalId());
+      var path = databasesPath.resolve(SOURCE).resolve(PageFileNames.layout28DiskName(identity));
+      var creation = new FileCreatedWALRecord(1, name, id);
+      var start = new AtomicUnitStartRecord(false, 1);
+      var end = new AtomicUnitEndRecord(1, false, null);
+      storage.restoreAtomicUnit(List.of(start, creation, end), new ModifiableBoolean());
+      assertFalse("a creation record alone must not create the file", Files.exists(path));
+      assertNull("a creation record must not admit logical membership",
+          cache.registeredFileId(name));
+
+      var allocation = new PageAllocatedWALRecord(1, id, 1);
+      allocation.setLsn(new LogSequenceNumber(1, 10));
+      for (var unit : List.of(List.<WALRecord>of(start, allocation, creation, end),
+          List.<WALRecord>of(start, creation, allocation, end))) {
+        assertThrows(IOException.class,
+            () -> storage.restoreAtomicUnit(unit, new ModifiableBoolean()));
+        assertFalse("pending creation must not create the file", Files.exists(path));
+        assertNull(cache.registeredFileId(name));
+      }
+
+      // Once the file exists, the same transitional record must not prevent page replay.
+      assertTrue(cache.resolveRecoveryFile(name, id, WriteCache.RecoveryFilePermission.RESTORE));
+      storage.restoreAtomicUnit(List.of(start, creation, allocation, end), new ModifiableBoolean());
+      assertEquals(2, cache.getFilledUpTo(id));
+      cache.deleteFile(id);
     }
   }
 
@@ -1640,7 +1703,8 @@ public class RestoreLifecycleTest {
       var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12012);
       var name = PageFileNames.layout28(identity);
       var registry = databasesPath.resolve(SOURCE).resolve("name_id_map_v3.cm");
-      long id = cache.addFile(name, cache.externalFileId(identity.internalId()));
+      long id = cache.externalFileId(identity.internalId());
+      assertTrue(cache.resolveRecoveryFile(name, id, WriteCache.RecoveryFilePermission.RESTORE));
       StorageBirthTestSupport.detachRecoveryIdentity(cache, id);
       StorageBirthTestSupport.seedNameIdMap(cache, name, -identity.internalId(), "");
       var mapBytes = Files.readAllBytes(registry);
@@ -1709,9 +1773,9 @@ public class RestoreLifecycleTest {
     }
   }
 
-  /** A retained creation without its start may skip only with a later committed deletion. */
+  /** A transitional creation without its start has no effect, with or without a later drop. */
   @Test
-  public void identityCutCreationRequiresLaterCommittedDrop() throws Exception {
+  public void identityCutCreationIgnoredWithOrWithoutLaterCommittedDrop() throws Exception {
     try (var manager = openManager();
         var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
             StorageFormat.LAYOUT_28)) {
@@ -1723,8 +1787,10 @@ public class RestoreLifecycleTest {
       var end = new AtomicUnitEndRecord(1, false, null);
       creation.setLsn(new LogSequenceNumber(1, 1));
       end.setLsn(new LogSequenceNumber(1, 2));
-      assertThrows(IOException.class, () -> storage.restoreAtomicUnit(
-          List.of(creation, end), new ModifiableBoolean()));
+      storage.restoreAtomicUnit(List.of(creation, end), new ModifiableBoolean());
+      assertNull(storage.getWriteCache().registeredFileId(PageFileNames.layout28(identity)));
+      assertFalse(Files.exists(databasesPath.resolve(SOURCE)
+          .resolve(PageFileNames.layout28DiskName(identity))));
       var records = new ArrayList<WriteableWALRecord>(List.of(creation, end,
           new AtomicUnitStartRecord(false, 2), new FileDeletedWALRecord(2, id),
           new AtomicUnitEndRecord(2, false, null)));
@@ -1776,7 +1842,8 @@ public class RestoreLifecycleTest {
       var name = PageFileNames.layout28(identity);
       assertNull(lookup.invoke(storage, identity.internalId()));
       assertNull(lookup.invoke(storage, -1));
-      long id = cache.addFile(name, cache.externalFileId(identity.internalId()));
+      long id = cache.externalFileId(identity.internalId());
+      assertTrue(cache.resolveRecoveryFile(name, id, WriteCache.RecoveryFilePermission.RESTORE));
       StorageBirthTestSupport.detachRecoveryIdentity(cache, id);
       assertEquals(name, lookup.invoke(storage, identity.internalId()));
       cache.deleteFile(id);
@@ -1850,6 +1917,7 @@ public class RestoreLifecycleTest {
       throws Exception {
     var process = new ProcessBuilder(
         Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+        "-Dyoutrackdb.storage.diskCache.pageSize=" + ProcessPageSize.kibibytes(),
         "-cp",
         System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")),
         RestoreLifecycleTest.class.getName(), databasesPath.toString(),
@@ -1891,8 +1959,13 @@ public class RestoreLifecycleTest {
         .getWriteCache();
     cache.pauseBackgroundFlush();
     var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12005);
-    long id = cache.addFile(PageFileNames.layout28(identity),
-        cache.externalFileId(identity.internalId()), nonDurable);
+    var name = PageFileNames.layout28(identity);
+    long id = cache.externalFileId(identity.internalId());
+    if (nonDurable) {
+      cache.addFile(name, id, true);
+      assertTrue(cache.isNonDurable(id));
+    }
+    assertTrue(cache.resolveRecoveryFile(name, id, WriteCache.RecoveryFilePermission.RESTORE));
     StorageBirthTestSupport.removeNameIdMaps(Path.of(arguments[0]).resolve(SOURCE));
     storage.makeStorageDirty();
     var wal = storage.getWALInstance();
@@ -1926,8 +1999,9 @@ public class RestoreLifecycleTest {
       var cache = (com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache) storage
           .getWriteCache();
       var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12006);
-      long id = cache.addFile(PageFileNames.layout28(identity),
-          cache.externalFileId(identity.internalId()));
+      long id = cache.externalFileId(identity.internalId());
+      assertTrue(cache.resolveRecoveryFile(PageFileNames.layout28(identity), id,
+          WriteCache.RecoveryFilePermission.RESTORE));
       var path = databasesPath.resolve(SOURCE).resolve(PageFileNames.layout28DiskName(identity));
       StorageBirthTestSupport.detachRecoveryIdentity(cache, id);
       assertTrue(Files.exists(path));
@@ -1948,7 +2022,7 @@ public class RestoreLifecycleTest {
     }
   }
 
-  /** Creation replay of a present page preserves its bytes through the storage caller. */
+  /** A transitional creation leaves present bytes and logical membership unchanged. */
   @Test
   public void identityCreationReplayPreservesPresentContentWithoutHydration() throws Exception {
     try (var manager = openManager();
@@ -1960,7 +2034,8 @@ public class RestoreLifecycleTest {
           .getWriteCache();
       var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12007);
       var name = PageFileNames.layout28(identity);
-      long id = cache.addFile(name, cache.externalFileId(identity.internalId()));
+      long id = cache.externalFileId(identity.internalId());
+      assertTrue(cache.resolveRecoveryFile(name, id, WriteCache.RecoveryFilePermission.RESTORE));
       var path = databasesPath.resolve(SOURCE).resolve(PageFileNames.layout28DiskName(identity));
       cache.pauseBackgroundFlush();
       var bytes = new byte[cache.pageSize()];
@@ -1971,10 +2046,13 @@ public class RestoreLifecycleTest {
       List<WALRecord> unit = List.of(new AtomicUnitStartRecord(false, 1),
           new FileCreatedWALRecord(1, name, id), new AtomicUnitEndRecord(1, false, null));
       storage.restoreAtomicUnit(unit, new ModifiableBoolean());
-      assertEquals("creation dispatch must admit the physical extent", 1, cache.getFilledUpTo(id));
-      assertEquals(id, cache.loadFile(name));
+      assertNull("creation dispatch must not admit the physical extent",
+          cache.registeredFileId(name));
       storage.restoreAtomicUnit(unit, new ModifiableBoolean());
       assertTrue(Arrays.equals(before, Files.readAllBytes(path)));
+      assertTrue(cache.admitExpectedFile(identity));
+      assertEquals(1, cache.getFilledUpTo(id));
+      assertEquals(id, cache.loadFile(name));
       cache.deleteFile(id);
     }
   }
@@ -2573,21 +2651,47 @@ public class RestoreLifecycleTest {
           StorageFormat.LAYOUT_28)) {
         createSourceDatabase(manager);
       }
-      var storage = storageOf(manager, SOURCE);
+      var storage = (DiskStorage) storageOf(manager, SOURCE);
+      var seed = new PageFileIdentity(PageFileRole.RECORD_DATA, 12012);
+      writeBackupPages(manager, storage, seed, true, 1);
       storage.fullBackup(backupPath);
-      var increment = storage.backup(backupPath);
-      // Model creation during the increment's fuzzy scan, after its file inventory was sampled.
-      // The file has no archive entry or creation record. Only the increment's WAL can create it.
-      var segments = backupWalSegments(wal -> {
-        wal.log(new AtomicUnitStartRecord(false, BACKUP_UNIT));
-        wal.log(new PageAllocatedWALRecord(0, BACKUP_FILE.internalId(), BACKUP_UNIT));
-        backupUpdate(wal);
-        wal.log(new AtomicUnitEndRecord(BACKUP_UNIT, false, null));
+      // A changed baseline page guarantees that the incremental scan reads a page.
+      writeBackupPages(manager, storage, seed, false, 2);
+      var created = new java.util.concurrent.atomic.AtomicBoolean();
+      var original = storage.readCache;
+      var delegate = delegatesTo(original);
+      // The file inventory is fixed before the first archived page is read. Commit a real
+      // creation there so only the increment's unmodified writer WAL can supply the new file.
+      storage.readCache = mock(ReadCache.class, call -> {
+        if (call.getMethod().getName().equals("silentLoadForRead")
+            && created.compareAndSet(false, true)) {
+          var wal = storage.getWALInstance();
+          var before = wal.end();
+          long id = writeBackupPages(manager, storage, BACKUP_FILE, true, 0x12345678);
+          wal.flush();
+          var records = wal.next(before, 1_000);
+          assertFalse("Real layout 28 WAL must omit creation records",
+              records.stream().anyMatch(FileCreatedWALRecord.class::isInstance));
+          assertTrue("Real writer WAL must retain page-zero allocation",
+              records.stream().anyMatch(record -> record instanceof PageAllocatedWALRecord page
+                  && page.getPageIndex() == 0
+                  && storage.getWriteCache().fileIdsAreEqual(id, page.getFileId())));
+        }
+        return delegate.answer(call);
       });
+      final String increment;
+      try {
+        increment = storage.backup(backupPath);
+      } finally {
+        storage.readCache = original;
+      }
+      assertTrue("Creation must run inside the incremental scan", created.get());
       com.jetbrains.youtrackdb.internal.core.storage.disk.BackupUnitFiles.rewriteZipEntries(
           backupPath.resolve(increment), entries -> {
-            entries.keySet().removeIf(name -> name.endsWith(".wal"));
-            entries.putAll(segments);
+            assertFalse("The new file must not have archive admission",
+                entries.containsKey(PageFileNames.layout28(BACKUP_FILE)));
+            assertTrue("The increment must contain the real writer WAL",
+                entries.keySet().stream().anyMatch(name -> name.endsWith(".wal")));
           });
       internalOf(manager).restore(target, backupPath.toString(), null, null);
       assertRestoredLayoutAndData(manager, target, StorageFormat.LAYOUT_28);
@@ -2597,14 +2701,9 @@ public class RestoreLifecycleTest {
       var storage = session.getStorage();
       var cache = storage.getWriteCache();
       assertTrue(cache.admitExpectedFile(BACKUP_FILE));
-      var page = storage.getReadCache().loadForRead(
-          cache.externalFileId(BACKUP_FILE.internalId()), 0, cache, false);
-      try {
-        assertEquals(0x12345678, page.getCachePointer().getBuffer().getInt(
-            com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage.NEXT_FREE_POSITION));
-      } finally {
-        storage.getReadCache().releaseFromRead(page);
-      }
+      assertEquals("The new file must retain its real page-operation payload", 0x12345678,
+          readBackupPageValue(manager, (DiskStorage) storage,
+              cache.externalFileId(BACKUP_FILE.internalId()), 0));
     }
   }
 
@@ -2630,6 +2729,96 @@ public class RestoreLifecycleTest {
         if (storage.getStatus()
             != com.jetbrains.youtrackdb.internal.core.storage.Storage.STATUS.CLOSED) {
           storage.doShutdown();
+        }
+      }
+    }
+  }
+
+  /** A full backup reads a pending page file and restores every byte of that file. */
+  @Test(timeout = 120_000)
+  public void fullBackupRestoresPendingPageFileBytes() throws Exception {
+    restorePendingPageFiles(false);
+  }
+
+  /** An incremental unit updates the base file and adds a second file that is still pending. */
+  @Test(timeout = 120_000)
+  public void incrementalBackupRestoresChangedBaseFileAndPendingPageFileBytes() throws Exception {
+    restorePendingPageFiles(true);
+  }
+
+  private void restorePendingPageFiles(boolean incremental) throws Exception {
+    // Backup rotates the WAL. Prevent that rotation from requesting a checkpoint that flushes pages.
+    var config = YouTrackDBConfig.builder()
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT, false)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL, 3600)
+        .addGlobalConfigurationParameter(
+            GlobalConfiguration.STORAGE_BACKUP_MINIMUM_TIMEOUT_INTERVAL,
+            0)
+        .addGlobalConfigurationParameter(
+            GlobalConfiguration.STORAGE_MAKE_FULL_CHECKPOINT_AFTER_CREATE,
+            false)
+        .addGlobalConfigurationParameter(GlobalConfiguration.DISK_WRITE_CACHE_PAGE_FLUSH_INTERVAL,
+            0)
+        .build();
+    var first = new PageFileIdentity(PageFileRole.RECORD_DATA, 12010);
+    var second = new PageFileIdentity(PageFileRole.RECORD_DATA, 12011);
+    try (var manager = openManager()) {
+      try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+          StorageFormat.LAYOUT_28)) {
+        manager.create(SOURCE, DatabaseType.DISK, config, ADMIN, PASSWORD, ADMIN);
+      }
+      var source = (DiskStorage) storageOf(manager, SOURCE);
+      var cache = source.getWriteCache();
+      try (AutoCloseable resumeFlush = cache::resumeBackgroundFlush) {
+        cache.pauseBackgroundFlush();
+        // Only the base backup supplies page 1. The incremental unit changes page 0.
+        long firstId = writeBackupPages(manager, source, first, true, 42, 45);
+        assertEquals("The base must contain the original value", 42,
+            readBackupPageValue(manager, source, firstId, 0));
+        assertEquals("The base must contain the unchanged second page", 45,
+            readBackupPageValue(manager, source, firstId, 1));
+        var base = observePendingBackupPage(source, first, firstId,
+            () -> source.fullBackup(backupPath));
+        assertEquals(List.of(base), IteratorUtils.toList(backupFileNames()));
+
+        cache.flush(firstId);
+        var firstPath = source.getStoragePath().resolve(PageFileNames.layout28DiskName(first));
+        assertEquals("The flushed base source must contain two pages",
+            File.HEADER_SIZE + 2L * cache.pageSize(), Files.size(firstPath));
+        byte[] secondBytes = null;
+        if (incremental) {
+          writeBackupPages(manager, source, first, false, 43);
+          assertEquals("The incremental unit must contain the new value", 43,
+              readBackupPageValue(manager, source, firstId, 0));
+          long secondId = writeBackupPages(manager, source, second, true, 44);
+          assertTrue("The base file must exist before the incremental backup",
+              Files.isRegularFile(firstPath));
+          var tail = observePendingBackupPage(source, second, secondId,
+              () -> source.backup(backupPath));
+          assertEquals("The backup directory must contain the original base and one tail",
+              Stream.of(base, tail).sorted().toList(), IteratorUtils.toList(backupFileNames()));
+          cache.flush(firstId);
+          cache.flush(secondId);
+          secondBytes = Files.readAllBytes(
+              source.getStoragePath().resolve(PageFileNames.layout28DiskName(second)));
+        }
+        var firstBytes = Files.readAllBytes(firstPath);
+
+        // Restore admission checks that the first unit is full and the tail starts at its end LSN.
+        internalOf(manager).restore(target, backupPath.toString(), config);
+        var restored = storageOf(manager, target);
+        assertEquals(StorageFormat.LAYOUT_28, restored.getStorageFormat());
+        assertFalse(restored.getContextConfiguration().getValueAsBoolean(
+            GlobalConfiguration.STORAGE_MAKE_FULL_CHECKPOINT_AFTER_CREATE));
+        // Zero disables periodic flushing from target creation through restore.
+        assertEquals(0, restored.getContextConfiguration().getValueAsInteger(
+            GlobalConfiguration.DISK_WRITE_CACHE_PAGE_FLUSH_INTERVAL));
+        var restoredPath = databasesPath.resolve(target);
+        assertArrayEquals("Restored base-file bytes", firstBytes,
+            Files.readAllBytes(restoredPath.resolve(PageFileNames.layout28DiskName(first))));
+        if (incremental) {
+          assertArrayEquals("Restored incremental-file bytes", secondBytes,
+              Files.readAllBytes(restoredPath.resolve(PageFileNames.layout28DiskName(second))));
         }
       }
     }
@@ -3125,6 +3314,66 @@ public class RestoreLifecycleTest {
     @Override
     public void close() {
       logger.removeHandler(this);
+    }
+  }
+
+  private static long writeBackupPages(YouTrackDBImpl manager, DiskStorage source,
+      PageFileIdentity identity, boolean create, int... values)
+      throws IOException, ReflectiveOperationException {
+    var name = PageFileNames.layout28(identity);
+    return WalTestUtils.commitFixtureChange(manager, source, op -> {
+      long id = create ? op.addFile(name, false) : op.loadFile(name);
+      for (int index = 0; index < values.length; index++) {
+        var page = create ? op.allocatePageForWrite(id, index)
+            : op.loadPageForWrite(id, index, 1, true);
+        try {
+          new PaginatedCollectionStateV2(page).setFileSize(values[index]);
+        } finally {
+          op.releasePageFromWrite(page);
+        }
+      }
+      return id;
+    });
+  }
+
+  private static int readBackupPageValue(YouTrackDBImpl manager, DiskStorage source, long id,
+      long index) throws IOException, ReflectiveOperationException {
+    return WalTestUtils.commitFixtureChange(manager, source, op -> {
+      try (var page = op.loadPageForRead(id, index)) {
+        return new PaginatedCollectionStateV2(page).getFileSize();
+      }
+    });
+  }
+
+  // A pending file has a logical registration but no path. Observe it at the actual backup read.
+  private static String observePendingBackupPage(DiskStorage source, PageFileIdentity identity,
+      long fileId, java.util.function.Supplier<String> backup) {
+    var path = source.getStoragePath().resolve(PageFileNames.layout28DiskName(identity));
+    var cache = source.getWriteCache();
+    assertTrue(cache.exists(fileId));
+    assertTrue("The backup source must have no page-file path", Files.notExists(path));
+    assertEquals(0, source.getContextConfiguration().getValueAsInteger(
+        GlobalConfiguration.DISK_WRITE_CACHE_PAGE_FLUSH_INTERVAL));
+    var calls = new AtomicInteger();
+    AbstractStorage storage = source;
+    var original = storage.readCache;
+    var delegate = delegatesTo(original);
+    storage.readCache = mock(ReadCache.class, call -> {
+      if (call.getMethod().getName().equals("silentLoadForRead")
+          && cache.fileIdsAreEqual(fileId, call.getArgument(0))) {
+        assertTrue("The page file must still be pending at the backup read", Files.notExists(path));
+        calls.incrementAndGet();
+      }
+      return delegate.answer(call);
+    });
+    try {
+      var unit = backup.get();
+      assertNotNull(unit);
+      assertTrue("The backup must read the pending file", calls.get() > 0);
+      assertTrue("Backup must not materialize the source file", Files.notExists(path));
+      return unit;
+    } finally {
+      storage.readCache = original;
     }
   }
 

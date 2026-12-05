@@ -280,11 +280,12 @@ public class RestoreAtomicUnitNonDurableSkipTest {
   }
 
   /**
-   * Verifies that a mixed atomic unit with both a non-durable and a durable FileCreatedWALRecord
-   * correctly skips the non-durable record while processing the durable one.
+   * Layout 27 control: a mixed unit skips the deleted non-durable creation record and creates
+   * the missing durable file from its creation record.
    */
   @Test
   public void testFileCreatedRecordMixedDurableAndNonDurable() throws Exception {
+    when(writeCache.supportsIdentityRecovery()).thenReturn(false);
     // Durable file does not yet exist (needs to be created by WAL replay)
     when(writeCache.exists("durable.dat")).thenReturn(false);
 
