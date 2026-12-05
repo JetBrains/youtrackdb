@@ -16,6 +16,7 @@ import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.internal.common.profiler.Ticker;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.YTDBQueryMetricsStep;
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
@@ -123,8 +124,10 @@ public class MultiPlanMatchStepTest {
       when(traversal.getSteps()).thenReturn(List.of(step));
       var reported = new ArrayList<com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan>();
       when(tx.getQueryMonitoringMode()).thenReturn(QueryMonitoringMode.EXACT);
-      when(tx.getQueryMetricsListener())
-          .thenReturn((details, started, duration) -> reported.add(details.getExecutionPlan()));
+      var settings = new TransactionMonitoringSettings();
+      settings.addQueryListener(
+          (details, started, duration) -> reported.add(details.getExecutionPlan()));
+      when(tx.monitoringSettings()).thenReturn(settings);
       var metrics = new YTDBQueryMetricsStep<Vertex>(traversal, tx, null, mock(Ticker.class));
       metrics.setPreviousStep(step);
       assertThatExceptionOfType(IllegalStateException.class).isThrownBy(metrics::hasNext);

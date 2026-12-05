@@ -648,6 +648,17 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
   }
 
   private void openArming() {
+    var graph =
+        (YTDBGraphInternal) getTraversal()
+            .getGraph()
+            .orElseThrow(
+                () -> new IllegalStateException(
+                    "MATCH boundary step cannot iterate: the host traversal has no attached"
+                        + " graph. The boundary step is only installed on YTDB-backed"
+                        + " traversals, so this indicates the step was driven after being"
+                        + " detached from its graph."));
+    var tx = graph.tx();
+    tx.checkCommitOutcomeListenerAccess();
     executionPlanBound = false;
     // Supersession ends the old cursor and handle, not the plan needed by live rewind.
     try {
@@ -665,15 +676,7 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
       throw failure;
     }
     preparePlanForArming();
-    armingGraph =
-        (YTDBGraphInternal) getTraversal()
-            .getGraph()
-            .orElseThrow(
-                () -> new IllegalStateException(
-                    "MATCH boundary step cannot iterate: the host traversal has no attached"
-                        + " graph. The boundary step is only installed on YTDB-backed"
-                        + " traversals, so this indicates the step was driven after being"
-                        + " detached from its graph."));
+    armingGraph = graph;
     if (state == State.REARMED_AFTER_CLOSE) {
       // Swap the closed plan for a fresh copy BEFORE planContext() is read below. Today the swap is
       // invisible to planContext(): both hooks copy against the closed plan's own context, so the
@@ -691,7 +694,6 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
     // same database and share the schema/statistics the plan was compiled against, so the swap is
     // execution-safe. Unconditional (every arming): a re-iteration after reset() may run on a
     // different thread than the first pass.
-    var tx = armingGraph.tx();
     // Transaction admission has not started execution. A MANUAL-mode rejection stays retryable.
     tx.readWrite();
     try {

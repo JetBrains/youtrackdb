@@ -24,8 +24,10 @@ import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.profiler.Ticker;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.GlobalMetricsListeners;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMetricsListener;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.record.RecordOperation;
@@ -124,6 +126,9 @@ public class FrontendTransactionImpl implements
 
   protected int txStartCounter;
   private final boolean readOnly;
+  // Null means no outer begin has completed, even if the registry itself is empty.
+  private @Nullable GlobalMetricsListeners.Snapshot globalListenerSnapshot;
+  private TransactionMonitoringSettings monitoring = TransactionMonitoringSettings.EMPTY;
 
   // Monotonic mutation counter. Incremented on every addRecordOperation call (new record or
   // collapse-update of an existing op), so it advances even when the collapse path leaves
@@ -232,6 +237,11 @@ public class FrontendTransactionImpl implements
     }
 
     if (txStartCounter == 0) {
+      // Commit callbacks can re-enter at depth zero while the outer capture is still live.
+      var listenerSnapshot = globalListenerSnapshot;
+      if (listenerSnapshot == null) {
+        listenerSnapshot = GlobalMetricsListeners.snapshot();
+      }
       status = TXSTATUS.BEGUN;
 
       session.transactionMeters()
@@ -257,6 +267,7 @@ public class FrontendTransactionImpl implements
       }
       cacheCodeDepth = 0;
       cacheResolved = false;
+      globalListenerSnapshot = listenerSnapshot;
     } else {
       if (status == TXSTATUS.ROLLED_BACK || status == TXSTATUS.ROLLBACKING) {
         throw new RollbackException(
@@ -276,23 +287,32 @@ public class FrontendTransactionImpl implements
     return txStartCounter;
   }
 
+  /// Returns the listener membership from outer begin until close.
+  /// Close resets the selection to the empty snapshot.
+  /// Keep the returned reference before close if you need the membership afterward.
+  @Nonnull
+  public GlobalMetricsListeners.Snapshot globalListenerSnapshot() {
+    return globalListenerSnapshot == null ? GlobalMetricsListeners.EMPTY : globalListenerSnapshot;
+  }
+
+  @Override
+  public TransactionMonitoringSettings monitoringSettings() {
+    return monitoring;
+  }
+
+  /// Attaches the wrapper's settings to this open frontend until frontend close.
+  /// The wrapper retains its completed settings through Gremlin status notification and teardown.
+  public void setMonitoringSettings(TransactionMonitoringSettings settings) {
+    monitoring = settings;
+  }
+
+  @Override
+  public String getFallbackTrackingId() {
+    return Long.toString(id);
+  }
+
   @Override
   public Map<RID, RID> commitInternal() {
-    return commitInternalImpl(null, null, null);
-  }
-
-  @Override
-  public Map<RID, RID> monitoredCommitInternal(
-      @Nonnull TransactionMetricsListener listener,
-      @Nonnull QueryMonitoringMode mode,
-      @Nonnull String trackingId) {
-    return commitInternalImpl(listener, mode, trackingId);
-  }
-
-  private Map<RID, RID> commitInternalImpl(
-      @Nullable TransactionMetricsListener listener,
-      @Nullable QueryMonitoringMode mode,
-      @Nullable String trackingId) {
 
     assertOnOwningThread();
     checkTransactionValid();
@@ -307,7 +327,7 @@ public class FrontendTransactionImpl implements
     txStartCounter--;
 
     if (txStartCounter == 0) {
-      return doCommit(listener, mode, trackingId);
+      return doCommit();
     } else {
       if (txStartCounter < 0) {
         throw new TransactionException(session,
@@ -474,7 +494,7 @@ public class FrontendTransactionImpl implements
         }
 
         invalidateChangesInCacheDuringRollback();
-        clear();
+        clear(false);
       }
       case INVALID, COMPLETED -> {
         throw new IllegalStateException("Transaction is in invalid state: " + status);
@@ -538,22 +558,15 @@ public class FrontendTransactionImpl implements
 
   @Override
   public boolean exists(@Nonnull RID rid) {
+    return session.exists(this, rid);
+  }
+
+  public void checkRecordLookupState(DatabaseSessionEmbedded caller) {
+    if (caller != session) {
+      throw new IllegalArgumentException("Transaction belongs to another database session");
+    }
     assertOnOwningThread();
     checkTransactionValid();
-
-    final DBRecord txRecord = getRecord(rid);
-    if (isDeletedInTx(rid)) {
-      // If the record is marked as deleted in tx, getRecord returns null per its contract
-      assert txRecord == null
-          : "getRecord must return null for a record deleted in tx. RID: " + rid;
-      return false;
-    }
-
-    if (txRecord != null) {
-      return true;
-    }
-
-    return session.executeExists(rid);
   }
 
   @Override
@@ -754,11 +767,7 @@ public class FrontendTransactionImpl implements
     return YouTrackDBEnginesManager.instance().getTicker();
   }
 
-  private Map<RID, RID> doCommit(
-      @Nullable TransactionMetricsListener metricsListener,
-      @Nullable QueryMonitoringMode metricsMode,
-      @Nullable String metricsTrackingId) {
-
+  private Map<RID, RID> doCommit() {
     if (status == TXSTATUS.ROLLED_BACK || status == TXSTATUS.ROLLBACKING) {
       if (status == TXSTATUS.ROLLBACKING) {
         rollbackInternal();
@@ -768,65 +777,68 @@ public class FrontendTransactionImpl implements
           "Given transaction was rolled back, and thus cannot be committed.");
     }
 
-    var monitorWriteCommit = metricsListener != null && isWriteTransaction();
-
-    final long commitStartMillis;
-    final long commitStartNanos;
-    if (monitorWriteCommit) {
-      assert metricsMode != null && metricsTrackingId != null;
-
-      if (metricsMode == QueryMonitoringMode.LIGHTWEIGHT) {
-        var ticker = ticker();
-        commitStartMillis = ticker.approximateCurrentTimeMillis();
-        commitStartNanos = ticker.approximateNanoTime();
-      } else {
-        commitStartMillis = System.currentTimeMillis();
-        commitStartNanos = System.nanoTime();
+    var result = new HashMap<RID, RID>(originalChangedRecordIdMap.size());
+    var write = isWriteTransaction();
+    var monitor = write ? startCommitMonitoring() : null;
+    status = TXSTATUS.COMMITTING;
+    if (write) {
+      try {
+        session.internalCommit(this);
+      } catch (Exception failure) {
+        // Rollback and its cleanup precede failure timing and delivery.
+        var closeFailure = rollbackInternalAndGetCloseFailure();
+        if (closeFailure != null && failure != closeFailure) {
+          failure.addSuppressed(closeFailure);
+        }
+        if (monitor != null) {
+          try {
+            notifyCommitListeners(monitor, failure);
+          } catch (Error reportingFailure) {
+            suppressIfPossible(reportingFailure, failure);
+            throw reportingFailure;
+          }
+        }
+        throw failure;
       }
-    } else {
-      commitStartMillis = 0;
-      commitStartNanos = 0;
     }
 
-    var result = new HashMap<RID, RID>(originalChangedRecordIdMap.size());
+    // Storage returned. No reporting or after-commit failure may initiate rollback here.
+    Throwable postCommitFailure = null;
     try {
-      status = TXSTATUS.COMMITTING;
-      if (isWriteTransaction()) {
-        session.internalCommit(this);
-
-        if (monitorWriteCommit) {
-          notifyMetricsListener(metricsListener, metricsMode, metricsTrackingId,
-              commitStartMillis, commitStartNanos, null);
-        }
-
-        session.transactionMeters()
-            .writeTransactions()
-            .record();
+      if (monitor != null) {
+        notifyCommitListeners(monitor, null);
+      }
+      if (write) {
         try {
           result.putAll(originalChangedRecordIdMap);
+          session.transactionMeters().writeTransactions().record();
           session.afterCommitOperations(result);
-        } catch (Exception e) {
-          LogManager.instance().error(this,
-              "Error during after commit callback invocation", e);
+        } catch (Exception | LinkageError | AssertionError failure) {
+          try {
+            LogManager.instance().error(this,
+                "After-commit work failed with %s", null, failure.getClass().getName());
+          } catch (VirtualMachineError | ThreadDeath reportingFailure) {
+            suppressIfPossible(reportingFailure, failure);
+            throw reportingFailure;
+          } catch (Throwable loggingFailure) {
+            // A recoverable diagnostic failure does not change the caller's success.
+          }
         }
       }
-
-    } catch (Exception e) {
-      // Only the exact deferred bulk-close failure is secondary to the commit failure.
-      // Listener and other rollback cleanup failures propagate directly from the helper.
-      var closeFailure = rollbackInternalAndGetCloseFailure();
-      if (closeFailure != null && e != closeFailure) {
-        e.addSuppressed(closeFailure);
+    } catch (RuntimeException | Error failure) {
+      postCommitFailure = failure;
+      throw failure;
+    } finally {
+      try {
+        close();
+        status = TXSTATUS.COMPLETED;
+      } catch (RuntimeException | Error closeFailure) {
+        if (postCommitFailure == null) {
+          throw closeFailure;
+        }
+        suppressIfPossible(postCommitFailure, closeFailure);
       }
-      if (monitorWriteCommit) {
-        notifyMetricsListener(metricsListener, metricsMode, metricsTrackingId,
-            commitStartMillis, commitStartNanos, e);
-      }
-      throw e;
     }
-
-    close();
-    status = TXSTATUS.COMPLETED;
 
     assert txStartCounter == 0
         : "txStartCounter must be 0 after successful commit, but was " + txStartCounter;
@@ -836,30 +848,87 @@ public class FrontendTransactionImpl implements
     return result;
   }
 
-  /// Notifies the metrics listener about a completed commit attempt. If `cause` is null,
-  /// the commit succeeded and [TransactionMetricsListener#writeTransactionCommitted] is called;
-  /// otherwise [TransactionMetricsListener#writeTransactionFailed] is called with the cause.
-  private void notifyMetricsListener(
-      TransactionMetricsListener listener, QueryMonitoringMode mode,
-      String trackingId, long commitStartMillis, long commitStartNanos,
-      @Nullable Exception cause) {
-    final long durationNanos;
-    if (mode == QueryMonitoringMode.LIGHTWEIGHT) {
-      durationNanos = ticker().approximateNanoTime() - commitStartNanos;
-    } else {
-      durationNanos = System.nanoTime() - commitStartNanos;
-    }
-    try {
-      TransactionMetricsListener.TransactionDetails details = () -> trackingId;
-      if (cause == null) {
-        listener.writeTransactionCommitted(details, commitStartMillis, durationNanos);
-      } else {
-        listener.writeTransactionFailed(details, commitStartMillis, durationNanos, cause);
+  private static void suppressIfPossible(Throwable primary, Throwable secondary) {
+    if (primary != secondary) {
+      try {
+        primary.addSuppressed(secondary);
+      } catch (Throwable ignored) {
+        // Suppression is best effort, even if the VM cannot allocate the exception list.
       }
-    } catch (Exception e) {
-      LogManager.instance().error(this,
-          "Error in TransactionMetricsListener callback", e);
     }
+  }
+
+  private @Nullable CommitMonitor startCommitMonitoring() {
+    var globals = globalListenerSnapshot().transactionListeners();
+    var settings = monitoringSettings();
+    if (globals.isEmpty() && !settings.hasTransactionListeners()) {
+      return null;
+    }
+    return captureCommitMonitor(globals, settings);
+  }
+
+  private CommitMonitor captureCommitMonitor(List<TransactionMetricsListener> globals,
+      TransactionMonitoringSettings settings) {
+    var mode = settings.mode();
+    var explicitId = settings.getExplicitTrackingId();
+    var details = new CommitDetails(explicitId != null ? explicitId : getFallbackTrackingId(),
+        explicitId);
+    var locals = settings.transactionListeners();
+    if (mode == QueryMonitoringMode.LIGHTWEIGHT) {
+      var clock = ticker();
+      return new CommitMonitor(globals, locals, details, mode,
+          clock.approximateCurrentTimeMillis(), clock.approximateNanoTime());
+    }
+    return new CommitMonitor(globals, locals, details, mode,
+        System.currentTimeMillis(), System.nanoTime());
+  }
+
+  private void notifyCommitListeners(CommitMonitor monitor, @Nullable Exception cause) {
+    var endNanos = monitor.mode() == QueryMonitoringMode.LIGHTWEIGHT
+        ? ticker().approximateNanoTime() : System.nanoTime();
+    var durationNanos = endNanos - monitor.startNanos();
+    session.beginCommitOutcomeListenerDispatch();
+    try {
+      notifyCommitListeners(monitor.globals(), monitor, durationNanos, cause);
+      notifyCommitListeners(monitor.locals(), monitor, durationNanos, cause);
+    } finally {
+      session.endCommitOutcomeListenerDispatch();
+    }
+  }
+
+  private void notifyCommitListeners(List<TransactionMetricsListener> listeners,
+      CommitMonitor monitor, long durationNanos, @Nullable Exception cause) {
+    for (var listener : listeners) {
+      try {
+        if (cause == null) {
+          listener.writeTransactionCommitted(monitor.details(), monitor.startMillis(),
+              durationNanos);
+        } else {
+          listener.writeTransactionFailed(monitor.details(), monitor.startMillis(), durationNanos,
+              cause);
+        }
+      } catch (Exception | LinkageError | AssertionError failure) {
+        try {
+          // The throwable can contain operation data. The log needs only class names.
+          LogManager.instance().error(this, "Write-commit listener %s failed with %s", null,
+              listener.getClass().getName(), failure.getClass().getName());
+        } catch (VirtualMachineError | ThreadDeath fatal) {
+          throw fatal;
+        } catch (Throwable loggingFailure) {
+          // A diagnostic failure must not interrupt delivery.
+        }
+      }
+    }
+  }
+
+  private record CommitMonitor(List<TransactionMetricsListener> globals,
+      List<TransactionMetricsListener> locals, CommitDetails details, QueryMonitoringMode mode,
+      long startMillis, long startNanos) {
+  }
+
+  private record CommitDetails(String getTransactionTrackingId,
+      @Nullable String getExplicitTrackingId)
+      implements TransactionMetricsListener.TransactionDetails {
   }
 
   @Override
@@ -1092,8 +1161,17 @@ public class FrontendTransactionImpl implements
     try {
       var finalStatus = status == TXSTATUS.COMMITTING ? TXSTATUS.COMPLETED
           : status == TXSTATUS.ROLLBACKING ? TXSTATUS.ROLLED_BACK : TXSTATUS.INVALID;
+      Throwable clearFailure = null;
       try {
-        clear();
+        try {
+          clear(finalStatus == TXSTATUS.COMPLETED);
+        } catch (RuntimeException | Error failure) {
+          if (finalStatus != TXSTATUS.COMPLETED) {
+            throw failure;
+          }
+          // Finish closing a committed transaction even if its record or cache cleanup failed.
+          clearFailure = failure;
+        }
 
         if (atomicOperation != null) {
           try {
@@ -1114,7 +1192,16 @@ public class FrontendTransactionImpl implements
         }
         session.setNoTxMode();
         status = TXSTATUS.INVALID;
+      } catch (RuntimeException | Error failure) {
+        if (clearFailure != null) {
+          suppressIfPossible(failure, clearFailure);
+        }
+        throw failure;
       } finally {
+        if (finalStatus == TXSTATUS.COMPLETED) {
+          // Do not let session commit recovery roll back a write whose storage commit returned.
+          status = finalStatus;
+        }
         // Outermost transaction frame is now closed (close() is reached only at the base nesting
         // level, from both the commit and the rollback paths, so this fires exactly once per
         // transaction). If this transaction engaged the metadata-write mutex on its first schema/index
@@ -1127,7 +1214,7 @@ public class FrontendTransactionImpl implements
         // second belt, so the permit is never double-released.
         session.releaseMetadataWriteMutexForTx();
       }
-      var failure = queryCloseFailure;
+      var failure = clearFailure != null ? clearFailure : queryCloseFailure;
       if (failure != null) {
         // Commit/rollback callers cannot set their final status after a thrown close failure.
         status = finalStatus;
@@ -1142,12 +1229,14 @@ public class FrontendTransactionImpl implements
       }
       throw failure;
     } finally {
+      globalListenerSnapshot = null;
+      monitoring = TransactionMonitoringSettings.EMPTY;
       // A later cleanup failure must not leave a bulk failure for a subsequent close.
       queryCloseFailure = null;
     }
   }
 
-  private void clear() {
+  private void clear(boolean committed) {
     try {
       session.closeActiveQueries();
     } catch (RuntimeException | Error failure) {
@@ -1158,6 +1247,7 @@ public class FrontendTransactionImpl implements
       }
     }
 
+    Throwable cacheFailure = null;
     try {
       // Tx-end cache sink: drop every cached entry and close its paused stream. Runs after
       // closeActiveQueries() has already closed the consumer-facing views, so a view's stream may
@@ -1165,7 +1255,15 @@ public class FrontendTransactionImpl implements
       // second close is a no-op, so this closes each underlying stream exactly once. Idempotent: a
       // second clear() (e.g. close after rollback) finds an empty cache.
       if (queryResultCache != null) {
-        queryResultCache.clear();
+        try {
+          queryResultCache.clear();
+        } catch (RuntimeException | Error failure) {
+          if (!committed) {
+            throw failure;
+          }
+          // Record cleanup does not need the query cache. Finish it before reporting the failure.
+          cacheFailure = failure;
+        }
       }
 
       final var dbCache = session.getLocalCache();
@@ -1190,7 +1288,10 @@ public class FrontendTransactionImpl implements
 
       recordSerializationContext.clear();
     } catch (RuntimeException | Error failure) {
-      // Rollback also calls clear() before closeInternal(), so retire the failure here on error.
+      if (cacheFailure != null) {
+        suppressIfPossible(failure, cacheFailure);
+      }
+      // Rollback also calls clear before closeInternal, so retire the query failure on error.
       try {
         if (queryCloseFailure != null && queryCloseFailure != failure) {
           failure.addSuppressed(queryCloseFailure);
@@ -1199,6 +1300,13 @@ public class FrontendTransactionImpl implements
         queryCloseFailure = null;
       }
       throw failure;
+    }
+    // closeInternal finishes storage and session cleanup before propagating the cache failure.
+    if (cacheFailure instanceof Error error) {
+      throw error;
+    }
+    if (cacheFailure != null) {
+      throw (RuntimeException) cacheFailure;
     }
   }
 
@@ -1645,6 +1753,7 @@ public class FrontendTransactionImpl implements
   @Override
   @Nonnull
   public final DatabaseSessionEmbedded getDatabaseSession() {
+    session.checkCommitOutcomeListenerAccess();
     return session;
   }
 
@@ -2076,16 +2185,23 @@ public class FrontendTransactionImpl implements
   @Override
   public ResultSet computeScript(String language, String script, Object... args)
       throws CommandExecutionException, CommandScriptException {
+    session.checkCommitOutcomeListenerAccess();
     return session.computeScript(language, script, args);
   }
 
   @Override
   public ResultSet computeScript(String language, String script, Map<String, ?> args)
       throws CommandExecutionException, CommandScriptException {
+    session.checkCommitOutcomeListenerAccess();
     return session.computeScript(language, script, args);
   }
 
   private void checkIfActive() {
+    session.checkCommitOutcomeListenerAccess();
+    requireActiveHandle();
+  }
+
+  private void requireActiveHandle() {
     if (!isActive()) {
       throw new TransactionException(session,
           "Transaction is not active and can not be used.");
@@ -2119,7 +2235,7 @@ public class FrontendTransactionImpl implements
 
   @Override
   public int activeTxCount() {
-    checkIfActive();
+    requireActiveHandle();
     return amountOfNestedTxs();
   }
 
