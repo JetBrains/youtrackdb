@@ -20,6 +20,7 @@ import com.jetbrains.youtrackdb.internal.common.directmemory.PageFrame;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
 import com.jetbrains.youtrackdb.internal.core.command.CommandOutputListener;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.PageDataVerificationError;
@@ -646,26 +647,51 @@ public class LockFreeReadCacheFileOpsTest {
 
   @Test
   public void commitDropPurgesOnlyTheNormalizedFileBeforeForwardingTheEndPosition()
-      throws IOException {
-    var write = frameWriteCache();
-    when(write.getId()).thenReturn(7);
-    long id = com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache
-        .composeFileId(7, 80);
-    long otherId = com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache
-        .composeFileId(7, 81);
-    var dropped = cachePage(write, id, 1);
-    var other = cachePage(write, otherId, 1);
+      throws IOException, InterruptedException {
     var endLsn = new LogSequenceNumber(5, 20);
-    doAnswer(call -> {
-      assertEvicted(dropped);
-      assertCached(other, write);
-      return null;
-    }).when(write).deleteFile(id, endLsn);
+    assertCommitDropRouting(true, endLsn, 0);
+    assertCommitDropRouting(false, endLsn, 1);
+    assertCommitDropRouting(true, null, 1);
+  }
 
-    readCache.deleteFile(80, write, endLsn);
+  private void assertCommitDropRouting(boolean hideCapable, LogSequenceNumber endLsn,
+      int expectedOverflowChecks) throws IOException, InterruptedException {
+    var write = frameWriteCache();
+    var otherOwner = frameWriteCache();
+    when(write.getId()).thenReturn(7);
+    when(otherOwner.getId()).thenReturn(8);
+    when(write.supportsCommitDropHide()).thenReturn(hideCapable);
+    long id = AbstractWriteCache.composeFileId(7, 80);
+    var dropped = cachePage(write, id, 0);
+    var sameOwner = cachePage(write, AbstractWriteCache.composeFileId(7, 81), 1);
+    var collision = cachePage(otherOwner, AbstractWriteCache.composeFileId(8, 80), 1);
+    Assert.assertTrue(collision.entry().acquireEntry());
+    try {
+      // Count only purge checks, not the overflow checks during admission.
+      var overflowChecks = new AtomicInteger();
+      doAnswer(call -> {
+        overflowChecks.incrementAndGet();
+        return null;
+      }).when(write).checkCacheOverflow();
+      doAnswer(call -> {
+        Assert.assertEquals(expectedOverflowChecks, overflowChecks.get());
+        Assert.assertSame(endLsn, call.getArgument(1));
+        assertEvicted(dropped);
+        assertCached(sameOwner, write);
+        assertCached(collision, otherOwner);
+        assertConsistent(2);
+        return null;
+      }).when(write).deleteFile(id, endLsn);
 
-    verify(write).deleteFile(id, endLsn);
-    verify(write, never()).deleteFile(anyLong());
+      readCache.deleteFile(80, write, endLsn);
+
+      Assert.assertEquals(expectedOverflowChecks, overflowChecks.get());
+      verify(write).deleteFile(id, endLsn);
+      verify(write, never()).deleteFile(anyLong());
+    } finally {
+      collision.entry().releaseEntry();
+    }
+    readCache.clear();
   }
 
   // ---- shrinkFile ----
