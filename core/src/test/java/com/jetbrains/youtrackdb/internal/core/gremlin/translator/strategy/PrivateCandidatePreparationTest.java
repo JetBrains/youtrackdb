@@ -3773,6 +3773,190 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
     }
   }
 
+  /** A full-only miss never observes completions or leaves a negative for an enabled call. */
+  @Test
+  public void partialOffColdMissKeepsCapturedModeAndDoesNotPublish() {
+    try (var probe = new PublicationProbe()) {
+      var config = probe.session.getConfiguration();
+      var flag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+      boolean previous = config.getValueAsBoolean(flag);
+      var observed = new ArrayList<Boolean>();
+      var prepare = probe.prepare((root, inputs, observer) -> {
+        observed.add(observer != null);
+        return GremlinStepWalker.production().walkObserved(root, inputs, observer);
+      });
+      try {
+        config.setValue(flag, false);
+        probe.beforeLookup = () -> config.setValue(flag, true);
+        long misses = probe.cache.getTranslationMisses();
+        try (var off = prepare.prepare(query(30, 40), policy)) {
+          assertThat(off.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.PARTIAL_DISABLED);
+          assertThat(off.cacheHit()).isFalse();
+          assertThat(off.plan()).isNull();
+        }
+        assertThat(observed).containsExactly(false);
+        assertThat(probe.originals).isEmpty();
+        assertThat(probe.copies).isEmpty();
+        assertThat(probe.cache.getTranslationMisses()).isEqualTo(misses + 1);
+        assertThat(probe.resident()).isNull();
+
+        try (var on = prepare.prepare(query(40, 30), policy)) {
+          assertThat(on.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
+          assertThat(on.cacheHit()).isFalse();
+          assertThat(on.bindings()).containsExactlyEntriesOf(Map.of(0, 40));
+        }
+        assertThat(observed).containsExactly(false, true, false);
+        assertThat(probe.originals).hasSize(1);
+      } finally {
+        config.setValue(flag, previous);
+      }
+    }
+  }
+
+  /** A disabled hit retains the same resident and skips invocation binding and copying. */
+  @Test
+  public void partialTogglePreservesWarmResidentAndRestoresFreshBindings() {
+    var extractions = new AtomicInteger();
+    try (var probe = new PublicationProbe();
+        var extractor = mockStatic(GremlinShapeExtractor.class, call -> {
+          if (call.getMethod().getName().equals("extractPartial")) {
+            extractions.incrementAndGet();
+          }
+          return call.callRealMethod();
+        })) {
+      var config = probe.session.getConfiguration();
+      var flag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+      boolean previous = config.getValueAsBoolean(flag);
+      try {
+        config.setValue(flag, true);
+        var prepare = probe.prepare();
+        try (var seed = prepare.prepare(query(30, 40), policy)) {
+          assertThat(seed.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
+          var resident = probe.resident();
+          var key = probe.key;
+          var candidate = (GremlinTranslationTemplate.Candidate) resident.value;
+          var template = candidate.translation().planTemplate();
+          probe.duringWalk = () -> {
+            throw new AssertionError("Warm preparation must not walk");
+          };
+          probe.duringBuild = () -> {
+            throw new AssertionError("Warm preparation must not build");
+          };
+          long hits = probe.cache.getTranslationHits();
+          extractions.set(0);
+          config.setValue(flag, false);
+          try (var off = prepare.prepare(query(40, 30), policy)) {
+            assertThat(off.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.PARTIAL_DISABLED);
+            assertThat(off.cacheHit()).isTrue();
+            assertThat(off.bindings()).isEmpty();
+            assertThat(off.plan()).isNull();
+          }
+          assertThat(extractions).hasValue(1);
+          assertThat(probe.cache.getTranslationHits()).isEqualTo(hits + 1);
+          assertThat(probe.key).isEqualTo(key);
+          verify(template, never()).copy(any(CommandContext.class));
+          verify(template, never()).start();
+          assertThat(probe.resident()).isSameAs(resident);
+          assertThat(seed.plan().getContext().getInputParameters()).containsEntry(0, 30);
+
+          config.setValue(flag, true);
+          try (var on = prepare.prepare(query(40, 30), policy)) {
+            assertThat(on.cacheHit()).isTrue();
+            assertThat(on.bindings()).containsExactlyEntriesOf(Map.of(0, 40));
+            assertThat(on.plan()).isNotSameAs(seed.plan());
+          }
+          assertThat(extractions).hasValue(2);
+          assertThat(probe.resident()).isSameAs(resident);
+          verify(template).copy(any(CommandContext.class));
+        }
+      } finally {
+        config.setValue(flag, previous);
+      }
+    }
+  }
+
+  /** Full planning and previously proved native reuse are independent of the partial switch. */
+  @Test
+  public void partialOffKeepsColdAndWarmFullPlansAndPlanlessHits() {
+    try (var probe = new PublicationProbe()) {
+      var config = probe.session.getConfiguration();
+      var flag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+      boolean previous = config.getValueAsBoolean(flag);
+      var observed = new ArrayList<Boolean>();
+      var prepare = probe.prepare((root, inputs, observer) -> {
+        observed.add(observer != null);
+        return GremlinStepWalker.production().walkObserved(root, inputs, observer);
+      });
+      var noCuts = new PrivateCandidatePreparation.Policy(Set.of());
+      try {
+        config.setValue(flag, true);
+        try (var nativeSeed = prepare.prepare(query(30, 40), noCuts)) {
+          assertThat(nativeSeed.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.FOLD_CUT);
+          assertThat(nativeSeed.cacheHit()).isFalse();
+        }
+        var nativeResident = probe.resident();
+        config.setValue(flag, false);
+        try (var nativeHit = prepare.prepare(query(40, 30), noCuts)) {
+          assertThat(nativeHit.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.FOLD_CUT);
+          assertThat(nativeHit.cacheHit()).isTrue();
+          assertThat(nativeHit.plan()).isNull();
+        }
+        assertThat(probe.resident()).isSameAs(nativeResident);
+        for (int age : List.of(30, 40)) {
+          try (var full = prepare.prepare(fullQuery(age), policy)) {
+            assertThat(full.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.FULL_SUPPORTED);
+            assertThat(full.cacheHit()).isEqualTo(age == 40);
+            assertThat(full.plan().getContext().getInputParameters()).containsEntry(0, age);
+          }
+        }
+        assertThat(observed).containsExactly(true, false);
+        assertThat(probe.originals).hasSize(1);
+      } finally {
+        config.setValue(flag, previous);
+      }
+    }
+  }
+
+  /** An applicable declaration refuses without extraction or fallback, even on a full shape. */
+  @Test
+  public void disabledLazyDeclarationBypassesCacheAndGlobalDisableTakesPrecedence() {
+    try (var probe = new PublicationProbe()) {
+      var config = probe.session.getConfiguration();
+      var partial = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+      var global = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED;
+      boolean previousPartial = config.getValueAsBoolean(partial);
+      boolean previousGlobal = config.getValueAsBoolean(global);
+      var root = declaredCountRoot();
+      var declaration = declaration(root, partialExtraction(root).key().toString(), 2);
+      var prepare = probe.prepare();
+      try (var extractor = mockStatic(GremlinShapeExtractor.class, call -> {
+        throw new AssertionError("Disabled declaration must not extract");
+      })) {
+        config.setValue(global, true);
+        config.setValue(partial, true);
+        Supplier<PrivateCandidatePreparation.Prepared> delayed =
+            () -> prepare.prepare(root, policy, declaration);
+        org.mockito.Mockito.clearInvocations(probe.cache);
+        config.setValue(partial, false);
+        try (var off = delayed.get()) {
+          assertThat(off.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.PARTIAL_DISABLED);
+          assertThat(off.cacheHit()).isFalse();
+          assertThat(off.plan()).isNull();
+        }
+        config.setValue(global, false);
+        try (var disabled = delayed.get()) {
+          assertThat(disabled.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.DISABLED);
+        }
+        org.mockito.Mockito.verifyNoInteractions(probe.cache);
+        assertThat(probe.originals).isEmpty();
+        assertThat(probe.copies).isEmpty();
+      } finally {
+        config.setValue(partial, previousPartial);
+        config.setValue(global, previousGlobal);
+      }
+    }
+  }
+
   /** Captured productive keys cannot change when their source collection changes later. */
   @Test
   public void walkInputsCopyMutableSettings() {

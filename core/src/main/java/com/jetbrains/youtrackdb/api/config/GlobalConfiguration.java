@@ -1104,6 +1104,14 @@ public enum GlobalConfiguration {
       Boolean.class,
       true),
 
+  QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED(
+      "youtrackdb.query.gremlin.toMatchTranslator.partial.enabled",
+      "Allows partial Gremlin-to-MATCH plans in private preparation. The translator must also be"
+          + " enabled. Changes apply to new preparations, including when a deferred preparation"
+          + " runs. They do not affect plans already prepared. True by default.",
+      Boolean.class,
+      true),
+
   STATEMENT_CACHE_SIZE(
       "youtrackdb.statement.cacheSize",
       "Number of parsed SQL statements kept in cache. Zero means cache disabled",

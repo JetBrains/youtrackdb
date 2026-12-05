@@ -1,6 +1,7 @@
 package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOutputType;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MixedQueryOwnerStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
@@ -13,6 +14,8 @@ import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.EmptyStep;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.PartialAccess;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 
@@ -22,6 +25,52 @@ final class MixedMatchInstallation {
   enum Result {
     INSTALLED, NOT_SELECTED, WRONG_ROOT, LOCKED, INVALID_EXTENT, NO_PLAN, INCOMPATIBLE_BOUNDARY, RESTORED
   }
+
+  private static final DefaultTraversal.PartialFinalizer FINALIZER =
+      new DefaultTraversal.PartialFinalizer() {
+        @Override
+        public void attach(DefaultTraversal<?, ?> root, Step<?, ?> boundary) {
+          if (root.getStartStep() != boundary || root.getEndStep() == boundary) {
+            throw new IllegalStateException("Expected a mixed boundary followed by native steps");
+          }
+          var suffix = root.getEndStep();
+          var owner = new MixedQueryOwnerStep<>(root, (YTDBMatchPlanStep<?, ?>) boundary);
+          root.addStep(owner);
+          if (root.getEndStep() != owner || owner.getPreviousStep() != suffix
+              || suffix.getNextStep() != owner) {
+            throw new IllegalStateException("Mixed query owner was not attached to the suffix");
+          }
+        }
+
+        @Override
+        public void abort(Step<?, ?> boundary) {
+          // Only failed preparation reaches here. No pull has acquired the plan.
+          ((YTDBMatchPlanStep<?, ?>) boundary).abortMixedInstallation();
+        }
+
+        @Override
+        public void verifyCopy(DefaultTraversal<?, ?> copy, Step<?, ?> original,
+            Step<?, ?> boundary) {
+          var source = (YTDBMatchPlanStep<?, ?>) original;
+          if (!(boundary instanceof YTDBMatchPlanStep<?, ?> mixed) || mixed == source
+              || !mixed.isMixedBoundary() || mixed.getTraversal() != copy
+              || mixed.getPlan() == null || mixed.getPlan() == source.getPlan()) {
+            throw new IllegalStateException("Expected an independent mixed boundary in the copy");
+          }
+          if (copy.isLocked()) {
+            if (!(copy.getEndStep() instanceof MixedQueryOwnerStep<?> owner)) {
+              throw new IllegalStateException("Expected a mixed query owner in the prepared copy");
+            }
+            owner.bindBoundary(mixed);
+          }
+          mixed.registerPartialOwnership();
+        }
+
+        @Override
+        public DefaultTraversal.PartialPullStep<?> pullStep(DefaultTraversal<?, ?> root) {
+          return ((MixedQueryOwnerStep<?>) root.getEndStep()).newPullStep();
+        }
+      };
 
   private MixedMatchInstallation() {
   }
@@ -35,12 +84,17 @@ final class MixedMatchInstallation {
   }
 
   /**
-   * Consumes the prepared outcome. The installer releases the plan unless the new boundary
-   * takes ownership through a successful splice.
+   * The caller retains the prepared outcome if admission fails. Once admitted, the installer
+   * releases the plan unless the new boundary takes ownership through a successful splice.
    */
   static Result install(Traversal.Admin<?, ?> root, PrivateCandidatePreparation.Prepared prepared) {
     try {
-      return installOwned(root, prepared);
+      if (!(root instanceof DefaultTraversal<?, ?> traversal)) {
+        throw new IllegalStateException("Mixed MATCH installation requires a default traversal");
+      }
+      return PartialAccess.installPartial(traversal, () -> installOwned(root, prepared),
+          Result.INSTALLED,
+          FINALIZER);
     } catch (NoSuchElementException failure) {
       // Gremlin terminal operations treat this exception as normal exhaustion.
       throw new IllegalStateException("Mixed MATCH installation failed", failure);
@@ -76,7 +130,12 @@ final class MixedMatchInstallation {
         root.removeStep(i);
       }
       root.addStep(0, boundary);
-
+      if (root.getStartStep() != boundary) {
+        throw new IllegalStateException("The mixed boundary was not installed");
+      }
+      if (prepared.startup() != null) {
+        boundary.bindPartialStartup(prepared.startup());
+      }
     } catch (RuntimeException primary) {
       try {
         restore(root, original);
@@ -91,6 +150,8 @@ final class MixedMatchInstallation {
       releaseAfterFailure(plan, primary);
       throw primary;
     }
+    // Ownership moved to the boundary. Registration loss retires it without restoring native work.
+    boundary.registerPartialOwnership();
     return Result.INSTALLED;
   }
 

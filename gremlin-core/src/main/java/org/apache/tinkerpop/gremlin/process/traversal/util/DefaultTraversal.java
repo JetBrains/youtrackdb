@@ -31,6 +31,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traverser;
 import org.apache.tinkerpop.gremlin.process.traversal.TraverserGenerator;
 import org.apache.tinkerpop.gremlin.process.traversal.step.Grouping;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
+import org.apache.tinkerpop.gremlin.process.traversal.step.util.AbstractStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.EmptyStep;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.util.DefaultTraverserGeneratorFactory;
@@ -48,6 +49,8 @@ import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
 /**
  * @author Marko A. Rodriguez (http://markorodriguez.com)
@@ -72,6 +75,170 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
     protected boolean closed = false;
     protected Bytecode bytecode;
     protected GValueManager gValueManager;
+
+    // Bound only on the exact private partial-translation root, before publication.
+    private transient PartialPreparation partialPreparation;
+
+    /** Internal provider hook for a successfully installed partial boundary. */
+    public interface PartialFinalizer {
+        void attach(DefaultTraversal<?, ?> root, Step<?, ?> boundary);
+
+        void abort(Step<?, ?> boundary);
+
+        void verifyCopy(DefaultTraversal<?, ?> copy, Step<?, ?> original, Step<?, ?> boundary);
+
+        PartialPullStep<?> pullStep(DefaultTraversal<?, ?> root);
+    }
+
+    /** Internal pull dispatch for an installed root. Direct terminals still use the actual tail. */
+    public abstract static class PartialPullStep<E> extends AbstractStep<E, E> {
+        protected PartialPullStep(final Traversal.Admin<?, ?> traversal) {
+            super(traversal);
+        }
+
+        public abstract E nextScalar();
+    }
+
+    private static final class PartialPreparation {
+        private final AtomicReference<Thread> owner = new AtomicReference<>();
+        // Only the admitted thread changes these fields. Releasing owner publishes the outcome.
+        private boolean resetting;
+        private TerminalPreparation terminal;
+        private boolean preparing;
+        private boolean installing;
+        private boolean installed;
+        private PartialFinalizer finalizer;
+        private Step<?, ?> boundary;
+        private Throwable failure;
+
+        void enter() {
+            if (!owner.compareAndSet(null, Thread.currentThread())) {
+                throw new IllegalStateException("Partial traversal reset or preparation is already in progress");
+            }
+        }
+
+        void leave() {
+            owner.set(null);
+        }
+
+        void checkHealthy() {
+            if (failure != null) {
+                throw new IllegalStateException("Partial traversal installation failed. Use a fresh traversal.", failure);
+            }
+        }
+    }
+
+    /** Internal handoff from a standard terminal to the concrete preparation on this root. */
+    public static final class TerminalPreparation {
+        private PartialPreparation partial;
+        private boolean armed;
+
+        private TerminalPreparation(final PartialPreparation partial) {
+            this.partial = partial;
+        }
+
+        public void arm() {
+            this.armed = true;
+        }
+
+        public void release() {
+            // Concrete preparation may have consumed this token and released the claim.
+            if (this.partial != null) {
+                final PartialPreparation claim = this.partial;
+                this.partial = null;
+                claim.terminal = null;
+                claim.leave();
+            }
+        }
+    }
+
+    /** Internal provider access to partial preparation on the supplied root. */
+    public static final class PartialAccess {
+        private PartialAccess() {
+        }
+
+        /** Refuse before the terminal takes cleanup ownership, even if a winner has set locked. */
+        public static TerminalPreparation beginTerminalPreparation(final Traversal<?, ?> traversal) {
+            if (!(traversal instanceof DefaultTraversal<?, ?> root)) {
+                return null;
+            }
+            final PartialPreparation partial = root.partialPreparation;
+            return partial == null ? null : claimTerminalPreparation(root, partial);
+        }
+
+        /** Call only on the eligible root before exposing it to callers. */
+        public static void enablePartialPreparation(final DefaultTraversal<?, ?> root) {
+            if (!root.isRoot() || root.locked || root.partialPreparation != null) {
+                throw new IllegalStateException("Partial preparation requires a fresh, unlocked root traversal");
+            }
+            root.partialPreparation = new PartialPreparation();
+        }
+
+        public static <T> T installPartial(final DefaultTraversal<?, ?> root, final Supplier<T> install,
+                                           final T installedResult) {
+            return installPartial(root, install, installedResult, null);
+        }
+
+        /** Records finalization only for a successful splice whose boundary is the first step. */
+        public static <T> T installPartial(final DefaultTraversal<?, ?> root, final Supplier<T> install,
+                                           final T installedResult, final PartialFinalizer finalizer) {
+            return root.installOnRoot(install, installedResult, finalizer);
+        }
+    }
+
+    private static TerminalPreparation claimTerminalPreparation(final DefaultTraversal<?, ?> root,
+                                                                final PartialPreparation partial) {
+        partial.enter();
+        if (root.locked) {
+            partial.leave();
+            return null;
+        }
+        try {
+            return partial.terminal = new TerminalPreparation(partial);
+        } catch (final Error failure) {
+            partial.leave();
+            throw failure;
+        }
+    }
+
+    private <T> T installOnRoot(final Supplier<T> install, final T installedResult,
+                                final PartialFinalizer finalizer) {
+        final PartialPreparation partial = this.partialPreparation;
+        if (partial == null) {
+            throw new IllegalStateException("Partial preparation was not enabled on this traversal");
+        }
+        // Same-thread ownership alone does not authorize installation.
+        final boolean nested = partial.owner.get() == Thread.currentThread();
+        if (!nested) {
+            partial.enter();
+        }
+        try {
+            partial.checkHealthy();
+            if ((nested && !partial.preparing) || partial.resetting || partial.installing || partial.installed) {
+                throw new IllegalStateException("Partial traversal installation is already in progress or not allowed");
+            }
+            partial.installing = true;
+            try {
+                final T result = install.get();
+                partial.installed = result == installedResult;
+                if (partial.installed && finalizer != null) {
+                    partial.boundary = this.getStartStep();
+                    partial.finalizer = finalizer;
+                }
+                return result;
+            } catch (final RuntimeException | Error failure) {
+                // A strategy can catch this error. Do not let it lock or execute this root.
+                partial.failure = failure;
+                throw failure;
+            } finally {
+                partial.installing = false;
+            }
+        } finally {
+            if (!nested) {
+                partial.leave();
+            }
+        }
+    }
 
     private DefaultTraversal(final Graph graph, final TraversalStrategies traversalStrategies, final Bytecode bytecode) {
         this.graph = graph;
@@ -137,15 +304,74 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
 
     @Override
     public void applyStrategies() throws IllegalStateException {
+        final PartialPreparation partial = this.partialPreparation;
+        if (partial == null) {
+            this.applyStrategiesInternal(null);
+        } else {
+            if (partial.owner.get() == Thread.currentThread()
+                    && partial.terminal != null && partial.terminal.armed) {
+                partial.terminal.partial = null;
+                partial.terminal = null;
+            } else {
+                partial.enter();
+            }
+            partial.preparing = true;
+            try {
+                partial.checkHealthy();
+                if (this.locked) throw Traversal.Exceptions.traversalIsLocked();
+                try {
+                    this.applyStrategiesInternal(partial);
+                    if (partial.finalizer != null) {
+                        this.finalEndStep = (PartialPullStep<E>) partial.finalizer.pullStep(this);
+                    }
+                } catch (final RuntimeException | Error failure) {
+                    if (partial.finalizer == null) throw failure;
+                    // A lock failure can occur after locking the root but before locking its children.
+                    // Keep this root on the failed preparation path, never the execution path.
+                    this.locked = false;
+                    partial.failure = failure;
+                    final IllegalStateException reported = failure instanceof NoSuchElementException
+                            ? new IllegalStateException("Partial traversal preparation failed", failure) : null;
+                    try {
+                        partial.finalizer.abort(partial.boundary);
+                    } catch (final RuntimeException | Error disposal) {
+                        if (disposal != failure) {
+                            (reported == null ? failure : reported).addSuppressed(disposal);
+                        }
+                    }
+                    if (reported != null) throw reported;
+                    throw failure;
+                }
+            } finally {
+                partial.preparing = false;
+                partial.leave();
+            }
+        }
+    }
+
+    private void applyStrategiesInternal(final PartialPreparation partial) {
         if (this.locked) throw Traversal.Exceptions.traversalIsLocked();
 
         // apply strategies in order on a root traversal only or a traversal that is logically considered a root
         // for GraphComputer as a child of VertexProgramStep.
         if (isRoot() || this.getParent() instanceof VertexProgramStep) {
-            final Iterator<TraversalStrategy<?>> strategyIterator = this.strategies.iterator();
-            while (strategyIterator.hasNext()) {
-                final TraversalStrategy<?> strategy = strategyIterator.next();
-                TraversalHelper.applyTraversalRecursively(strategy::apply, this);
+            if (partial == null) {
+                final Iterator<TraversalStrategy<?>> strategyIterator = this.strategies.iterator();
+                while (strategyIterator.hasNext()) {
+                    final TraversalStrategy<?> strategy = strategyIterator.next();
+                    TraversalHelper.applyTraversalRecursively(strategy::apply, this);
+                }
+            } else {
+                for (final TraversalStrategy<?> strategy : this.strategies) {
+                    strategy.apply(this);
+                    // Surface even an installation error caught by the root strategy before visiting the suffix.
+                    partial.checkHealthy();
+                    TraversalHelper.applyTraversalRecursively(strategy::apply, this, true);
+                    partial.checkHealthy();
+                }
+                if (partial.finalizer != null) {
+                    partial.finalizer.attach(this, partial.boundary);
+                }
             }
         }
 
@@ -224,8 +450,12 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
 
         try {
             if (!this.locked) this.applyStrategies();
-            if (this.lastTraverser.bulk() == 0L)
+            if (this.lastTraverser.bulk() == 0L) {
+                if (this.finalEndStep instanceof PartialPullStep<?> pull) {
+                    return (E) pull.nextScalar();
+                }
                 this.lastTraverser = this.finalEndStep.next();
+            }
             this.lastTraverser.setBulk(this.lastTraverser.bulk() - 1L);
             return this.lastTraverser.get();
         } catch (final FastNoSuchElementException e) {
@@ -239,6 +469,30 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
 
     @Override
     public void reset() {
+        final PartialPreparation partial = this.partialPreparation;
+        if (partial == null) {
+            this.resetSteps();
+        } else {
+            partial.enter();
+            try {
+                partial.checkHealthy();
+                if (partial.installed) {
+                    throw new IllegalStateException(
+                            "A partially translated traversal cannot be reset. Rerun it on a fresh traversal from the source.");
+                }
+                partial.resetting = true;
+                try {
+                    this.resetSteps();
+                } finally {
+                    partial.resetting = false;
+                }
+            } finally {
+                partial.leave();
+            }
+        }
+    }
+
+    private void resetSteps() {
         this.steps.forEach(Step::reset);
         this.finalEndStep.reset();
         this.lastTraverser = EmptyTraverser.instance();
@@ -289,6 +543,14 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
     public DefaultTraversal<S, E> clone() {
         try {
             final DefaultTraversal<S, E> clone = (DefaultTraversal<S, E>) super.clone();
+            clone.partialPreparation = null;
+            if (this.partialPreparation != null
+                    && (this.partialPreparation.installed || this.partialPreparation.failure != null)) {
+                // Copy only the outcome, never the in-flight reservation.
+                clone.partialPreparation = new PartialPreparation();
+                clone.partialPreparation.installed = this.partialPreparation.installed;
+                clone.partialPreparation.failure = this.partialPreparation.failure;
+            }
             clone.lastTraverser = EmptyTraverser.instance();
             clone.steps = new ArrayList<>();
             clone.unmodifiableSteps = Collections.unmodifiableList(clone.steps);
@@ -305,6 +567,20 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
                 clone.steps.add(clonedStep);
             }
             clone.finalEndStep = clone.getEndStep();
+            if (clone.partialPreparation != null && this.partialPreparation.failure == null
+                    && this.partialPreparation.finalizer != null) {
+                final Step<?, ?> boundary = this.partialPreparation.boundary;
+                if (this.getStartStep() != boundary) {
+                    throw new IllegalStateException("Cannot copy a displaced partial boundary");
+                }
+                final Step<?, ?> copiedBoundary = clone.getStartStep();
+                this.partialPreparation.finalizer.verifyCopy(clone, boundary, copiedBoundary);
+                clone.partialPreparation.boundary = copiedBoundary;
+                clone.partialPreparation.finalizer = this.partialPreparation.finalizer;
+                if (clone.locked) {
+                    clone.finalEndStep = (PartialPullStep<E>) clone.partialPreparation.finalizer.pullStep(clone);
+                }
+            }
             clone.closed = false;
             return clone;
         } catch (final CloneNotSupportedException e) {
@@ -343,7 +619,10 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
                 this.setGraph((Graph) parentTraversal.getGraph().get());
         }
 
-        this.finalEndStep = this.getEndStep();
+        // An installed partial traversal uses its bound dispatch to transfer owner-held bulk.
+        if (!this.locked || !(this.finalEndStep instanceof PartialPullStep<?>)) {
+            this.finalEndStep = this.getEndStep();
+        }
 
         if (this.isRoot()) {
             resetTraverserRequirements();

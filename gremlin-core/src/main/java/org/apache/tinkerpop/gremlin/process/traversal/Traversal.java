@@ -31,6 +31,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.util.BulkSet;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.EmptyStep;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.util.TraverserSet;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.PartialAccess;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalExplanation;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalMetrics;
@@ -176,8 +177,20 @@ public interface Traversal<S, E> extends Iterator<E>, Serializable, Cloneable, A
      * @return the collection now filled
      */
     public default <C extends Collection<E>> C fill(final C collection) {
+        final var setup = PartialAccess.beginTerminalPreparation(this);
         try {
-            if (!this.asAdmin().isLocked()) this.asAdmin().applyStrategies();
+            try {
+                if (!this.asAdmin().isLocked()) {
+                    if (setup != null) {
+                        setup.arm();
+                    }
+                    this.asAdmin().applyStrategies();
+                }
+            } finally {
+                if (setup != null) {
+                    setup.release();
+                }
+            }
             // use the end step so the results are bulked
             final Step<?, E> endStep = this.asAdmin().getEndStep();
             while (true) {
@@ -199,10 +212,20 @@ public interface Traversal<S, E> extends Iterator<E>, Serializable, Cloneable, A
      * @return the fully drained traversal
      */
     public default <A, B> Traversal<A, B> iterate() {
+        final var setup = PartialAccess.beginTerminalPreparation(this);
         try {
-            if (!this.asAdmin().isLocked()) {
-                this.discard();
-                this.asAdmin().applyStrategies();
+            try {
+                if (!this.asAdmin().isLocked()) {
+                    this.discard();
+                    if (setup != null) {
+                        setup.arm();
+                    }
+                    this.asAdmin().applyStrategies();
+                }
+            } finally {
+                if (setup != null) {
+                    setup.release();
+                }
             }
             // use the end step so the results are bulked
             final Step<?, E> endStep = this.asAdmin().getEndStep();
@@ -259,20 +282,28 @@ public interface Traversal<S, E> extends Iterator<E>, Serializable, Cloneable, A
      * @param <E2>     the known output type of the traversal
      */
     public default <E2> void forEachRemaining(final Class<E2> endType, final Consumer<E2> consumer) {
-        try {
-            while (true) {
-                consumer.accept((E2) next());
-            }
-        } catch (final NoSuchElementException ignore) {
-
-        }  finally {
-            CloseableIterator.closeIterator(this);
-        }
+        this.consumeRemaining((Consumer<? super E>) consumer);
     }
 
     @Override
     public default void forEachRemaining(final Consumer<? super E> action) {
+        this.consumeRemaining(action);
+    }
+
+    private void consumeRemaining(final Consumer<? super E> action) {
+        final var setup = PartialAccess.beginTerminalPreparation(this);
         try {
+            if (setup != null) {
+                final E first;
+                setup.arm();
+                try {
+                    first = next();
+                } finally {
+                    // An override can return or throw without delegating to concrete preparation.
+                    setup.release();
+                }
+                action.accept(first);
+            }
             while (true) {
                 action.accept(next());
             }

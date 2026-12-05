@@ -210,6 +210,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -396,6 +397,8 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
   private boolean prefetchRecords;
 
   private final Map<String, RegisteredQuery> activeQueries;
+  // Published once. Only partial registration allocates this set. The set guards its own entries.
+  private volatile Set<PartialQueryRegistration> partialQueries;
   private final int resultSetReportThreshold;
 
   /**
@@ -5202,7 +5205,120 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
     this.activeQueries.remove(id);
   }
 
+  /** Immutable provenance for a private prepared plan. This check does not claim cleanup. */
+  public static final class PartialQueryStartup {
+
+    private final DatabaseSessionEmbedded session;
+    private final FrontendTransaction transaction;
+    private final Thread thread;
+
+    private PartialQueryStartup(DatabaseSessionEmbedded session) {
+      this.session = session;
+      this.transaction = session.currentTx;
+      this.thread = Thread.currentThread();
+    }
+
+    public boolean isActive() {
+      return thread == Thread.currentThread() && session.isActiveOnCurrentThread() && isLive();
+    }
+
+    public boolean isLive() {
+      return session.isLivePartialQueryTransaction(transaction);
+    }
+
+    public DatabaseSessionEmbedded session() {
+      return session;
+    }
+
+    @Nullable public PartialQueryRegistration register(Runnable cleanup) {
+      return session.registerPartialQuery((FrontendTransactionImpl) transaction, cleanup);
+    }
+  }
+
+  /** Captures the current transaction identity without starting or acquiring anything. */
+  public PartialQueryStartup capturePartialQueryStartup() {
+    return new PartialQueryStartup(this);
+  }
+
+  private boolean isLivePartialQueryTransaction(FrontendTransaction expectedTx) {
+    return currentTx == expectedTx && expectedTx != null && expectedTx.getStatus() == TXSTATUS.BEGUN
+        && !teardownClaim.get() && status == STATUS.OPEN;
+  }
+
+  /**
+   * Registers cleanup for the expected partial execution without opening or adopting a transaction.
+   * The owner must retain the returned token while it needs cleanup in embedded mode.
+   */
+  @Nullable public PartialQueryRegistration registerPartialQuery(
+      FrontendTransactionImpl expectedTx, Runnable cleanup) {
+    var queries = partialQueries;
+    if (queries == null) {
+      synchronized (this) {
+        queries = partialQueries;
+        if (queries == null) {
+          queries = Collections.newSetFromMap(serverMode ? new HashMap<>() : new WeakHashMap<>());
+          partialQueries = queries;
+        }
+      }
+    }
+
+    synchronized (queries) {
+      // Publish the holder before checking admission. End publishes its transaction status
+      // or teardown claim before reading the holder. If end sees no holder, this check sees
+      // end (or a replacement transaction). Otherwise its snapshot takes this same lock.
+      if (!isLivePartialQueryTransaction(expectedTx)) {
+        return null;
+      }
+      var registration = new PartialQueryRegistration(expectedTx, cleanup);
+      queries.add(registration);
+      return registration;
+    }
+  }
+
+  /** Removes only this registration. A successful caller owns the cleanup decision. */
+  public boolean retirePartialQuery(PartialQueryRegistration registration) {
+    var queries = partialQueries;
+    if (queries == null) {
+      return false;
+    }
+    synchronized (queries) {
+      return queries.remove(registration);
+    }
+  }
+
+  public static final class PartialQueryRegistration {
+
+    private final FrontendTransactionImpl transaction;
+    private final Runnable cleanup;
+
+    private PartialQueryRegistration(FrontendTransactionImpl transaction, Runnable cleanup) {
+      this.transaction = transaction;
+      this.cleanup = Objects.requireNonNull(cleanup);
+    }
+  }
+
+  @Nullable private List<PartialQueryRegistration> snapshotPartialQueries() {
+    var queries = partialQueries;
+    if (queries == null) {
+      return null;
+    }
+    var ending = currentTx;
+    synchronized (queries) {
+      if (queries.isEmpty()) {
+        return null;
+      }
+      var snapshot = new ArrayList<PartialQueryRegistration>(queries.size());
+      for (var registration : queries) {
+        if (registration.transaction == ending) {
+          snapshot.add(registration);
+        }
+      }
+      return snapshot;
+    }
+  }
+
   public void closeActiveQueries() {
+    var partialSnapshot = snapshotPartialQueries();
     Throwable first = null;
     // Copy keys and strong values before callbacks can deregister or replace entries.
     for (var entry : new HashMap<>(activeQueries).entrySet()) {
@@ -5217,6 +5333,27 @@ public class DatabaseSessionEmbedded extends ListenerManger<SessionListener>
       } finally {
         // A failed YQL close may not notify its listener. Never retry that snapshot entry.
         activeQueries.remove(entry.getKey(), entry.getValue());
+      }
+    }
+    if (partialSnapshot != null) {
+      for (var registration : partialSnapshot) {
+        // A snapshot is not a claim. Retire before calling out so re-entry or an explicit
+        // retire cannot close this execution again. No registry lock spans a callback.
+        if (!retirePartialQuery(registration)) {
+          continue;
+        }
+        try {
+          registration.cleanup.run();
+        } catch (RuntimeException | Error failure) {
+          if (first == null && failure instanceof RuntimeException) {
+            // Newly reached private cleanup must not prevent transaction listener delivery.
+            LogManager.instance().error(this, "Could not retire the partial query", failure);
+          } else if (first == null) {
+            first = failure;
+          } else if (first != failure) {
+            first.addSuppressed(failure);
+          }
+        }
       }
     }
     if (first instanceof Error error) {

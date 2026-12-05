@@ -1,7 +1,9 @@
 package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded.PartialQueryStartup;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOutputType;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.metadata.PrivatePreparationSchemaScope;
@@ -58,6 +60,7 @@ final class PrivateCandidatePreparation {
     private final @Nullable Boundary boundary;
     private final int admissionVisits;
     private @Nullable InternalExecutionPlan plan;
+    private @Nullable PartialQueryStartup startup;
 
     Prepared(@Nullable Traversal.Admin<?, ?> root, PrivatePrefixDiscovery.Reason reason, int extent,
         boolean cacheHit, Map<Object, Object> bindings, @Nullable Boundary boundary,
@@ -108,6 +111,10 @@ final class PrivateCandidatePreparation {
       return admissionVisits;
     }
 
+    @Nullable PartialQueryStartup startup() {
+      return startup;
+    }
+
     @Nullable InternalExecutionPlan takePlan() {
       var owned = plan;
       plan = null;
@@ -145,12 +152,24 @@ final class PrivateCandidatePreparation {
     if (session == null) {
       return refusal(PrivatePrefixDiscovery.Reason.DISABLED, false);
     }
+    var configuration = session.getConfiguration();
+    boolean partialEnabled = configuration != null && configuration.getValueAsBoolean(
+        GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED);
+    if (!partialEnabled && applicable != null) {
+      return refusal(PrivatePrefixDiscovery.Reason.PARTIAL_DISABLED, false);
+    }
+    // Capture before planning or cache reuse. Neither a resident nor installation selects
+    // the transaction that will execute this invocation.
+    var startup = partialEnabled ? session.capturePartialQueryStartup() : null;
     var cache = GremlinPlanCache.instance(session);
     long generation = cache.getGeneration();
     try (var scope = PrivatePreparationSchemaScope.open(session)) {
       var prepared = prepareCaptured(traversal, policy, safety, session, cache, generation,
-          applicable);
+          applicable, partialEnabled);
       scope.onReleaseFailure(prepared::close);
+      if (prepared.plan() != null && prepared.extent() < traversal.getSteps().size()) {
+        prepared.startup = java.util.Objects.requireNonNull(startup);
+      }
       return prepared;
     }
   }
@@ -166,7 +185,7 @@ final class PrivateCandidatePreparation {
   private Prepared prepareCaptured(Traversal.Admin<?, ?> traversal, Policy policy,
       QuerySafetyAdmission.Result safety, DatabaseSessionEmbedded session,
       GremlinPlanCache cache, long generation,
-      @Nullable Declaration declaration) {
+      @Nullable Declaration declaration, boolean partialEnabled) {
     var inputs = GremlinStepWalker.WalkInputs.capture(traversal);
     if (inputs.polymorphic() == null || inputs.nulls() == null) {
       return refusal(PrivatePrefixDiscovery.Reason.COMPLETE_NATIVE, false);
@@ -203,6 +222,13 @@ final class PrivateCandidatePreparation {
       var resident = cache.getTranslationEntry(key, session);
       if (resident != null && cache.getGeneration() == generation
           && resident.value instanceof GremlinTranslationTemplate.Candidate candidate) {
+        if (!partialEnabled && candidate.translation() != null && candidate.extent() > 0
+            && candidate.extent() < traversal.getSteps().size()) {
+          // Keep the signed resident for a later enabled invocation, without binding or copying it.
+          return refusal(PrivatePrefixDiscovery.Reason.PARTIAL_DISABLED, true, admission.visits());
+        }
+        // Published planless residents already declined full preparation with partial enabled.
+        // They stay native in either mode. Their reasons need not identify where full declined.
         var reused = reuse(traversal, session, extraction, candidate, inputs, admission);
         if (reused != null) {
           if (cache.getGeneration() == generation) {
@@ -214,9 +240,11 @@ final class PrivateCandidatePreparation {
       }
     }
     var outcome = discovery.discover(traversal, policy.cuts()::contains, session, inputs, true,
-        declaration == null ? null : declaration.cut(), admission);
+        declaration == null ? null : declaration.cut(), admission, partialEnabled);
     if (outcome.plan() == null) {
-      if (eligible && outcome.reason() != PrivatePrefixDiscovery.Reason.PLAN_BUILD_FAILURE) {
+      // A full-only refusal does not establish that an enabled invocation would stay native.
+      if (eligible && partialEnabled
+          && outcome.reason() != PrivatePrefixDiscovery.Reason.PLAN_BUILD_FAILURE) {
         GremlinPlanCache.putTranslation(key,
             new GremlinTranslationTemplate.Candidate(-1, outcome.reason(), null),
             session, generation, rejected);

@@ -16,7 +16,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 final class PrivatePrefixDiscovery {
 
   enum Reason {
-    DECLARED_SHAPE, DECLARED_DOMAIN, DECLARED_COMPLETION, SELECTED, DISABLED, MISSING_SAFETY, SAFETY_VETO, FULL_SUPPORTED, COMPLETE_NATIVE, CAPABILITY_DECLINE, REPEAT, SOURCE_STATE, CUT_ADMISSION, FOLD_CUT, ORDER_CUT, MULTI_PLAN, RECORD_IDENTIFIERS, PLAIN, PLAN_BUILD_FAILURE, LABEL_SCOPE, SUFFIX_PATH, SUFFIX_STATE, RUNTIME_KEY, SUFFIX_MATCH, SUFFIX_ORDER, OPAQUE_SUFFIX, PREFIX_SORT, PREFIX_POSITION, LOST_EQUALITY_STATE, OPTIONAL_REDUCTION, OPAQUE_VALUE_BYPASS, NATIVE_MAP_SCOPE, PROPERTY_OUTPUT, MAP_OUTPUT, UNSUPPORTED_OUTPUT
+    DECLARED_SHAPE, DECLARED_DOMAIN, DECLARED_COMPLETION, SELECTED, DISABLED, MISSING_SAFETY, SAFETY_VETO, FULL_SUPPORTED, COMPLETE_NATIVE, CAPABILITY_DECLINE, REPEAT, SOURCE_STATE, CUT_ADMISSION, FOLD_CUT, ORDER_CUT, MULTI_PLAN, RECORD_IDENTIFIERS, PLAIN, PLAN_BUILD_FAILURE, LABEL_SCOPE, SUFFIX_PATH, SUFFIX_STATE, RUNTIME_KEY, SUFFIX_MATCH, SUFFIX_ORDER, OPAQUE_SUFFIX, PREFIX_SORT, PREFIX_POSITION, LOST_EQUALITY_STATE, OPTIONAL_REDUCTION, OPAQUE_VALUE_BYPASS, NATIVE_MAP_SCOPE, PROPERTY_OUTPUT, MAP_OUTPUT, UNSUPPORTED_OUTPUT, PARTIAL_DISABLED
   }
 
   record Outcome(Reason reason, int cut,
@@ -79,12 +79,12 @@ final class PrivatePrefixDiscovery {
   Outcome discover(Traversal.Admin<?, ?> traversal, @Nullable IntPredicate admittedCut,
       DatabaseSessionEmbedded session, GremlinStepWalker.WalkInputs inputs, boolean prepareFull) {
     return discover(traversal, admittedCut, session, inputs, prepareFull, null,
-        new SuffixAdmissionFacts(traversal));
+        new SuffixAdmissionFacts(traversal), true);
   }
 
   Outcome discover(Traversal.Admin<?, ?> traversal, @Nullable IntPredicate admittedCut,
       DatabaseSessionEmbedded session, GremlinStepWalker.WalkInputs inputs, boolean prepareFull,
-      @Nullable Integer declaredCut, SuffixAdmissionFacts admission) {
+      @Nullable Integer declaredCut, SuffixAdmissionFacts admission, boolean partialEnabled) {
     if (PrivatePreparationSchemaScope.schemaFor(session) != inputs.schema()
         || !PrivatePreparationSchemaScope.isActive(session)) {
       throw new IllegalStateException("Captured inputs require their private schema scope");
@@ -93,13 +93,13 @@ final class PrivatePrefixDiscovery {
     if (inputs.polymorphic() == null || inputs.nulls() == null || !traversal.isRoot()) {
       return refused(Reason.COMPLETE_NATIVE);
     }
-    var completions = new TreeSet<Integer>();
+    var completions = partialEnabled ? new TreeSet<Integer>() : null;
     // Keep the refused step visible. Truncating here would incorrectly settle a deferred hop.
-    var full = recognition.walk(traversal, inputs, completions::add);
+    var full = recognition.walk(traversal, inputs, completions == null ? null : completions::add);
     if (PartialSourceState.repeat(traversal)) {
       return refused(Reason.REPEAT);
     }
-    if (declaredCut != null) {
+    if (completions != null && declaredCut != null) {
       return exact(traversal, session, inputs, completions, declaredCut, admission);
     }
     if (full != null && traversal.getSteps().stream().allMatch(RootStepAdmission::admits)) {
@@ -113,6 +113,9 @@ final class PrivatePrefixDiscovery {
         return refused(Reason.RECORD_IDENTIFIERS);
       }
       return build(session, full, traversal.getSteps().size(), Reason.FULL_SUPPORTED, inputs);
+    }
+    if (completions == null) {
+      return refused(Reason.PARTIAL_DISABLED);
     }
     if (QuerySafetyAdmission.stored(traversal).oneBulk()
         || PartialSourceState.configured(traversal)) {
