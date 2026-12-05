@@ -644,6 +644,30 @@ public class LockFreeReadCacheFileOpsTest {
     Assert.assertEquals("cache must remain empty", 0, readCache.getUsedMemory());
   }
 
+  @Test
+  public void commitDropPurgesOnlyTheNormalizedFileBeforeForwardingTheEndPosition()
+      throws IOException {
+    var write = frameWriteCache();
+    when(write.getId()).thenReturn(7);
+    long id = com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache
+        .composeFileId(7, 80);
+    long otherId = com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache
+        .composeFileId(7, 81);
+    var dropped = cachePage(write, id, 1);
+    var other = cachePage(write, otherId, 1);
+    var endLsn = new LogSequenceNumber(5, 20);
+    doAnswer(call -> {
+      assertEvicted(dropped);
+      assertCached(other, write);
+      return null;
+    }).when(write).deleteFile(id, endLsn);
+
+    readCache.deleteFile(80, write, endLsn);
+
+    verify(write).deleteFile(id, endLsn);
+    verify(write, never()).deleteFile(anyLong());
+  }
+
   // ---- shrinkFile ----
 
   /**

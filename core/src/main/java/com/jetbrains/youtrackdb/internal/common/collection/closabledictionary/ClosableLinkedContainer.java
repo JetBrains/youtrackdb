@@ -272,20 +272,30 @@ public class ClosableLinkedContainer<K, V extends ClosableItem> {
    * @return Removed item.
    */
   @Nullable public V remove(K key) {
+    return remove(key, () -> {
+    });
+  }
+
+  /**
+   * Runs a lifecycle step once the key is absent, before draining the LRU buffer. Draining
+   * can run other entries' eviction work, so it must not interrupt the lifecycle step.
+   */
+  @Nullable public V remove(K key, Runnable afterUnregister) {
     final var removed = data.remove(key);
-
-    if (removed != null) {
-      var preStatus = removed.makeRetired();
-
-      if (ClosableEntry.isOpen(preStatus)) {
-        countClosedFiles();
-      }
-
-      logRemoved(removed);
-      return removed.get();
+    if (removed == null) {
+      afterUnregister.run();
+      return null;
     }
 
-    return null;
+    var preStatus = removed.makeRetired();
+    if (ClosableEntry.isOpen(preStatus)) {
+      countClosedFiles();
+    }
+
+    enqueueWrite(new LogRemoved(removed));
+    afterUnregister.run();
+    tryToDrainBuffers();
+    return removed.get();
   }
 
   /**
@@ -748,24 +758,19 @@ public class ClosableLinkedContainer<K, V extends ClosableItem> {
   }
 
   /**
-   * Remove LRU entry from the LRU list.
-   *
-   * @param entry LRU entry.
-   */
-  private void logRemoved(ClosableEntry<K, V> entry) {
-    afterWrite(new LogRemoved(entry));
-  }
-
-  /**
    * Method is used to log operations which change content of the container. Such changes should be
    * flushed immediately to update content of LRU list.
    *
    * @param task Task which contains code is used to manipulate LRU list
    */
   private void afterWrite(Runnable task) {
+    enqueueWrite(task);
+    tryToDrainBuffers();
+  }
+
+  private void enqueueWrite(Runnable task) {
     stateBuffer.add(task);
     drainStatus.lazySet(DrainStatus.REQUIRED);
-    tryToDrainBuffers();
   }
 
   /**

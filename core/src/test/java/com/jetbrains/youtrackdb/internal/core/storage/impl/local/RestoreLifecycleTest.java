@@ -10,13 +10,20 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YouTrackDB;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
+import com.jetbrains.youtrackdb.internal.LogRecordCollector;
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
@@ -29,9 +36,11 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
 import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.BootstrapMetadataTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity;
@@ -45,12 +54,14 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.WalTestUtils;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.TestPageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
@@ -60,7 +71,11 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
+import java.nio.channels.AsynchronousFileChannel;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -69,6 +84,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Level;
 import java.util.stream.Stream;
 import javax.annotation.Nonnull;
 import org.apache.commons.collections4.IteratorUtils;
@@ -1539,6 +1555,133 @@ public class RestoreLifecycleTest {
     }
   }
 
+  @Test(timeout = 120_000)
+  public void inPlaceRestoreUnlinksCoveredDropBeforeRestoringContents() throws Exception {
+    assertInPlaceRestoreDeferredDrop(true);
+  }
+
+  @Test(timeout = 120_000)
+  public void inPlaceRestoreRefusesUncoveredDropWithoutChangingPageOrBootstrapBytes()
+      throws Exception {
+    assertInPlaceRestoreDeferredDrop(false);
+  }
+
+  private void assertInPlaceRestoreDeferredDrop(boolean covered) throws Exception {
+    // Keep periodic maintenance outside the test timeout. Backup can rotate the WAL, so also
+    // disable checkpoint requests from segment rotation and the WAL size limit.
+    final var config = YouTrackDBConfig.builder()
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL, 3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_COLLECTION_GC_PAUSE_INTERVAL,
+            3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT, false)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_MAX_SIZE, -1)
+        .build();
+    try (var manager = openManager()) {
+      try (var scope = StorageBirthTestSupport.selectBirthFormat(
+          manager, SOURCE, StorageFormat.LAYOUT_28)) {
+        createSourceDatabase(manager, "restored", config);
+      }
+      final var storage = (DiskStorage) storageOf(manager, SOURCE);
+      assertNotNull(storage.fullBackup(backupPath));
+      final var cache = storage.getWriteCache();
+      cache.pauseBackgroundFlush();
+      final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9459);
+      // Materialize a page created after the backup so the drop has a raw path and image.
+      final var id = writeBackupPages(manager, storage, identity, true, 42);
+      cache.flush(id);
+      final var rootPath = databasesPath.resolve(SOURCE);
+      final var path = rootPath.resolve(PageFileNames.layout28DiskName(identity));
+      final var original = Files.readAllBytes(path);
+      final var dropEnd = new LogSequenceNumber(Long.MAX_VALUE - 1, 10);
+      cache.deleteFile(id, dropEnd);
+      assertFalse(cache.exists(id));
+      final var lineage = storage.getStorageLineageIdentity();
+
+      // Drain pending WAL writes before any inventory read. The synthetic drop remains uncovered.
+      final var realWal = storage.writeAheadLog;
+      realWal.flush();
+      // Control the position reported to the cache when restore explicitly forces the WAL.
+      final var wal = mock(WriteAheadLog.class, org.mockito.AdditionalAnswers.delegatesTo(realWal));
+      final var flushed = new java.util.concurrent.atomic.AtomicReference<LogSequenceNumber>();
+      final var firstForce = new java.util.concurrent.atomic.AtomicBoolean(true);
+      org.mockito.Mockito.doAnswer(call -> flushed.get()).when(wal).getFlushedLsn();
+      org.mockito.Mockito.doAnswer(call -> {
+        if (firstForce.getAndSet(false)) {
+          assertEquals("The preflight force must precede lineage replacement", lineage,
+              storage.getStorageLineageIdentity());
+          assertTrue(Files.exists(path));
+        }
+        realWal.flush();
+        if (covered) {
+          flushed.set(dropEnd);
+        }
+        return null;
+      }).when(wal).flush();
+      final var walField = cache.getClass().getDeclaredField("writeAheadLog");
+      walField.setAccessible(true);
+      walField.set(cache, wal);
+      WriteCache restoreCache = cache;
+      try {
+        if (covered) {
+          // The original cache is paused. Observe the first inventory read on the restore cache.
+          final var observedCache = org.mockito.Mockito.spy(cache);
+          final var inventoryRead = new java.util.concurrent.atomic.AtomicBoolean();
+          org.mockito.Mockito.doAnswer(call -> {
+            if (!inventoryRead.getAndSet(true)) {
+              assertFalse("Unlink must precede the restore inventory read", Files.exists(path));
+            }
+            return call.callRealMethod();
+          }).when(observedCache).files();
+          restoreCache = observedCache;
+          storage.writeCache = observedCache;
+          storage.restoreFromBackup(backupPath, null);
+          assertTrue(inventoryRead.get());
+          assertFalse(Files.exists(path));
+          assertNotEquals(lineage, storage.getStorageLineageIdentity());
+        } else {
+          final var inventory = restoreTargetInventory(rootPath);
+          final var before = new java.util.HashMap<Path, byte[]>();
+          for (var entry : inventory) {
+            final var name = entry.getFileName().toString();
+            if (PageFileNames.parseLayout28DiskName(name).isPresent()
+                || name.matches("storage-bootstrap-[0-2]\\.bsm")
+                || name.equals("storage-bootstrap.bsml")) {
+              before.put(entry, Files.readAllBytes(rootPath.resolve(entry)));
+            }
+          }
+          final var walDirectory = Path.of("walIncrementalBackupRestoreDirectory");
+          assertFalse(inventory.contains(walDirectory));
+          assertTrue(before.containsKey(Path.of("storage-bootstrap-0.bsm")));
+          assertTrue(before.containsKey(Path.of("storage-bootstrap-1.bsm")));
+          assertTrue(before.keySet().stream()
+              .filter(entry -> PageFileNames.parseLayout28DiskName(entry.toString()).isPresent())
+              .count() > 1);
+          final var failure = assertThrows(
+              com.jetbrains.youtrackdb.internal.core.exception.StorageException.class,
+              () -> storage.restoreFromBackup(backupPath, null));
+          assertTrue(failure.getCause().getMessage().contains("drop is still hidden"));
+          assertEquals(inventory, restoreTargetInventory(rootPath));
+          for (var entry : before.entrySet()) {
+            assertArrayEquals(entry.getKey().toString(), entry.getValue(),
+                Files.readAllBytes(rootPath.resolve(entry.getKey())));
+          }
+          assertArrayEquals(original, Files.readAllBytes(path));
+          assertEquals(lineage, storage.getStorageLineageIdentity());
+        }
+        org.mockito.Mockito.verify(wal, org.mockito.Mockito.atLeastOnce()).flush();
+      } finally {
+        walField.set(cache, realWal);
+        walField.set(restoreCache, realWal);
+      }
+    }
+  }
+
+  private static List<Path> restoreTargetInventory(Path rootPath) throws IOException {
+    try (var entries = Files.walk(rootPath)) {
+      return entries.map(rootPath::relativize).sorted().toList();
+    }
+  }
+
   /**
    * In-place cross-layout restore refuses after admission without changing authority bytes,
    * lineage, or content. The original target stays usable and accepts another transaction.
@@ -2004,6 +2147,301 @@ public class RestoreLifecycleTest {
           cache.registeredFileId(PageFileNames.layout28(identity)));
       assertFalse(cache.exists(id));
     }
+  }
+
+  @Test
+  public void replayRefusedUnlinkFinalizesDropAndAppliesLaterPageRedo() throws Exception {
+    assertDropRedo(DropRedo.REFUSED);
+  }
+
+  @Test
+  public void replayHandleFreeRefusalFinalizesDropAndAppliesLaterPageRedo() throws Exception {
+    assertDropRedo(DropRedo.HANDLE_FREE);
+  }
+
+  @Test
+  public void replayCloseFailureRepairsHandleAndStopsBeforeLaterPageRedo() throws Exception {
+    assertDropRedo(DropRedo.CLOSE_FAILURE);
+  }
+
+  @Test
+  public void legacyReplayRefusedUnlinkStillStopsBeforeLaterPageRedo() throws Exception {
+    assertDropRedo(DropRedo.LEGACY);
+  }
+
+  @Test
+  public void replayCloseMissingFilePublishesDropWithoutWarningAndAppliesLaterRedo()
+      throws Exception {
+    assertDropRedo(DropRedo.CLOSE_MISSING);
+  }
+
+  @Test
+  public void uncheckedReplayUnlinkRefusalPublishesDropAndAppliesLaterRedo() throws Exception {
+    assertDropRedo(DropRedo.UNCHECKED);
+  }
+
+  @Test
+  public void replayUnlinkErrorRepairsHandleAndStopsBeforeLaterRedo() throws Exception {
+    assertDropRedo(DropRedo.UNLINK_ERROR);
+  }
+
+  private enum DropRedo {
+    REFUSED, HANDLE_FREE, CLOSE_FAILURE, LEGACY, CLOSE_MISSING, UNCHECKED, UNLINK_ERROR
+  }
+
+  private void assertDropRedo(DropRedo scenario) throws Exception {
+    var format = scenario == DropRedo.LEGACY ? StorageFormat.LAYOUT_27 : StorageFormat.LAYOUT_28;
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
+      createSourceDatabase(manager);
+      var storage = storageOf(manager, SOURCE);
+      var cache = (WOWCache) storage.getWriteCache();
+      cache.pauseBackgroundFlush();
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12020);
+      long id = cache.externalFileId(identity.internalId());
+      String name = format == StorageFormat.LAYOUT_28 ? PageFileNames.layout28(identity)
+          : "replay-drop.bin";
+      if (format == StorageFormat.LAYOUT_28) {
+        assertTrue(cache.resolveRecoveryFile(name, id, WriteCache.RecoveryFilePermission.RESTORE));
+      } else {
+        cache.addFile(name, id);
+      }
+      var path = databasesPath.resolve(SOURCE).resolve(cache.nativeFileNameById(id));
+      var files = replayFiles(cache);
+      var unlinks = new AtomicInteger();
+      Throwable refusal = switch (scenario) {
+        case UNCHECKED -> new SecurityException("unlink refused");
+        case UNLINK_ERROR -> new LinkageError("unlink failed");
+        default -> new AccessDeniedException(path.toString());
+      };
+      AsyncFile observed = null;
+      Path retainedBytes = path;
+      if (scenario == DropRedo.HANDLE_FREE) {
+        StorageBirthTestSupport.detachRecoveryIdentity(cache, id);
+        Files.delete(path);
+        Files.createDirectory(path);
+        retainedBytes = Files.writeString(path.resolve("retained"), "leftover contents");
+      } else {
+        var original = (AsyncFile) files.remove(id);
+        observed = mock(AsyncFile.class, withSettings().spiedInstance(original)
+            .defaultAnswer(call -> {
+              if (call.getMethod().getName().equals("unlink")) {
+                unlinks.incrementAndGet();
+                throw refusal;
+              }
+              return call.callRealMethod();
+            }));
+        files.add(id, observed);
+        if (scenario == DropRedo.CLOSE_FAILURE || scenario == DropRedo.CLOSE_MISSING) {
+          failReplayChannelClose(observed, scenario == DropRedo.CLOSE_MISSING
+              ? new NoSuchFileException(path.toString()) : new IOException("close failed"));
+        }
+      }
+      byte[] before = Files.readAllBytes(retainedBytes);
+      var later = new PageFileIdentity(PageFileRole.RECORD_DATA, 12021);
+      long laterId = cache.externalFileId(later.internalId());
+      String laterName = format == StorageFormat.LAYOUT_28 ? PageFileNames.layout28(later)
+          : "replay-later.bin";
+      var laterPath = databasesPath.resolve(SOURCE).resolve(format == StorageFormat.LAYOUT_28
+          ? PageFileNames.layout28DiskName(later) : "replay-later_" + later.internalId() + ".bin");
+      assertFalse(Files.exists(laterPath));
+      List<WriteableWALRecord> records = new ArrayList<>(List.of(
+          new AtomicUnitStartRecord(false, 1), new FileDeletedWALRecord(1, id),
+          new AtomicUnitEndRecord(1, false, null)));
+      var laterPage = appendLaterPage(records, laterName, laterId, 2);
+      // Run the replay loop on a spy so we can observe the failure hook directly.
+      var replay = spy(storage);
+      try (var warnings = LogRecordCollector.attachTo(WOWCache.class);
+          var failures = LogRecordCollector.attachTo(storage.getClass())) {
+        boolean tolerated = scenario == DropRedo.REFUSED || scenario == DropRedo.HANDLE_FREE
+            || scenario == DropRedo.UNCHECKED;
+        boolean completes = tolerated || scenario == DropRedo.CLOSE_MISSING;
+        // Identity replay fails closed on close failures and Errors. Legacy replay returns null.
+        IOException replayFailure = null;
+        LogSequenceNumber position = null;
+        if (!completes && format == StorageFormat.LAYOUT_28) {
+          replayFailure = assertThrows(IOException.class, () -> replayRecords(replay, records));
+          assertTrue(replayFailure.getMessage().contains("WAL replay failed at record"));
+        } else {
+          position = replayRecords(replay, records);
+        }
+        assertArrayEquals(before, Files.readAllBytes(retainedBytes));
+        var unlinkWarnings = warnings.records().stream()
+            .filter(record -> record.getLevel() == Level.WARNING
+                && record.getMessage().contains(path.toString()))
+            .toList();
+        assertEquals(tolerated ? 1 : 0, unlinkWarnings.size());
+        var replayFailures = failures.records().stream()
+            .filter(record -> record.getMessage()
+                .contains("Data restore was paused because of exception"))
+            .toList();
+        assertEquals(scenario == DropRedo.LEGACY ? 1 : 0, replayFailures.size());
+        if (completes) {
+          verify(replay, never()).startupReplayFailed();
+        } else {
+          verify(replay).startupReplayFailed();
+        }
+        if (tolerated) {
+          var warning = unlinkWarnings.getFirst();
+          assertEquals("%s: cannot unlink dropped page file %s (file id %d)"
+              .formatted(cache.getStorageName(), path, id), warning.getMessage());
+          if (scenario == DropRedo.HANDLE_FREE) {
+            assertTrue(warning.getThrown() instanceof DirectoryNotEmptyException);
+          } else {
+            assertSame(refusal, warning.getThrown());
+            assertFalse(observed.isOpen());
+          }
+        }
+        if (completes) {
+          if (scenario == DropRedo.CLOSE_MISSING) {
+            assertFalse(observed.isOpen());
+            verify(observed, never()).open();
+          }
+          assertEquals(records.getLast().getLsn(), position);
+          assertFalse(cache.exists(id));
+          assertFalse(cache.exists(name));
+          assertEquals(Integer.valueOf(-identity.internalId()), cache.registeredFileId(name));
+          assertNull(files.get(id));
+          assertReplayedPage(cache, laterId, laterPath, laterPage);
+        } else {
+          assertNull(position);
+          assertFalse(Files.exists(laterPath));
+          assertFalse(cache.exists(laterId));
+          if (scenario == DropRedo.UNLINK_ERROR) {
+            // The caller wraps writer-task failures. The original Error must reach replay.
+            Throwable failure = replayFailure;
+            while (failure != null && failure != refusal) {
+              failure = failure.getCause();
+            }
+            assertSame(refusal, failure);
+          }
+          if (scenario == DropRedo.CLOSE_FAILURE || scenario == DropRedo.UNLINK_ERROR) {
+            assertSame(observed, files.get(id));
+            assertTrue(observed.isOpen());
+            assertTrue(cache.exists(id));
+            verify(observed).open();
+          } else {
+            assertNull(files.get(id));
+          }
+        }
+        assertEquals(switch (scenario) {
+          case REFUSED, LEGACY, UNCHECKED, UNLINK_ERROR -> 1;
+          default -> 0;
+        }, unlinks.get());
+      } finally {
+        if (scenario == DropRedo.LEGACY && files.get(id) == null) {
+          // Legacy redo keeps the map row but detaches the closed handle on failure.
+          // Restore the handle for the manager's cleanup after observing that result.
+          observed.open();
+          files.add(id, observed);
+        }
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static ClosableLinkedContainer<Long, File> replayFiles(WOWCache cache) throws Exception {
+    var field = WOWCache.class.getDeclaredField("files");
+    field.setAccessible(true);
+    return (ClosableLinkedContainer<Long, File>) field.get(cache);
+  }
+
+  private static void failReplayChannelClose(AsyncFile handle, IOException failure)
+      throws Exception {
+    var field = AsyncFile.class.getDeclaredField("fileChannel");
+    field.setAccessible(true);
+    var realChannel = (AsynchronousFileChannel) field.get(handle);
+    var channel = mock(AsynchronousFileChannel.class);
+    doAnswer(call -> {
+      // Simulate a close that releases its channel but still reports an I/O failure.
+      realChannel.close();
+      field.set(handle, null);
+      throw failure;
+    }).when(channel).close();
+    field.set(handle, channel);
+  }
+
+  @Test
+  public void replayDropsPathlessFileWithoutCreationAndAppliesLaterPageRedo()
+      throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var storage = storageOf(manager, SOURCE);
+      var cache = (WOWCache) storage.getWriteCache();
+      cache.pauseBackgroundFlush();
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12022);
+      var later = new PageFileIdentity(PageFileRole.RECORD_DATA, 12023);
+      long id = cache.externalFileId(identity.internalId());
+      long laterId = cache.externalFileId(later.internalId());
+      var name = PageFileNames.layout28(identity);
+      var directory = databasesPath.resolve(SOURCE);
+      var path = directory.resolve(PageFileNames.layout28DiskName(identity));
+      var laterPath = directory.resolve(PageFileNames.layout28DiskName(later));
+      assertEquals(id, cache.addFile(name, id));
+      assertFalse(Files.exists(path));
+      StorageBirthTestSupport.detachRecoveryIdentity(cache, id);
+      assertFalse(cache.exists(id));
+      assertFalse(Files.exists(laterPath));
+
+      // A transitional creation cannot materialize the path. Drop replay still finalizes it.
+      var original = storage.getReadCache();
+      var observed = mock(ReadCache.class, delegatesTo(original));
+      doAnswer(call -> {
+        assertFalse(cache.exists(id));
+        assertFalse(Files.exists(path));
+        original.deleteFileForReplay(id, cache);
+        assertFalse(Files.exists(path));
+        return null;
+      }).when(observed).deleteFileForReplay(id, cache);
+      storage.readCache = observed;
+      try {
+        List<WriteableWALRecord> records = new ArrayList<>(List.of(
+            new AtomicUnitStartRecord(false, 1), new FileCreatedWALRecord(1, name, id),
+            new AtomicUnitEndRecord(1, false, null), new AtomicUnitStartRecord(false, 2),
+            new FileDeletedWALRecord(2, id), new AtomicUnitEndRecord(2, false, null)));
+        var laterPage = appendLaterPage(records, PageFileNames.layout28(later), laterId, 3);
+        var position = replayRecords(storage, records);
+        assertEquals(records.getLast().getLsn(), position);
+        verify(observed).deleteFileForReplay(id, cache);
+        assertFalse(Files.exists(path));
+        assertFalse(cache.exists(id));
+        assertFalse(cache.exists(name));
+        assertEquals(Integer.valueOf(-identity.internalId()), cache.registeredFileId(name));
+        assertReplayedPage(cache, laterId, laterPath, laterPage);
+      } finally {
+        storage.readCache = original;
+      }
+    }
+  }
+
+  private static TestPageOperation appendLaterPage(List<WriteableWALRecord> records,
+      String name, long id, long unit) {
+    var page = new TestPageOperation(0, id, unit, new LogSequenceNumber(-1, -1), 0);
+    records.addAll(List.of(new AtomicUnitStartRecord(false, unit), page,
+        new FileCreatedWALRecord(unit, name, id), new PageAllocatedWALRecord(0, id, unit),
+        new AtomicUnitEndRecord(unit, false, null)));
+    return page;
+  }
+
+  private static LogSequenceNumber replayRecords(AbstractStorage storage,
+      List<WriteableWALRecord> records) throws IOException {
+    for (int i = 0; i < records.size(); i++) {
+      records.get(i).setLsn(new LogSequenceNumber(1, i + 1));
+    }
+    var wal = mockReplayWal(records);
+    when(wal.read(records.getFirst().getLsn(), 1000)).thenReturn(records);
+    when(wal.next(records.getLast().getLsn(), 1000)).thenReturn(List.of());
+    return storage.restoreFrom(wal, records.getFirst().getLsn());
+  }
+
+  private static void assertReplayedPage(WOWCache cache, long id, Path path,
+      TestPageOperation page) throws IOException {
+    cache.flush(id);
+    byte[] bytes = Files.readAllBytes(path);
+    assertEquals(File.HEADER_SIZE + cache.pageSize(), bytes.length);
+    assertEquals(page.getLsn(), DurablePage.getLogSequenceNumber(File.HEADER_SIZE, bytes));
   }
 
   /** A transitional creation leaves present bytes and logical membership unchanged. */
@@ -2829,7 +3267,12 @@ public class RestoreLifecycleTest {
 
   /** Creates a source whose single record identifies the backup used by a restore. */
   private void createSourceDatabase(YouTrackDBImpl youTrackDB, String value) {
-    youTrackDB.create(SOURCE, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
+    createSourceDatabase(youTrackDB, value, YouTrackDBConfig.defaultConfig());
+  }
+
+  private void createSourceDatabase(YouTrackDBImpl youTrackDB, String value,
+      YouTrackDBConfig config) {
+    youTrackDB.create(SOURCE, DatabaseType.DISK, config, ADMIN, PASSWORD, ADMIN);
     try (var session = youTrackDB.open(SOURCE, ADMIN, PASSWORD)) {
       session.getMetadata().getSchema().createClass(RECORD_CLASS);
       session.begin();

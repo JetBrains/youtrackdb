@@ -3,16 +3,26 @@ package com.jetbrains.youtrackdb.internal.core.storage.disk;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBConstants;
+import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
+import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
@@ -22,24 +32,34 @@ import com.jetbrains.youtrackdb.internal.core.index.Index;
 import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexBuildState;
 import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexLifecycle;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.PeriodicFlushTask;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionV2;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.BootstrapMetadataTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.LogicalSequenceFloor;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBootstrapMetadata;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageStartupMetadata;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -798,6 +818,169 @@ public class DiskStorageBootstrapWiringTest {
     }
   }
 
+  @Test(timeout = 60_000)
+  public void layout27UsesMapModeAtFirstCacheSubmissionBeforeLoad() throws Exception {
+    assertInitialCacheSubmission(StorageFormat.LAYOUT_27);
+  }
+
+  @Test(timeout = 60_000)
+  public void layout28UsesIdentityModeAtFirstCacheSubmissionBeforeLoad() throws Exception {
+    assertInitialCacheSubmission(StorageFormat.LAYOUT_28);
+  }
+
+  private void assertInitialCacheSubmission(StorageFormat format) throws Exception {
+    createDiskImage(format);
+    boolean identityMode = format == StorageFormat.LAYOUT_28;
+    var map = directory.resolve(DATABASE).resolve("name_id_map_v3.cm");
+    assertEquals(!identityMode, Files.exists(map));
+    try (var manager = openManager()) {
+      var storage = coldDiskStorage(manager);
+      try (var cleanup = cleanupColdStorage(storage)) {
+        var first = new AtomicReference<InitialCacheSubmission>();
+        observeFirstCacheSubmission(storage, first);
+        storage.open(periodicOpenConfiguration());
+        var observed = first.get();
+        assertNotNull(observed);
+        assertEquals("mode at first submission", identityMode, observed.identityMode());
+        assertFalse("registration load already started", observed.registrationStarted());
+        assertSame(storage.getWriteCache(), observed.cache());
+        assertEquals(format, storage.getStorageFormat());
+        assertNotNull(field(WOWCache.class, "nameIdMapHolderPath").get(observed.cache()));
+        assertThrows(IllegalStateException.class,
+            () -> observed.cache().setStorageFormat(
+                identityMode ? StorageFormat.LAYOUT_27 : StorageFormat.LAYOUT_28));
+      }
+    }
+    assertEquals(!identityMode, Files.exists(map));
+  }
+
+  /** Break DWL open after the real layout 27 map has installed page-file handles. */
+  @Test(timeout = 60_000)
+  public void failedRegistrationLoadStopsCacheAndReleasesHandlesBeforeUnlock() throws Exception {
+    createDiskImage(StorageFormat.LAYOUT_27);
+    try (var manager = openManager()) {
+      var storage = coldDiskStorage(manager);
+      try (var cleanup = cleanupColdStorage(storage)) {
+        assertFailedRegistrationLoad(storage);
+      }
+      try (var session = manager.open(DATABASE, ADMIN, ADMIN)) {
+        assertNotSame(storage, session.getStorage());
+        assertFalse(session.getStorage().getWriteCache().files().isEmpty());
+      }
+    }
+  }
+
+  private static void assertFailedRegistrationLoad(DiskStorage storage) throws Exception {
+    var first = new AtomicReference<InitialCacheSubmission>();
+    observeFirstCacheSubmission(storage, first);
+    var acquiredHandles = new ArrayList<File>();
+    var realReadCache = storage.getReadCache();
+    var observedReadCache = mock(ReadCache.class, delegatesTo(realReadCache));
+    doAnswer(call -> {
+      var cache = (WOWCache) call.getArgument(0);
+      @SuppressWarnings("unchecked")
+      var files = (ClosableLinkedContainer<Long, File>) field(WOWCache.class, "files").get(cache);
+      // The public inventory rejects reads until registration load completes.
+      var registeredIds = (java.util.Map<?, ?>) field(WOWCache.class, "nameIdMap").get(cache);
+      for (var id : registeredIds.values()) {
+        var handle = files.get(cache.externalFileId((Integer) id));
+        if (handle != null && handle.isOpen()) {
+          acquiredHandles.add(handle);
+        }
+      }
+      realReadCache.closeStorage(cache);
+      return null;
+    }).when(observedReadCache).closeStorage(any());
+    field(AbstractStorage.class, "readCache").set(storage, observedReadCache);
+
+    // Sample cleanup at entry to the real metadata close, not just after open returns.
+    var metadataField = field(DiskStorage.class, "startupMetadata");
+    var metadata = spy((StorageStartupMetadata) metadataField.get(storage));
+    metadataField.set(storage, metadata);
+    var cleanedBeforeUnlock = new AtomicBoolean();
+    doAnswer(call -> {
+      var submitted = first.get();
+      // Teardown waits for the cache's current future, which may be a rearm.
+      var future = submitted == null ? null
+          : (Future<?>) field(WOWCache.class, "flushFuture").get(submitted.cache());
+      cleanedBeforeUnlock.set(future != null && future.isDone()
+          && field(WOWCache.class, "stopFlush").getBoolean(submitted.cache())
+          && !acquiredHandles.isEmpty() && acquiredHandles.stream().noneMatch(File::isOpen));
+      return call.callRealMethod();
+    }).when(metadata).close();
+
+    var config = periodicOpenConfiguration();
+    config.setValue(GlobalConfiguration.STORAGE_USE_DOUBLE_WRITE_LOG, true);
+    config.setValue(ContextConfiguration.DOUBLE_WRITE_LOG_NAME, "missing-parent/registration");
+    var failure = assertThrows(RuntimeException.class, () -> storage.open(config));
+    assertTrue(failure.toString(),
+        hasCauseMessage(failure, "missing-parent/registration_0.dwl"));
+    assertTrue("metadata close must follow cache stop and page handle release",
+        cleanedBeforeUnlock.get());
+  }
+
+  private void createDiskImage(StorageFormat format) throws Exception {
+    try (var manager = openManager();
+        var ignored = StorageBirthTestSupport.selectBirthFormat(manager, DATABASE, format)) {
+      manager.create(DATABASE, DatabaseType.DISK, ADMIN, ADMIN, ADMIN);
+    }
+  }
+
+  private DiskStorage coldDiskStorage(YouTrackDBImpl manager) {
+    return (DiskStorage) YouTrackDBEnginesManager.instance().getEngine("disk").createStorage(
+        directory.resolve(DATABASE).toString(), 64L << 20, 64L << 20, Integer.MAX_VALUE,
+        (YouTrackDBInternalEmbedded) manager.internal);
+  }
+
+  private static AutoCloseable cleanupColdStorage(DiskStorage storage) {
+    return () -> {
+      // These cold instances are not manager-owned. Failed open can make shutdown a no-op.
+      try (AutoCloseable shutdown = storage::shutdown) {
+        for (var name : new String[] {"fuzzyCheckpointTask", "recordsGcTask"}) {
+          var task = (Future<?>) field(DiskStorage.class, name).get(storage);
+          if (task != null) {
+            task.cancel(false);
+          }
+        }
+      }
+    };
+  }
+
+  private static ContextConfiguration periodicOpenConfiguration() {
+    var config = new ContextConfiguration();
+    config.setValue(GlobalConfiguration.DISK_WRITE_CACHE_PAGE_FLUSH_INTERVAL, 50);
+    return config;
+  }
+
+  private static void observeFirstCacheSubmission(
+      DiskStorage storage, AtomicReference<InitialCacheSubmission> first) {
+    var taskCache = field(PeriodicFlushTask.class, "WOWCache");
+    var registrationPath = field(WOWCache.class, "nameIdMapHolderPath");
+    storage.beforeFirstCacheSubmissionForTesting = task -> {
+      try {
+        var cache = (WOWCache) taskCache.get(task);
+        first.set(new InitialCacheSubmission(
+            cache, cache.supportsIdentityRecovery(), registrationPath.get(cache) != null));
+      } catch (IllegalAccessException e) {
+        throw new AssertionError(e);
+      }
+    };
+  }
+
+  private static Field field(Class<?> owner, String name) {
+    try {
+      var field = owner.getDeclaredField(name);
+      field.setAccessible(true);
+      return field;
+    } catch (ReflectiveOperationException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  private record InitialCacheSubmission(
+      WOWCache cache, boolean identityMode, boolean registrationStarted) {
+  }
+
   /** A failed open-time indication releases the startup metadata lock for a fresh open. */
   @Test(timeout = 60_000)
   public void failedOpenIndicationClosesMetadataAndPermitsRetry() throws Exception {
@@ -980,13 +1163,30 @@ public class DiskStorageBootstrapWiringTest {
     }
   }
 
-  /** Restore adopts stored progress without rewriting the lifecycle record. */
+  /** Layout 27 restore reuses the map-mode cache and adopts the backed-up progress. */
   @Test
   public void restoreAdoptsProgressWithoutLifecycleRewrite() throws Exception {
+    assertRestoreAdoptsProgress(StorageFormat.LAYOUT_27);
+  }
+
+  /** Map-free layout 28 restore reuses the identity-mode cache and adopts the backed-up progress. */
+  @Test
+  public void layout28RestoreAdoptsProgressWithoutReplacingCache() throws Exception {
+    assertRestoreAdoptsProgress(StorageFormat.LAYOUT_28);
+  }
+
+  private void assertRestoreAdoptsProgress(StorageFormat format) throws Exception {
+    createDiskImage(format);
     var backupDirectory = Files.createDirectory(directory.resolve("backup"));
-    try (var youTrackDB = createDatabase();
+    boolean identityMode = format == StorageFormat.LAYOUT_28;
+    var map = directory.resolve(DATABASE).resolve("name_id_map_v3.cm");
+    assertEquals(!identityMode, Files.exists(map));
+    try (var youTrackDB = openManager();
         var session = youTrackDB.open(DATABASE, ADMIN, ADMIN)) {
-      var storage = (AbstractStorage) session.getStorage();
+      var storage = (DiskStorage) session.getStorage();
+      var cache = (WOWCache) storage.getWriteCache();
+      assertEquals(format, storage.getStorageFormat());
+      assertEquals(identityMode, cache.supportsIdentityRecovery());
       var manager = session.getSharedContext().getIndexManager();
       var index = manager.getIndex("OUser.name");
       var lifecycle =
@@ -1007,6 +1207,10 @@ public class DiskStorageBootstrapWiringTest {
       storage.restoreFromBackup(backupDirectory, null);
       manager.reload(session);
 
+      assertSame(cache, storage.getWriteCache());
+      assertEquals(format, storage.getStorageFormat());
+      assertEquals(identityMode, cache.supportsIdentityRecovery());
+      assertEquals(!identityMode, Files.exists(map));
       assertEquals(storageIdentity, storage.getStorageIdentity());
       assertNotEquals(lineageIdentity, storage.getStorageLineageIdentity());
       assertThrows(IllegalStateException.class, firstHolder::get);

@@ -191,6 +191,24 @@ public interface ReadCache {
 
   void deleteFile(long fileId, WriteCache writeCache) throws IOException;
 
+  /**
+   * Redoes a committed drop in an identity-based layout. The default calls the ordinary delete.
+   * A normal return does not guarantee that the cache physically removed the file.
+   */
+  default void deleteFileForReplay(long fileId, WriteCache writeCache) throws IOException {
+    deleteFile(fileId, writeCache);
+  }
+
+  /**
+   * Applies a drop during commit. The position is the log sequence number of the end record
+   * of the dropping atomic unit. A null position requests immediate deletion. A non-null
+   * position hides the file in the layout 28 disk cache. Other caches delete immediately.
+   */
+  default void deleteFile(long fileId, WriteCache writeCache, LogSequenceNumber dropEndLsn)
+      throws IOException {
+    deleteFile(fileId, writeCache);
+  }
+
   void deleteStorage(WriteCache writeCache) throws IOException;
 
   /**

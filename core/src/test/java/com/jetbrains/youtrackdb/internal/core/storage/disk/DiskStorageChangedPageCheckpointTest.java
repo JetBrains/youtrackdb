@@ -38,6 +38,7 @@ import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock;
 import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
@@ -55,7 +56,13 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTra
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.StartupPerformanceFixture;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.TrackerPerformanceProbe;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageStartupMetadata;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
@@ -2412,6 +2419,59 @@ public class DiskStorageChangedPageCheckpointTest {
   @Test
   public void layout28OpenIgnoresBlockedMapPath() throws Exception {
     assertLayout28BlockedMapOpen(false);
+  }
+
+  @Test
+  public void deletingLayout28StorageSweepsHiddenFileWithoutClosingOtherStorageHandle()
+      throws Exception {
+    final var target = createLayout28Storage("hide-target");
+    final var other = createLayout28Storage("hide-control");
+    final var targetCache = (WOWCache) target.getWriteCache();
+    final var otherCache = (WOWCache) other.getWriteCache();
+    final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 10_000);
+    final long targetId = materializePageFile(targetCache, identity);
+    final long otherId = materializePageFile(otherCache, identity);
+    final var targetPath = folder.getRoot().toPath().resolve(target.getName())
+        .resolve(PageFileNames.layout28DiskName(identity));
+    final var otherPath = folder.getRoot().toPath().resolve(other.getName())
+        .resolve(PageFileNames.layout28DiskName(identity));
+    @SuppressWarnings("unchecked")
+    final var handles = (ClosableLinkedContainer<Long, File>) field(DiskStorage.class, target,
+        "files");
+    final var otherHandle = handles.get(otherId);
+    assertNotNull(otherHandle);
+    targetCache.deleteFile(targetId, new LogSequenceNumber(9, 10));
+    assertTrue(Files.exists(targetPath));
+    assertNotNull(handles.get(targetId));
+
+    manager.drop(target.getName());
+
+    assertFalse(Files.exists(targetPath));
+    assertNull(handles.get(targetId));
+    assertTrue(Files.exists(otherPath));
+    assertSame(otherHandle, handles.get(otherId));
+    assertTrue(otherHandle.isOpen());
+  }
+
+  private DiskStorage createLayout28Storage(String name) throws Exception {
+    try (var birth = StorageBirthTestSupport.selectBirthFormat(manager, name,
+        StorageFormat.LAYOUT_28)) {
+      return createObservedStorage(name);
+    }
+  }
+
+  private static long materializePageFile(WOWCache cache, PageFileIdentity identity)
+      throws IOException {
+    final long id = cache.addFile(PageFileNames.layout28(identity),
+        cache.externalFileId(identity.internalId()));
+    final var page = cache.loadOrAdd(id, 0, false);
+    try {
+      cache.store(id, 0, page);
+    } finally {
+      page.decrementReadersReferrer();
+    }
+    cache.flush(id);
+    return id;
   }
 
   /** Ignoring the map does not absorb a required startup failure or skip cache cleanup. */
