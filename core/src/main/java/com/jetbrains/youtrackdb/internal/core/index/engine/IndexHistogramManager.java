@@ -23,11 +23,13 @@ package com.jetbrains.youtrackdb.internal.core.index.engine;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.comparator.DefaultComparator;
 import com.jetbrains.youtrackdb.internal.common.hash.MurmurHash3;
+import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.BinarySerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.ShortSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.UTF8Serializer;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
@@ -39,13 +41,12 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import java.io.IOException;
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -88,18 +89,6 @@ public class IndexHistogramManager extends StorageComponent {
   static final int MINIMUM_BUCKET_COUNT = 4;
 
   private static final int MURMUR_SEED = 0x9747b28c;
-
-  /** VarHandle for atomic operations on {@link #dirtyMutations}. */
-  private static final VarHandle DIRTY_MUTATIONS;
-
-  static {
-    try {
-      DIRTY_MUTATIONS = MethodHandles.lookup().findVarHandle(
-          IndexHistogramManager.class, "dirtyMutations", long.class);
-    } catch (ReflectiveOperationException e) {
-      throw new ExceptionInInitializerError(e);
-    }
-  }
 
   /**
    * Fixed header payload size in bytes (from NEXT_FREE_POSITION to start of
@@ -146,13 +135,8 @@ public class IndexHistogramManager extends StorageComponent {
    */
   private final int maxBoundaryBytes;
 
-  /**
-   * Committed mutations not yet persisted to the .ixs page. Accessed via
-   * {@link #DIRTY_MUTATIONS} VarHandle for atomic increments — prevents
-   * lost updates when concurrent commits call {@link #applyDelta}.
-   */
-  @SuppressWarnings({"FieldMayBeFinal", "UnusedVariable"}) // accessed via DIRTY_MUTATIONS VarHandle
-  private long dirtyMutations;
+  /** Counts unsaved changes. Clear replaces the counter to discard claims from earlier saves. */
+  private volatile AtomicLong dirtyMutations = new AtomicLong();
 
   /** Prevents concurrent rebalances for the same index. */
   private final AtomicBoolean rebalanceInProgress = new AtomicBoolean(false);
@@ -389,17 +373,18 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   /**
-   * Opens the .ixs file and loads the statistics page into the CHM cache.
-   * Called by the engine during index load.
+   * Opens the .ixs file and publishes its statistics. A file without pages uses new-index
+   * statistics.
    */
-  public void openStatsFile(AtomicOperation op) throws IOException {
+  public void openStatsFile(AtomicOperation op, boolean removeUnusablePage) throws IOException {
     fileId = openFile(op, getFullName(), identity);
-    var snapshot = readSnapshotFromPage(op);
+    var snapshot = physicalSize(op, fileId, PhysicalReadIntent.DEFENSIVE_PRESENCE) == 0
+        ? createEmptySnapshot() : readSnapshotFromPage(op, removeUnusablePage);
     cache.put(engineId, snapshot);
 
     // Proactively check if rebalance is needed after loading
     // (handles the case where mutations accumulated before a crash)
-    DIRTY_MUTATIONS.setRelease(this, 0L);
+    dirtyMutations.set(0L);
   }
 
   /**
@@ -441,8 +426,8 @@ public class IndexHistogramManager extends StorageComponent {
 
   private void closeBlockedStatsFile() {
     try {
-      if (fileId != -1 && (long) DIRTY_MUTATIONS.getAcquire(this) > 0) {
-        flushSnapshotToPage();
+      if (fileId != -1) {
+        flushIfDirtyOrFail();
       }
     } catch (IOException e) {
       logger.error("Failed to flush histogram stats on close for {}",
@@ -631,24 +616,12 @@ public class IndexHistogramManager extends StorageComponent {
     // ConcurrentHashMap.compute returns only after the new value is visible. Publishing first and
     // adding second ensures a flusher that claims this count can also read its snapshot. This method
     // invokes the remap once and adds once, while every declined result returns before this point.
-    long newDirty =
-        (long) DIRTY_MUTATIONS.getAndAdd(this, delta.mutationCount)
-            + delta.mutationCount;
-
-    // Use getAndSet(0) so exactly one thread claims the dirty count and
-    // flushes. Mutations added after the successful remap become part of
-    // this batch or the next batch, depending on which thread claims them.
+    long newDirty = dirtyMutations.addAndGet(delta.mutationCount);
     if (newDirty >= persistBatchSize) {
-      long claimed = (long) DIRTY_MUTATIONS.getAndSet(this, 0L);
-      if (claimed > 0) {
-        try {
-          flushSnapshotToPage();
-        } catch (IOException e) {
-          // Restore the count so the next applyDelta re-triggers the flush.
-          DIRTY_MUTATIONS.getAndAdd(this, claimed);
-          logger.error("Failed to flush histogram stats for {}",
-              getName(), e);
-        }
+      try {
+        flushIfDirtyOrFail();
+      } catch (IOException e) {
+        logger.error("Failed to flush histogram stats for {}", getName(), e);
       }
     }
   }
@@ -1044,20 +1017,25 @@ public class IndexHistogramManager extends StorageComponent {
    * discards histogram, persists empty page to .ixs.
    */
   public void resetOnClear(AtomicOperation op) throws IOException {
-    var emptySnapshot = createEmptySnapshot();
-    if (publish(current -> emptySnapshot) != emptySnapshot) {
-      return;
-    }
-    DIRTY_MUTATIONS.setRelease(this, 0L);
-
-    if (fileId != -1) {
-      var cacheEntry = loadPageForWrite(op, fileId, 0, true);
-      try {
-        var page = new HistogramStatsPage(cacheEntry);
-        page.writeEmpty(serializerId);
-      } finally {
-        releasePageFromWrite(op, cacheEntry);
+    lockExclusive();
+    try {
+      var emptySnapshot = createEmptySnapshot();
+      if (publish(current -> emptySnapshot) != emptySnapshot) {
+        return;
       }
+      dirtyMutations = new AtomicLong();
+
+      if (fileId != -1) {
+        var cacheEntry = loadPageForWrite(op, fileId, 0, true);
+        try {
+          var page = new HistogramStatsPage(cacheEntry);
+          page.writeEmpty(serializerId);
+        } finally {
+          releasePageFromWrite(op, cacheEntry);
+        }
+      }
+    } finally {
+      unlockExclusive();
     }
   }
 
@@ -1068,24 +1046,24 @@ public class IndexHistogramManager extends StorageComponent {
    * uncommitted mutations, using a caller-provided {@link AtomicOperation}.
    * Available for callers that already have an operation context; the
    * checkpoint/shutdown path uses the no-arg {@link #flushIfDirty()} instead.
+   *
+   * <p>The caller must already hold every tree lock of this index that its operation needs.
+   * The save keeps the statistics manager lock until the operation ends.
    */
   public void flushIfDirty(AtomicOperation op) throws IOException {
-    if (detached) {
+    if (detached || fileId == -1 || dirtyMutations.get() == 0) {
       return;
     }
-    long observed = (long) DIRTY_MUTATIONS.getAcquire(this);
-    if (observed > 0 && fileId != -1
-        && DIRTY_MUTATIONS.compareAndSet(this, observed, 0L)) {
-      var snapshot = cache.get(engineId);
-      if (snapshot != null) {
-        try {
-          writeSnapshotToPage(op, snapshot);
-        } catch (IOException e) {
-          // Restore the count so the next flush re-triggers.
-          DIRTY_MUTATIONS.getAndAdd(this, observed);
-          throw e;
-        }
-      }
+    storage.getAtomicOperationsManager().acquireExclusiveLockTillOperationComplete(op, this);
+    if (fileId == -1) {
+      return;
+    }
+    var claim = new SaveClaim();
+    try {
+      saveUnderLock(op, claim);
+    } catch (IOException e) {
+      claim.restore();
+      throw e;
     }
   }
 
@@ -1096,9 +1074,8 @@ public class IndexHistogramManager extends StorageComponent {
    * {@code AbstractStorage.flushDirtyHistograms()} during fuzzy checkpoint,
    * synch, close, and recovery.
    *
-   * <p>Failures are logged but never propagated — histogram persistence is
-   * best-effort and must not block checkpoint or shutdown. The strict variant
-   * {@link #flushIfDirtyOrFail()} reports every failure instead.
+   * <p>This method logs checked failures. The strict variant
+   * {@link #flushIfDirtyOrFail()} propagates them.
    */
   public void flushIfDirty() {
     try {
@@ -1117,26 +1094,14 @@ public class IndexHistogramManager extends StorageComponent {
    * file. The write-ahead log never carries that data, so a swallowed write failure loses that
    * data forever. The durability barrier of storage birth therefore calls this strict variant.
    *
-   * <p>The method restores the dirty-mutation count before the method reports a failure, so the
-   * next flush of this index histogram retries the write. The best-effort variant
-   * {@link #flushIfDirty()} logs the same failure and returns.
+   * <p>On failure, this method restores the claim to the counter the save used.
+   * A clear can replace that counter and discard its unsaved changes.
    *
    * @throws IOException when the write of the index statistics page fails
    */
   public void flushIfDirtyOrFail() throws IOException {
-    if (detached) {
-      return;
-    }
-    long observed = (long) DIRTY_MUTATIONS.getAcquire(this);
-    if (observed > 0
-        && DIRTY_MUTATIONS.compareAndSet(this, observed, 0L)) {
-      try {
-        flushSnapshotToPage(); // creates its own AtomicOperation
-      } catch (IOException e) {
-        // Restore the count so the next checkpoint or applyDelta re-triggers.
-        DIRTY_MUTATIONS.getAndAdd(this, observed);
-        throw e;
-      }
+    if (!detached && dirtyMutations.get() > 0) {
+      flushSnapshotToPage();
     }
   }
 
@@ -1883,7 +1848,7 @@ public class IndexHistogramManager extends StorageComponent {
             return true;
           }));
       if (written) {
-        DIRTY_MUTATIONS.setRelease(this, 0L);
+        dirtyMutations.set(0L);
       }
     } catch (IOException e) {
       if (!published[0] && !detached) {
@@ -1895,7 +1860,7 @@ public class IndexHistogramManager extends StorageComponent {
           unlockExclusive();
         }
       }
-      DIRTY_MUTATIONS.getAndAdd(this, 1);
+      dirtyMutations.incrementAndGet();
       logger.error("Failed to persist rebalanced histogram for {}", getName(), e);
     }
   }
@@ -1964,15 +1929,24 @@ public class IndexHistogramManager extends StorageComponent {
    * Reads the snapshot from the .ixs file. Reads page 0 first; if the
    * HLL page-1 flag is set, also reads page 1 to load the HLL registers.
    */
-  private HistogramSnapshot readSnapshotFromPage(AtomicOperation op)
+  private HistogramSnapshot readSnapshotFromPage(AtomicOperation op, boolean removeUnusablePage)
       throws IOException {
-    HistogramSnapshot snapshot;
+    HistogramSnapshot snapshot = null;
     var cacheEntry = loadPageForRead(op, fileId, 0);
     try {
       var page = new HistogramStatsPage(cacheEntry);
-      snapshot = page.readSnapshot(keySerializer, serializerFactory);
+      // A cached page can carry a failure that recovery reported before this load.
+      if (!removeUnusablePage
+          || (!storage.pageFailedVerificationAtOpen(writeCache.fileNameById(fileId), 0)
+              && !page.hasNoStatisticsImage())) {
+        snapshot = page.readSnapshot(keySerializer, serializerFactory);
+      }
     } finally {
       releasePageFromRead(op, cacheEntry);
+    }
+    if (snapshot == null) {
+      removeFirstPageAtOpen();
+      return createEmptySnapshot();
     }
 
     // Defensive physical-presence probe for the optional HLL page 1. Pages 0 and 1
@@ -2014,9 +1988,23 @@ public class IndexHistogramManager extends StorageComponent {
     return snapshot;
   }
 
+  private void removeFirstPageAtOpen() {
+    var fileName = writeCache.nativeFileNameById(fileId);
+    try {
+      readCache.shrinkFile(fileId, 0, writeCache);
+    } catch (IOException | RuntimeException cause) {
+      var failure = new StorageException(storage.getName(),
+          "Could not remove the first statistics page from file '" + fileName + "'.");
+      failure.initCause(cause);
+      throw failure;
+    }
+    LogManager.instance().warn(this, storage.getName(),
+        "Removed the first statistics page from file '%s' of index '%s'.",
+        fileName, getDisplayName());
+  }
+
   /**
-   * Locks this manager and writes the snapshot in the caller's operation.
-   * Keep checked I/O failures visible to callers that restore their dirty count for retry.
+   * Locks this manager and writes the statistics constructed from entry counts.
    */
   private void writeSnapshotToPage(AtomicOperation op,
       HistogramSnapshot snapshot) throws IOException {
@@ -2056,19 +2044,47 @@ public class IndexHistogramManager extends StorageComponent {
     }
   }
 
-  /** Captures the cached image before admitting a standalone flush. */
   private void flushSnapshotToPage() throws IOException {
+    var claim = new SaveClaim();
+    boolean completed = false;
+    try {
+      storage.getAtomicOperationsManager()
+          .executeInsideAtomicOperation(op -> executeInsideComponentOperation(op,
+              lockedOp -> saveUnderLock(lockedOp, claim)));
+      completed = true;
+    } finally {
+      if (!completed) {
+        claim.restore();
+      }
+    }
+  }
+
+  private void saveUnderLock(AtomicOperation op, SaveClaim claim) throws IOException {
     if (detached) {
       return;
     }
-    var snapshot = cache.get(engineId);
-    if (snapshot == null || fileId == -1) {
-      return;
+    claim.counter = dirtyMutations;
+    claim.count = claim.counter.getAndSet(0);
+    if (claim.count > 0) {
+      var snapshot = cache.get(engineId);
+      if (snapshot != null && fileId != -1) {
+        writeSnapshotUnderLock(op, snapshot);
+      }
     }
+  }
 
-    storage.getAtomicOperationsManager()
-        .executeInsideAtomicOperation(op -> executeInsideComponentOperation(op,
-            lockedOp -> writeSnapshotUnderLock(lockedOp, snapshot)));
+  private static final class SaveClaim {
+
+    private AtomicLong counter;
+    private long count;
+
+    private void restore() {
+      // Completion can release the lock before a failure reaches the save.
+      // Restore only to the counter that this save claimed under the lock.
+      if (count > 0) {
+        counter.addAndGet(count);
+      }
+    }
   }
 
   // ---- Internal: key utilities ----
@@ -2129,7 +2145,7 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   long getDirtyMutations() {
-    return (long) DIRTY_MUTATIONS.getAcquire(this);
+    return dirtyMutations.get();
   }
 
   boolean isRebalanceInProgress() {
@@ -2149,7 +2165,7 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   void setDirtyMutationsForTest(long value) {
-    DIRTY_MUTATIONS.setRelease(this, value);
+    dirtyMutations.set(value);
   }
 
   void resetRebalanceInProgressForTest() {
