@@ -123,6 +123,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 import java.util.zip.CRC32;
 import javax.annotation.Nullable;
 import javax.crypto.BadPaddingException;
@@ -520,9 +521,17 @@ public final class WOWCache extends AbstractWriteCache
 
   // Canonical layout 28 files keep allocation and written extents independent of the maps.
   private LogicalPageFileTable logicalFiles;
+  @Nullable private final StorageFormat diskFormat;
 
-  /** Select the disk layout under storage lifecycle exclusion, before loading registrations. */
+  /** Select the layout for a standalone cache fixture before loading registrations. */
   public void setStorageFormat(StorageFormat format) {
+    if (diskFormat != null) {
+      throw new IllegalStateException("The disk cache layout is bound at construction");
+    }
+    initializeLogicalFiles(format);
+  }
+
+  private void initializeLogicalFiles(@Nullable StorageFormat format) {
     logicalFiles = format == StorageFormat.LAYOUT_28 ? new LogicalPageFileTable() : null;
   }
 
@@ -963,7 +972,7 @@ public final class WOWCache extends AbstractWriteCache
         (Integer) GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT.getDefValue());
   }
 
-  /** The retention limit belongs to this storage, independently of other caches. */
+  /** A standalone cache with an explicit retention limit. */
   public WOWCache(
       final int pageSize,
       final boolean logFileDeletion,
@@ -984,6 +993,36 @@ public final class WOWCache extends AbstractWriteCache
       ExecutorService executor,
       ChangedPageTracker changedPageTracker,
       final int synchronizationLimit) {
+    this(pageSize, logFileDeletion, bufferPool, writeAheadLog, doubleWriteLog, pagesFlushInterval,
+        shutdownTimeout, exclusiveWriteCacheMaxSize, storagePath, storageName, files, id,
+        doubleWriteLogFileName, checksumMode, iv, aesKey, callFsync, executor, changedPageTracker,
+        synchronizationLimit, null, null);
+  }
+
+  /** Binds disk layout and retention before publishing any periodic work. */
+  public WOWCache(
+      final int pageSize,
+      final boolean logFileDeletion,
+      final ByteBufferPool bufferPool,
+      final WriteAheadLog writeAheadLog,
+      final DoubleWriteLog doubleWriteLog,
+      final long pagesFlushInterval,
+      final int shutdownTimeout,
+      final long exclusiveWriteCacheMaxSize,
+      final Path storagePath,
+      final String storageName,
+      final ClosableLinkedContainer<Long, File> files,
+      final int id, String doubleWriteLogFileName,
+      final ChecksumMode checksumMode,
+      final byte[] iv,
+      final byte[] aesKey,
+      final boolean callFsync,
+      ExecutorService executor,
+      ChangedPageTracker changedPageTracker,
+      final int synchronizationLimit,
+      @Nullable StorageFormat diskFormat,
+      @Nullable Consumer<PeriodicFlushTask> beforeFirstSubmission) {
+    this.diskFormat = diskFormat;
     // Reject invalid settings before this cache can schedule any periodic work.
     this.pageRetentionState = new PageRetentionState(
         () -> ((ScheduledThreadPoolExecutorWithLogging) commitExecutor())
@@ -1035,13 +1074,18 @@ public final class WOWCache extends AbstractWriteCache
       this.storageName = storageName;
 
       this.doubleWriteLog = doubleWriteLog;
+      this.executor = executor;
+      // The shared worker may inspect the logical table even before registrations are loaded.
+      initializeLogicalFiles(diskFormat);
 
       if (pagesFlushInterval > 0) {
-        flushFuture =
-            commitExecutor().schedule(
-                new PeriodicFlushTask(this), pagesFlushInterval, TimeUnit.MILLISECONDS);
+        var task = new PeriodicFlushTask(this);
+        // Sample the task before publication. An observer failure must not strand queued work.
+        if (beforeFirstSubmission != null) {
+          beforeFirstSubmission.accept(task);
+        }
+        flushFuture = commitExecutor().schedule(task, pagesFlushInterval, TimeUnit.MILLISECONDS);
       }
-      this.executor = executor;
     } finally {
       filesLock.releaseWriteLock();
     }
