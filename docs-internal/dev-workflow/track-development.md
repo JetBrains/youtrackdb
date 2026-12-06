@@ -6,8 +6,10 @@ This document carries YTDB-specific workflow rules. Draft pull request publishin
 ## Base branch
 
 The default development branch is `develop`, not `main`.
-The `main` branch delivers artifacts. Only a scheduled nightly run that passes every test job
-merges `develop` into `main`.
+The `main` branch delivers artifacts. A scheduled nightly run can advance `main` only to the
+commit that passed every test job in that run. A manual run can do the same only when the
+person starting it enables `merge_to_main`. The option is off by default.
+The merge job fails without updating `main` if current `develop` history lacks the tested commit.
 
 ## Branch, title, and template conventions
 
@@ -310,10 +312,16 @@ Manual runs run the full integration suite.
 After a build-relevant push to `develop`, the pull request workflow runs unit tests before
 integration tests. The integration phase runs the integration tests of all modules.
 Both phases run on Linux x86 with JDK 21 and 25 on Hetzner servers.
-The nightly build runs on the schedule or on a manual start. It runs unit tests and
-integration tests on Linux x86, Linux Arm and Windows for both JDK versions.
+The nightly build starts only from `develop`, on the schedule or on a manual start.
+It runs unit tests and integration tests on Linux x86, Linux Arm and Windows for both JDK versions.
+The deploy job publishes after every test job passes. It fails without publishing if current
+`develop` history lacks the tested commit.
 A scheduled run skips tests if an earlier scheduled run passed for the same commit.
 Every nightly test job uses disk storage.
+The runner migration contract pins the nightly workflow bytes with `NIGHTLY_SOURCE_SHA256`.
+On a step `uses:` line, the version token after the first `@` may change without updating the pin.
+The token must be nonempty and contain only printable ASCII with no spaces.
+The optional trailing ` # v...` version comment may also change without updating the pin.
 
 The Maven Failsafe plugin runs integration tests in Java virtual machines (JVMs).
 The Maven property `it.storage.callFsync` controls storage file synchronization (fsync) in
