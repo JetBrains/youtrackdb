@@ -10,6 +10,7 @@ import static org.junit.Assert.assertTrue;
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
+import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
 import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
@@ -17,6 +18,8 @@ import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupExcepti
 import com.jetbrains.youtrackdb.internal.core.gremlin.BackupForceCapability;
 import com.jetbrains.youtrackdb.internal.core.gremlin.BackupTailReadCapability;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerCheckpointTest;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
+import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
@@ -191,8 +194,9 @@ public class IncrementalBackupExtensionTest {
       var refusal =
           assertThrows(UnsupportedBackupException.class, () -> storage.backup(backupPath));
 
-      assertTrue(refusal.getMessage(), refusal.getMessage().contains("version 8"));
-      assertTrue(refusal.getMessage(), refusal.getMessage().contains("versions 3, 4, 5, 6, and 7"));
+      assertTrue(refusal.getMessage(), refusal.getMessage().contains("version 9"));
+      assertTrue(refusal.getMessage(),
+          refusal.getMessage().contains("versions 3, 4, 5, 6, 7, and 8"));
       assertEquals("no existing file may change", contentBeforeBackup, unitContent());
     }
   }
@@ -491,7 +495,8 @@ public class IncrementalBackupExtensionTest {
           () -> storage.backup(backupPath));
 
       assertTrue(refusal.getMessage(), refusal.getMessage().contains("version 2"));
-      assertTrue(refusal.getMessage(), refusal.getMessage().contains("versions 3, 4, 5, 6, and 7"));
+      assertTrue(refusal.getMessage(),
+          refusal.getMessage().contains("versions 3, 4, 5, 6, 7, and 8"));
       assertEquals(
           "the refused backup must keep every existing unit unchanged",
           contentBeforeBackup,
@@ -519,7 +524,8 @@ public class IncrementalBackupExtensionTest {
           () -> storage.backup(backupPath));
 
       assertTrue(refusal.getMessage(), refusal.getMessage().contains("version 1"));
-      assertTrue(refusal.getMessage(), refusal.getMessage().contains("versions 3, 4, 5, 6, and 7"));
+      assertTrue(refusal.getMessage(),
+          refusal.getMessage().contains("versions 3, 4, 5, 6, 7, and 8"));
       assertEquals("the refused backup keeps every unit", original, unitContent());
     }
   }
@@ -3259,6 +3265,176 @@ public class IncrementalBackupExtensionTest {
     }
   }
 
+  @Test
+  public void layout28FullAndIncrementStoreLogicalLengthsAndRestoreBothRecords() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      var storage = createSourceDatabase(manager);
+      var cache = (WOWCache) storage.getWriteCache();
+      var pending = new PageFileIdentity(PageFileRole.RECORD_DATA, 12011);
+      var pendingName = PageFileNames.layout28(pending);
+      var pendingPath =
+          databasesPath.resolve(SOURCE).resolve(PageFileNames.layout28DiskName(pending));
+      cache.pauseBackgroundFlush();
+      try {
+        // A real atomic write publishes a logical extent without a materialized file.
+        storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
+          long id = op.addFile(pendingName, false);
+          var page = op.allocatePageForWrite(id, 0);
+          try {
+            new PaginatedCollectionStateV2(page).setFileSize(42);
+          } finally {
+            op.releasePageFromWrite(page);
+          }
+        });
+        assertFalse(Files.exists(pendingPath));
+        var full =
+            backupPath.resolve(backupWithPendingExtent(storage, cache, pending, pendingPath));
+        var entries = assertWriterEntryEncoding(full, storage, 8);
+        assertEquals(cache.pageSize(),
+            LongSerializer.deserializeLiteral(entries.get(pendingName), 8));
+      } finally {
+        cache.resumeBackgroundFlush();
+      }
+      try (var session = manager.open(SOURCE, ADMIN, PASSWORD)) {
+        session.begin();
+        session.newEntity(RECORD_CLASS).setProperty("value", "increment only");
+        session.commit();
+      }
+      var increment = backupPath.resolve(storage.backup(backupPath));
+      assertWriterEntryEncoding(increment, storage, 8);
+      assertEquals(2, unitNames().size());
+
+      manager.internal.restore("lengthChainRestore", backupPath.toString(), null, null);
+      try (var session = manager.open("lengthChainRestore", ADMIN, PASSWORD);
+          var rows = session.query("select from " + RECORD_CLASS)) {
+        assertEquals(List.of("backed up", "increment only"),
+            rows.stream().<String>map(row -> row.getProperty("value")).sorted().toList());
+      }
+    }
+  }
+
+  private String backupWithPendingExtent(AbstractStorage storage, WOWCache cache,
+      PageFileIdentity pending, Path pendingPath) throws Exception {
+    long id = cache.externalFileId(pending.internalId());
+    var observed = new java.util.concurrent.atomic.AtomicBoolean();
+    var sampling = org.mockito.Mockito.mock(
+        com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.class,
+        org.mockito.AdditionalAnswers.delegatesTo(cache));
+    org.mockito.Mockito.doAnswer(call -> {
+      long extent = cache.physicalSizeForBackupSnapshot(id);
+      if (observed.compareAndSet(false, true)) {
+        assertFalse("the file must be absent at the writer's extent sample",
+            Files.exists(pendingPath));
+        assertEquals(1, extent);
+      }
+      return extent;
+    }).when(sampling).physicalSizeForBackupSnapshot(id);
+    var field = AbstractStorage.class.getDeclaredField("writeCache");
+    field.setAccessible(true);
+    field.set(storage, sampling);
+    try {
+      var full = storage.fullBackup(backupPath);
+      assertTrue("the writer must sample the pending file", observed.get());
+      return full;
+    } finally {
+      field.set(storage, cache);
+    }
+  }
+
+  @Test
+  public void layout27WriterKeepsVersionSevenAndIdOnlyPrefixesThatRestore() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_27)) {
+      var storage = createSourceDatabase(manager);
+      var full = backupPath.resolve(storage.fullBackup(backupPath));
+      assertWriterEntryEncoding(full, storage, 7);
+      manager.internal.restore("legacyEntryRestore", backupPath.toString(), null, null);
+      try (var session = manager.open("legacyEntryRestore", ADMIN, PASSWORD);
+          var rows = session.query("select from " + RECORD_CLASS)) {
+        assertEquals("backed up", rows.next().getProperty("value"));
+        assertFalse(rows.hasNext());
+      }
+    }
+  }
+
+  private static Map<String, byte[]> assertWriterEntryEncoding(Path unit, AbstractStorage storage,
+      int version) throws IOException {
+    assertEquals(version, BackupUnitFiles.formatVersion(unit));
+    var entries = BackupUnitFiles.archiveEntries(unit);
+    int pageSize = storage.getWriteCache().pageSize();
+    int prefixSize = version == 8 ? 16 : 8;
+    int recordSize = 8 + pageSize;
+    for (var file : storage.getWriteCache().files().keySet()) {
+      var bytes = entries.get(file);
+      assertNotNull(file, bytes);
+      assertTrue(file, bytes.length >= prefixSize);
+      assertEquals(file, 0, (bytes.length - prefixSize) % recordSize);
+      if (version == 8) {
+        long length = LongSerializer.deserializeLiteral(bytes, 8);
+        assertTrue(file, length >= 0);
+        assertEquals(file, 0, length % pageSize);
+        for (int offset = prefixSize; offset < bytes.length; offset += recordSize) {
+          long page = LongSerializer.deserializeNative(bytes, offset);
+          assertTrue(file + " page " + page + " in " + unit,
+              page >= 0 && page < length / pageSize);
+        }
+      }
+    }
+    return entries;
+  }
+
+  @Test
+  public void layout28ZeroLengthKeepsNewAndAlreadyEmptyFilesWithoutWalEvidence() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      var storage = createSourceDatabase(manager);
+      var cache = storage.getWriteCache();
+      var existing = new PageFileIdentity(PageFileRole.RECORD_DATA, 12012);
+      var created = new PageFileIdentity(PageFileRole.RECORD_DATA, 12013);
+      var existingName = PageFileNames.layout28(existing);
+      var createdName = PageFileNames.layout28(created);
+
+      // These direct cache registrations do not emit WAL records. Only the file entries can
+      // create these files during restore, and replay cannot add or discard any of their pages.
+      var before = storage.getWALInstance().end();
+      cache.addFile(existingName, cache.externalFileId(existing.internalId()));
+      assertEquals(before, storage.getWALInstance().end());
+      var full = backupPath.resolve(storage.fullBackup(backupPath));
+      var fullEntries = BackupUnitFiles.archiveEntries(full);
+      assertZeroLengthEntry(fullEntries, existingName);
+      assertFalse(fullEntries.containsKey(createdName));
+
+      before = storage.getWALInstance().end();
+      cache.addFile(createdName, cache.externalFileId(created.internalId()));
+      assertEquals(before, storage.getWALInstance().end());
+      var increment = backupPath.resolve(storage.backup(backupPath));
+      assertEquals(8, BackupUnitFiles.formatVersion(increment));
+      var incrementEntries = BackupUnitFiles.archiveEntries(increment);
+      assertZeroLengthEntry(incrementEntries, existingName);
+      assertZeroLengthEntry(incrementEntries, createdName);
+
+      var target = "zeroLengthRestore";
+      manager.internal.restore(target, backupPath.toString(), null, null);
+      var restored = ((YouTrackDBInternalEmbedded) manager.internal).getStorage(target);
+      var restoredCache = restored.getWriteCache();
+      for (var file : List.of(existingName, createdName)) {
+        assertTrue(file, restoredCache.exists(file));
+        assertEquals(file, 0, restoredCache.getFilledUpTo(restoredCache.fileIdByName(file)));
+      }
+    }
+  }
+
+  private static void assertZeroLengthEntry(Map<String, byte[]> entries, String name) {
+    var bytes = entries.get(name);
+    assertNotNull(name, bytes);
+    assertEquals(name, 16, bytes.length);
+    assertEquals(name, 0, LongSerializer.deserializeLiteral(bytes, 8));
+  }
+
   /** Missing leading and interior records become blank pages, not shifted or copied neighbors. */
   @Test
   public void layout28SparseArchiveRestoresExactPagesAndBlankGaps() throws Exception {
@@ -3315,7 +3491,7 @@ public class IncrementalBackupExtensionTest {
       }
       long keptPages = java.util.stream.LongStream.range(0, 4)
           .filter(page -> !drop.test(page)).count();
-      assertEquals(8 + keptPages * (8 + pageSize), rebuilt.get(name).length);
+      assertEquals(16 + keptPages * (8 + pageSize), rebuilt.get(name).length);
       // The public drop closes all source handles and removes the physical target before restore.
       // No assertion constrains when restore creates the replacement.
       if (target.equals(SOURCE)) {
@@ -3490,6 +3666,64 @@ public class IncrementalBackupExtensionTest {
       }
       writeEvidencePage(storage, evidence, 93, 9093);
       measuredEvidenceBackup(storage, backupPath, evidence, 128, List.of(93L));
+    }
+  }
+
+  /** An incremental entry keeps the sampled length even when the file grows before copying. */
+  @Test
+  public void layout28IncrementUsesFirstExtentForLengthAndPageCopy() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      var storage = createSourceDatabase(manager);
+      var cache = storage.getWriteCache();
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12010);
+      var name = PageFileNames.layout28(identity);
+      long id = cache.addFile(name, cache.externalFileId(identity.internalId()));
+      writeEvidencePage(storage, id, 0, 100);
+      var full = storage.fullBackup(backupPath);
+      addOneRecord(manager);
+      writeEvidencePage(storage, id, 0, 200);
+      markTracker(tracker(storage), identity.internalId(), 0);
+      // A candidate at the sampled bound must stay out even if it exists by copy time.
+      markTracker(tracker(storage), identity.internalId(), 1);
+
+      var grew = new java.util.concurrent.atomic.AtomicBoolean();
+      var sampling = org.mockito.Mockito.mock(
+          com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.class,
+          org.mockito.AdditionalAnswers.delegatesTo(cache));
+      org.mockito.Mockito.doAnswer(call -> {
+        long file = call.getArgument(0);
+        long bound = cache.physicalSizeForBackupSnapshot(file);
+        if (file == id && grew.compareAndSet(false, true)) {
+          assertEquals(1, bound);
+          writeEvidencePage(storage, id, 1, 300);
+          assertEquals(2, cache.physicalSizeForBackupSnapshot(id));
+        }
+        return bound;
+      }).when(sampling).physicalSizeForBackupSnapshot(org.mockito.ArgumentMatchers.anyLong());
+
+      var cacheField = AbstractStorage.class.getDeclaredField("writeCache");
+      cacheField.setAccessible(true);
+      cacheField.set(storage, sampling);
+      String increment;
+      try {
+        increment = storage.backup(backupPath);
+      } finally {
+        cacheField.set(storage, cache);
+      }
+      assertTrue("the file must grow after the first extent sample", grew.get());
+      assertEquals(List.of(full, increment), unitNames());
+      assertEquals(1, inspectUnit(increment, storage.getUuid()).metadata().sequenceNumber());
+      var path = backupPath.resolve(increment);
+      assertEquals(8, BackupUnitFiles.formatVersion(path));
+      var entry = BackupUnitFiles.archiveEntries(path).get(name);
+      assertNotNull(name, entry);
+      assertEquals("the entry must store the first extent in bytes", cache.pageSize(),
+          LongSerializer.deserializeLiteral(entry, 8));
+      assertEquals("only the updated page below the sampled extent may be copied",
+          16 + Long.BYTES + cache.pageSize(), entry.length);
+      assertEquals(0, LongSerializer.deserializeNative(entry, 16));
     }
   }
 
@@ -4528,6 +4762,7 @@ public class IncrementalBackupExtensionTest {
   private final class CountingTailSupplier
       implements Function<String, InputStream>, BackupTailReadCapability {
     private String failUnit;
+    private boolean rejectFullReads;
     private long fileBytesRead;
     private int fullStreamsOpened;
 
@@ -4547,6 +4782,9 @@ public class IncrementalBackupExtensionTest {
     @Override
     public InputStream apply(String name) {
       fullStreamsOpened++;
+      if (rejectFullReads) {
+        throw new IllegalStateException("Unexpected complete read of " + name);
+      }
       try {
         return Files.newInputStream(backupPath.resolve(name));
       } catch (IOException e) {
@@ -4818,6 +5056,176 @@ public class IncrementalBackupExtensionTest {
     }
   }
 
+  @Test
+  public void wrongHeadPairsRefuseExtensionWithEitherContentHash() throws Exception {
+    for (var layout : StorageFormat.values()) {
+      try (var manager = openManager();
+          var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, layout)) {
+        var storage = createSourceDatabase(manager);
+        storage.fullBackup(backupPath);
+        addOneRecord(manager);
+        var name = storage.backup(backupPath);
+        var unit = backupPath.resolve(name);
+        int wrongVersion = layout == StorageFormat.LAYOUT_28 ? 7 : 8;
+        BackupUnitFiles.rewritePageSizeTailVersion(unit, wrongVersion);
+        assertExtensionRefusesPair(storage, name, wrongVersion);
+        breakContentHash(unit);
+        assertExtensionRefusesPair(storage, name, wrongVersion);
+        manager.drop(SOURCE);
+      }
+      for (var name : unitNames()) {
+        Files.delete(backupPath.resolve(name));
+      }
+    }
+  }
+
+  /** A complete tail without a force barrier already proves either pair is invalid. */
+  @Test
+  public void wrongHeadPairsRefuseExtensionWithoutOpeningACompleteStream() throws Exception {
+    for (var layout : StorageFormat.values()) {
+      try (var manager = openManager();
+          var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, layout)) {
+        var storage = createSourceDatabase(manager);
+        storage.fullBackup(backupPath);
+        addOneRecord(manager);
+        var name = storage.backup(backupPath);
+        var unit = backupPath.resolve(name);
+        int version = layout == StorageFormat.LAYOUT_28 ? 7 : 8;
+        BackupUnitFiles.rewritePageSizeTailVersion(unit, version);
+        var bytes = Files.readAllBytes(unit);
+        ByteBuffer.wrap(bytes).putInt(bytes.length - 126 + 8, 0);
+        BackupUnitFiles.repairVersion6Hashes(bytes, true, true);
+        Files.write(unit, bytes);
+
+        var beforeNames = unitNames();
+        var beforeContent = unitContent();
+        var reader = new CountingTailSupplier();
+        reader.rejectFullReads = true;
+        var refusal = assertThrows(UnsupportedBackupException.class,
+            () -> storage.backup(this::unitIterator, reader, this::openOutput, this::removeUnit));
+        assertEquals(UnsupportedBackupException.class, refusal.getClass());
+        assertEquals("The incremental backup of database '" + SOURCE
+            + "' refuses to extend the chain, because the backup unit file " + name
+            + " carries no supported backup header. Backup format version " + version
+            + " is not supported for storage layout " + layout.layoutVersion()
+            + ". Layout 27 requires version 3 to 7. Layout 28 requires version 8."
+            + " This backup keeps every existing backup unit file. Resolve that file, or"
+            + " create a full backup in a new empty location.\r\n\tDB Name=\"" + SOURCE + "\"",
+            refusal.getMessage());
+        assertEquals(0, reader.fullStreamsOpened);
+        assertEquals(beforeNames, unitNames());
+        assertEquals(beforeContent, unitContent());
+        manager.drop(SOURCE);
+      }
+      for (var name : unitNames()) {
+        Files.delete(backupPath.resolve(name));
+      }
+    }
+  }
+
+  @Test
+  public void damagedVersionFourAndFiveLayout28UnitsRefuseAtAndBelowTheHead() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      var storage = createSourceDatabase(manager);
+      var full = storage.fullBackup(backupPath);
+      addOneRecord(manager);
+      var head = storage.backup(backupPath);
+      assertEquals(8, BackupUnitFiles.formatVersion(backupPath.resolve(head)));
+      for (var name : List.of(head, full)) {
+        var unit = backupPath.resolve(name);
+        var original = Files.readAllBytes(unit);
+        for (int version : new int[] {4, 5}) {
+          BackupUnitFiles.rewriteAsVersion(unit, version);
+          breakContentHash(unit);
+          assertExtensionRefusesPair(storage, name, version);
+          Files.write(unit, original);
+        }
+      }
+    }
+  }
+
+  private void assertExtensionRefusesPair(AbstractStorage storage, String name, int version)
+      throws Exception {
+    var before = unitContent();
+    for (Function<String, InputStream> reader : List.<
+        Function<String, InputStream>>of(this::openInput, new CountingTailSupplier())) {
+      var refusal = assertThrows(UnsupportedBackupException.class,
+          () -> storage.backup(this::unitIterator, reader, this::openOutput, this::removeUnit));
+      assertEquals(UnsupportedBackupException.class, refusal.getClass());
+      assertTrue(refusal.getMessage(), refusal.getMessage().contains("backup unit file " + name));
+      assertTrue(refusal.getMessage(), refusal.getMessage().contains(
+          "Backup format version " + version + " is not supported for storage layout "
+              + storage.getStorageFormat().layoutVersion()
+              + ". Layout 27 requires version 3 to 7. Layout 28 requires version 8."));
+      assertEquals(before, unitContent());
+    }
+  }
+
+  /**
+   * A valid v8/layout 28 pair cannot extend a layout 27 source, with either content hash
+   * and through either input supplier.
+   */
+  @Test
+  public void layout27ExtensionKeepsIntactAndDamagedVersionEightUnits() throws Exception {
+    try (var manager = openManager()) {
+      byte[] foreign;
+      try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+          StorageFormat.LAYOUT_28)) {
+        var storage = createSourceDatabase(manager);
+        var full = backupPath.resolve(storage.fullBackup(backupPath));
+        foreign = Files.readAllBytes(full);
+        assertEquals(8, BackupUnitFiles.formatVersion(full));
+        Files.delete(full);
+      }
+      manager.drop(SOURCE);
+      AbstractStorage storage;
+      try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+          StorageFormat.LAYOUT_27)) {
+        storage = createSourceDatabase(manager);
+      }
+      var name = storage.fullBackup(backupPath);
+      var path = backupPath.resolve(name);
+      var own = Files.readAllBytes(path);
+      // Match the source UUID so admission reaches the layout comparison.
+      System.arraycopy(own, own.length - 72, foreign, foreign.length - 72, 16);
+      int tail = foreign.length - 126;
+      ByteBuffer.wrap(foreign).putInt(tail + 8, 0);
+      BackupUnitFiles.repairVersion6Hashes(foreign, true, true);
+      Files.write(path, foreign);
+      assertEquals(DiskStorage.BackupUnitClassification.SUPPORTED,
+          inspectUnit(name, storage.getUuid()).classification());
+
+      for (boolean damaged : new boolean[] {false, true}) {
+        if (damaged) {
+          breakContentHash(path);
+        }
+        var before = unitContent();
+        for (Function<String, InputStream> reader : List.<
+            Function<String, InputStream>>of(this::openInput, new CountingTailSupplier())) {
+          var refusal = assertThrows(UnsupportedBackupException.class,
+              () -> storage.backup(this::unitIterator, reader, this::openOutput, this::removeUnit));
+          assertEquals(UnsupportedBackupException.class, refusal.getClass());
+          assertTrue(refusal.getMessage(), refusal.getMessage().contains(
+              "This backup keeps every existing backup unit file."));
+          var detail = damaged ? "The stored hash code of the file does not match its content."
+              : "The backup unit reports storage layout version 28."
+                  + " The open database reports storage layout version 27."
+                  + " The stored storage layout versions disagree.";
+          assertTrue(refusal.getMessage(), refusal.getMessage().contains(detail));
+          assertEquals(before, unitContent());
+        }
+      }
+    }
+  }
+
+  private static void breakContentHash(Path unit) throws IOException {
+    var bytes = Files.readAllBytes(unit);
+    bytes[bytes.length - 1] ^= 1;
+    Files.write(unit, bytes);
+  }
+
   /**
    * Other-layout units never permit extension or deletion. Exercise tail admission, full
    * fallback, and stream header admission below a valid head for every differing layout.
@@ -4850,7 +5258,8 @@ public class IncrementalBackupExtensionTest {
                   }
                   if (belowHead) {
                     BackupUnitFiles.writeUnit(backupPath, storage.getUuid(), SOURCE, 1, false,
-                        5, BackupUnitFiles.supportedFeatureFormat(), format.layoutVersion(),
+                        format == StorageFormat.LAYOUT_28 ? 8 : 5,
+                        BackupUnitFiles.supportedFeatureFormat(), format.layoutVersion(),
                         BackupUnitFiles.COMPLETED_CREATION_EVIDENCE, true);
                   }
                   var before = unitContent();
@@ -4860,7 +5269,10 @@ public class IncrementalBackupExtensionTest {
                       () -> storage.backup(this::unitIterator, reader, this::openOutput,
                           this::removeUnit));
                   assertTrue(refusal.getMessage().contains("keeps every existing backup unit"));
-                  if (validHash) {
+                  if (validHash && otherLayout == 28) {
+                    assertTrue(
+                        refusal.getMessage().contains("is not supported for storage layout 28"));
+                  } else if (validHash) {
                     assertTrue(refusal.getMessage().contains(
                         "The backup unit reports storage layout version " + otherLayout
                             + ". The open database reports storage layout version "
@@ -4905,7 +5317,8 @@ public class IncrementalBackupExtensionTest {
               var damaged = writeChecksumValidDamagedUnit(storage.getUuid(), version, layouts[1]);
               if (belowHead) {
                 BackupUnitFiles.writeUnit(backupPath, storage.getUuid(), SOURCE, 1, false,
-                    5, 1, layouts[0], BackupUnitFiles.COMPLETED_CREATION_EVIDENCE, true);
+                    layouts[0] == 28 ? 8 : 5, 1, layouts[0],
+                    BackupUnitFiles.COMPLETED_CREATION_EVIDENCE, true);
               }
               var before = unitContent();
               Function<String, InputStream> reader = plain ? this::openInput
@@ -4929,7 +5342,7 @@ public class IncrementalBackupExtensionTest {
 
   /**
    * The same checksum-valid, broken-full-hash fixtures are removable head candidates when their
-   * layout matches the source. Cover v4/v5, both layouts and both readers so refusal in the
+   * layout matches the source. Cover v4/v5 on layout 27, v8 on layout 28 and both readers so refusal in the
    * other-layout cases cannot be explained by an unreachable damaged-output fixture.
    */
   @Test
@@ -4942,7 +5355,7 @@ public class IncrementalBackupExtensionTest {
           storage = createSourceDatabase(manager);
         }
         for (var plain : new boolean[] {false, true}) {
-          for (var version : new int[] {4, 5}) {
+          for (var version : layout == 28 ? new int[] {8} : new int[] {4, 5}) {
             var damaged = writeChecksumValidDamagedUnit(storage.getUuid(), version, layout);
             var removed = new ArrayList<String>();
             var tailReader = new CountingTailSupplier();
@@ -4972,7 +5385,7 @@ public class IncrementalBackupExtensionTest {
   }
 
   /**
-   * Version 6 damaged heads belong only to their source layout, with or without continuity.
+   * Version 6 damaged heads belong only to a layout 27 source, with or without continuity.
    * A valid metadata checksum must not authorize deletion of obsolete or opposing supported
    * layout bytes. The same fixture in the source layout must remain removable through both
    * stream and tail readers.
@@ -4989,7 +5402,7 @@ public class IncrementalBackupExtensionTest {
           for (var plain : new boolean[] {false, true}) {
             for (var layout : new int[] {26, format == StorageFormat.LAYOUT_27 ? 28 : 27,
                 format.layoutVersion()}) {
-              var sameLayout = layout == format.layoutVersion();
+              var removable = layout == 27 && format == StorageFormat.LAYOUT_27;
               var damaged = BackupUnitFiles.writeUnit(backupPath, storage.getUuid(), SOURCE,
                   0, true, 6, 1, layout, BackupUnitFiles.COMPLETED_CREATION_EVIDENCE, false);
               var path = backupPath.resolve(damaged);
@@ -5020,7 +5433,7 @@ public class IncrementalBackupExtensionTest {
                 removed.add(name);
                 removeUnit(name);
               };
-              if (sameLayout) {
+              if (removable) {
                 var replacement = storage.backup(this::unitIterator, reader, this::openOutput,
                     remover);
                 assertEquals(List.of(damaged), removed);
@@ -5049,11 +5462,12 @@ public class IncrementalBackupExtensionTest {
     var name = BackupUnitFiles.writeUnit(backupPath, databaseId, SOURCE, 0, true,
         version, 1, layout, BackupUnitFiles.COMPLETED_CREATION_EVIDENCE, false);
     var bytes = Files.readAllBytes(backupPath.resolve(name));
-    var tailStart = bytes.length - DiskStorage.IBU_V4_METADATA_SIZE;
+    var tailSize = version == 8 ? 126 : 86;
+    var tailStart = bytes.length - tailSize;
     assertEquals("metadata checksum must remain intact",
         ByteBuffer.wrap(bytes, tailStart, Long.BYTES).getLong(),
         DiskStorage.XX_HASH_64.hash(bytes, tailStart + Long.BYTES,
-            DiskStorage.IBU_V4_METADATA_SIZE - 2 * Long.BYTES, DiskStorage.METADATA_HASH_SEED));
+            tailSize - 2 * Long.BYTES, DiskStorage.METADATA_HASH_SEED));
     assertEquals("no barrier may bypass the full hash check", 0,
         ByteBuffer.wrap(bytes, tailStart + Long.BYTES, Integer.BYTES).getInt());
     assertTrue("the full hash must be broken",

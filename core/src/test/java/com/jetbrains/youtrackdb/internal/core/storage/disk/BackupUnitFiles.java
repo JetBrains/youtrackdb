@@ -27,6 +27,9 @@ import net.jpountz.xxhash.XXHashFactory;
  */
 public final class BackupUnitFiles {
 
+  // Pin the full-content seed independently of the reader and writer.
+  private static final long CONTENT_HASH_SEED = 0xAEF5634;
+
   /** The unsupported version with a shorter tail and no semantic identity. */
   public static final int VERSION_2 = 2;
 
@@ -46,7 +49,8 @@ public final class BackupUnitFiles {
   public static final int FIRST_BACKUP_FORMAT_VERSION = 1;
   public static final int VERSION_6 = 6;
   public static final int CURRENT_BACKUP_FORMAT_VERSION = 7;
-  public static final int FUTURE_BACKUP_FORMAT_VERSION = 8;
+  public static final int VERSION_8 = 8;
+  public static final int FUTURE_BACKUP_FORMAT_VERSION = 9;
 
   /** The accepted creation completion evidence of this build. */
   public static final int COMPLETED_CREATION_EVIDENCE = DiskStorage.CREATION_COMPLETED_EVIDENCE;
@@ -163,16 +167,15 @@ public final class BackupUnitFiles {
       int creationEvidence, boolean validHash, String fileName,
       LogSequenceNumber startLsn, LogSequenceNumber endLsn) throws IOException {
     try (var outputStream = new ByteArrayOutputStream();
-        var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(DiskStorage.XX_HASH_SEED);
+        var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(CONTENT_HASH_SEED);
         var dataOutputStream = new DataOutputStream(outputStream)) {
       // The content of the unit is arbitrary, because every test case of this helper decides
       // before any replay of that content.
       var content = ("backup unit " + sequenceNumber + " of " + databaseName).getBytes("UTF-8");
       dataOutputStream.write(content);
       if (backupFormatVersion == VERSION_4 || backupFormatVersion == VERSION_5) {
-        var offset = outputStream.size() % DiskStorage.IBU_SECTOR_SIZE;
-        var pad = offset + DiskStorage.IBU_V4_METADATA_SIZE <= DiskStorage.IBU_SECTOR_SIZE
-            ? 0 : DiskStorage.IBU_SECTOR_SIZE - offset;
+        var offset = outputStream.size() % 512;
+        var pad = offset + 86 <= 512 ? 0 : 512 - offset;
         dataOutputStream.write(new byte[pad]);
         dataOutputStream.writeLong(0);
         dataOutputStream.writeInt(DiskStorage.BARRIER_ABSENT);
@@ -194,10 +197,10 @@ public final class BackupUnitFiles {
 
       var written = outputStream.toByteArray();
       if (backupFormatVersion == VERSION_4 || backupFormatVersion == VERSION_5) {
-        var tailOffset = written.length - (DiskStorage.IBU_V4_METADATA_SIZE - Long.BYTES);
+        var tailOffset = written.length - 78;
         ByteBuffer.wrap(written, tailOffset, Long.BYTES).putLong(
             DiskStorage.XX_HASH_64.hash(written, tailOffset + Long.BYTES,
-                DiskStorage.IBU_V4_METADATA_SIZE - 2 * Long.BYTES,
+                70,
                 DiskStorage.METADATA_HASH_SEED));
       }
       xxHash64.update(written, 0, written.length);
@@ -214,11 +217,12 @@ public final class BackupUnitFiles {
           unit[unit.length - 1] ^= 1;
         }
       }
-      if (backupFormatVersion == 7) {
-        unit = version7Bytes(content, java.util.Arrays.copyOfRange(unit, unit.length - 74,
+      if (backupFormatVersion == 7 || backupFormatVersion == VERSION_8) {
+        unit = pageSizeTailBytes(content, java.util.Arrays.copyOfRange(unit, unit.length - 74,
             unit.length),
             com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize
-                .kibibytes());
+                .kibibytes(),
+            backupFormatVersion);
         if (!validHash) {
           unit[unit.length - 1] ^= 1;
         }
@@ -228,15 +232,15 @@ public final class BackupUnitFiles {
     }
   }
 
-  /** Replaces ZIP entries while retaining v6 or v7 admission metadata and repairing both hashes. */
+  /** Replaces ZIP entries and repairs both hashes without changing admission metadata. */
   public static void rewriteZipEntries(Path path,
       java.util.function.Consumer<java.util.Map<String, byte[]>> change) throws IOException {
     var unit = Files.readAllBytes(path);
     var version = ByteBuffer.wrap(unit).getShort(unit.length - 74);
-    if (version != VERSION_6 && version != 7) {
-      throw new IOException("Expected a version 6 or 7 backup fixture");
+    if (version != VERSION_6 && version != 7 && version != VERSION_8) {
+      throw new IOException("Expected a version 6 to 8 backup fixture");
     }
-    int metadataSize = version == 7 ? 126 : 122;
+    int metadataSize = version == VERSION_6 ? 122 : 126;
     var entries = new java.util.LinkedHashMap<String, byte[]>();
     try (var zip = new java.util.zip.ZipInputStream(
         new java.io.ByteArrayInputStream(zipPayload(unit)))) {
@@ -266,16 +270,20 @@ public final class BackupUnitFiles {
 
   /** Builds a literal v7 fixture with independently encoded page-size metadata. */
   public static byte[] version7Bytes(byte[] payload, byte[] shared, int pageSize) {
+    return pageSizeTailBytes(payload, shared, pageSize, 7);
+  }
+
+  static byte[] pageSizeTailBytes(byte[] payload, byte[] shared, int pageSize, int version) {
     int padding = payload.length % 512 + 126 <= 512 ? 0 : 512 - payload.length % 512;
     var result = java.util.Arrays.copyOf(payload, payload.length + padding + 126);
     int tail = result.length - 126;
     System.arraycopy(shared, 0, result, tail + 52, 74);
     var buffer = ByteBuffer.wrap(result);
-    buffer.putInt(tail + 48, pageSize).putShort(tail + 52, (short) 7);
+    buffer.putInt(tail + 48, pageSize).putShort(tail + 52, (short) version);
     buffer.putLong(tail, DiskStorage.XX_HASH_64.hash(result, tail + 8, 110,
         DiskStorage.METADATA_HASH_SEED));
     buffer.putLong(result.length - 8, DiskStorage.XX_HASH_64.hash(result, 0, result.length - 8,
-        DiskStorage.XX_HASH_SEED));
+        CONTENT_HASH_SEED));
     return result;
   }
 
@@ -303,7 +311,7 @@ public final class BackupUnitFiles {
 
   /** Repairs hashes independently so corruption tests do not mask the other check. */
   static void repairVersion6Hashes(byte[] unit, boolean metadata, boolean content) {
-    var size = ByteBuffer.wrap(unit).getShort(unit.length - 74) == 7 ? 126 : 122;
+    var size = ByteBuffer.wrap(unit).getShort(unit.length - 74) == VERSION_6 ? 122 : 126;
     var tail = unit.length - size;
     var buffer = ByteBuffer.wrap(unit);
     if (metadata) {
@@ -312,7 +320,7 @@ public final class BackupUnitFiles {
     }
     if (content) {
       buffer.putLong(unit.length - 8, DiskStorage.XX_HASH_64.hash(unit, 0, unit.length - 8,
-          DiskStorage.XX_HASH_SEED));
+          CONTENT_HASH_SEED));
     }
   }
 
@@ -332,22 +340,23 @@ public final class BackupUnitFiles {
   }
 
   /**
-   * Drops selected page records from one unencrypted v6 or v7 file entry. The literal file id and
-   * native-order page indexes follow DiskStorage's writer layout. An always-true predicate
-   * leaves an empty inventory entry, not an absent entry.
+   * Drops selected page records from one unencrypted file entry. Keeps the literal id and any
+   * length field. An always-true predicate leaves an entry with no page records.
    */
   public static void dropPageRecords(Path unit, String name, int pageSize,
       java.util.function.LongPredicate drop) throws IOException {
+    var bytes = Files.readAllBytes(unit);
+    int prefixSize = fileEntryPrefixSize(ByteBuffer.wrap(bytes).getShort(bytes.length - 74));
     rewriteArchive(unit, entries -> {
       var source = requiredEntry(entries, name);
       int recordSize = Long.BYTES + pageSize;
-      if (pageSize <= 0 || source.length < Long.BYTES
-          || (source.length - Long.BYTES) % recordSize != 0) {
+      if (pageSize <= 0 || source.length < prefixSize
+          || (source.length - prefixSize) % recordSize != 0) {
         throw new IllegalArgumentException("Invalid page records for " + name);
       }
       var kept = new ByteArrayOutputStream();
-      kept.write(source, 0, Long.BYTES);
-      for (int offset = Long.BYTES; offset < source.length; offset += recordSize) {
+      kept.write(source, 0, prefixSize);
+      for (int offset = prefixSize; offset < source.length; offset += recordSize) {
         long page =
             com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer.INSTANCE
                 .deserializeNative(source, offset);
@@ -357,6 +366,11 @@ public final class BackupUnitFiles {
       }
       entries.put(name, kept.toByteArray());
     });
+  }
+
+  /** Returns the prefix size for file entries in an admitted unit of this version. */
+  public static int fileEntryPrefixSize(int version) {
+    return version == VERSION_8 ? 16 : 8;
   }
 
   /** Changes a file entry's logical name and literal id while keeping every page record. */
@@ -386,7 +400,7 @@ public final class BackupUnitFiles {
   }
 
   /**
-   * Rebuilds real v6 or v7 writer output after a controlled entry mutation. Callers must supply a
+   * Rebuilds real v6 to v8 writer output after a controlled entry mutation. Callers must supply a
    * real, unencrypted backup. Unchanged entries keep their original bytes. The full metadata tail
    * stays intact apart from its hashes. Padding keeps that tail within one writer sector.
    */
@@ -395,10 +409,10 @@ public final class BackupUnitFiles {
     var original = Files.readAllBytes(unit);
     var version = ByteBuffer.wrap(original).getShort(original.length - 74);
     int tailSize = switch (version) {
-      case VERSION_6 -> DiskStorage.IBU_V6_METADATA_SIZE;
-      case 7 -> DiskStorage.IBU_V7_METADATA_SIZE;
+      case VERSION_6 -> 122;
+      case 7, VERSION_8 -> 126;
       default -> throw new IllegalArgumentException(
-          "Expected version 6 or 7 writer output, got version " + version);
+          "Expected version 6 to 8 writer output, got version " + version);
     };
     var entries = archiveEntries(unit);
     mutation.accept(entries);
@@ -411,14 +425,32 @@ public final class BackupUnitFiles {
       }
     }
     var payload = output.toByteArray();
-    int offset = payload.length % DiskStorage.IBU_SECTOR_SIZE;
-    int padding = offset + tailSize <= DiskStorage.IBU_SECTOR_SIZE
-        ? 0 : DiskStorage.IBU_SECTOR_SIZE - offset;
+    int offset = payload.length % 512;
+    int padding = offset + tailSize <= 512 ? 0 : 512 - offset;
     var result = java.util.Arrays.copyOf(payload, payload.length + padding + tailSize);
     System.arraycopy(original, original.length - tailSize, result, result.length - tailSize,
         tailSize);
     repairVersion6Hashes(result, true, true);
     Files.write(unit, result);
+  }
+
+  /** Reads the literal version from a modern unit's shared tail. */
+  public static short formatVersion(Path unit) throws IOException {
+    var bytes = Files.readAllBytes(unit);
+    return ByteBuffer.wrap(bytes).getShort(bytes.length - 74);
+  }
+
+  /** Changes only the version in the v7/v8 tail and repairs both hashes. */
+  public static void rewritePageSizeTailVersion(Path path, int version) throws IOException {
+    var bytes = Files.readAllBytes(path);
+    var tail = ByteBuffer.wrap(bytes);
+    var original = tail.getShort(bytes.length - 74);
+    if ((original != 7 && original != 8) || (version != 7 && version != 8)) {
+      throw new IllegalArgumentException("Expected versions 7 or 8");
+    }
+    tail.putShort(bytes.length - 74, (short) version);
+    repairVersion6Hashes(bytes, true, true);
+    Files.write(path, bytes);
   }
 
   /** Converts real supported ZIP output without changing payload or shared metadata fields. */
@@ -436,7 +468,7 @@ public final class BackupUnitFiles {
       case 3 -> 74;
       case 4, 5 -> 86;
       case 6 -> 122;
-      case 7 -> 126;
+      case 7, VERSION_8 -> 126;
       default -> throw new IOException("Unsupported fixture source version " + version);
     };
     var zipEnd = -1;
@@ -475,7 +507,7 @@ public final class BackupUnitFiles {
           DiskStorage.METADATA_HASH_SEED));
     }
     buffer.putLong(result.length - 8, DiskStorage.XX_HASH_64.hash(result, 0,
-        result.length - 8, DiskStorage.XX_HASH_SEED));
+        result.length - 8, CONTENT_HASH_SEED));
     Files.write(path, result);
   }
 
@@ -592,7 +624,7 @@ public final class BackupUnitFiles {
     var endLsn = new LogSequenceNumber(1, 10 * (sequenceNumber + 1));
 
     try (var outputStream = new ByteArrayOutputStream();
-        var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(DiskStorage.XX_HASH_SEED);
+        var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(CONTENT_HASH_SEED);
         var dataOutputStream = new DataOutputStream(outputStream)) {
       // The content is arbitrary and long enough to carry one complete tail of this build in
       // front of the shorter legacy tail.

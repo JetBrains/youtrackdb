@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.db;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -15,8 +16,10 @@ import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.BackupUnitFiles;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBootstrapMetadata;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import java.io.FilterInputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
@@ -412,7 +415,8 @@ public class BackupAdmissionRestoreTest {
                   .restore(TARGET, syntheticBackupPath.toString(), null, null));
 
       assertTrue(refusal.getMessage(), refusal.getMessage().contains("version 2"));
-      assertTrue(refusal.getMessage(), refusal.getMessage().contains("versions 3, 4, 5, 6, and 7"));
+      assertTrue(refusal.getMessage(),
+          refusal.getMessage().contains("versions 3, 4, 5, 6, 7, and 8"));
       assertNoTargetExists(youTrackDB);
     }
   }
@@ -431,7 +435,8 @@ public class BackupAdmissionRestoreTest {
               .restore(TARGET, syntheticBackupPath.toString(), null, null));
 
       assertTrue(refusal.getMessage(), refusal.getMessage().contains("version 1"));
-      assertTrue(refusal.getMessage(), refusal.getMessage().contains("versions 3, 4, 5, 6, and 7"));
+      assertTrue(refusal.getMessage(),
+          refusal.getMessage().contains("versions 3, 4, 5, 6, 7, and 8"));
       assertNoTargetExists(youTrackDB);
     }
   }
@@ -614,7 +619,7 @@ public class BackupAdmissionRestoreTest {
   }
 
   /**
-   * A version 8 increment refuses restore before any target file exists.
+   * A version 9 increment refuses restore before any target file exists.
    *
    * <p>The full unit is a real version 7 backup. The unsupported increment carries a valid
    * header and hash. Refusal must follow the version check, not the content check.
@@ -631,8 +636,9 @@ public class BackupAdmissionRestoreTest {
       var refusal = assertThrows(UnsupportedBackupException.class,
           () -> internalOf(youTrackDB).restore(TARGET, backupPath.toString(), null, null));
 
-      assertTrue(refusal.getMessage(), refusal.getMessage().contains("version 8"));
-      assertTrue(refusal.getMessage(), refusal.getMessage().contains("versions 3, 4, 5, 6, and 7"));
+      assertTrue(refusal.getMessage(), refusal.getMessage().contains("version 9"));
+      assertTrue(refusal.getMessage(),
+          refusal.getMessage().contains("versions 3, 4, 5, 6, 7, and 8"));
       assertNoTargetExists(youTrackDB);
     }
   }
@@ -2280,10 +2286,10 @@ public class BackupAdmissionRestoreTest {
   @Test
   public void preparationRequiresOneLayoutBeforeTargetBirth() throws Exception {
     for (var firstLayout : new int[] {25, 26, 27, 28}) {
-      var full = writeSyntheticUnit(0, true, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
+      var full = writeSyntheticUnit(0, true, firstLayout == 28 ? 8 : 7,
           BackupUnitFiles.supportedFeatureFormat(),
           firstLayout, BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
-      var increment = writeSyntheticUnit(1, false, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
+      var increment = writeSyntheticUnit(1, false, firstLayout == 27 ? 8 : 7,
           BackupUnitFiles.supportedFeatureFormat(),
           firstLayout == 27 ? 28 : 27, BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
       try (var manager = openManager()) {
@@ -2305,23 +2311,16 @@ public class BackupAdmissionRestoreTest {
       Files.delete(syntheticBackupPath.resolve(full));
       Files.delete(syntheticBackupPath.resolve(increment));
     }
-    writeSyntheticUnit(0, true, 5, BackupUnitFiles.supportedFeatureFormat(), 28,
+    writeSyntheticUnit(0, true, 8, BackupUnitFiles.supportedFeatureFormat(), 28,
         BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
-    writeSyntheticUnit(1, false, 5, BackupUnitFiles.supportedFeatureFormat(), 28,
+    writeSyntheticUnit(1, false, 8, BackupUnitFiles.supportedFeatureFormat(), 28,
         BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
-    if (com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize
-        .kibibytes() != 8) {
-      assertThrows(IllegalArgumentException.class,
-          () -> com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage
-              .prepareBackupChain(TARGET, syntheticBackupPath, syntheticDatabaseId.toString()));
-      assertFalse(Files.exists(databasesPath.resolve(TARGET)));
-      return;
-    }
     try (var prepared = com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage
         .prepareBackupChain(TARGET, syntheticBackupPath, syntheticDatabaseId.toString())) {
       try (var copies = Files.list(prepared.temporaryDirectory())) {
         assertEquals("both layout-28 units must reach prepared copies", 2, copies.count());
       }
+      assertFalse(Files.exists(databasesPath.resolve(TARGET)));
     }
   }
 
@@ -2366,6 +2365,40 @@ public class BackupAdmissionRestoreTest {
       }
     } catch (IOException failure) {
       throw new UncheckedIOException(failure);
+    }
+  }
+
+  @Test
+  public void restoreRefusesVersionSevenOnLayout28WithoutChangingTheUnit() throws Exception {
+    assertRestoreRefusesWrongPair(StorageFormat.LAYOUT_28, 7);
+  }
+
+  @Test
+  public void restoreRefusesVersionEightOnLayout27WithoutChangingTheUnit() throws Exception {
+    assertRestoreRefusesWrongPair(StorageFormat.LAYOUT_27, 8);
+  }
+
+  private void assertRestoreRefusesWrongPair(StorageFormat layout, int version) throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, layout)) {
+      manager.create(SOURCE, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
+      var storage = internalOf(manager).getStorage(SOURCE);
+      var name = storage.fullBackup(backupPath);
+      var unit = backupPath.resolve(name);
+      BackupUnitFiles.rewritePageSizeTailVersion(unit, version);
+      var before = Files.readAllBytes(unit);
+
+      var refusal = assertThrows(UnsupportedBackupException.class,
+          () -> internalOf(manager).restore(TARGET, backupPath.toString(), null, null));
+      assertEquals(UnsupportedBackupException.class, refusal.getClass());
+      assertTrue(refusal.getMessage(), refusal.getMessage().contains(name));
+      assertTrue(refusal.getMessage(), refusal.getMessage().contains(
+          "Backup format version " + version + " is not supported for storage layout "
+              + layout.layoutVersion()
+              + ". Layout 27 requires version 3 to 7. Layout 28 requires version 8."));
+      assertNoTargetExists(manager);
+      assertEquals(List.of(name), entryNames(backupPath));
+      assertArrayEquals(before, Files.readAllBytes(unit));
     }
   }
 

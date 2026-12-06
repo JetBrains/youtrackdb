@@ -185,13 +185,15 @@ public class DiskStorage extends AbstractStorage {
   static final String IBU_EXTENSION = ".ibu";
   /// The v3 tail is a 74-byte block at the end of the unit. The v4 tail prefixes this block
   /// with an 8-byte metadata checksum and a 4-byte force-barrier flag. The shared block stores
-  /// version 3, 4, 5, 6 or 7 at EOF-74. The metadata checksum covers the flag and the 66 shared bytes before
-  /// the full hash. The full hash covers every preceding byte, including ZIP, padding, checksum
-  /// and flag. Zero padding places the 86-byte v4 tail inside one aligned 512-byte file sector.
+  /// versions 3 through 8 at EOF-74. The metadata checksum covers the flag and the 66 shared
+  /// bytes before the full hash. The full hash covers every preceding byte, including ZIP, padding,
+  /// checksum and flag. Zero padding places the 86-byte v4 tail inside one aligned 512-byte file
+  /// sector.
   /// V6 adds a presence marker and two MSB-first UUIDs between the barrier and shared suffix.
   /// Its 122-byte tail keeps the discriminator at EOF-74. Both hashes cover the continuity block.
   /// V7 adds a 4-byte page size in KB after continuity. Its tail is 126 bytes.
   /// The discriminator stays at EOF-74 and both hashes cover the page size.
+  /// V8 uses the same tail format as V7.
   /// The shared block has the following format:
   ///
   /// 1. Version of the backup metadata format is stored as a short value.
@@ -273,13 +275,13 @@ public class DiskStorage extends AbstractStorage {
   /**
    * The backup metadata format version of this build.
    *
-   * <p>This build writes version 7 with page size and optional tracker continuity.
-   * It reads versions 3, 4, 5, 6, and 7.
+   * <p>Layout 27 writes version 7. Layout 28 writes version 8 with file lengths.
+   * Both record page size and optional tracker continuity.
    * Versions 3 to 6 record no page size and count as 8 KB.
-   * Versions 4 to 7 carry a metadata checksum.
-   * Versions 1 and 2 are unsupported.
+   * Versions 4 to 8 carry a metadata checksum.
    */
-  static final int CURRENT_BACKUP_FORMAT_VERSION = 7;
+  private static final int LAYOUT_27_BACKUP_FORMAT_VERSION = 7;
+  private static final int LAYOUT_28_BACKUP_FORMAT_VERSION = 8;
   static final int PREVIOUS_BACKUP_FORMAT_VERSION = 4;
   static final int SUPPORTED_OLD_BACKUP_FORMAT_VERSION = 3;
   // Legacy headers have shorter tails, with the database UUID immediately after the version.
@@ -289,11 +291,25 @@ public class DiskStorage extends AbstractStorage {
   private static final int LEGACY_UUID_HIGH_OFFSET = LEGACY_UUID_LOW_OFFSET + Long.BYTES;
 
   private static boolean hasBackupMetadataChecksum(int version) {
-    return version == 4 || version == 5 || version == 6 || version == 7;
+    return version >= 4 && isSupportedBackupVersion(version);
   }
 
   private static boolean isSupportedBackupVersion(int version) {
-    return version == 3 || version == 4 || version == 5 || version == 6 || version == 7;
+    return version >= SUPPORTED_OLD_BACKUP_FORMAT_VERSION
+        && version <= LAYOUT_28_BACKUP_FORMAT_VERSION;
+  }
+
+  /** Refuses crossed pairs of known versions and layouts. Other checks handle unknown values. */
+  @Nullable private static String backupVersionLayoutRefusal(int version, int layout) {
+    if (isSupportedBackupVersion(version)
+        && ((layout == StorageFormat.LAYOUT_28.layoutVersion()
+            && version != LAYOUT_28_BACKUP_FORMAT_VERSION)
+            || (layout == StorageFormat.LAYOUT_27.layoutVersion()
+                && version > LAYOUT_27_BACKUP_FORMAT_VERSION))) {
+      return "Backup format version " + version + " is not supported for storage layout " + layout
+          + ". Layout 27 requires version 3 to 7. Layout 28 requires version 8.";
+    }
+    return null;
   }
 
   /** Unknown versions keep only the shared suffix for refusal diagnostics. */
@@ -301,7 +317,7 @@ public class DiskStorage extends AbstractStorage {
     return switch (version) {
       case 4, 5 -> IBU_V4_METADATA_SIZE;
       case 6 -> IBU_V6_METADATA_SIZE;
-      case 7 -> IBU_V7_METADATA_SIZE;
+      case 7, 8 -> IBU_V7_METADATA_SIZE;
       default -> IBU_METADATA_SIZE;
     };
   }
@@ -1839,9 +1855,9 @@ public class DiskStorage extends AbstractStorage {
    * its own incomplete output joins the removable set. The walk then continues below the head,
    * because one unsupported older unit refuses the extension of the whole chain.
    *
-   * <p>With a tail read capability, a v4 to v7 head candidate with a valid metadata checksum
+   * <p>With a tail read capability, a v4 to v8 head candidate with a valid metadata checksum
    * and a present barrier needs only header admission. A v3 head candidate needs full inspection.
-   * A v4 to v7 candidate without a barrier also needs full inspection.
+   * A v4 to v8 candidate without a barrier also needs full inspection.
    * A candidate with a failed metadata checksum needs full inspection. Units below
    * the head use header admission from the tail, except when a failed checksum needs full
    * inspection. Without the capability, head candidates receive full inspection and older
@@ -1895,17 +1911,26 @@ public class DiskStorage extends AbstractStorage {
           var size = backupMetadataSize(version);
           if (tail.length < size) {
             needsFullInspection = true;
-          } else if (hasBackupMetadataChecksum(version)) {
-            tail = Arrays.copyOfRange(tail, tail.length - size, tail.length);
-            if (!metadataChecksumMatches(tail)) {
-              needsFullInspection = true;
-            } else if (!headFound && !hasBackupBarrier(tail)) {
+          } else {
+            // A complete tail can establish an invalid pair without reading the payload.
+            var layout = IntegerSerializer.deserializeLiteral(tail,
+                tail.length - IBU_METADATA_SIZE + IBU_METADATA_LAYOUT_VERSION_OFFSET);
+            var pairRefusal = backupVersionLayoutRefusal(version, layout);
+            if (pairRefusal != null) {
+              throw refusedChainExtension(ibuLastFile, pairRefusal);
+            }
+            if (hasBackupMetadataChecksum(version)) {
+              tail = Arrays.copyOfRange(tail, tail.length - size, tail.length);
+              if (!metadataChecksumMatches(tail)) {
+                needsFullInspection = true;
+              } else if (!headFound && !hasBackupBarrier(tail)) {
+                signalHeadInspectionFallback(ibuLastFile, tail);
+                needsFullInspection = true;
+              }
+            } else if (version == SUPPORTED_OLD_BACKUP_FORMAT_VERSION && !headFound) {
               signalHeadInspectionFallback(ibuLastFile, tail);
               needsFullInspection = true;
             }
-          } else if (version == SUPPORTED_OLD_BACKUP_FORMAT_VERSION && !headFound) {
-            signalHeadInspectionFallback(ibuLastFile, tail);
-            needsFullInspection = true;
           }
         }
         if (needsFullInspection) {
@@ -2037,7 +2062,9 @@ public class DiskStorage extends AbstractStorage {
     dataOutputStream
         .writeLong(continuity == null ? 0 : continuity.generationId().getLeastSignificantBits());
     dataOutputStream.writeInt(ProcessPageSize.kibibytes());
-    dataOutputStream.writeShort(CURRENT_BACKUP_FORMAT_VERSION);
+    dataOutputStream.writeShort(semanticIdentity.storageLayoutVersion()
+        == StorageFormat.LAYOUT_28.layoutVersion()
+            ? LAYOUT_28_BACKUP_FORMAT_VERSION : LAYOUT_27_BACKUP_FORMAT_VERSION);
 
     dataOutputStream.writeLong(uuid.getLeastSignificantBits());
     dataOutputStream.writeLong(uuid.getMostSignificantBits());
@@ -2096,8 +2123,8 @@ public class DiskStorage extends AbstractStorage {
    *
    * <p>The classification separates three cases. A supported unit passes every header check and
    * every content check. A recognized incomplete unit carries the supported identity of this
-   * database and fails its full hash. Versions 6 and 7 also require a valid continuity marker.
-   * Version 7 also requires a valid recorded page size. A version 4 to 7 metadata checksum
+   * database and fails its full hash. Versions 6 to 8 require a valid continuity marker.
+   * Versions 7 and 8 require a valid page size. A version 4 to 8 metadata checksum
    * mismatch with a valid full hash is unclassifiable and never removable.
    *
    * <p>The unclassifiable outcome covers an old header and a header of another build. It also
@@ -2152,7 +2179,7 @@ public class DiskStorage extends AbstractStorage {
    *
    * <p>The admission checks the backup format version, the database feature format, the storage
    * layout version, the creation completion evidence, and the database identifier (UUID). A
-   * failed version 4 to 7 metadata checksum triggers the full hash check. Only that fallback can
+   * failed version 4 to 8 metadata checksum triggers the full hash check. Only that fallback can
    * classify recognized incomplete output here.
    *
    * @param ibuFileName the name of the inspected unit
@@ -2277,9 +2304,6 @@ public class DiskStorage extends AbstractStorage {
     var sharedOffset = metaDataCandidate.length - IBU_METADATA_SIZE;
     var shared = Arrays.copyOfRange(metaDataCandidate, sharedOffset, metaDataCandidate.length);
     var metadataVersion = ShortSerializer.deserializeLiteral(shared, IBU_METADATA_VERSION_OFFSET);
-    // The v4 through v7 checksum protects every metadata field except itself and the full hash.
-    var checksumMatches = !hasBackupMetadataChecksum(metadataVersion)
-        || metadataChecksumMatches(metaDataCandidate);
     var metadataUUIDLowerBits = LongSerializer.deserializeLiteral(shared,
         IBU_METADATA_UUID_LOW_OFFSET);
     var metadataUUIDHigherBits = LongSerializer.deserializeLiteral(shared,
@@ -2304,41 +2328,7 @@ public class DiskStorage extends AbstractStorage {
         IBU_METADATA_CREATION_EVIDENCE_OFFSET);
     var metadataHashCode = LongSerializer.deserializeLiteral(shared,
         IBU_METADATA_HASH_CODE_OFFSET);
-
-    var semanticIdentity = new BackupSemanticIdentity(metadataFeatureFormat,
-        metadataLayoutVersion, metadataCreationEvidence);
-    StorageFormat headerFormat;
-    String layoutRefusal = null;
-    try {
-      headerFormat = StorageFormat.resolve(metadataLayoutVersion);
-    } catch (IllegalArgumentException unsupportedLayout) {
-      headerFormat = null;
-      layoutRefusal = sourceFormat == null ? unsupportedLayout.getMessage()
-          : StorageFormat.layoutVersionDisagreement("backup unit", metadataLayoutVersion,
-              "open database", sourceFormat.layoutVersion());
-    }
-    // Malformed continuity or page size can never authorize removal.
-    var marker = metadataVersion >= 6
-        ? IntegerSerializer.deserializeLiteral(metaDataCandidate, 12) : CONTINUITY_ABSENT;
-    var markerValid = marker == CONTINUITY_ABSENT || marker == CONTINUITY_PRESENT;
-    int pageSizeKiB = metadataVersion == 7
-        ? IntegerSerializer.deserializeLiteral(metaDataCandidate, 48) : 0;
-    var pageSizeValid = metadataVersion != 7
-        || StorageBootstrapMetadata.validPageSize(pageSizeKiB);
-    // Generic admission has no source descriptor, but extension must not remove another layout.
-    var recognized = isSupportedBackupVersion(metadataVersion) && markerValid && pageSizeValid
-        && headerFormat != null
-        && semanticIdentity.equals(supportedBackupSemanticIdentity(headerFormat))
-        && (sourceFormat == null || sourceFormat == headerFormat)
-        && dbUUID != null
-        && dbUUID.getLeastSignificantBits() == metadataUUIDLowerBits
-        && dbUUID.getMostSignificantBits() == metadataUUIDHigherBits;
-
-    if (!checksumMatches) {
-      LogManager.instance().warn(DiskStorage.class, storageName,
-          "Metadata checksum of backup unit %s does not match.",
-          ibuFileName);
-    }
+    var contentCheckFailed = calculatedHashCode != null && calculatedHashCode != metadataHashCode;
 
     // A shorter legacy tail may look like a current header when read at the shared offset.
     // Check the actual legacy version and its UUID against the file name before the hash check.
@@ -2351,7 +2341,7 @@ public class DiskStorage extends AbstractStorage {
               LongSerializer.deserializeLiteral(metaDataCandidate,
                   version2Start + LEGACY_UUID_LOW_OFFSET))
               .toString() + "-")) {
-        return unsupportedBackupVersion(ibuFileName, storageName, 2);
+        return unsupportedBackupVersion(ibuFileName, storageName, 2, false);
       }
       var version1Start = IBU_METADATA_SIZE - VERSION_1_BACKUP_TAIL_SIZE;
       if (ShortSerializer.deserializeLiteral(metaDataCandidate, version1Start) == 1
@@ -2361,13 +2351,55 @@ public class DiskStorage extends AbstractStorage {
               LongSerializer.deserializeLiteral(metaDataCandidate,
                   version1Start + LEGACY_UUID_LOW_OFFSET))
               .toString() + "-")) {
-        return unsupportedBackupVersion(ibuFileName, storageName, 1);
+        return unsupportedBackupVersion(ibuFileName, storageName, 1, false);
       }
+      // A damaged tail can give an unknown version. Keep the full hash result for restore.
+      return unsupportedBackupVersion(ibuFileName, storageName, metadataVersion,
+          contentCheckFailed);
+    }
+
+    StorageFormat headerFormat;
+    try {
+      headerFormat = StorageFormat.resolve(metadataLayoutVersion);
+    } catch (IllegalArgumentException unsupportedLayout) {
+      return unclassifiableUnit(sourceFormat == null ? unsupportedLayout.getMessage()
+          : StorageFormat.layoutVersionDisagreement("backup unit", metadataLayoutVersion,
+              "open database", sourceFormat.layoutVersion()));
+    }
+    // Check the pair before classifying either valid or damaged output.
+    var pairRefusal = backupVersionLayoutRefusal(metadataVersion, metadataLayoutVersion);
+    if (pairRefusal != null) {
+      return unclassifiableUnit(pairRefusal);
+    }
+
+    var semanticIdentity = new BackupSemanticIdentity(metadataFeatureFormat,
+        metadataLayoutVersion, metadataCreationEvidence);
+    var marker = metadataVersion >= 6
+        ? IntegerSerializer.deserializeLiteral(metaDataCandidate, 12) : CONTINUITY_ABSENT;
+    var markerValid = marker == CONTINUITY_ABSENT || marker == CONTINUITY_PRESENT;
+    var hasPageSize = metadataVersion >= LAYOUT_27_BACKUP_FORMAT_VERSION;
+    int pageSizeKiB = hasPageSize
+        ? IntegerSerializer.deserializeLiteral(metaDataCandidate, 48) : 0;
+    var pageSizeValid = !hasPageSize || StorageBootstrapMetadata.validPageSize(pageSizeKiB);
+    // Malformed metadata or a different source layout cannot authorize removal.
+    var recognized = markerValid && pageSizeValid
+        && semanticIdentity.equals(supportedBackupSemanticIdentity(headerFormat))
+        && (sourceFormat == null || sourceFormat == headerFormat)
+        && dbUUID != null
+        && dbUUID.getLeastSignificantBits() == metadataUUIDLowerBits
+        && dbUUID.getMostSignificantBits() == metadataUUIDHigherBits;
+
+    var checksumMatches = !hasBackupMetadataChecksum(metadataVersion)
+        || metadataChecksumMatches(metaDataCandidate);
+    if (!checksumMatches) {
+      LogManager.instance().warn(DiskStorage.class, storageName,
+          "Metadata checksum of backup unit %s does not match.",
+          ibuFileName);
     }
 
     // The failed content check of a recognized header is the only removable outcome. Every
     // other failure below keeps its unit, because that unit can hold a valuable old backup.
-    if (calculatedHashCode != null && calculatedHashCode != metadataHashCode) {
+    if (contentCheckFailed) {
       LogManager.instance()
           .warn(DiskStorage.class, storageName,
               "Hash code of the file %s is broken. Calculated hash code is %d but stored hash code is %d.",
@@ -2400,9 +2432,6 @@ public class DiskStorage extends AbstractStorage {
       return unclassifiableUnit("The file name carries no database identifier (UUID).");
     }
 
-    if (!isSupportedBackupVersion(metadataVersion)) {
-      return unsupportedBackupVersion(ibuFileName, storageName, metadataVersion);
-    }
     if (!markerValid) {
       return unclassifiableUnit("The header carries a malformed continuity presence marker.");
     }
@@ -2417,13 +2446,6 @@ public class DiskStorage extends AbstractStorage {
           + FEATURE_FORMAT.version() + " only.");
     }
 
-    if (headerFormat == null) {
-      LogManager.instance()
-          .warn(DiskStorage.class, storageName,
-              "Storage layout version %d of the file %s is unsupported.",
-              metadataLayoutVersion, ibuFileName);
-      return unclassifiableUnit(layoutRefusal);
-    }
     if (sourceFormat != null && sourceFormat != headerFormat) {
       return unclassifiableUnit(
           StorageFormat.layoutVersionDisagreement("backup unit", metadataLayoutVersion,
@@ -2526,14 +2548,15 @@ public class DiskStorage extends AbstractStorage {
             : "The unit passes every header check and every content check.");
   }
 
-  /** Names the detected unsupported version and all five accepted versions. */
+  /** Names the detected unsupported version and the accepted versions. */
   private static BackupUnitInspection unsupportedBackupVersion(String ibuFileName,
-      String storageName, int version) {
+      String storageName, int version, boolean contentCheckFailed) {
     LogManager.instance().warn(DiskStorage.class, storageName,
-        "Version of the file %s stored in metadata %d is unsupported; supported versions are 3, 4, 5, 6, and 7.",
+        "File %s has unsupported backup format version %d. Supported versions are 3, 4, 5, 6, 7, and 8.",
         ibuFileName, version);
-    return unclassifiableUnit("The header carries backup format version "
-        + version + ", and this build supports backup format versions 3, 4, 5, 6, and 7 only.");
+    return new BackupUnitInspection(BackupUnitClassification.UNCLASSIFIABLE, null,
+        contentCheckFailed, "The header carries backup format version " + version
+            + ". This build supports backup format versions 3, 4, 5, 6, 7, and 8.");
   }
 
   /** Builds the inspection of one unit that this build cannot classify. */
@@ -2544,9 +2567,9 @@ public class DiskStorage extends AbstractStorage {
   /**
    * Builds the inspection of one unit that failed its full hash.
    *
-   * @param recognized true when a version 3 to 7 unit carries this database's supported identity
-   *     and matches the source layout when supplied. Versions 6 and 7 require a valid continuity
-   *     marker. Version 7 also requires a valid recorded page size.
+   * @param recognized true when the unit carries this database's supported identity and matches
+   *     the source layout when supplied. Versions 6 to 8 require a valid continuity marker.
+   *     Versions 7 and 8 require a valid page size.
    */
   private static BackupUnitInspection incompleteOrUnclassifiableUnit(boolean recognized,
       String detail) {
@@ -2759,9 +2782,13 @@ public class DiskStorage extends AbstractStorage {
 
       stream.putNextEntry(zipEntry);
 
-      final var binaryFileId = new byte[LongSerializer.LONG_SIZE];
-      LongSerializer.serializeLiteral(fileId, binaryFileId, 0);
-      stream.write(binaryFileId, 0, binaryFileId.length);
+      var prefix = ByteBuffer.allocate(
+          getStorageFormat() == StorageFormat.LAYOUT_28 ? 2 * Long.BYTES : Long.BYTES);
+      prefix.putLong(fileId);
+      if (prefix.hasRemaining()) {
+        prefix.putLong(Math.multiplyExact(filledUpTo, (long) writeCache.pageSize()));
+      }
+      stream.write(prefix.array());
 
       if (owner.selectedRead && !writeCache.isNonDurable(fileId)) {
         final long compositeId = fileId;
@@ -3240,7 +3267,9 @@ public class DiskStorage extends AbstractStorage {
                 result.contextConfiguration,
                 aesKey,
                 bufferedInputStream,
-                isFullBackup);
+                isFullBackup,
+                chain.sourceFormat(),
+                ibuPath.getFileName().toString());
           }
         }
       }
@@ -3424,14 +3453,21 @@ public class DiskStorage extends AbstractStorage {
     atomicOperationsManager.executeInsideAtomicOperation(this::generateDatabaseInstanceId);
   }
 
+  private static IOException invalidBackupFileEntry(String unit, String file, String detail) {
+    return new IOException("Backup unit " + unit + ", file " + file + ": " + detail);
+  }
+
   private void restoreFromIncrementalBackup(
       final String charset,
       final Locale locale,
       final ContextConfiguration contextConfiguration,
       final byte[] aesKey,
       final InputStream inputStream,
-      final boolean isFull)
+      final boolean isFull,
+      final StorageFormat sourceFormat,
+      final String unitName)
       throws IOException {
+    final boolean hasFileLength = sourceFormat == StorageFormat.LAYOUT_28;
     final List<String> currentFiles = new ArrayList<>(writeCache.files().keySet());
     final var bufferedInputStream = new BufferedInputStream(inputStream);
     final var zipInputStream =
@@ -3525,6 +3561,20 @@ public class DiskStorage extends AbstractStorage {
       }
 
       var fileName = zipEntryPath.getFileName().toString();
+      long lengthInPages = 0;
+      if (hasFileLength) {
+        var lengthBytes = zipInputStream.readNBytes(Long.BYTES);
+        if (lengthBytes.length != Long.BYTES) {
+          throw invalidBackupFileEntry(unitName, fileName, "The file length is missing or short.");
+        }
+        var length = LongSerializer.deserializeLiteral(lengthBytes, 0);
+        if (length < 0 || length % pageSize != 0) {
+          throw invalidBackupFileEntry(unitName, fileName,
+              "File length " + length + " must be a nonnegative multiple of " + pageSize + ".");
+        }
+        lengthInPages = length / pageSize;
+      }
+
       if (writeCache.supportsIdentityRecovery()) {
         writeCache.resolveRecoveryFile(fileName, expectedFileId, RecoveryFilePermission.RESTORE);
         fileId = writeCache.externalFileId(writeCache.internalFileId(expectedFileId));
@@ -3561,6 +3611,22 @@ public class DiskStorage extends AbstractStorage {
         }
 
         final var pageIndex = LongSerializer.deserializeNative(data, 0);
+        if (hasFileLength) {
+          if (pageIndex < 0) {
+            throw invalidBackupFileEntry(unitName, fileName,
+                "Page index " + pageIndex + " must be nonnegative.");
+          }
+          if (pageIndex > Integer.MAX_VALUE) {
+            throw invalidBackupFileEntry(unitName, fileName,
+                "Page index " + pageIndex + " exceeds the supported maximum page index of "
+                    + Integer.MAX_VALUE + ".");
+          }
+          if (pageIndex >= lengthInPages) {
+            throw invalidBackupFileEntry(unitName, fileName,
+                "Page index " + pageIndex + " must be less than the stored file length of "
+                    + lengthInPages + " pages.");
+          }
+        }
 
         if (aesKey != null) {
           doEncryptionDecryption(

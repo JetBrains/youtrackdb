@@ -1395,10 +1395,11 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
       dataOutputStream.flush();
 
       var unit = outputStream.toByteArray();
-      if (backupFormatVersion == 7) {
-        unit = BackupUnitFiles.version7Bytes(new byte[0], unit,
+      if (backupFormatVersion == 7 || backupFormatVersion == BackupUnitFiles.VERSION_8) {
+        unit = BackupUnitFiles.pageSizeTailBytes(new byte[0], unit,
             com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize
-                .kibibytes());
+                .kibibytes(),
+            backupFormatVersion);
         if (!validHash) {
           unit[unit.length - 1] ^= 1;
         }
@@ -1417,7 +1418,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   public void layoutAdmissionUsesExactSupportedSet() throws IOException {
     var uuid = UUID.randomUUID();
     for (var layout : new int[] {10, 24, 25, 26, 27, 28, 29}) {
-      for (var version : new int[] {3, 4, 5}) {
+      for (var version : layout == 28 ? new int[] {8} : new int[] {3, 4, 5}) {
         for (var validHash : new boolean[] {true, false}) {
           var unit = backupUnitWithHeader(uuid, 1, version,
               BackupUnitFiles.supportedFeatureFormat(), layout,
@@ -1484,7 +1485,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
     final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+        backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion() + 1, identity.storageLayoutVersion(),
             identity.creationEvidence(), true);
 
@@ -1509,7 +1510,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_27);
     for (var layout : new int[] {25, 26, 29}) {
       final var unit =
-          backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+          backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
               identity.featureFormatVersion(), layout, identity.creationEvidence(), true);
 
       for (var inspection : new DiskStorage.BackupUnitInspection[] {
@@ -1546,7 +1547,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
     final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+        backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
             DiskStorage.CREATION_EVIDENCE_ABSENT, true);
 
@@ -1577,7 +1578,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
     final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+        backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
             DiskStorage.CREATION_COMPLETED_EVIDENCE + 1, true);
 
@@ -1603,7 +1604,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
     final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+        backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
             identity.creationEvidence(), false);
 
@@ -1687,9 +1688,9 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   }
 
   /**
-   * Neither version 2 nor version 8 passes full or header-only admission.
+   * Neither version 2 nor version 9 passes full or header-only admission.
    *
-   * <p>The refusal must name the encountered version and all five supported versions.
+   * <p>The refusal must name the encountered version and all six supported versions.
    */
   @Test
   public void unsupportedVersionHeadersNameTheSupportedSet() throws IOException {
@@ -1708,7 +1709,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
             inspection.classification());
         Assert.assertTrue(inspection.detail(), inspection.detail().contains("version " + version));
         Assert.assertTrue(inspection.detail(),
-            inspection.detail().contains("versions 3, 4, 5, 6, and 7"));
+            inspection.detail().contains("versions 3, 4, 5, 6, 7, and 8"));
       }
     }
   }
@@ -1726,7 +1727,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
     final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+        backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
             identity.creationEvidence(), false);
 
@@ -1751,7 +1752,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
     final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+        backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
             identity.creationEvidence(), true);
 
@@ -1778,7 +1779,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
     final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+        backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
             identity.creationEvidence(), true);
 
@@ -1804,7 +1805,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
     final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+        backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
             identity.creationEvidence(), true);
 
@@ -1878,7 +1879,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
     final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+        backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
             identity.creationEvidence(), true);
 
@@ -1904,7 +1905,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
     final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+        backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
             identity.creationEvidence(), false);
 
@@ -1952,7 +1953,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     final var identity = DiskStorage.supportedBackupSemanticIdentity(
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
     final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+        backupUnitWithHeader(uuid, 1, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
             DiskStorage.CREATION_EVIDENCE_ABSENT, true);
 
@@ -2038,8 +2039,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   private static void assertUnsupportedVersion(DiskStorage.BackupUnitInspection inspection,
       int version) {
     Assert.assertTrue(inspection.detail(),
-        inspection.detail().contains("backup format version " + version + ","));
+        inspection.detail().contains("backup format version " + version + "."));
     Assert.assertTrue(inspection.detail(),
-        inspection.detail().contains("versions 3, 4, 5, 6, and 7"));
+        inspection.detail().contains("versions 3, 4, 5, 6, 7, and 8"));
   }
 }

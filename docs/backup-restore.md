@@ -14,12 +14,16 @@ replays the full backup and each following increment from the same database.
 
 Each unit carries a small **backup header** at its tail. The header records the database
 identifier as a universally unique identifier (UUID). It also records the unit position,
-covered log range, and full content hash code. This release writes format version 7.
-It reads format versions 3 through 7. Versions 4 through 7 have a metadata checksum
-and a force-barrier flag. The flag states whether the writer made the payload durable
-before it wrote the tail.
+covered log range, and full content hash code. Versions 4 through 8 have a metadata
+checksum and a force-barrier flag. The flag states whether the writer made the payload
+durable before it wrote the tail.
 
-Version 7 has a 126-byte tail with a recorded page size and optional **continuity** fields. Continuity identifies
+The **storage layout** describes how the database stores its files. New backups of a
+layout 27 database use backup format version 7. New backups of a layout 28 database
+use backup format version 8. See [Backup version and layout compatibility](#backup-version-and-layout-compatibility).
+
+Versions 7 and 8 have the same header fields and the same 126-byte tail size.
+Both record the page size and optional **continuity** fields. Continuity identifies
 tracker history with a tracker UUID and a generation UUID.
 The changed-page tracker records which pages changed.
 A generation groups those tracked changes.
@@ -92,20 +96,26 @@ An input/output error during directory synchronization does not fail the backup.
 A successful local backup therefore does not strictly guarantee durable publication of
 its new file name.
 
-An incremental backup checks the chain before adding a unit. For versions 4 through 7, it checks
-metadata without reading the payload when the input supplier can read the tail. A newest unit
-with a valid metadata checksum and a present force-barrier flag needs only this check. A version
-3 newest unit, a newest unit without the flag, and a unit with a failed metadata
-checksum need a full content hash check.
+An incremental backup checks the chain before adding a unit. If the input supplier can read
+the tail, it can check metadata without reading the full payload for versions 4 through 8.
+When the supplier provides a complete tail, extension refuses layout 28 with versions 3 through 7
+before a full read. It also refuses layout 27 with version 8 before a full read.
+For other pairs in versions 3 through 8, extension reads a candidate for the chain head in full
+if it has no force-barrier flag. This includes units with a layout that this build does not accept.
 
-A unit below the chain head needs only header admission. With a tail-read supplier, the
-extension reads only its tail, including for a version 3 unit below a version 4 through 7 head.
+For a supported pair, a newest unit with a valid metadata checksum and a present force-barrier
+flag needs only the metadata check. A newest unit in version 3 or without the flag needs a full
+content hash check. So does a unit with a failed metadata checksum.
+
+A unit below the chain head needs only header admission.
+With a tail-read supplier, extension reads only its tail. This includes a version 3 unit
+below a head in any version from 4 through 7 on layout 27.
 Without tail reads, the supplier reads the complete unit, but admission still skips the
 full content hash check when the metadata is valid. An unreadable tail stops extension.
 
-A restore checks the full content hash of every unit and the metadata checksum of every
-version 4 through 7 unit. An extension does not detect payload damage in a unit admitted from its
-header alone. Restore detects such damage.
+Restore accepts a unit only if its full content hash matches. For versions 4 through 8,
+the metadata checksum must also match. Extension can admit a unit from its header alone.
+That check does not detect payload damage.
 
 ## Run a backup or restore
 
@@ -147,7 +157,7 @@ before the database becomes available.
 The process uses 4-kilobyte (KB) pages by default and fixes the size at startup.
 All units in a restore chain must match the process page size.
 
-- **Recorded size:** Version 7 records the page size in each unit. Use that size.
+- **Recorded size:** Versions 7 and 8 record the page size in each unit. Use that size.
   For an 8 KB chain, set `-Dyoutrackdb.storage.diskCache.pageSize=8` on the Java command
   line and restart before restoring.
 - **Independently confirmed size:** Versions 3 through 6 do not record a size.
@@ -163,27 +173,45 @@ A page-size refusal creates no fresh restore target and does not change database
 On restart of an interrupted restore, checking the target can create an empty lock file
 before the refusal.
 
-## Unsupported backup versions
+## Backup version and layout compatibility
 
-A chain can contain supported units in different formats. Extension writes new units
-without rewriting existing ones. Keep a copy of the old chain if you need to use a release
+Restore and incremental backup accept these combinations of storage layout and backup format version:
+
+| Storage layout | Accepted backup format versions | Version used for new backups |
+| --- | --- | --- |
+| 27 | 3 through 7 | 7 |
+| 28 | 8 | 8 |
+
+All units in a chain must use the same storage layout. To extend a chain, its layout
+must match the layout of the open database. A layout 27 chain can contain
+units in different supported backup format versions. Extension does not rewrite existing
+units. Keep a copy of the layout 27 chain before extending it if you need to use a build
 that cannot read version 7.
 
-Versions 1 and 2 lack the database format and creation completion evidence. This release also
-refuses units with an unknown format version. A refusal leaves every source unit in place:
+This build cannot restore or extend a layout 28 chain that contains a version 7 unit.
+A build without version 8 support cannot read a version 8 unit.
+
+Versions 1 and 2 lack the database format and creation completion evidence. This build
+reports an error for an unknown backup format version or an unsupported combination of
+version and layout. It keeps every source unit in place, even if a unit has a failed
+content hash check:
 
 - A restore of that chain fails.
 - An incremental backup refuses to extend that chain.
 - A restart of an interrupted restore from that chain fails.
 
-**Migration:** create a full backup in a new, empty directory. Use
+Keep any refused layout 28 chain that contains a version 7 unit. Restore a copy with a
+build that supports the pair, such as the build that wrote it.
+
+If the source database is available to the current build, take a new full backup to
+start a compatible chain. Create it in a new, empty directory. Use
 `YTDBGraphTraversalSource.fullBackup(Path)` or the `ytdbFullBackup` service. Keep the old
 directory unchanged until the new chain is complete.
 
 A full backup replaces every unit for its database in the target directory, including
 units with an unknown format version. The new, empty directory protects the old chain from
 that overwrite behavior. A build older than format version 3 can remove a newest unit
-that it cannot validate. This includes versions 3 through 7. Do not extend a
+that it cannot validate. This includes versions 3 through 8. Do not extend a
 newer chain with such a build. Use a new, empty directory.
 
 ## Unreadable backup output needs an operator decision
@@ -207,12 +235,18 @@ the `ytdbIncrementalBackup` service again.
 You can instead create a full backup in a new, empty directory. This option leaves the existing
 chain unchanged.
 
-An incremental backup removes recognized incomplete units in versions 3 through 7 above the chain
-head only after a full content hash check fails for each one.
-Removal starts only after the entire chain passes inspection. A failed metadata checksum alone never allows removal. An incremental
-extension never removes an unclassifiable file. It leaves unclassifiable output from a
-process or host crash for the operator. A full backup still replaces `.ibu` files with this
-database's UUID prefix in its target directory, even when their headers are unreadable.
+The chain head is the newest admitted unit. An incremental backup can remove a unit above
+the head only if it recognizes the unit as incomplete output. The full content hash check
+must also fail. Recognition requires an accepted version and layout combination.
+If no unit is admitted, the backup can remove recognized incomplete output before it
+writes a new full unit. Removal starts only after inspection of all units succeeds.
+
+A failed metadata checksum alone never allows removal. An incremental extension never
+removes an unclassifiable file. It leaves unclassifiable output from a process or host crash
+for the operator.
+
+A full backup replaces `.ibu` files with this database's UUID prefix in its target directory.
+It replaces these files even when their headers are unreadable.
 
 ## Tracker completion warnings
 
@@ -227,9 +261,10 @@ A restore performs its checks in this order:
 
 1. It checks the database name, target directory, target existence, reserved prefixes, and
    expected database identifier. These checks do not read the backup source or change a file.
-2. It copies every selected unit into temporary files and checks the full content hash of each
-   unit. It checks metadata checksums for versions 4 through 7 and checks each unit's page size
-   before accepting the chain.
+2. It copies each selected unit to a temporary file during admission. Each unit must have
+   a matching full content hash, a supported version and layout combination, and a
+   compatible page size. Versions 4 through 8 also require a matching metadata checksum.
+   When admission refuses a unit, restore stops without inspecting later units.
 3. It creates the target, replays only the temporary copies, performs final checks, and makes
    the database available.
 
@@ -245,6 +280,26 @@ the target. Retry the restore after that backup finishes.
 
 A concurrent unfinished unit can also fail selection or validation. Retry the restore after the
 backup finishes or after resolving the unfinished file.
+
+## File lengths in version 8
+
+A **file entry** is the part of a backup unit for one database page file.
+Each version 8 file entry stores the file's **logical length** in bytes after the file
+identifier and before the page records. The logical length includes allocated pages
+that the database has not yet written to disk. The writer uses this length to limit
+which pages it copies. Version 7 file entries do not store a length.
+
+During replay of a version 8 unit, restore checks each stored file length. The length
+in bytes must be a nonnegative multiple of the page size.
+
+Restore checks each page index before writing the page. The page index starts at zero.
+It must be less than the stored length divided by the page size. It must also be at
+most 2,147,483,647.
+
+An invalid length or page index stops restore with an error that names the unit and the file.
+
+A stored length of zero is valid. If a zero-length entry names a missing or empty
+file, that file has no pages before restore replays the unit's WAL.
 
 ## Restarting an interrupted restore
 

@@ -2122,7 +2122,7 @@ public class RestoreLifecycleTest {
       var restore = DiskStorage.class.getDeclaredMethod("restoreFromIncrementalBackup",
           String.class, java.util.Locale.class,
           com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration.class,
-          byte[].class, InputStream.class, boolean.class);
+          byte[].class, InputStream.class, boolean.class, StorageFormat.class, String.class);
       restore.setAccessible(true);
       var segments = backupWalSegments(wal -> {
         wal.log(new AtomicUnitStartRecord(false, BACKUP_UNIT));
@@ -2135,7 +2135,7 @@ public class RestoreLifecycleTest {
             boolean corrupt = entry.getKey().equals(first.getKey());
             zip.putNextEntry(new java.util.zip.ZipEntry(
                 corrupt && variant == 0 ? "wrong.pcl" : entry.getKey()));
-            var idBytes = new byte[Long.BYTES];
+            var idBytes = new byte[2 * Long.BYTES];
             com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer
                 .serializeLiteral(entry.getValue() + (corrupt && variant == 1 ? 1 : 0), idBytes, 0);
             zip.write(idBytes);
@@ -2151,12 +2151,14 @@ public class RestoreLifecycleTest {
         if (variant < 2) {
           var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
               () -> restore.invoke(storage, "UTF-8", java.util.Locale.US,
-                  storage.getContextConfiguration(), null, input, false));
+                  storage.getContextConfiguration(), null, input, false, StorageFormat.LAYOUT_28,
+                  "identity-test.ibu"));
           assertTrue(failure.getCause().toString(),
               failure.getCause() instanceof IllegalArgumentException);
         } else {
           restore.invoke(storage, "UTF-8", java.util.Locale.US,
-              storage.getContextConfiguration(), null, input, false);
+              storage.getContextConfiguration(), null, input, false, StorageFormat.LAYOUT_28,
+              "identity-test.ibu");
         }
       }
     }
@@ -2228,6 +2230,143 @@ public class RestoreLifecycleTest {
       manager.drop(target);
       internalOf(manager).restore(target, backupPath.toString(), null, null);
       assertRestoredLayoutAndData(manager, target, StorageFormat.LAYOUT_27);
+    }
+  }
+
+  @Test
+  public void negativeStoredLengthRefusesRestoreBeforeWritingTheFile() throws Exception {
+    assertInvalidLayout28FileEntry(InvalidFileEntry.NEGATIVE_LENGTH);
+  }
+
+  @Test
+  public void unalignedStoredLengthRefusesRestoreBeforeWritingTheFile() throws Exception {
+    assertInvalidLayout28FileEntry(InvalidFileEntry.UNALIGNED_LENGTH);
+  }
+
+  @Test
+  public void shortStoredLengthRefusesRestoreBeforeWritingTheFile() throws Exception {
+    assertInvalidLayout28FileEntry(InvalidFileEntry.SHORT_LENGTH);
+  }
+
+  @Test
+  public void pageAtStoredLengthRefusesRestoreBeforeWritingTheFile() throws Exception {
+    assertInvalidLayout28FileEntry(InvalidFileEntry.INDEX_AT_LENGTH);
+  }
+
+  @Test
+  public void pageFarPastStoredLengthRefusesRestoreBeforeWritingTheFile() throws Exception {
+    assertInvalidLayout28FileEntry(InvalidFileEntry.INDEX_PAST_LENGTH);
+  }
+
+  @Test
+  public void negativePageIndexRefusesRestoreBeforeWritingTheFile() throws Exception {
+    assertInvalidLayout28FileEntry(InvalidFileEntry.NEGATIVE_INDEX);
+  }
+
+  @Test
+  public void pageIndexAboveIntRangeRefusesRestoreBeforeWritingTheFile() throws Exception {
+    assertInvalidLayout28FileEntry(InvalidFileEntry.INDEX_ABOVE_INT_RANGE);
+  }
+
+  private enum InvalidFileEntry {
+    NEGATIVE_LENGTH, UNALIGNED_LENGTH, SHORT_LENGTH, INDEX_AT_LENGTH, INDEX_PAST_LENGTH, NEGATIVE_INDEX, INDEX_ABOVE_INT_RANGE;
+
+    private String apply(Map<String, byte[]> entries, String file, int pageSize) {
+      var bytes = entries.get(file);
+      assertEquals("The fixture must contain exactly one page record", 24 + pageSize, bytes.length);
+      assertEquals(pageSize, LongSerializer.deserializeLiteral(bytes, 8));
+      assertEquals(0, LongSerializer.deserializeNative(bytes, 16));
+      switch (this) {
+        case NEGATIVE_LENGTH, UNALIGNED_LENGTH -> {
+          long length = this == NEGATIVE_LENGTH ? -pageSize : pageSize + 1L;
+          LongSerializer.serializeLiteral(length, bytes, 8);
+          return "File length " + length + " must be a nonnegative multiple of " + pageSize + ".";
+        }
+        case SHORT_LENGTH -> {
+          entries.put(file, Arrays.copyOf(bytes, 15));
+          return "The file length is missing or short.";
+        }
+        default -> {
+          long index = switch (this) {
+            case INDEX_AT_LENGTH -> 1;
+            case INDEX_PAST_LENGTH -> 128;
+            case NEGATIVE_INDEX -> -1;
+            case INDEX_ABOVE_INT_RANGE -> 1L << 32;
+            default -> throw new AssertionError(this);
+          };
+          LongSerializer.serializeNative(index, bytes, 16);
+          if (this == INDEX_ABOVE_INT_RANGE) {
+            // The index fits the declared file but would wrap to zero at the cache boundary.
+            LongSerializer.serializeLiteral((index + 1) * pageSize, bytes, 8);
+            return "Page index " + index + " exceeds the supported maximum page index of "
+                + Integer.MAX_VALUE + ".";
+          }
+          if (this == NEGATIVE_INDEX) {
+            return "Page index " + index + " must be nonnegative.";
+          }
+          return "Page index " + index + " must be less than the stored file length of 1 pages.";
+        }
+      }
+    }
+  }
+
+  private void assertInvalidLayout28FileEntry(InvalidFileEntry fault) throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var storage = storageOf(manager, SOURCE);
+      var cache = storage.getWriteCache();
+      var file = PageFileNames.layout28(BACKUP_FILE);
+      long id = cache.addFile(file, cache.externalFileId(BACKUP_FILE.internalId()));
+      var page = storage.getReadCache().loadOrAddForWrite(id, 0, cache, true, null);
+      storage.getReadCache().releaseFromWrite(page, cache, true);
+      var unit = backupPath.resolve(storage.fullBackup(backupPath));
+      assertEquals(8, BackupUnitFiles.formatVersion(unit));
+      var expected = new java.util.concurrent.atomic.AtomicReference<String>();
+      BackupUnitFiles.rewriteArchive(unit, entries -> expected.set(
+          fault.apply(entries, file, cache.pageSize())));
+
+      var internal = internalOf(manager);
+      var engineField = YouTrackDBInternalEmbedded.class.getDeclaredField("disk");
+      engineField.setAccessible(true);
+      var engine = (com.jetbrains.youtrackdb.internal.core.engine.Engine) engineField.get(internal);
+      var observer = org.mockito.Mockito.spy(engine);
+      var observedExtent = new java.util.concurrent.atomic.AtomicLong(-1);
+      org.mockito.Mockito.doAnswer(invocation -> {
+        var targetStorage = (DiskStorage) invocation.callRealMethod();
+        targetStorage.observeFailedRestoreForTesting(observed -> {
+          // Read the logical extent before abort discards cached pages.
+          var targetCache = observed.getWriteCache();
+          observedExtent.set(targetCache.exists(file)
+              ? targetCache.getFilledUpTo(targetCache.fileIdByName(file)) : 0);
+        });
+        return targetStorage;
+      }).when(observer).createStorage(org.mockito.ArgumentMatchers.anyString(),
+          org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
+          org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.same(internal));
+
+      engineField.set(internal, observer);
+      try {
+        var failure = assertThrows(StorageException.class,
+            () -> internal.restore(target, backupPath.toString(), null, null));
+        assertEquals(StorageException.class, failure.getClass());
+        assertTrue(failure.getMessage(),
+            failure.getMessage().contains("Error during restore from backup"));
+        assertNotNull(failure.getCause());
+        assertEquals(IOException.class, failure.getCause().getClass());
+        assertEquals("Backup unit " + unit.getFileName() + ", file " + file + ": " + expected.get(),
+            failure.getCause().getMessage());
+      } finally {
+        engineField.set(internal, engine);
+      }
+      assertEquals("the refused record must not allocate a page", 0, observedExtent.get());
+      assertNull("failed restore must unregister its target", internal.getStorage(target));
+      assertEquals(StorageAdmissionException.Reason.INTERRUPTED_RESTORE, admissionReasonOf(target));
+      var refusal =
+          assertThrows(com.jetbrains.youtrackdb.internal.core.exception.DatabaseException.class,
+              () -> manager.open(target, ADMIN, PASSWORD));
+      assertEquals(StorageAdmissionException.Reason.INTERRUPTED_RESTORE, admissionReason(refusal));
     }
   }
 
@@ -2542,7 +2681,7 @@ public class RestoreLifecycleTest {
 
   /** Supplies a zero-length archived file with its independent restore admission authority. */
   private static void archiveBackupFile(java.util.Map<String, byte[]> entries) {
-    var bytes = new byte[Long.BYTES];
+    var bytes = new byte[2 * Long.BYTES];
     com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer.serializeLiteral(
         BACKUP_FILE.internalId(), bytes, 0);
     entries.put(PageFileNames.layout28(BACKUP_FILE), bytes);
@@ -2567,8 +2706,9 @@ public class RestoreLifecycleTest {
             entries -> {
               var file = entries.keySet().stream().filter(fileNames::contains).findFirst()
                   .orElseThrow();
-              // Preserve the file ID, but leave only one byte of the first archived page.
-              entries.put(file, Arrays.copyOf(entries.get(file), Long.BYTES + 1));
+              // Preserve the entry prefix and leave one byte of the first page record.
+              int prefixSize = format == StorageFormat.LAYOUT_28 ? 16 : 8;
+              entries.put(file, Arrays.copyOf(entries.get(file), prefixSize + 1));
             });
         assertBackupWalFailure(manager, "Can not read data from file");
         manager.drop(target);
