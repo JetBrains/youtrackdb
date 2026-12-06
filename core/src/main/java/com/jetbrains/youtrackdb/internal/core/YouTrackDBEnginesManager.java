@@ -351,10 +351,12 @@ public class YouTrackDBEnginesManager extends ListenerManger<YouTrackDBListener>
       registerWeakYouTrackDBStartupListener(profiler);
       registerWeakYouTrackDBShutdownListener(profiler);
 
-      shutdownHook = new YouTrackDBShutdownHook();
-      if (signalHandler == null) {
-        signalHandler = new SignalHandler();
-        signalHandler.installDefaultSignals();
+      if (!GlobalConfiguration.ENVIRONMENT_HOST_CONTROLS_PROCESS_EXIT.getValueAsBoolean()) {
+        shutdownHook = new YouTrackDBShutdownHook();
+        if (signalHandler == null) {
+          signalHandler = new SignalHandler();
+          signalHandler.installDefaultSignals();
+        }
       }
 
       // Engines are registered eagerly in the constructor — not here — so they
