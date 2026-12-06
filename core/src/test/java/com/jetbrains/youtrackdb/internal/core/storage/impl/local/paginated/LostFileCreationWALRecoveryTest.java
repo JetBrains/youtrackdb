@@ -4,7 +4,16 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
@@ -14,22 +23,30 @@ import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.engine.Engine;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.UpdatePageRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -250,6 +267,372 @@ public class LostFileCreationWALRecoveryTest {
       });
       assertEquals("Recovery must replay the durable page value from the same unit", 84,
           durableValue);
+    }
+  }
+
+  /** Flushed redo needs committed cancellation evidence before mapless recovery can skip it. */
+  @Test
+  public void cancelledFlushedPagesStayAbsentOnRecovery() throws Exception {
+    assertCancelledRecovery(0, false);
+  }
+
+  /** Commit drains pending redo before deletion, so recovery never creates the cancelled file. */
+  @Test
+  public void cancelledPendingPagesStayAbsentOnRecovery() throws Exception {
+    assertCancelledRecovery(1, false);
+  }
+
+  /** Both flushed and pending redo remain skipped after a crash during deletion replay. */
+  @Test
+  public void cancelledMixedPagesStayAbsentAfterSecondCrash() throws Exception {
+    assertCancelledRecovery(2, true);
+  }
+
+  private void assertCancelledRecovery(int mode, boolean secondCrash) throws Exception {
+    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12030);
+    String name = PageFileNames.layout28(identity);
+    var source = directory.resolve("source");
+    var image = directory.resolve("recovered");
+    var second = directory.resolve("second");
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      createPendingRecoverySource(manager);
+      try (var session = manager.open("source", "admin", "admin")) {
+        var storage = (DiskStorage) session.getStorage();
+        checkpointRecoverySource(storage);
+        WalTestUtils.withWalProtection(session, () -> {
+          var wal = storage.getWALInstance();
+          var before = wal.end();
+          long id = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            long fileId = op.addFile(name, false);
+            writeRecoveryPage(op, fileId, 0, 42);
+            if (mode != 1) {
+              op.flushPendingOperations();
+            }
+            if (mode == 2) {
+              writeRecoveryPage(op, fileId, 1, 84);
+            }
+            op.deleteFile(fileId);
+            return fileId;
+          });
+          wal.flush();
+          var records = wal.next(before, 1000);
+          int pages = mode == 2 ? 2 : 1;
+          assertEquals("Exact cancellation unit size", pages + 3, records.size());
+          assertTrue(records.getFirst() instanceof AtomicUnitStartRecord);
+          for (int i = 1; i <= pages; i++) {
+            assertTrue(records.get(i) instanceof PageOperation);
+            assertEquals(id, ((PageOperation) records.get(i)).getFileId());
+          }
+          assertTrue(records.get(pages + 1) instanceof FileDeletedWALRecord);
+          assertEquals(id, ((FileDeletedWALRecord) records.get(pages + 1)).getFileId());
+          assertTrue(records.getLast() instanceof AtomicUnitEndRecord);
+          assertFalse(storage.getWriteCache().exists(id));
+          assertFalse(Files.exists(source.resolve(PageFileNames.layout28DiskName(identity))));
+          copyRecoveryImage(storage, source, image);
+        });
+      }
+    }
+    boolean[] captured = {false};
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      if (secondCrash) {
+        captureCrashAfterDeletion(manager, image, second, identity, captured);
+      }
+      try (var session = manager.open("recovered", "admin", "admin")) {
+        assertTrue(session.getStorage().wereDataRestoredAfterOpen());
+        assertFalse(((DiskStorage) session.getStorage()).getWriteCache().exists(name));
+        assertFalse(Files.exists(image.resolve(PageFileNames.layout28DiskName(identity))));
+      }
+    }
+    if (secondCrash) {
+      assertTrue("The second image must come from inside replay, not a clean close", captured[0]);
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString());
+          var session = manager.open("second", "admin", "admin")) {
+        assertTrue(session.getStorage().wereDataRestoredAfterOpen());
+        assertFalse(((DiskStorage) session.getStorage()).getWriteCache().exists(name));
+        assertFalse(Files.exists(second.resolve(PageFileNames.layout28DiskName(identity))));
+      }
+    }
+  }
+
+  private static void captureCrashAfterDeletion(YouTrackDBImpl manager, Path source, Path image,
+      PageFileIdentity identity, boolean[] captured) throws Exception {
+    // Replace this manager's factory only. Copy the live recovery bytes at the deletion boundary.
+    // The first recovery may finish normally after capture. Its later writes cannot reach the copy.
+    var engineField = manager.internal.getClass().getDeclaredField("disk");
+    engineField.setAccessible(true);
+    var engine = spy((Engine) engineField.get(manager.internal));
+    doAnswer(call -> {
+      var storage = (DiskStorage) call.callRealMethod();
+      var real = storage.getReadCache();
+      var observed = mock(ReadCache.class, delegatesTo(real));
+      doAnswer(deletion -> {
+        real.deleteFileForReplay(deletion.getArgument(0), deletion.getArgument(1));
+        long id = deletion.getArgument(0);
+        if (storage.getWriteCache().internalFileId(id) == identity.internalId()) {
+          assertFalse(Files.exists(source.resolve(PageFileNames.layout28DiskName(identity))));
+          copyRecoveryImage(storage, source, image);
+          captured[0] = true;
+        }
+        return null;
+      }).when(observed).deleteFileForReplay(anyLong(), any());
+      var field = AbstractStorage.class.getDeclaredField("readCache");
+      field.setAccessible(true);
+      field.set(storage, observed);
+      return storage;
+    }).when(engine).createStorage(anyString(), anyLong(), anyLong(), anyInt(), any());
+    engineField.set(manager.internal, engine);
+  }
+
+  /** Rollback with pending or flushed redo leaves no file and no committed cancellation unit. */
+  @Test
+  public void cancelledRollbackAndIncompleteUnitsStayAbsent() throws Exception {
+    for (boolean flush : new boolean[] {false, true}) {
+      var root = Files.createDirectory(directory.resolve("rollback-" + flush));
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12031);
+      String name = PageFileNames.layout28(identity);
+      var image = root.resolve("recovered");
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString())) {
+        createPendingRecoverySource(manager);
+        try (var session = manager.open("source", "admin", "admin")) {
+          var storage = (DiskStorage) session.getStorage();
+          checkpointRecoverySource(storage);
+          WalTestUtils.withWalProtection(session, () -> {
+            var wal = storage.getWALInstance();
+            var before = wal.end();
+            WalTestUtils.commitFixtureChange(manager, storage, op -> {
+              long id = op.addFile(name, false);
+              writeRecoveryPage(op, id, 0, 42);
+              if (flush) {
+                op.flushPendingOperations();
+              }
+              op.deleteFile(id);
+              // Capture before the manager can end the operation. This is an incomplete unit.
+              wal.flush();
+              copyRecoveryImage(storage, root.resolve("source"), image);
+              op.rollbackInProgress();
+              return null;
+            });
+            assertFalse(storage.getWriteCache().exists(name));
+            var records = wal.next(before, 1000);
+            assertEquals(flush ? 2 : 0, records.size());
+            assertFalse(records.stream().anyMatch(AtomicUnitEndRecord.class::isInstance));
+          });
+        }
+      }
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString());
+          var session = manager.open("recovered", "admin", "admin")) {
+        assertTrue(session.getStorage().wereDataRestoredAfterOpen());
+        assertFalse(((DiskStorage) session.getStorage()).getWriteCache().exists(name));
+        assertFalse(Files.exists(image.resolve(PageFileNames.layout28DiskName(identity))));
+      }
+    }
+  }
+
+  /** Cancellation does not refuse either form of committed-file re-add on real layout 28 storage. */
+  @Test
+  public void cancelledNewFileAllowsCommittedDeleteAndReadd() throws Exception {
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      createPendingRecoverySource(manager);
+      try (var session = manager.open("source", "admin", "admin")) {
+        var storage = (DiskStorage) session.getStorage();
+        assertTrue(storage.getWriteCache().supportsIdentityRecovery());
+        WalTestUtils.withWalProtection(session, () -> {
+          for (boolean supplied : new boolean[] {false, true}) {
+            var committedIdentity = new PageFileIdentity(PageFileRole.RECORD_DATA,
+                supplied ? 12051 : 12050);
+            String committedName = PageFileNames.layout28(committedIdentity);
+            long committedId = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+              long id = op.addFile(committedName, false);
+              writeRecoveryPage(op, id, 0, 42);
+              return id;
+            });
+            var cancelledIdentity = new PageFileIdentity(PageFileRole.RECORD_DATA,
+                supplied ? 12053 : 12052);
+            String cancelledName = PageFileNames.layout28(cancelledIdentity);
+            var wal = storage.getWALInstance();
+            var before = wal.end();
+            var lockField = AbstractStorage.class.getDeclaredField("stateLock");
+            lockField.setAccessible(true);
+            var lock =
+                (com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock) lockField
+                    .get(storage);
+            long cancelledId;
+            lock.exclusiveLock();
+            try {
+              cancelledId = storage.getAtomicOperationsManager()
+                  .calculateInsideAtomicOperation(op -> {
+                    long id = op.addFile(cancelledName, false);
+                    writeRecoveryPage(op, id, 0, 84);
+                    op.deleteFile(id);
+                    op.deleteFile(committedId);
+                    long reused = supplied ? op.addFile(committedName, committedId, false, false)
+                        : op.addFile(committedName, false);
+                    assertEquals(committedId, reused);
+                    assertFalse("Committed re-add must not mark rollback",
+                        op.isRollbackInProgress());
+                    return id;
+                  });
+            } finally {
+              lock.exclusiveUnlock();
+            }
+            wal.flush();
+            var records = wal.next(before, 1000);
+            assertEquals("Only cancellation contributes page and deletion records", 4,
+                records.size());
+            assertTrue(records.getFirst() instanceof AtomicUnitStartRecord);
+            assertTrue(records.get(1) instanceof PageOperation);
+            assertEquals(cancelledId, ((PageOperation) records.get(1)).getFileId());
+            assertTrue(records.get(2) instanceof FileDeletedWALRecord);
+            assertEquals(cancelledId, ((FileDeletedWALRecord) records.get(2)).getFileId());
+            assertTrue(records.getLast() instanceof AtomicUnitEndRecord);
+            assertFalse(((AtomicUnitEndRecord) records.getLast()).isRollback());
+            assertEquals(committedId, storage.getWriteCache().fileIdByName(committedName));
+            assertEquals(1, storage.getWriteCache().getFilledUpTo(committedId));
+            assertTrue(storage.getWriteCache().exists(committedName));
+            WalTestUtils.commitFixtureChange(manager, storage, op -> {
+              var page = op.loadPageForRead(committedId, 0);
+              try {
+                assertEquals("Committed data survives the re-add", 42,
+                    new PaginatedCollectionStateV2(page).getFileSize());
+              } finally {
+                op.releasePageFromRead(page);
+              }
+              return null;
+            });
+            assertFalse(storage.getWriteCache().exists(cancelledName));
+          }
+        });
+      }
+    }
+  }
+
+  /** A real deletion is durable in the crash image, but its missing unit end prevents replay. */
+  @Test
+  public void cancelledDeletionWithoutUnitEndIsIgnoredOnRecovery() throws Exception {
+    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12054);
+    String name = PageFileNames.layout28(identity);
+    var image = directory.resolve("recovered");
+    boolean[] captured = {false};
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      createPendingRecoverySource(manager);
+      try (var session = manager.open("source", "admin", "admin")) {
+        var storage = (DiskStorage) session.getStorage();
+        checkpointRecoverySource(storage);
+        WalTestUtils.withWalProtection(session, () -> {
+          var wal = storage.getWALInstance();
+          var before = wal.end();
+          var observed = mock(WriteAheadLog.class, delegatesTo(wal));
+          doAnswer(call -> {
+            WriteableWALRecord record = call.getArgument(0);
+            var lsn = wal.log(record);
+            if (record instanceof FileDeletedWALRecord deletion
+                && storage.getWriteCache().internalFileId(deletion.getFileId())
+                    == identity.internalId()) {
+              wal.flush();
+              var records = wal.next(before, 1000);
+              assertEquals("Capture after start, page and deletion, before unit end", 3,
+                  records.size());
+              assertTrue(records.getFirst() instanceof AtomicUnitStartRecord);
+              assertTrue(records.get(1) instanceof PageOperation);
+              assertEquals(deletion.getFileId(), ((PageOperation) records.get(1)).getFileId());
+              assertTrue(records.getLast() instanceof FileDeletedWALRecord);
+              assertEquals(lsn, records.getLast().getLsn());
+              assertTrue(wal.getFlushedLsn().compareTo(lsn) >= 0);
+              copyRecoveryImage(storage, directory.resolve("source"), image);
+              captured[0] = true;
+            }
+            return lsn;
+          }).when(observed).log(any(WriteableWALRecord.class));
+          var operations = storage.getAtomicOperationsManager();
+          var field = AtomicOperationsManager.class.getDeclaredField("writeAheadLog");
+          field.setAccessible(true);
+          field.set(operations, observed);
+          try {
+            WalTestUtils.commitFixtureChange(manager, storage, op -> {
+              long id = op.addFile(name, false);
+              writeRecoveryPage(op, id, 0, 42);
+              op.deleteFile(id);
+              return null;
+            });
+          } finally {
+            field.set(operations, wal);
+          }
+          assertTrue("The image must be captured inside deletion logging", captured[0]);
+          // The source may finish. Its end record must not reach the already copied image.
+          wal.flush();
+          var completed = wal.next(before, 1000);
+          assertEquals(4, completed.size());
+          assertTrue(completed.getLast() instanceof AtomicUnitEndRecord);
+        });
+      }
+    }
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString());
+        var session = manager.open("recovered", "admin", "admin")) {
+      assertTrue("Opening the dirty image must run recovery",
+          session.getStorage().wereDataRestoredAfterOpen());
+      assertFalse(((DiskStorage) session.getStorage()).getWriteCache().exists(name));
+      assertFalse(Files.exists(image.resolve(PageFileNames.layout28DiskName(identity))));
+    }
+  }
+
+  /** Caught refusals through name, component creation and auxiliary rebuild still roll back. */
+  @Test
+  public void cancelledFlushedFileCannotBeRecreatedThroughAnyEntryPoint() throws Exception {
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      createPendingRecoverySource(manager);
+      try (var session = manager.open("source", "admin", "admin")) {
+        var storage = (DiskStorage) session.getStorage();
+        var lockField = AbstractStorage.class.getDeclaredField("stateLock");
+        lockField.setAccessible(true);
+        var lock = (com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock) lockField
+            .get(storage);
+        for (int form = 0; form < 3; form++) {
+          var identity = new PageFileIdentity(PageFileRole.FREE_SPACE_MAP, 12040 + form);
+          var name = PageFileNames.layout28(identity);
+          var component = new CancellationComponent(storage);
+          int entryPoint = form;
+          var before = storage.getWALInstance().end();
+          WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            lock.exclusiveLock();
+            try {
+              long id = op.addFile(name, false);
+              writeRecoveryPage(op, id, 0, 42);
+              op.flushPendingOperations();
+              op.deleteFile(id);
+              assertThrows(StorageException.class, () -> {
+                if (entryPoint == 0) {
+                  op.addFile(name, false);
+                } else {
+                  component.create(op, identity, entryPoint == 2);
+                }
+              });
+              assertTrue(op.isRollbackInProgress());
+              return null;
+            } finally {
+              lock.exclusiveUnlock();
+            }
+          });
+          assertFalse(storage.getWriteCache().exists(name));
+          assertFalse(Files.exists(directory.resolve("source")
+              .resolve(PageFileNames.layout28DiskName(identity))));
+          storage.getWALInstance().flush();
+          var records = storage.getWALInstance().next(before, 1000);
+          assertEquals(2, records.size());
+          assertTrue(records.getFirst() instanceof AtomicUnitStartRecord);
+          assertTrue(records.getLast() instanceof PageOperation);
+        }
+      }
+    }
+  }
+
+  private static final class CancellationComponent extends StorageComponent {
+    private CancellationComponent(DiskStorage storage) {
+      super(storage, "cancel", ".fsm", "cancel", true);
+    }
+
+    private long create(AtomicOperation op, PageFileIdentity identity, boolean rebuild)
+        throws IOException {
+      return rebuild ? reconstructAuxiliary(op, identity) : addFile(op, "unused", identity);
     }
   }
 
