@@ -120,7 +120,7 @@ For TinkerPop Cucumber feature-test details (~1900 scenarios), Docker tests, LDB
 
 ### Branches
 - **`develop` is the default development branch** for this project, not `main`.
-- `main` - Used for delivery of artifacts once all tests on `develop` have passed (auto-merged from develop nightly after integration tests pass)
+- `main` - Delivers artifacts. A scheduled nightly run can advance `main` only to the commit that passed every test job in the run. A manual run can do the same only with `merge_to_main` enabled. The option is off by default. Start the nightly workflow only from `develop`. The deploy job publishes after every test job passes. If current `develop` history lacks the tested commit, the merge job fails without updating `main` and the deploy job fails without publishing.
 
 ### Commit Messages
 - The YTDB issue number is carried in the PR title only (auto-prefixed from the branch name by `.github/workflows/pr-title-prefix.yml`). Individual commit subjects do not need it — the squash-merge takes its message from the PR title and description.
