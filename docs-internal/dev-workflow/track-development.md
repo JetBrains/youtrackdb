@@ -16,9 +16,10 @@ merges `develop` into `main`.
   with `YTDB-<number>`, as in `YTDB-123-short-name`. CI adds the issue prefix to the PR title.
   Without an issue, CI leaves the title unchanged. Individual commit subjects need no issue number.
 - For a change tied to a sub-issue, use only that sub-issue's ID when you name the branch.
-  Use only that ID in the title of the pull request. Use only that ID in the title of the merge
-  commit. Never include an ancestor's ID in any of them. The nightly build can set an issue to
-  `Fixed` if either title names it. This can close an ancestor without the goal check or the
+  Use only that ID in the title of the pull request. Use only that ID in the merge commit title
+  and the first line of the commit body. Never include an ancestor's ID in any of them.
+  For a merge commit in GitHub's default format, the nightly build reads that line and can set
+  an issue named there to `Fixed`. This can close an ancestor without the goal check or the
   user's confirmation.
 - Before starting implementation of a change with a YTDB issue, read the
   [issue tracking rules](issue-tracking.md).

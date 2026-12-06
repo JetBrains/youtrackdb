@@ -66,7 +66,8 @@ A resolved `State` is a value that YouTrack marks as resolved, such as `Fixed`, 
 
 After a successful scheduled deploy, the nightly build can set an unresolved issue to `Fixed`.
 The issue ID must appear in a first-parent commit title in the range the build processes.
-For a merge commit in GitHub's default format, the build uses the pull request title.
+For a merge commit in GitHub's default format, the build reads the first line of the commit body.
+GitHub fills that line with the pull request title.
 Check the actual `State`. Do not assume the nightly build updated it.
 
 Start at the parent. Read every sub-issue of the ancestor. An ancestor qualifies only if every
