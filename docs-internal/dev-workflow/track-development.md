@@ -15,10 +15,15 @@ merges `develop` into `main`.
   applicable prior answer. An issue number is optional. With an issue, start the branch name
   with `YTDB-<number>`, as in `YTDB-123-short-name`. CI adds the issue prefix to the PR title.
   Without an issue, CI leaves the title unchanged. Individual commit subjects need no issue number.
+- For a change tied to a sub-issue, use only that sub-issue's ID when you name the branch.
+  Use only that ID in the title of the pull request. Use only that ID in the title of the merge
+  commit. Never include an ancestor's ID in any of them. The nightly build can set an issue to
+  `Fixed` if either title names it. This can close an ancestor without the goal check or the
+  user's confirmation.
 - Before starting implementation of a change with a YTDB issue, read the
   [issue tracking rules](issue-tracking.md).
-- For multiple issues, list all issue IDs in the title, separated by commas and wrapped in
-  square brackets: `[YTDB-123, YTDB-456] <summary>`.
+- For other changes tied to multiple issues, list all issue IDs in the title. Separate them
+  with commas and wrap them in square brackets: `[YTDB-123, YTDB-456] <summary>`.
 - Pull requests merge into `develop` with a merge commit. Branches may contain merge commits,
   for example a merge of `develop`. No CI check rejects them.
 - Use `--force-with-lease`, never `--force`, for force pushes.
@@ -26,6 +31,92 @@ merges `develop` into `main`.
 - Add `[no-test-number-check]` to the PR title only for intentional test refactorings that
   restructure or consolidate tests without reducing coverage. The test count gate runs but bypasses
   the count comparison.
+
+## Sub-issue split
+
+The orchestrator is the agent session that plans a change and delegates work to worker threads.
+A sub-issue is an issue with a `subtask of` link to its parent. The
+[issue tracking rules](issue-tracking.md#start-implementation) define an ancestor.
+
+### Assess the split
+
+Assess every change during initial design, after research. Assess it before you ask the user to
+approve the solution and before you name the branch. The solution is the short plan or the
+high-level design. Assess changes for issues at any level. A sub-issue from an earlier split
+can itself need a split. Assess it when its own change starts.
+
+A valid split has at least two sub-issues. Each sub-issue must be able to merge into `develop`
+on its own. It must pass all checks on its own.
+
+Estimate how many tracks you need for the whole change. The pinned version of Slate defines
+tracks and counted lines in
+[Track size and split](../../.pi/npm/node_modules/ytdb-slate/docs/track-workflow.md#track-size-and-split).
+Slate uses about 400 counted lines per track. Five tracks are about 2,000 counted lines.
+
+- If you need more than five tracks, a split is mandatory. Propose a valid split. If you cannot
+  find one, explain why to the user. Ask how to proceed. Record that decision.
+- If you need five tracks or fewer, use your judgment. Propose a split only if you judge it
+  beneficial.
+
+For every split, follow the steps in the next section.
+
+Record the result in the research log as a typed `decision` entry, even if you do not propose a
+split. Include your estimate. For five tracks or fewer, explain your judgment.
+See Slate's [Session handoff and the research log](../../.pi/npm/node_modules/ytdb-slate/docs/track-workflow.md#session-handoff-and-the-research-log).
+
+### Propose and create sub-issues
+
+Propose the sub-issues, their order, and their dependencies. If the change has no YouTrackDB
+(`YTDB`) issue, also propose a parent issue for the whole request. Ask the user to approve,
+change, or reject the proposal. Create no issues until the user approves the proposal.
+If the user rejects it, record the rejection in the research log. Continue without those sub-issues.
+
+After approval, a worker thread creates the issues under the [issue tracking rules](issue-tracking.md).
+Attach each sub-issue to the parent with `subtask of`. Link each earlier sub-issue to each sub-issue
+that depends on it with `is required for`. Each sub-issue needs a self-contained description.
+State its goal and scope in that description.
+
+The sub-issues must cover every goal of the parent. Do no implementation work on the parent itself.
+
+An approved split makes each sub-issue a separate Slate change. Each sub-issue is a complete
+user request. Each needs its own solution approval, one draft pull request, and final acceptance.
+
+Replace the current request only if the user approves the split as part of initial design.
+The split must have the user's approval before the solution does. For that split, the first
+sub-issue in dependency order replaces the original request for the current change.
+Record the user's approval of the split in the research log as the source of that request.
+The current change is complete when the first sub-issue is complete.
+
+For this initial split, keep the current worktree and its draft pull request for the first
+sub-issue. Follow the [rules above](#branch-title-and-template-conventions) for that sub-issue.
+Start each later sub-issue in its own worktree.
+
+If a goal check leads to new sub-issues, start each one as a separate later change.
+Do not reuse the current request or worktree for any of them. Do not reuse the current branch
+or pull request for them either.
+
+Follow Slate's
+[One draft pull request](../../.pi/npm/node_modules/ytdb-slate/docs/pr-publishing.md#one-draft-pull-request)
+rule for each change. The split does not replace any Slate gate.
+
+### Check parent goals
+
+For a change tied to a sub-issue, read every other sub-issue of the parent before you request
+final acceptance. Defer the goal check if any other sub-issue lacks a
+[resolved `State`](issue-tracking.md#close-ancestor-issues). Record the deferral in a typed
+`decision` entry in the research log. Name each unresolved sub-issue in that entry.
+
+If every other sub-issue has a resolved `State`, check whether the finished sub-issues and the
+current change meet every goal of the parent.
+
+If any goal remains unmet, use [Propose and create sub-issues](#propose-and-create-sub-issues)
+for the work that remains. For a check before final acceptance, report the result in the change
+package and record it in the research log. See Slate's
+[Delivery and termination](../../.pi/npm/node_modules/ytdb-slate/docs/track-workflow.md#delivery-and-termination)
+for the change package and final acceptance.
+
+Use [Close ancestor issues](issue-tracking.md#close-ancestor-issues) to report any check you
+run after the merge. Apply the same rules to each higher ancestor before you close it.
 
 ## Peer review
 
