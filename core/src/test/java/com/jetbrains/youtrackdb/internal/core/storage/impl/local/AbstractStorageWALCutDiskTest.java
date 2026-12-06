@@ -8,11 +8,15 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeFalse;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
@@ -32,9 +36,11 @@ import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.index.Index;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.PageEntryFixture;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerCheckpointTest;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.PeriodicFlushTask;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogGL;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPage;
@@ -51,6 +57,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationTestBridge;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.operationsfreezer.FreezeKind;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.operationsfreezer.OperationsFreezer;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
@@ -88,6 +95,7 @@ import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import java.util.stream.Collectors;
 import org.apache.commons.configuration2.BaseConfiguration;
 import org.junit.After;
 import org.junit.Assume;
@@ -1191,9 +1199,10 @@ public class AbstractStorageWALCutDiskTest {
             assertEquals(begin, wal.begin());
             file.synch();
           } else {
-            // These maintenance paths can retry independently of write admission.
-            runStep(storage, step);
-            assertTrue(wal.begin().compareTo(begin) > 0);
+            var retry = assertThrows(StorageException.class, () -> runStep(storage, step));
+            assertCause(retry, storage.error.get());
+            assertEquals(begin, wal.begin());
+            file.synch();
           }
           assertFalse(file.needsSynchronizationOnClose());
         } finally {
@@ -1318,7 +1327,7 @@ public class AbstractStorageWALCutDiskTest {
     }
   }
 
-  /** Competing failing checkpoints keep the first record without stopping an admitted writer. */
+  /** Queued cleanup keeps the first record and skips forcing while an admitted writer finishes. */
   @Test(timeout = 90_000)
   public void firstFailureWinsWhileAnAdmittedWriteCompletes() throws Exception {
     withLayout28(storage -> {
@@ -1371,7 +1380,7 @@ public class AbstractStorageWALCutDiskTest {
               await(enteredForce, "first checkpoint must attempt the force");
               var second = workers.submit(() -> {
                 secondThread.set(Thread.currentThread());
-                return assertThrows(AssertionError.class, storage::runWALVacuum);
+                return assertThrows(StorageException.class, storage::runWALVacuum);
               });
               var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
               while (secondThread.get() == null
@@ -1382,8 +1391,8 @@ public class AbstractStorageWALCutDiskTest {
               }
               failFirst.countDown();
               assertCause(first.get(30, TimeUnit.SECONDS), firstFailure);
-              assertSame(secondFailure, second.get(30, TimeUnit.SECONDS));
-              assertEquals(2, attempts.get());
+              assertCause(second.get(30, TimeUnit.SECONDS), storage.error.get());
+              assertEquals(1, attempts.get());
               assertEquals(begin, wal.begin());
               var record = storage.error.get();
               assertCause(record, firstFailure);
@@ -1402,6 +1411,990 @@ public class AbstractStorageWALCutDiskTest {
         storage.writeAheadLog = wal;
       }
       assertAdmissionStoppedWithNestedCause(storage, firstFailure);
+    });
+  }
+
+  /** Real failures reject every ordered release, including a full flush past its error check. */
+  @Test(timeout = 120_000)
+  public void recordedForceFailureRejectsAllOrderedReleases() throws Exception {
+    for (var force : RequiredForce.values()) {
+      if (force == RequiredForce.DIRECTORY && IOUtils.isOsWindows()) {
+        continue;
+      }
+      withLayout28(storage -> assertOrderedReleasesRejected((DiskStorage) storage, force));
+    }
+  }
+
+  private static void assertOrderedReleasesRejected(DiskStorage disk, RequiredForce force)
+      throws Exception {
+    var storage = (AbstractStorage) disk;
+    var id = addCheckpointPage(storage, false);
+    var cache = (WOWCache) storage.getWriteCache();
+    var wal = storage.writeAheadLog;
+    var atStep = new CountDownLatch(1);
+    var resumeFull = new CountDownLatch(1);
+    var forceAttempts = new AtomicLong();
+    var preflights = new AtomicLong();
+    storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+      switch (invocation.getMethod().getName()) {
+        case "flush" -> forceAttempts.incrementAndGet();
+        case "preflightCut" -> preflights.incrementAndGet();
+        default -> {
+        }
+      }
+      return delegatesTo(wal).answer(invocation);
+    });
+    storage.setCheckpointFloorActionForTesting(ignored -> {
+      atStep.countDown();
+      await(resumeFull, "resume full flush after its preparation");
+    });
+    try (var worker = Executors.newSingleThreadExecutor()) {
+      try {
+        var full = worker.submit(() -> assertThrows(StorageException.class, storage::synch));
+        await(atStep, "full flush must complete preparation before the failure");
+        var begin = wal.begin();
+        var segments = segmentFiles(disk, ".wal");
+        var injected = new IOException("Required " + force + " force");
+        switch (force) {
+          case WAL -> withWalForceFault(wal, () -> {
+            throw injected;
+          }, () -> assertCause(
+              assertThrows(RuntimeException.class, storage::makeFuzzyCheckpoint), injected));
+          case DATA -> {
+            var file = (AsyncFile) handles(cache).get(id);
+            rewritePageBatch(file, cache);
+            withDataForceFault(file, () -> {
+              throw injected;
+            }, () -> assertCause(
+                assertThrows(RuntimeException.class, storage::makeFuzzyCheckpoint), injected));
+          }
+          case DIRECTORY -> {
+            seedCheckpointCoverage(disk, wal.preflightCut(wal.activeSegment()).coverageLsn());
+            withDirectoryForceFault(() -> {
+              throw injected;
+            }, () -> assertCause(
+                assertThrows(RuntimeException.class, storage::makeFuzzyCheckpoint), injected));
+          }
+        }
+
+        var record = storage.error.get();
+        assertCause(record, injected);
+        assertPersistedDirty(disk);
+        var forcesBeforeRetry = forceAttempts.get();
+        var preflightsBeforeRetry = preflights.get();
+        resumeFull.countDown();
+        assertCause(full.get(30, TimeUnit.SECONDS), record);
+        assertCause(assertThrows(StorageException.class, storage::makeFuzzyCheckpoint), record);
+        assertCause(assertThrows(StorageException.class, storage::runWALVacuum), record);
+        assertTimerReportsRecord(disk, record);
+        assertEquals(forcesBeforeRetry, forceAttempts.get());
+        // Data and directory forces are after preflight, which no retry may reach.
+        assertEquals(preflightsBeforeRetry, preflights.get());
+        assertEquals(begin, wal.begin());
+        assertEquals(segments, segmentFiles(disk, ".wal"));
+        assertPersistedDirty(disk);
+      } finally {
+        resumeFull.countDown();
+      }
+    } finally {
+      storage.clearCheckpointActionsForTesting();
+      storage.writeAheadLog = wal;
+    }
+  }
+
+  private static void assertTimerReportsRecord(DiskStorage disk, Throwable record)
+      throws Exception {
+    var logger = Logger.getLogger(PeriodicFuzzyCheckpoint.class.getName());
+    var reported = new AtomicReference<Throwable>();
+    var observer = new Handler() {
+      @Override
+      public void publish(LogRecord entry) {
+        if (entry.getThrown() != null) {
+          reported.set(entry.getThrown());
+        }
+      }
+
+      @Override
+      public void flush() {
+      }
+
+      @Override
+      public void close() {
+      }
+    };
+    logger.addHandler(observer);
+    try {
+      var timer = YouTrackDBEnginesManager.instance().getFuzzyCheckpointExecutor();
+      timer.schedule(new PeriodicFuzzyCheckpoint(disk), 0, TimeUnit.SECONDS)
+          .get(30, TimeUnit.SECONDS);
+      assertTrue(reported.get() instanceof StorageException);
+      assertCause(reported.get(), record);
+    } finally {
+      logger.removeHandler(observer);
+    }
+  }
+
+  private static Set<Path> segmentFiles(DiskStorage disk, String extension) throws IOException {
+    try (var paths = Files.list(disk.getStoragePath())) {
+      return paths.filter(path -> path.toString().endsWith(extension)).collect(Collectors.toSet());
+    }
+  }
+
+  private static void assertPersistedDirty(DiskStorage disk) throws IOException {
+    assertTrue(((AbstractStorage) disk).isDirty());
+    assertEquals(1, disk.readStartupMetadataForTesting()[12]);
+  }
+
+  private static void withDirectoryForceFault(IoAction fault, TestAction action) throws Exception {
+    withDirectoryForceFault(fault, () -> {
+    }, action);
+  }
+
+  private static void withDirectoryForceFault(IoAction fault, Runnable onClose, TestAction action)
+      throws Exception {
+    try (var ignored = ChangedPageTrackerCheckpointTest.observeFilesystem(invocation -> {
+      return switch (invocation.getMethod().getName()) {
+        case "openFolder" -> mock(FileChannel.class, channelCall -> {
+          switch (channelCall.getMethod().getName()) {
+            case "force" -> fault.run();
+            case "close", "implCloseChannel" -> onClose.run();
+            default -> {
+            }
+          }
+          return null;
+        });
+        default -> invocation.callRealMethod();
+      };
+    })) {
+      action.run();
+    }
+  }
+
+  private enum RequiredForce {
+    WAL, DATA, DIRECTORY
+  }
+
+  /** A writer rotates the double-write log and writes data while a failed step still owns its lock. */
+  @Test(timeout = 90_000)
+  public void writerRetainsTailWhileFailedStepFinishes() throws Exception {
+    assumeFalse(IOUtils.isOsWindows());
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var cache = (WOWCache) storage.getWriteCache();
+      var wal = storage.writeAheadLog;
+      newWalSegment(wal);
+      var first = addCheckpointPage(storage, false, 101);
+      var second = addCheckpointPage(storage, false, 102);
+      var third = addCheckpointPage(storage, false, 103);
+      appendWitness(storage, second);
+      appendWitness(storage, third);
+      wal.flush();
+      seedCheckpointCoverage(disk, wal.preflightCut(wal.activeSegment()).coverageLsn());
+      var dwl = field(WOWCache.class, "doubleWriteLog").get(cache);
+      field(DoubleWriteLogGL.class, "maxSegSize").setLong(dwl, 1);
+      var directoryForce = new CountDownLatch(1);
+      var publishFailure = new CountDownLatch(1);
+      var channelClose = new CountDownLatch(1);
+      var finishStep = new CountDownLatch(1);
+      var injected = new IOException("Required directory force");
+      try (var worker = Executors.newSingleThreadExecutor()) {
+        try {
+          var checkpoint = worker.submit(() -> {
+            withDirectoryForceFault(() -> {
+              directoryForce.countDown();
+              await(publishFailure, "allow directory force to fail");
+              throw injected;
+            }, () -> {
+              channelClose.countDown();
+              await(finishStep, "allow failed step to release its lock");
+            }, () -> assertCause(
+                assertThrows(RuntimeException.class, storage::makeFuzzyCheckpoint), injected));
+            return null;
+          });
+          await(directoryForce, "checkpoint must reach its final directory force");
+          cache.flush(first);
+          var before = segmentFiles(disk, DoubleWriteLogGL.EXTENSION);
+          assertEquals(1, before.size());
+          publishFailure.countDown();
+          await(channelClose, "checkpoint must hold its lock after recording the failure");
+          assertCause(storage.error.get(), injected);
+
+          var inventory = handles(cache);
+          var handlesField = field(WOWCache.class, "files");
+          var visits = new CopyOnWriteArrayList<String>();
+          var unrelatedId = cache.files().values().stream()
+              .filter(id -> id != first && id != second && id != third)
+              .filter(id -> inventory.get(id) instanceof AsyncFile file && file.isOpen())
+              .findFirst().orElseThrow();
+          handlesField.set(cache, observeInventoryVisits(inventory, unrelatedId,
+              Thread.currentThread(), visits));
+          try {
+            cache.flush(second);
+            assertFalse("The rotation must visit an unrelated file", visits.isEmpty());
+            visits.clear();
+            field(DoubleWriteLogGL.class, "maxSegSize").setLong(dwl, Long.MAX_VALUE);
+            var rotated = segmentFiles(disk, DoubleWriteLogGL.EXTENSION);
+            cache.flush(third);
+            assertTrue("A batch below both limits must not repeat the file pass", visits.isEmpty());
+            assertEquals(rotated, segmentFiles(disk, DoubleWriteLogGL.EXTENSION));
+          } finally {
+            handlesField.set(cache, inventory);
+          }
+          assertWrittenPayload(cache, second);
+          assertWrittenPayload(cache, third);
+          var after = segmentFiles(disk, DoubleWriteLogGL.EXTENSION);
+          assertTrue(after.containsAll(before));
+          assertEquals("The writer must rotate rather than skip its append", before.size() + 1,
+              after.size());
+          var data = (AsyncFile) handles(cache).get(second);
+          assertNotNull(data);
+          assertEquals(cache.pageSize(), data.getFileSize());
+          assertFalse("The writer must synchronize its page before checking retention",
+              data.needsSynchronizationOnClose());
+
+          finishStep.countDown();
+          checkpoint.get(30, TimeUnit.SECONDS);
+        } finally {
+          publishFailure.countDown();
+          finishStep.countDown();
+        }
+      }
+    });
+  }
+
+  private static long appendWitness(AbstractStorage storage, long id) throws IOException {
+    return storage.getAtomicOperationsManager().calculateInsideAtomicOperation(operation -> {
+      var timestamp = operation.getCommitTs();
+      try (var entry = operation.loadPageForWrite(id, 0, 1, true)) {
+        assertEquals(0, new CollectionPage(entry).appendRecord(
+            timestamp, PAYLOAD, -1, IntSets.EMPTY_SET));
+      }
+      return timestamp;
+    });
+  }
+
+  private static void assertWrittenPayload(WOWCache cache, long id) throws Exception {
+    try (var pages = new PageEntryFixture(cache.pageSize(), 0)) {
+      var entry = pages.acquireReader(id, 0);
+      var bytes = entry.getCachePointer().getBuffer();
+      ((AsyncFile) handles(cache).get(id)).read(0, bytes, true);
+      bytes.clear();
+      var page = new CollectionPage(entry);
+      assertEquals(1, page.getRecordsCount());
+      assertArrayEquals(PAYLOAD, page.getRecordBinaryValue(0, 0, PAYLOAD.length));
+    }
+  }
+
+  /** An ordinary storage error permits checkpoint release and double-write log tail cleanup. */
+  @Test
+  public void ordinaryStorageErrorDoesNotRetainCheckpointOrWriterTail() throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var cache = (WOWCache) storage.getWriteCache();
+      var wal = storage.writeAheadLog;
+      newWalSegment(wal);
+      var id = addCheckpointPage(storage, false);
+      var begin = wal.begin();
+      var ordinary = new IllegalStateException("Ordinary storage error");
+      storage.moveToErrorStateIfNeeded(ordinary);
+      assertSame(ordinary, storage.error.get());
+      assertPersistedDirty(disk);
+      storage.makeFuzzyCheckpoint();
+      assertTrue(wal.begin().compareTo(begin) > 0);
+      var afterFuzzy = wal.begin();
+      newWalSegment(wal);
+      storage.checkpointOrdered(wal.activeSegment(), false, true);
+      assertTrue(wal.begin().compareTo(afterFuzzy) > 0);
+      assertPersistedDirty(disk);
+      var dwl = field(WOWCache.class, "doubleWriteLog").get(cache);
+      field(DoubleWriteLogGL.class, "maxSegSize").setLong(dwl, 1);
+      cache.flush(id);
+      var before = segmentFiles(disk, DoubleWriteLogGL.EXTENSION);
+      cache.flush(addCheckpointPage(storage, false, 101));
+      var after = segmentFiles(disk, DoubleWriteLogGL.EXTENSION);
+      assertEquals(1, after.size());
+      assertFalse(before.isEmpty());
+      assertTrue(Collections.disjoint(before, after));
+      assertPersistedDirty(disk);
+      storage.shutdown();
+      assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+      assertTrue(segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty());
+      assertEquals(1, Files.readAllBytes(disk.getStoragePath().resolve("dirty.fl"))[12]);
+    });
+  }
+
+  /** A force failure on a clean storage leaves recovery indicated through either close path. */
+  @Test(timeout = 90_000)
+  public void cleanStorageRecoversAfterRequiredForceFailures() throws Exception {
+    for (var force : RequiredForce.values()) {
+      if (force == RequiredForce.DIRECTORY && IOUtils.isOsWindows()) {
+        continue;
+      }
+      for (var forceClose : List.of(false, true)) {
+        assertCleanStorageRecoversAfterRequiredForceFailure(force, forceClose);
+      }
+    }
+  }
+
+  private void assertCleanStorageRecoversAfterRequiredForceFailure(RequiredForce force,
+      boolean forceClose) throws Exception {
+    withDiskSession(StorageFormat.LAYOUT_28, session -> {
+      var disk = (DiskStorage) session.getStorage();
+      var storage = (AbstractStorage) disk;
+      var manager = session.getSharedContext().getYouTrackDB();
+      var name = session.getDatabaseName();
+      var rid = session.computeInTx(tx -> {
+        var entity = tx.newEntity();
+        entity.setProperty("marker", "committed");
+        return entity.getIdentity();
+      });
+      var fileId = addCheckpointPage(storage, false, 104);
+      var cache = (WOWCache) storage.getWriteCache();
+      storage.synch();
+      var pagePath = disk.getStoragePath().resolve(cache.nativeFileNameById(fileId));
+      var preimage = Files.readAllBytes(pagePath);
+      var wal = storage.writeAheadLog;
+      newWalSegment(wal);
+      var segment = wal.activeSegment();
+      var pin = wal.begin(segment);
+      wal.addCutTillLimit(pin);
+      try {
+        var timestamp = appendWitness(storage, fileId);
+        storage.synch();
+        requiredAppend(wal, segment, fileId, timestamp, null);
+      } finally {
+        wal.removeCutTillLimit(pin);
+      }
+      newWalSegment(wal);
+      assertEquals(0, disk.readStartupMetadataForTesting()[12]);
+      var begin = wal.begin();
+      assertTrue(wal.preflightCut(wal.activeSegment()).removesSegments());
+      var injected = new IOException("Required " + force + " force on clean storage");
+      TestAction checkpoint = storage::makeFuzzyCheckpoint;
+      withWalForceFault(wal, () -> {
+        assertPersistedDirty(disk);
+        if (force == RequiredForce.WAL) {
+          throw injected;
+        }
+      }, () -> {
+        switch (force) {
+          case WAL ->
+              assertCause(assertThrows(RuntimeException.class, checkpoint::run), injected);
+          case DATA -> {
+            var file = dataFile(cache);
+            rewritePageBatch(file, cache);
+            withDataForceFault(file, () -> {
+              throw injected;
+            }, () -> assertCause(assertThrows(RuntimeException.class, checkpoint::run), injected));
+          }
+          case DIRECTORY -> {
+            seedCheckpointCoverage(disk, wal.preflightCut(wal.activeSegment()).coverageLsn());
+            withDirectoryForceFault(() -> {
+              throw injected;
+            }, () -> assertCause(assertThrows(RuntimeException.class, checkpoint::run), injected));
+          }
+        }
+      });
+      assertAdmissionStoppedWithNestedCause(storage, injected);
+      assertEquals(begin, wal.begin());
+      if (forceClose) {
+        storage.close(null, true);
+      } else {
+        storage.shutdown();
+      }
+      assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+      assertPersistedDirty(disk);
+
+      session.close();
+      manager.forceDatabaseClose(name);
+      // Restore only a valid older page. The log and the recovery marker stay intact.
+      assertFalse(java.util.Arrays.equals(preimage, Files.readAllBytes(pagePath)));
+      Files.write(pagePath, preimage);
+      assertArrayEquals(preimage, Files.readAllBytes(pagePath));
+      try (var reopened = manager.open(name, "admin", "admin")) {
+        assertTrue(((AbstractStorage) reopened.getStorage()).wereDataRestoredAfterOpen());
+        var reopenedDisk = (DiskStorage) reopened.getStorage();
+        var reopenedId = reopenedDisk.getWriteCache().fileIdByName(
+            PageFileNames.layout28(new PageFileIdentity(PageFileRole.RECORD_DATA, 104)));
+        assertSharedPage(reopenedDisk, reopenedId, true);
+        assertEquals("committed", reopened.computeInTx(
+            tx -> (String) tx.loadEntity(rid).getProperty("marker")));
+      }
+    });
+  }
+
+  /** A failed marker write aborts before the first force. Retry can still release the log. */
+  @Test
+  public void markerWriteFailureAbortsOrderedReleaseWithoutRecording() throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var wal = storage.writeAheadLog;
+      newWalSegment(wal);
+      var begin = wal.begin();
+      assertEquals(0, disk.readStartupMetadataForTesting()[12]);
+      var injected = new IOException("Cannot write the recovery marker");
+      var writes = new AtomicLong();
+      storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+        assertFalse("Marker failure must precede the WAL force",
+            invocation.getMethod().getName().equals("flush"));
+        return delegatesTo(wal).answer(invocation);
+      });
+      try {
+        withMarkerWrites(disk, () -> {
+          writes.incrementAndGet();
+          throw injected;
+        }, () -> assertCause(
+            assertThrows(RuntimeException.class, storage::makeFuzzyCheckpoint), injected));
+        assertEquals(1, writes.get());
+        assertEquals(begin, wal.begin());
+        assertNull(storage.error.get());
+        storage.checkRequiredForceFailureAtAdmission();
+      } finally {
+        storage.writeAheadLog = wal;
+      }
+
+      // Retry before admitting a write, which would establish the dirty marker itself.
+      storage.makeFuzzyCheckpoint();
+      assertTrue(wal.begin().compareTo(begin) > 0);
+      assertPersistedDirty(disk);
+      assertWritable(storage);
+    });
+  }
+
+  /** The ordered step checks copy validity under the lock held by a concurrent floor repair. */
+  @Test(timeout = 90_000)
+  public void orderedMarkerCheckWaitsForCleanMainRepair() throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var metadataField = field(DiskStorage.class, "startupMetadata");
+      var metadata = org.mockito.Mockito.spy((StorageStartupMetadata) metadataField.get(disk));
+      metadataField.set(disk, metadata);
+      var lock = (ReentrantLock) field(StorageStartupMetadata.class, "lock").get(metadata);
+      var wal = storage.writeAheadLog;
+      newWalSegment(wal);
+      var begin = wal.begin();
+      storage.makeStorageDirty();
+      var injected = new IOException("Cannot write main metadata");
+      withMarkerWrites(disk, () -> {
+        throw injected;
+      }, () -> assertSame(injected, assertThrows(IOException.class, metadata::clearDirty)));
+
+      var repaired = new CountDownLatch(1);
+      var finishFloor = new CountDownLatch(1);
+      var forceEntered = new AtomicBoolean();
+      var checkpointThread = new AtomicReference<Thread>();
+      var backup = disk.getStoragePath().resolve("dirty.flb");
+      var backupFailure = new IOException("Cannot create the next backup");
+      doAnswer(invocation -> {
+        if (Thread.currentThread() == checkpointThread.get()) {
+          assertTrue("The first durability check must hold the metadata lock",
+              lock.isHeldByCurrentThread());
+        }
+        return invocation.callRealMethod();
+      }).when(metadata).isDurablyDirty();
+      storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+        if (invocation.getMethod().getName().equals("flush")) {
+          forceEntered.set(true);
+          assertPersistedDirty(disk);
+        }
+        return delegatesTo(wal).answer(invocation);
+      });
+      try (var workers = Executors.newFixedThreadPool(2)) {
+        try {
+          var floor = workers.submit(() -> {
+            try (var channels = mockStatic(FileChannel.class, CALLS_REAL_METHODS)) {
+              channels.when(() -> FileChannel.open(backup, java.nio.file.StandardOpenOption.READ,
+                  java.nio.file.StandardOpenOption.CREATE_NEW,
+                  java.nio.file.StandardOpenOption.WRITE,
+                  java.nio.file.StandardOpenOption.SYNC)).thenAnswer(invocation -> {
+                    assertEquals(0, disk.readStartupMetadataForTesting()[12]);
+                    repaired.countDown();
+                    await(finishFloor, "allow floor publication to fail after main repair");
+                    throw backupFailure;
+                  });
+              assertSame(backupFailure, assertThrows(IOException.class,
+                  () -> metadata.publishLastTxIdFloor(metadata.getLastTxId() + 1)));
+            }
+            return null;
+          });
+          await(repaired, "floor must repair the clean main before the checkpoint");
+          var boundary = wal.activeSegment();
+          var checkpoint = workers.submit(() -> {
+            checkpointThread.set(Thread.currentThread());
+            storage.checkpointOrdered(boundary, false, false);
+            return null;
+          });
+          var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+          while (!checkpoint.isDone() && System.nanoTime() < deadline) {
+            var thread = checkpointThread.get();
+            if (thread != null && lock.hasQueuedThread(thread)) {
+              break;
+            }
+            Thread.sleep(1);
+          }
+          if (checkpoint.isDone()) {
+            checkpoint.get();
+          }
+          assertNotNull(checkpointThread.get());
+          assertTrue(lock.hasQueuedThread(checkpointThread.get()));
+          assertFalse(forceEntered.get());
+          finishFloor.countDown();
+          floor.get(15, TimeUnit.SECONDS);
+          checkpoint.get(15, TimeUnit.SECONDS);
+          assertTrue(forceEntered.get());
+          assertTrue(wal.begin().compareTo(begin) > 0);
+        } finally {
+          finishFloor.countDown();
+        }
+      } finally {
+        storage.writeAheadLog = wal;
+      }
+    });
+  }
+
+  /** A failed backup leaves dirty intent but requires a new marker at the retry's first force. */
+  @Test
+  public void retryPersistsMarkerAfterBackupFailureLeavesCleanMain() throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var wal = storage.writeAheadLog;
+      newWalSegment(wal);
+      var begin = wal.begin();
+      var clean = disk.readStartupMetadataForTesting();
+      assertEquals(0, clean[12]);
+      var backup = disk.getStoragePath().resolve("dirty.flb");
+      Files.createDirectory(backup);
+      var obstruction = Files.createFile(backup.resolve("obstruction"));
+      storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+        assertFalse("Backup failure must precede the WAL force",
+            invocation.getMethod().getName().equals("flush"));
+        return delegatesTo(wal).answer(invocation);
+      });
+      try {
+        assertTrue(hasCause(assertThrows(RuntimeException.class, storage::makeFuzzyCheckpoint),
+            java.nio.file.DirectoryNotEmptyException.class));
+        assertArrayEquals(clean, disk.readStartupMetadataForTesting());
+        assertTrue(storage.isDirty());
+        assertNull(storage.error.get());
+        assertEquals(begin, wal.begin());
+      } finally {
+        storage.writeAheadLog = wal;
+        Files.delete(obstruction);
+        Files.delete(backup);
+      }
+      withWalForceFault(wal, () -> assertPersistedDirty(disk), storage::makeFuzzyCheckpoint);
+      assertTrue(wal.begin().compareTo(begin) > 0);
+      assertWritable(storage);
+    });
+  }
+
+  /** A clamped release and a release from dirty storage both avoid marker writes. */
+  @Test
+  public void clampedAndAlreadyDirtyCheckpointsDoNotWriteMarker() throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var wal = storage.writeAheadLog;
+      var begin = wal.begin();
+      newWalSegment(wal);
+      var clean = disk.readStartupMetadataForTesting();
+      assertEquals(0, clean[12]);
+      wal.addCutTillLimit(begin);
+      IoAction noWrite = () -> {
+        throw new AssertionError("Checkpoint must not write startup metadata");
+      };
+      try {
+        withMarkerWrites(disk, noWrite, storage::makeFuzzyCheckpoint);
+        assertEquals(begin, wal.begin());
+        assertArrayEquals(clean, disk.readStartupMetadataForTesting());
+      } finally {
+        wal.removeCutTillLimit(begin);
+      }
+
+      storage.makeStorageDirty();
+      assertPersistedDirty(disk);
+      withMarkerWrites(disk, noWrite, storage::makeFuzzyCheckpoint);
+      assertTrue(wal.begin().compareTo(begin) > 0);
+      assertPersistedDirty(disk);
+    });
+  }
+
+  /** Partial releases keep recovery indicated. A full flush can clear it after real cuts. */
+  @Test
+  public void successfulOrderedReleasesKeepOnlyFullFlushClean() throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var wal = storage.writeAheadLog;
+      for (var step : OrderedStep.values()) {
+        var begin = wal.begin();
+        newWalSegment(wal);
+        assertEquals(0, disk.readStartupMetadataForTesting()[12]);
+        runStep(storage, step);
+        assertTrue(wal.begin().compareTo(begin) > 0);
+        assertEquals(step != OrderedStep.FULL, storage.isDirty());
+        assertEquals(step == OrderedStep.FULL ? 0 : 1, disk.readStartupMetadataForTesting()[12]);
+        if (step != OrderedStep.FULL) {
+          storage.synch();
+          assertEquals(0, disk.readStartupMetadataForTesting()[12]);
+        }
+      }
+    });
+  }
+
+  /** Legacy maintenance cuts the log without writing a recovery marker. */
+  @Test
+  public void legacyCheckpointCutsWithoutWritingMarker() throws Exception {
+    withDiskSession(StorageFormat.LAYOUT_27, session -> {
+      var disk = (DiskStorage) session.getStorage();
+      var storage = (AbstractStorage) disk;
+      var wal = storage.writeAheadLog;
+      var begin = wal.begin();
+      newWalSegment(wal);
+      var clean = disk.readStartupMetadataForTesting();
+      assertEquals(0, clean[12]);
+      withMarkerWrites(disk, () -> {
+        throw new AssertionError("Legacy maintenance must not write startup metadata");
+      }, storage::makeFuzzyCheckpoint);
+      assertTrue(wal.begin().compareTo(begin) > 0);
+      assertArrayEquals(clean, disk.readStartupMetadataForTesting());
+    });
+  }
+
+  /** Layout 27 keeps its maintenance behavior without checking the required-force record. */
+  @Test
+  public void legacyMaintenanceDoesNotCheckRecordedForceFailure() throws Exception {
+    for (var step : OrderedStep.values()) {
+      withDiskSession(StorageFormat.LAYOUT_27, session -> {
+        var storage = (AbstractStorage) spy((DiskStorage) session.getStorage());
+        var disk = (DiskStorage) storage;
+        var wal = storage.writeAheadLog;
+        boolean full = step == OrderedStep.FULL;
+        assertEquals(StorageFormat.LAYOUT_27, storage.getStorageFormat());
+        assertEquals(AbstractStorage.STATUS.OPEN, storage.getStatus());
+        if (full) {
+          storage.makeStorageDirty();
+          assertPersistedDirty(disk);
+        }
+        var begin = wal.begin();
+        assertNotNull(begin);
+        newWalSegment(wal);
+        var active = wal.activeSegment();
+        assertTrue(begin.getSegment() < active);
+        assertTrue(wal.nonActiveSegments().length > 0);
+        var recorded = new AbstractStorage.OrderedCheckpointForceException(
+            new IOException("Layout 27 maintenance control"));
+        assertNull(storage.error.get());
+        storage.recordRequiredForceFailure(recorded);
+        try {
+          assertSame(recorded, storage.error.get());
+          if (full) {
+            var end = wal.end();
+            storage.synch();
+            verify(storage, never()).flushAllData();
+            assertEquals(begin, wal.begin());
+            assertEquals(end, wal.end());
+            assertEquals(active, wal.activeSegment());
+            assertPersistedDirty(disk);
+
+            // Public synchronization skips the full body in the generic error state.
+            runLegacyFullFlushBody(storage);
+            assertTrue(wal.activeSegment() > active);
+            assertPersistedDirty(disk);
+          } else {
+            assertFalse(storage.isDirty());
+            withMarkerWrites(disk, () -> {
+              throw new AssertionError("Legacy maintenance must not write the recovery marker");
+            }, () -> runStep(storage, step));
+            assertFalse(storage.isDirty());
+            assertEquals(0, disk.readStartupMetadataForTesting()[12]);
+          }
+          assertTrue(step + " must advance the log begin", wal.begin().compareTo(begin) > 0);
+          assertSame(recorded, storage.error.get());
+          verify(storage, never()).rejectRecordedForceFailure();
+          verify(storage, never()).hasRecordedForceFailure();
+        } finally {
+          storage.error.compareAndSet(recorded, null);
+        }
+      });
+    }
+  }
+
+  private static void runLegacyFullFlushBody(AbstractStorage storage) {
+    storage.stateLock.readLock().lock();
+    try {
+      var operations = storage.getAtomicOperationsManager();
+      var freeze = operations.freezeWriteOperations(FreezeKind.TRANSIENT_QUIESCE, null);
+      try {
+        storage.flushAllData();
+      } finally {
+        operations.unfreezeWriteOperations(freeze);
+      }
+    } finally {
+      storage.stateLock.readLock().unlock();
+    }
+  }
+
+  /** Layout 27 really truncates a tail and closes without sampling the record. */
+  @Test
+  public void legacyWriterAndCloseDoNotCheckRequiredForceFailure() throws Exception {
+    withDiskSession(StorageFormat.LAYOUT_27, session -> {
+      var disk = (DiskStorage) session.getStorage();
+      var storage = (AbstractStorage) disk;
+      var cache = (WOWCache) storage.getWriteCache();
+      var checks = new AtomicLong();
+      cache.setStorageFormat(StorageFormat.LAYOUT_27, () -> {
+        checks.incrementAndGet();
+        throw new AssertionError("Legacy cache must not check the record");
+      });
+      var dwl = field(WOWCache.class, "doubleWriteLog").get(cache);
+      field(DoubleWriteLogGL.class, "maxSegSize").setLong(dwl, 1);
+      cache.flush(addLegacyPage(storage, "legacy-first"));
+      var before = segmentFiles(disk, DoubleWriteLogGL.EXTENSION);
+      assertFalse(before.isEmpty());
+      cache.flush(addLegacyPage(storage, "legacy-second"));
+      var after = segmentFiles(disk, DoubleWriteLogGL.EXTENSION);
+      assertEquals(1, after.size());
+      assertTrue(Collections.disjoint(before, after));
+      storage.shutdown();
+      assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+      assertTrue(segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty());
+      assertEquals(0, checks.get());
+    });
+  }
+
+  private static long addLegacyPage(AbstractStorage storage, String name) throws IOException {
+    return storage.getAtomicOperationsManager().calculateInsideAtomicOperation(operation -> {
+      var id = operation.addFile(PageFileNames.layout27Collection(name, PageFileRole.RECORD_DATA),
+          false);
+      try (var entry = operation.allocatePageForWrite(id, 0)) {
+        new CollectionPage(entry).init();
+      }
+      return id;
+    });
+  }
+
+  /** Memory vacuum dispatches maintenance without calling disk release or marker operations. */
+  @Test
+  public void memoryVacuumDoesNotCheckRequiredForceFailureOrWriteMarker() throws Exception {
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString());
+        var format = StorageBirthTestSupport.selectBirthFormat(manager, "memory",
+            StorageFormat.LAYOUT_28)) {
+      manager.create("memory", DatabaseType.MEMORY, "admin", "admin", "admin");
+      try (var session = manager.open("memory", "admin", "admin")) {
+        AbstractStorage storage = org.mockito.Mockito.spy((AbstractStorage) session.getStorage());
+        var wal = storage.writeAheadLog;
+        var cache = storage.writeCache;
+        storage.writeAheadLog =
+            mock(WriteAheadLog.class, invocation -> switch (invocation.getMethod().getName()) {
+              case "nonActiveSegments" -> new long[] {1};
+              case "activeSegment" -> 2L;
+              default -> delegatesTo(wal).answer(invocation);
+            });
+        var observedCache =
+            mock(com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.class,
+                invocation -> invocation.getMethod().getName().equals("getMinimalNotFlushedSegment")
+                    ? null : delegatesTo(cache).answer(invocation));
+        storage.writeCache = observedCache;
+        try {
+          storage.runWALVacuum();
+          org.mockito.Mockito.verify(observedCache).syncDataFiles();
+          org.mockito.Mockito.verify(storage).checkpointChangedPages(2);
+          org.mockito.Mockito.verify(storage, org.mockito.Mockito.never()).makeStorageDirty();
+          org.mockito.Mockito.verify(storage, org.mockito.Mockito.never())
+              .checkpointOrdered(2, false, false);
+          org.mockito.Mockito.verify(storage, org.mockito.Mockito.never())
+              .hasRecordedForceFailure();
+          org.mockito.Mockito.verify(storage, org.mockito.Mockito.never())
+              .rejectRecordedForceFailure();
+        } finally {
+          storage.writeCache = cache;
+          storage.writeAheadLog = wal;
+        }
+      }
+    }
+  }
+
+  /** A full memory flush leaves no persisted recovery marker. */
+  @Test
+  public void memoryFullFlushDoesNotCreateMarker() throws Exception {
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString());
+        var format = StorageBirthTestSupport.selectBirthFormat(manager, "memory",
+            StorageFormat.LAYOUT_28)) {
+      manager.create("memory", DatabaseType.MEMORY, "admin", "admin", "admin");
+      try (var session = manager.open("memory", "admin", "admin")) {
+        var storage = (AbstractStorage) session.getStorage();
+        assertEquals(StorageFormat.LAYOUT_28, storage.getStorageFormat());
+        storage.synch();
+        try (var paths = Files.walk(root)) {
+          assertFalse(paths.anyMatch(path -> path.getFileName().toString().equals("dirty.fl")));
+        }
+      }
+    }
+  }
+
+  private static void withMarkerWrites(DiskStorage disk, IoAction onWrite, TestAction action)
+      throws Exception {
+    var metadata = field(DiskStorage.class, "startupMetadata").get(disk);
+    var channelField = field(StorageStartupMetadata.class, "channel");
+    var channel = (FileChannel) channelField.get(metadata);
+    channelField.set(metadata, mock(FileChannel.class, invocation -> {
+      if (invocation.getMethod().getName().equals("write")) {
+        onWrite.run();
+      }
+      return delegatesTo(channel).answer(invocation);
+    }));
+    try {
+      action.run();
+    } finally {
+      channelField.set(metadata, channel);
+    }
+  }
+
+  /** Shutdown and forced close retain recovery files when the required directory force fails. */
+  @Test(timeout = 90_000)
+  public void closeAfterPersistentDirectoryForceFailureRetainsRecoveryFiles() throws Exception {
+    assumeFalse(IOUtils.isOsWindows());
+    for (var forceClose : List.of(false, true)) {
+      withDiskSession(StorageFormat.LAYOUT_28, session -> {
+        var disk = (DiskStorage) session.getStorage();
+        var storage = (AbstractStorage) disk;
+        var manager = session.getSharedContext().getYouTrackDB();
+        var name = session.getDatabaseName();
+        var wal = storage.writeAheadLog;
+        newWalSegment(wal);
+        var rid = session.computeInTx(tx -> {
+          var entity = tx.newEntity();
+          entity.setProperty("marker", "committed");
+          return entity.getIdentity();
+        });
+        storage.getWriteCache().flush();
+        assertPersistedDirty(disk);
+        seedCheckpointCoverage(disk, wal.preflightCut(wal.activeSegment()).coverageLsn());
+
+        var attempted = new AtomicLong();
+        var injected = new IOException("Persistent required directory force failure");
+        withDirectoryForceFault(() -> {
+          attempted.incrementAndGet();
+          throw injected;
+        }, () -> {
+          assertCause(assertThrows(RuntimeException.class, storage::makeFuzzyCheckpoint), injected);
+          assertCause(storage.error.get(), injected);
+          assertPersistedDirty(disk);
+          var dwl = segmentFiles(disk, DoubleWriteLogGL.EXTENSION);
+          var segments = segmentFiles(disk, ".wal");
+          assertFalse(dwl.isEmpty());
+          assertFalse(segments.isEmpty());
+          if (forceClose) {
+            storage.close(null, true);
+          } else {
+            storage.shutdown();
+          }
+          assertEquals(1, attempted.get());
+          assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+          assertEquals(dwl, segmentFiles(disk, DoubleWriteLogGL.EXTENSION));
+          assertEquals(segments, segmentFiles(disk, ".wal"));
+          assertEquals(1, Files.readAllBytes(disk.getStoragePath().resolve("dirty.fl"))[12]);
+        });
+
+        session.close();
+        manager.forceDatabaseClose(name);
+        try (var reopened = manager.open(name, "admin", "admin")) {
+          assertTrue(((AbstractStorage) reopened.getStorage()).wereDataRestoredAfterOpen());
+          assertEquals("committed", reopened.computeInTx(
+              tx -> (String) tx.loadEntity(rid).getProperty("marker")));
+        }
+      });
+    }
+  }
+
+  /** A covered drop stays hidden on disk after failure and recovery removes it on dirty open. */
+  @Test(timeout = 90_000)
+  public void admittedDropRetainsHiddenFileForRecoveryAfterFailure() throws Exception {
+    for (var fail : List.of(false, true)) {
+      withDiskSession(StorageFormat.LAYOUT_28, session -> {
+        var disk = (DiskStorage) session.getStorage();
+        var storage = (AbstractStorage) disk;
+        var cache = (WOWCache) storage.getWriteCache();
+        var wal = storage.writeAheadLog;
+        var id = prepareFailingRelease(storage, OrderedStep.FUZZY);
+        var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 100);
+        var path = disk.getStoragePath().resolve(PageFileNames.layout28DiskName(identity));
+        assertTrue(Files.exists(path));
+        var admitted = new CountDownLatch(1);
+        var finishDrop = new CountDownLatch(1);
+        var operations = storage.getAtomicOperationsManager();
+        // A real commit dirties the marker before either the drop or the failing step.
+        var otherId = addCheckpointPage(storage, false, 101);
+        cache.flush(otherId);
+        assertPersistedDirty(disk);
+        operations.setBeforeTimestampActionForTesting(() -> {
+          admitted.countDown();
+          await(finishDrop, "allow admitted drop to finish");
+        });
+        try (var worker = Executors.newSingleThreadExecutor()) {
+          try {
+            var drop = worker.submit(() -> {
+              operations.executeInsideAtomicOperation(operation -> operation.deleteFile(id));
+              return null;
+            });
+            await(admitted, "drop must pass admission");
+            if (fail) {
+              var injected = new IOException("Required WAL force before admitted drop");
+              withWalForceFault(wal, () -> {
+                throw injected;
+              }, () -> assertCause(
+                  assertThrows(RuntimeException.class, storage::makeFuzzyCheckpoint), injected));
+              assertCause(storage.error.get(), injected);
+            }
+            finishDrop.countDown();
+            drop.get(30, TimeUnit.SECONDS);
+          } finally {
+            finishDrop.countDown();
+          }
+        }
+        assertFalse(cache.exists(id));
+        assertTrue(Files.exists(path));
+        var dropEnd = wal.end();
+        wal.flush();
+        assertTrue(wal.getFlushedLsn().compareTo(dropEnd) >= 0);
+        if (!fail) {
+          storage.moveToErrorStateIfNeeded(new IllegalStateException("Ordinary storage error"));
+        }
+        cache.flush(otherId);
+        assertEquals(fail, Files.exists(path));
+        if (fail) {
+          cache.resumeBackgroundFlush();
+          try {
+            YouTrackDBEnginesManager.instance().getWowCacheFlushExecutor()
+                .submit(new PeriodicFlushTask(cache)).get(30, TimeUnit.SECONDS);
+          } finally {
+            cache.pauseBackgroundFlush();
+          }
+          assertTrue(Files.exists(path));
+          assertPersistedDirty(disk);
+          var manager = session.getSharedContext().getYouTrackDB();
+          var name = session.getDatabaseName();
+          storage.shutdown();
+          assertTrue(Files.exists(path));
+          session.close();
+          manager.forceDatabaseClose(name);
+          try (var reopened = manager.open(name, "admin", "admin")) {
+            assertTrue(((AbstractStorage) reopened.getStorage()).wereDataRestoredAfterOpen());
+            assertFalse(Files.exists(path));
+          }
+        }
+      });
+    }
+  }
+
+  /** A second call to the recorder cannot replace the first required-force failure. */
+  @Test
+  public void requiredForceRecorderKeepsFirstFailure() throws Exception {
+    withLayout28(storage -> {
+      var first = new AbstractStorage.OrderedCheckpointForceException(new IOException("First"));
+      var second = new AbstractStorage.OrderedCheckpointForceException(new IOException("Second"));
+      storage.recordRequiredForceFailure(first);
+      storage.recordRequiredForceFailure(second);
+      assertSame(first, storage.error.get());
     });
   }
 
@@ -1722,8 +2715,8 @@ public class AbstractStorageWALCutDiskTest {
       assertAdmissionStopped(storage, injected);
       var disk = (DiskStorage) storage;
       var originalMetadata = disk.readStartupMetadataForTesting();
-      assertFalse(storage.isDirty());
-      assertEquals(0, originalMetadata[12]);
+      assertTrue(storage.isDirty());
+      assertEquals(1, originalMetadata[12]);
       var metadata = field(DiskStorage.class, "startupMetadata").get(storage);
       var channelField = field(StorageStartupMetadata.class, "channel");
       var channel = (FileChannel) channelField.get(metadata);
@@ -1743,7 +2736,7 @@ public class AbstractStorageWALCutDiskTest {
         assertEquals(expected.recordVersion(), actual.recordVersion());
         assertEquals(0, writes.get());
         assertArrayEquals(originalMetadata, disk.readStartupMetadataForTesting());
-        assertFalse(storage.isDirty());
+        assertTrue(storage.isDirty());
 
         session.reload();
         assertNotNull(indexes.getIndex(indexName));
@@ -1754,7 +2747,7 @@ public class AbstractStorageWALCutDiskTest {
         assertAdmissionStopped(storage, injected);
         assertEquals(0, writes.get());
         assertArrayEquals(originalMetadata, disk.readStartupMetadataForTesting());
-        assertFalse(storage.isDirty());
+        assertTrue(storage.isDirty());
       } finally {
         channelField.set(metadata, channel);
       }

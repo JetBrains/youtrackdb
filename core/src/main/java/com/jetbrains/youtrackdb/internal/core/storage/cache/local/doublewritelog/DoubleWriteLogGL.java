@@ -406,6 +406,15 @@ public class DoubleWriteLogGL implements DoubleWriteLog {
   }
 
   @Override
+  public void completeSyncKeepingSegments(long syncToken) {
+    synchronized (mutex) {
+      if (!restoreMode) {
+        synchronizedSegment = Math.max(synchronizedSegment, syncToken);
+      }
+    }
+  }
+
+  @Override
   public void truncate(Set<Long> retainedSegments) throws IOException {
     synchronized (mutex) {
       if (restoreMode) {
@@ -671,6 +680,11 @@ public class DoubleWriteLogGL implements DoubleWriteLog {
 
   @Override
   public void closeAfterFailedOpen() throws IOException {
+    closeKeepingSegments();
+  }
+
+  @Override
+  public void closeKeepingSegments() throws IOException {
     synchronized (mutex) {
       // Open can fail before channel assignment. Existing segments still belong to recovery.
       if (currentFile != null) {

@@ -50,6 +50,9 @@ public interface DoubleWriteLog {
    */
   void acknowledgeSync(long syncToken);
 
+  /** Publishes completed synchronization without removing segments. Suppressed in restore mode. */
+  void completeSyncKeepingSegments(long syncToken);
+
   void open(String storageName, String baseName, Path storagePath, int pageSize) throws IOException;
 
   Pointer loadPage(final int fileId, final int pageIndex, ByteBufferPool bufferPool)
@@ -60,6 +63,9 @@ public interface DoubleWriteLog {
   void restoreModeOff();
 
   void close() throws IOException;
+
+  /** Closes the log without removing segments needed by the next recovery. */
+  void closeKeepingSegments() throws IOException;
 
   /** Releases failed-open resources without removing segments needed by the next recovery. */
   default void closeAfterFailedOpen() throws IOException {

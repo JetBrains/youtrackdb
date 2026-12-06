@@ -123,6 +123,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.zip.CRC32;
 import javax.annotation.Nullable;
@@ -521,10 +522,21 @@ public final class WOWCache extends AbstractWriteCache
 
   // Canonical layout 28 files keep allocation and written extents independent of the maps.
   private LogicalPageFileTable logicalFiles;
+  private @Nullable BooleanSupplier requiredForceFailed;
 
-  /** Select the disk layout under storage lifecycle exclusion, before loading registrations. */
   public void setStorageFormat(StorageFormat format) {
+    setStorageFormat(format, null);
+  }
+
+  /** Select the layout and its release guard before loading registrations or starting writers. */
+  public void setStorageFormat(StorageFormat format,
+      @Nullable BooleanSupplier requiredForceFailed) {
     logicalFiles = format == StorageFormat.LAYOUT_28 ? new LogicalPageFileTable() : null;
+    this.requiredForceFailed = logicalFiles == null ? null : requiredForceFailed;
+  }
+
+  private boolean retainsRecoveryFiles() {
+    return requiredForceFailed != null && requiredForceFailed.getAsBoolean();
   }
 
   LogicalPageFileTable logicalFiles() {
@@ -3704,7 +3716,11 @@ public final class WOWCache extends AbstractWriteCache
 
       }
 
-      doubleWriteLog.close();
+      if (retainsRecoveryFiles()) {
+        doubleWriteLog.closeKeepingSegments();
+      } else {
+        doubleWriteLog.close();
+      }
       doubleWriteLogOpenAttempted = false;
 
       for (final var closedId : closedIds) {
@@ -5445,9 +5461,14 @@ public final class WOWCache extends AbstractWriteCache
       }
     }
 
-    // Close can start while a data-file force is in progress. Keep the token unacknowledged
-    // when cleanup is deferred so the DWL files remain available after a rejected close.
+    // Sample after the data-file forces. If a failure is recorded during truncation,
+    // the writer has already synchronized the pages covered by this token.
+    // Close can also start during a force and defer log cleanup.
     if (deferDwlCleanup) {
+      return;
+    }
+    if (retainsRecoveryFiles()) {
+      doubleWriteLog.completeSyncKeepingSegments(syncToken);
       return;
     }
     // Truncate even without fsync so that the double-write log does not grow without bound.
@@ -7501,6 +7522,11 @@ public final class WOWCache extends AbstractWriteCache
         for (int internalId : hiddenIds) {
           final var hidden = logicalFiles.hidden(internalId);
           if (flushed.compareTo(hidden.dropEndLsn()) >= 0) {
+            // Sample the force record after the WAL position. If a failure is recorded
+            // during this deletion, the drop was already covered by the earlier sample.
+            if (retainsRecoveryFiles()) {
+              break;
+            }
             deleteHiddenFile(internalId, hidden);
           }
         }

@@ -1290,12 +1290,17 @@ public class DiskStorage extends AbstractStorage {
   protected void checkpointOrdered(long boundary, boolean full, boolean clean) throws IOException {
     orderedCheckpointLock.lock();
     try {
+      rejectRecordedForceFailure();
       startupHistoryBarrier();
       var preflight = ChangedPageTracker.preflightForCheckpoint(writeAheadLog, boundary);
-      var writeCleanMarker = clean && !isInError() && isDirty();
-      if (preflight == null || (!preflight.removesSegments() && !writeCleanMarker)) {
+      var writeCleanMarker = clean && !isInError();
+      if (preflight == null || (!preflight.removesSegments() && !(writeCleanMarker && isDirty()))) {
         return;
       }
+      // Persist the recovery indication before a required force can fail. Marker write failures
+      // leave the release retryable and must not enter a required-force failure handler.
+      startupMetadata.makeDirtyForCheckpoint(YouTrackDBConstants::getRawVersion);
+
       var cache = (WOWCache) writeCache;
       var end = writeAheadLog.end();
       try {
@@ -1619,7 +1624,7 @@ public class DiskStorage extends AbstractStorage {
     if (startupOwner != null) {
       startupOwner.cache = wowCache;
     }
-    wowCache.setStorageFormat(getStorageFormat());
+    wowCache.setStorageFormat(getStorageFormat(), this::hasRecordedForceFailure);
     wowCache.loadRegisteredFiles();
     wowCache.addBackgroundExceptionListener(this);
     wowCache.addPageIsBrokenListener(this);

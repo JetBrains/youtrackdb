@@ -433,23 +433,38 @@ public class StorageStartupMetadata {
 
     lock.lock();
     try {
-      if (isDurablyDirty()) {
-        return;
-      }
-
-      dirtyFlag = true;
-      this.openedAtVersion = openedAtVersion;
-      final var beforeUpdate = beforeDirtyUpdateTestAction.getAndSet(null);
-      if (beforeUpdate != null) {
-        beforeUpdate.run();
-      }
-      update(serialize());
-      final var count = dirtyUpdateCountForTesting;
-      if (count != null) {
-        count.incrementAndGet();
+      if (!isDurablyDirty()) {
+        writeDirtyMarker(openedAtVersion);
       }
     } finally {
       lock.unlock();
+    }
+  }
+
+  /** Checks dirty confirmation and copy validity together before a checkpoint can release. */
+  public void makeDirtyForCheckpoint(java.util.function.Supplier<String> openedAtVersion)
+      throws IOException {
+    lock.lock();
+    try {
+      if (!isDurablyDirty()) {
+        writeDirtyMarker(openedAtVersion.get());
+      }
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private void writeDirtyMarker(String openedAtVersion) throws IOException {
+    dirtyFlag = true;
+    this.openedAtVersion = openedAtVersion;
+    final var beforeUpdate = beforeDirtyUpdateTestAction.getAndSet(null);
+    if (beforeUpdate != null) {
+      beforeUpdate.run();
+    }
+    update(serialize());
+    final var count = dirtyUpdateCountForTesting;
+    if (count != null) {
+      count.incrementAndGet();
     }
   }
 
