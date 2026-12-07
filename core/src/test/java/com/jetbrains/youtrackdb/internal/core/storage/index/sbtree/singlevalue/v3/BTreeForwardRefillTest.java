@@ -1,8 +1,10 @@
 package com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -46,6 +48,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.stream.IntStream;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -115,11 +118,16 @@ public class BTreeForwardRefillTest {
       long id = tree.getFileId();
       var observed = spy(op);
       var pages = new ArrayList<Long>();
+      var pagesReadUnderTreeLock = new ArrayList<Long>();
       doAnswer(call -> {
-        assertFalse(tree.isSharedOwner());
-        assertFalse(tree.isExclusiveOwner());
-        pages.add(call.getArgument(1));
-        return call.callRealMethod();
+        long page = call.getArgument(1);
+        boolean underTreeLock = tree.isSharedOwner() || tree.isExclusiveOwner();
+        var changed = call.callRealMethod();
+        pages.add(page);
+        if (underTreeLock) {
+          pagesReadUnderTreeLock.add(page);
+        }
+        return changed;
       }).when(observed).hasChangesForPage(eq(id), anyLong());
       var cursor = cursor(tree, observed);
       long[] before = counts();
@@ -139,6 +147,7 @@ public class BTreeForwardRefillTest {
       assertEquals(0, delta(before, Outcome.FALLBACK_VALIDATION));
       assertEquals(0, delta(before, Outcome.FALLBACK_PAGE_READ_LIMIT));
       assertTrue(pages.stream().distinct().count() > 1);
+      assertEquals("optimistic pages read under a tree lock", List.of(), pagesReadUnderTreeLock);
       verify(observed, never()).loadPageForRead(eq(id), anyLong());
     });
   }
@@ -154,11 +163,13 @@ public class BTreeForwardRefillTest {
       var observed = spy(op);
       var scope = spy(op.getOptimisticReadScope());
       doReturn(scope).when(observed).getOptimisticReadScope();
+      var invalidatedAtPageCount = new ArrayList<Integer>();
       doAnswer(call -> {
         call.callRealMethod();
         var frame = scope.getFrame(0);
         long stamp = frame.acquireExclusiveLock();
         frame.releaseExclusiveLock(stamp);
+        invalidatedAtPageCount.add(scope.count());
         return null;
       }).when(scope).record(any(), anyLong(), any());
       var optimisticDecodes = new ArrayList<Integer>();
@@ -171,6 +182,8 @@ public class BTreeForwardRefillTest {
       long[] before = counts();
       assertRows(cursor(tree, observed), 0, 1);
       assertRefill(before, Outcome.FALLBACK_VALIDATION);
+      assertEquals("completed stamp injection at the first page", List.of(1),
+          invalidatedAtPageCount);
       assertEquals(List.of(), optimisticDecodes);
     });
   }
@@ -186,17 +199,20 @@ public class BTreeForwardRefillTest {
       long[] before = counts();
       assertRows(cursor, 0, BATCH);
       assertRefill(before, Outcome.SUCCESS);
+      var invalidatedAtPageCount = new ArrayList<Integer>();
       doAnswer(call -> {
-        assertTrue(scope.count() > 0);
+        int pageCount = scope.count();
         var frame = scope.getFrame(0);
         long stamp = frame.acquireExclusiveLock();
         frame.releaseExclusiveLock(stamp);
-        doCallRealValidation(scope);
+        invalidatedAtPageCount.add(pageCount);
         return call.callRealMethod();
-      }).when(scope).validateOrThrow();
+      }).doCallRealMethod().when(scope).validateOrThrow();
       before = counts();
       assertRows(cursor, BATCH, BATCH * 2);
       assertRefill(before, Outcome.FALLBACK_VALIDATION);
+      assertEquals("completed stamp injection count", 1, invalidatedAtPageCount.size());
+      assertTrue(invalidatedAtPageCount.getFirst() > 0);
       before = counts();
       assertRows(cursor, BATCH * 2, BATCH * 3);
       assertRefill(before, Outcome.SUCCESS);
@@ -215,25 +231,30 @@ public class BTreeForwardRefillTest {
     operations.executeInsideAtomicOperation(op -> {
       var observed = spy(op);
       var scope = op.getOptimisticReadScope();
-      var changed = new java.util.concurrent.atomic.AtomicBoolean();
-      var visits = new java.util.ArrayList<Long>();
+      record SiblingVisit(long page, int precedingPages) {
+      }
+      var injections = new ArrayList<SiblingVisit>();
+      var visits = new ArrayList<Long>();
       doAnswer(call -> {
         long page = call.getArgument(1);
-        if (!changed.get() && scope.count() >= 2 && page != 1) {
+        int precedingPages = scope.count();
+        if (injections.isEmpty() && precedingPages >= 2 && page != 1) {
           // The root and first leaf are already read. The next load is a sibling.
-          var firstLeaf = scope.getFrame(scope.count() - 1);
+          var firstLeaf = scope.getFrame(precedingPages - 1);
           long stamp = firstLeaf.acquireExclusiveLock();
           firstLeaf.releaseExclusiveLock(stamp);
-          changed.set(true);
+          injections.add(new SiblingVisit(page, precedingPages));
         }
+        var changed = call.callRealMethod();
         visits.add(page);
-        return call.callRealMethod();
+        return changed;
       }).when(observed).hasChangesForPage(eq(tree.getFileId()), anyLong());
       var cursor = cursor(tree, observed);
       long[] before = counts();
       assertRows(cursor, 0, 1);
-      assertTrue(changed.get());
+      assertEquals("completed staged leaf stamp injection count", 1, injections.size());
       assertTrue(visits.size() >= 3);
+      assertEquals(new SiblingVisit(visits.get(2), 2), injections.getFirst());
       assertRefill(before, Outcome.FALLBACK_VALIDATION);
       assertRows(cursor, 1, rows);
       assertFalse(cursor.tryAdvance(entry -> {
@@ -259,11 +280,6 @@ public class BTreeForwardRefillTest {
         assertRefill(before, Outcome.LOCKED_UNSUPPORTED_CACHE);
       });
     }
-  }
-
-  private static void doCallRealValidation(
-      com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope scope) {
-    org.mockito.Mockito.doCallRealMethod().when(scope).validateOrThrow();
   }
 
   @Test
@@ -375,28 +391,72 @@ public class BTreeForwardRefillTest {
   }
 
   @Test
-  public void boundedSeekMatchesLockedAcrossAnExactOrMissingBound() throws Exception {
-    populate(4 * BATCH, 0);
+  public void seekTableMatchesFixtureRowsAndLockedContinuationsInEveryBatch() throws Exception {
+    int rows = 4 * BATCH;
+    populate(rows, 0);
+    var fixture = IntStream.range(0, rows)
+        .mapToObj(i -> new RawPair<String, RID>(key(i, 0), new RecordId(5, i)))
+        .toList();
+    var upper = key(3 * BATCH, 0);
     operations.executeInsideAtomicOperation(op -> {
       for (String lower : new String[] {null, key(3, 0), key(3, 0) + "x"}) {
-        for (boolean inclusive : new boolean[] {true, false}) {
-          var upper = key(3 * BATCH, 0);
-          var locked =
-              new SpliteratorForward<>(tree, lower, upper, inclusive, !inclusive, op, true);
-          var optimistic = new SpliteratorForward<>(tree, lower, upper, inclusive, !inclusive, op);
-          var expected = new ArrayList<RawPair<String, RID>>();
-          var actual = new ArrayList<RawPair<String, RID>>();
-          long[] before = counts();
-          locked.forEachRemaining(expected::add);
-          assertTrue(delta(before, Outcome.LOCKED_SCAN_POLICY) >= 2);
-          before = counts();
-          optimistic.forEachRemaining(actual::add);
-          assertTrue(delta(before, Outcome.SUCCESS) >= 2);
-          assertEquals(0, delta(before, Outcome.FALLBACK_VALIDATION));
-          assertEquals(expected, actual);
+        for (boolean includeLower : new boolean[] {true, false}) {
+          for (boolean includeUpper : new boolean[] {true, false}) {
+            assertSeek(fixture, lower, upper, includeLower, includeUpper, op, 2);
+          }
         }
       }
+      assertSeek(fixture, key(rows - 1, 0), null, false, true, op, 1);
     });
+  }
+
+  private void assertSeek(List<RawPair<String, RID>> fixture, String lower, String upper,
+      boolean includeLower, boolean includeUpper, AtomicOperation op, int minimumRefills) {
+    // Derive the ordered rows without asking either cursor where to start or stop.
+    var fixtureRows = fixture.stream().filter(row -> {
+      var key = row.first();
+      return (lower == null || key.compareTo(lower) > 0 || includeLower && key.equals(lower))
+          && (upper == null || key.compareTo(upper) < 0 || includeUpper && key.equals(upper));
+    }).toList();
+    var locked = new SpliteratorForward<>(tree, lower, upper, includeLower, includeUpper, op, true);
+    var optimistic = new SpliteratorForward<>(tree, lower, upper, includeLower, includeUpper, op);
+    var actual = new ArrayList<RawPair<String, RID>>();
+    int batchSize;
+    long lockedRefills = 0;
+    long optimisticRefills = 0;
+    do {
+      long[] before = counts();
+      var lockedBatch = takeBatch(locked);
+      lockedRefills += delta(before, Outcome.LOCKED_SCAN_POLICY);
+      before = counts();
+      var optimisticBatch = takeBatch(optimistic);
+      optimisticRefills += delta(before, Outcome.SUCCESS);
+      assertEquals(0, delta(before, Outcome.FALLBACK_VALIDATION));
+      assertEquals(lockedBatch, optimisticBatch);
+      var expected = locked.getContinuation();
+      var continuation = optimistic.getContinuation();
+      if (expected == null) {
+        assertNull(continuation);
+      } else {
+        assertEquals(expected.pageIndex(), continuation.pageIndex());
+        assertEquals(expected.itemIndex(), continuation.itemIndex());
+        assertArrayEquals(expected.key(), continuation.key());
+      }
+      actual.addAll(optimisticBatch);
+      batchSize = optimisticBatch.size();
+    } while (batchSize == BATCH);
+    assertTrue(lockedRefills >= minimumRefills);
+    assertTrue(optimisticRefills >= minimumRefills);
+    assertEquals("lower=" + lower + " (inclusive=" + includeLower + "), upper=" + upper
+        + " (inclusive=" + includeUpper + ")", fixtureRows, actual);
+  }
+
+  private static List<RawPair<String, RID>> takeBatch(SpliteratorForward<String> cursor) {
+    var rows = new ArrayList<RawPair<String, RID>>();
+    while (rows.size() < BATCH && cursor.tryAdvance(rows::add)) {
+      // Collect up to one refill.
+    }
+    return rows;
   }
 
   @Test
@@ -436,12 +496,14 @@ public class BTreeForwardRefillTest {
       doReturn(scope).when(observed).getOptimisticReadScope();
       var stages = new ArrayList<String>();
       doAnswer(call -> {
+        var snapshot = real.snapshot();
         stages.add("binding");
-        return real.snapshot();
+        return snapshot;
       }).when(token).snapshot();
       doAnswer(call -> {
+        var changed = call.callRealMethod();
         stages.add("page");
-        return call.callRealMethod();
+        return changed;
       }).when(observed).hasChangesForPage(eq(tree.getFileId()), anyLong());
       doAnswer(call -> {
         call.callRealMethod();
@@ -453,14 +515,18 @@ public class BTreeForwardRefillTest {
       assertRefill(before, Outcome.SUCCESS);
       assertEquals(List.of("binding", "page", "validate", "binding"), stages);
 
+      stages.clear();
       doAnswer(call -> {
         call.callRealMethod();
         field.set(tree, binding);
+        stages.add("replaced after validation");
         return null;
       }).when(scope).validateOrThrow();
       before = counts();
       assertRows(cursor(tree, observed), 0, 1);
       assertRefill(before, Outcome.FALLBACK_VALIDATION);
+      assertEquals(List.of("binding", "page", "replaced after validation"), stages);
+      assertSame(binding, field.get(tree));
     });
   }
 

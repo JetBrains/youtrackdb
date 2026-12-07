@@ -2,9 +2,9 @@ package com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.
 
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree.CursorContinuation;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
@@ -13,7 +13,8 @@ import java.util.Spliterator;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
-sealed class SpliteratorForward<K> implements Spliterator<RawPair<K, RID>>
+sealed class SpliteratorForward<K> extends BTree.RefillCursor<K>
+    implements Spliterator<RawPair<K, RID>>
     permits SpliteratorForward.Guarded {
 
   private final BTree<K> btree;
@@ -23,14 +24,8 @@ sealed class SpliteratorForward<K> implements Spliterator<RawPair<K, RID>>
   private final boolean fromKeyInclusive;
   private final boolean toKeyInclusive;
 
-  private CursorContinuation continuation;
-
   private final AtomicOperation atomicOperation;
   private final boolean lockedScan;
-  private CellBTreeSingleValueBucketV3.CursorPage stagingPage;
-
-  private List<RawPair<K, RID>> dataCache = new ArrayList<>();
-  private List<RawPair<K, RID>> stagedBatch;
   private Iterator<RawPair<K, RID>> cacheIterator = Collections.emptyIterator();
 
   SpliteratorForward(
@@ -83,27 +78,10 @@ sealed class SpliteratorForward<K> implements Spliterator<RawPair<K, RID>>
     tree.fetchNextForwardCachePortion(this, op, lockedScan);
   }
 
-  List<RawPair<K, RID>> stageBatch() {
-    if (stagedBatch == null) {
-      stagedBatch = new ArrayList<>();
-    } else {
-      stagedBatch.clear();
-    }
-    return stagedBatch;
-  }
-
-  CellBTreeSingleValueBucketV3.CursorPage stagingPage() {
-    if (stagingPage == null) {
-      stagingPage = new CellBTreeSingleValueBucketV3.CursorPage();
-    }
-    return stagingPage;
-  }
-
-  void publishStagedBatch(CursorContinuation next) {
-    var previous = dataCache;
-    dataCache = stagedBatch;
-    stagedBatch = previous;
-    continuation = next;
+  @Override
+  CursorContinuation scanOptimistic(BTree<K> tree, AtomicOperation op, OptimisticReadScope scope,
+      long id) {
+    return tree.scanForwardOptimistic(this, op, scope, id);
   }
 
   static final class Guarded<K> extends SpliteratorForward<K> {

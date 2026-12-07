@@ -514,9 +514,9 @@ public class BTreeReadMethodsTest {
                 int start = bucket.size() - batchesOnLeaf * batch;
                 var keys = forward ? ascending : ascending.reversed();
                 String first = keys.get(start);
-                var cursor = (forward ? tree.iterateEntriesMajorLocked(first, true, true, reader)
-                    : tree.iterateEntriesBetween(null, true, first, true, false, reader))
-                    .spliterator();
+                var cursor = forward
+                    ? tree.iterateEntriesMajorLocked(first, true, true, reader).spliterator()
+                    : new SpliteratorBackward<>(tree, null, first, true, true, reader, true);
                 assertThat(takeKeys(cursor, batch))
                     .containsExactlyElementsOf(keys.subList(start, start + batch));
                 pages.clear();
@@ -524,7 +524,7 @@ public class BTreeReadMethodsTest {
                 assertThat(takeKeys(cursor, batch))
                     .containsExactlyElementsOf(keys.subList(start + batch, start + 2 * batch));
                 assertThat(RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY) - before)
-                    .isEqualTo(forward ? 1L : 0L);
+                    .isEqualTo(1L);
                 assertThat(pages).containsExactlyElementsOf(
                     batchesOnLeaf == 1 ? List.of(page, sibling) : List.of(page));
               }
@@ -667,14 +667,15 @@ public class BTreeReadMethodsTest {
             }).doAnswer(call -> op.loadPageForRead(tree.getFileId(), sibling))
                 .when(reader).loadPageForRead(eq(tree.getFileId()), eq(sibling));
             String first = keys.get(start);
-            var cursor = (forward ? tree.iterateEntriesMajorLocked(first, true, true, reader)
-                : tree.iterateEntriesBetween(null, true, first, true, false, reader)).spliterator();
+            var cursor = forward
+                ? tree.iterateEntriesMajorLocked(first, true, true, reader).spliterator()
+                : new SpliteratorBackward<>(tree, null, first, true, true, reader, true);
             long before = RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY);
             var delivered = new ArrayList<String>();
             assertThatThrownBy(() -> cursor.tryAdvance(pair -> delivered.add(pair.first())))
                 .hasCause(failure);
             assertThat(RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY) - before)
-                .isEqualTo(forward ? 1L : 0L);
+                .isEqualTo(1L);
             assertThat(delivered).isEmpty();
             assertThat(takeKeys(cursor, keys.size() + 1)).as("keys after failed first refill")
                 .containsExactlyElementsOf(keys.subList(start, keys.size()));

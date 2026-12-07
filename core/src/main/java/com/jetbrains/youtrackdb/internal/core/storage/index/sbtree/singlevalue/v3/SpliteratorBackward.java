@@ -2,9 +2,9 @@ package com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.
 
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree.CursorContinuation;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
@@ -13,7 +13,8 @@ import java.util.Spliterator;
 import java.util.function.Consumer;
 import javax.annotation.Nullable;
 
-public final class SpliteratorBackward<K> implements Spliterator<RawPair<K, RID>> {
+public final class SpliteratorBackward<K> extends BTree.RefillCursor<K>
+    implements Spliterator<RawPair<K, RID>> {
 
   private final BTree<K> btree;
 
@@ -22,9 +23,7 @@ public final class SpliteratorBackward<K> implements Spliterator<RawPair<K, RID>
   private final boolean fromKeyInclusive;
   private final boolean toKeyInclusive;
 
-  private CursorContinuation continuation;
-
-  private final List<RawPair<K, RID>> dataCache = new ArrayList<>();
+  private final boolean lockedScan;
   private Iterator<RawPair<K, RID>> cacheIterator = Collections.emptyIterator();
 
   private final AtomicOperation atomicOperation;
@@ -35,7 +34,13 @@ public final class SpliteratorBackward<K> implements Spliterator<RawPair<K, RID>
       final K toKey,
       final boolean fromKeyInclusive,
       final boolean toKeyInclusive, AtomicOperation atomicOperation) {
-    btree = BTree;
+    this(BTree, fromKey, toKey, fromKeyInclusive, toKeyInclusive, atomicOperation, false);
+  }
+
+  SpliteratorBackward(BTree<K> tree, K fromKey, K toKey, boolean fromKeyInclusive,
+      boolean toKeyInclusive, AtomicOperation atomicOperation, boolean lockedScan) {
+    btree = tree;
+    this.lockedScan = lockedScan;
     this.fromKey = fromKey;
     this.toKey = toKey;
     this.fromKeyInclusive = fromKeyInclusive;
@@ -54,7 +59,7 @@ public final class SpliteratorBackward<K> implements Spliterator<RawPair<K, RID>
       return true;
     }
 
-    btree.fetchBackwardNextCachePortion(this, atomicOperation);
+    btree.fetchBackwardNextCachePortion(this, atomicOperation, lockedScan);
 
     cacheIterator = dataCache.iterator();
 
@@ -66,6 +71,12 @@ public final class SpliteratorBackward<K> implements Spliterator<RawPair<K, RID>
     cacheIterator = null;
 
     return false;
+  }
+
+  @Override
+  CursorContinuation scanOptimistic(BTree<K> tree, AtomicOperation op, OptimisticReadScope scope,
+      long id) {
+    return tree.scanBackwardOptimistic(this, op, scope, id);
   }
 
   @Nullable @Override

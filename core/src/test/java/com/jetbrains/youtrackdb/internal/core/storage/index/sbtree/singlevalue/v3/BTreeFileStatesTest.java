@@ -401,7 +401,7 @@ public class BTreeFileStatesTest {
               .tryAdvance(entry -> assertThat(entry.second()).isEqualTo(new RecordId(7, expected))))
               .isTrue();
           assertThat(RefillOutcomeCounters.count(Outcome.LOCKED_UNSUPPORTED_CACHE) - before)
-              .isEqualTo(ascending ? 1L : 0L);
+              .isEqualTo(1L);
           verify(token).snapshot();
           verify(observed, atLeastOnce())
               .loadPageForRead(eq(tree.getFileId()), anyLong());

@@ -88,11 +88,11 @@ public final class CellBTreeSingleValueBucketV3<K> extends DurablePage {
     private long sibling;
     private int length;
 
-    void readHeader(ByteBuffer source, OptimisticReadScope scope) {
+    void readHeader(ByteBuffer source, OptimisticReadScope scope, boolean forward) {
       int capturedFree = source.getInt(FREE_POINTER_OFFSET);
       int capturedSize = source.getInt(SIZE_OFFSET);
       byte type = source.get(IS_LEAF_OFFSET);
-      long right = source.getLong(RIGHT_SIBLING_OFFSET);
+      long link = source.getLong(forward ? RIGHT_SIBLING_OFFSET : LEFT_SIBLING_OFFSET);
       if (capturedFree < POSITIONS_ARRAY_OFFSET || capturedFree > source.limit()
           || capturedSize < 0
           || capturedSize > (capturedFree - POSITIONS_ARRAY_OFFSET) / Integer.BYTES
@@ -103,7 +103,7 @@ public final class CellBTreeSingleValueBucketV3<K> extends DurablePage {
       free = capturedFree;
       size = capturedSize;
       leaf = type == 1;
-      sibling = right;
+      sibling = link;
     }
 
     private int entryOffset(ByteBuffer source, OptimisticReadScope scope, int slot) {
@@ -126,7 +126,7 @@ public final class CellBTreeSingleValueBucketV3<K> extends DurablePage {
       return child;
     }
 
-    long rightSibling() {
+    long sibling() {
       return sibling;
     }
 
