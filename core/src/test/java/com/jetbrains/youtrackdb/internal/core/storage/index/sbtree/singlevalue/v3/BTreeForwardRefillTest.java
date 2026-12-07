@@ -427,11 +427,12 @@ public class BTreeForwardRefillTest {
     do {
       long[] before = counts();
       var lockedBatch = takeBatch(locked);
+      assertBatchOutcomes(before, lockedBatch.size(), Outcome.LOCKED_SCAN_POLICY);
       lockedRefills += delta(before, Outcome.LOCKED_SCAN_POLICY);
       before = counts();
       var optimisticBatch = takeBatch(optimistic);
+      assertBatchOutcomes(before, optimisticBatch.size(), Outcome.SUCCESS);
       optimisticRefills += delta(before, Outcome.SUCCESS);
-      assertEquals(0, delta(before, Outcome.FALLBACK_VALIDATION));
       assertEquals(lockedBatch, optimisticBatch);
       var expected = locked.getContinuation();
       var continuation = optimistic.getContinuation();
@@ -454,7 +455,7 @@ public class BTreeForwardRefillTest {
   private static List<RawPair<String, RID>> takeBatch(SpliteratorForward<String> cursor) {
     var rows = new ArrayList<RawPair<String, RID>>();
     while (rows.size() < BATCH && cursor.tryAdvance(rows::add)) {
-      // Collect up to one refill.
+      // Collect up to one batch.
     }
     return rows;
   }
@@ -882,9 +883,18 @@ public class BTreeForwardRefillTest {
     return RefillOutcomeCounters.count(outcome) - before[outcome.ordinal()];
   }
 
+  private static void assertBatchOutcomes(long[] before, int batchSize, Outcome expected) {
+    // A short nonempty batch needs a second refill to discover the end of the stream.
+    assertOutcomes(before, batchSize == 0 || batchSize == BATCH ? 1 : 2, expected);
+  }
+
   private static void assertRefill(long[] before, Outcome expected) {
+    assertOutcomes(before, 1, expected);
+  }
+
+  private static void assertOutcomes(long[] before, int total, Outcome expected) {
     for (var outcome : Outcome.values()) {
-      assertEquals(outcome.name(), expected == outcome ? 1L : 0L, delta(before, outcome));
+      assertEquals(outcome.name(), expected == outcome ? total : 0L, delta(before, outcome));
     }
   }
 }
