@@ -17,11 +17,14 @@ import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.WalTestUtils;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
@@ -29,6 +32,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.F
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.UpdatePageRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageChangesPortion;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
@@ -291,6 +295,129 @@ public class CrashRecoveryAuthorizationTest {
     });
     failsWithHistory(root, "Restoration from backup is required");
     assertFalse(Files.exists(root.resolve("copy").resolve(DISK_NAME)));
+  }
+
+  /** An ended partial leading unit may update an existing page without creation permission. */
+  @Test
+  public void partialLeadingUnitReplaysPresentFile() throws Exception {
+    Path root = folder.newFolder().toPath();
+    var config = YouTrackDBConfig.builder()
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT, false)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL, 3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.DISK_WRITE_CACHE_PAGE_FLUSH_INTERVAL,
+            0)
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_USE_DOUBLE_WRITE_LOG, false)
+        .build();
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString())) {
+      try (var selection = StorageBirthTestSupport.selectBirthFormat(
+          manager, "source", StorageFormat.LAYOUT_28)) {
+        manager.create("source", DatabaseType.DISK, config, "admin", "admin", "admin");
+      }
+      try (var session = manager.open("source", "admin", "admin")) {
+        var storage = (DiskStorage) session.getStorage();
+        long fileId = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+          long id = op.addFile(NAME, false);
+          var page = op.allocatePageForWrite(id, 0);
+          try {
+            new PaginatedCollectionStateV2(page).setFileSize(7);
+          } finally {
+            op.releasePageFromWrite(page);
+          }
+          return id;
+        });
+        storage.synch();
+        WalTestUtils.withWalProtection(session, () -> {
+          var wal = storage.getWALInstance();
+          var before = wal.end();
+          WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            // Flush one writer operation to emit the lazy unit start before segment rotation.
+            var first = op.loadPageForWrite(fileId, 0, 1, true);
+            try {
+              new PaginatedCollectionStateV2(first).setFileSize(8);
+            } finally {
+              op.releasePageFromWrite(first);
+            }
+            op.flushPendingOperations();
+            assertTrue(wal.appendNewSegment());
+            var page = op.loadPageForWrite(fileId, 0, 1, true);
+            try {
+              new PaginatedCollectionStateV2(page).setFileSize(42);
+            } finally {
+              op.releasePageFromWrite(page);
+            }
+            return null;
+          });
+          wal.flush();
+          var records = wal.next(before, 1000);
+          var page = records.stream().filter(PageOperation.class::isInstance)
+              .map(PageOperation.class::cast)
+              .filter(record -> record.getPageIndex() == 0
+                  && storage.getWriteCache().fileIdsAreEqual(record.getFileId(), fileId))
+              .reduce((first, last) -> last).orElseThrow();
+          long unit = page.getOperationUnitId();
+          var start = records.stream().filter(AtomicUnitStartRecord.class::isInstance)
+              .map(AtomicUnitStartRecord.class::cast)
+              .filter(record -> record.getOperationUnitId() == unit).findFirst().orElseThrow();
+          var end = records.stream().filter(AtomicUnitEndRecord.class::isInstance)
+              .map(AtomicUnitEndRecord.class::cast)
+              .filter(record -> record.getOperationUnitId() == unit && !record.isRollback())
+              .findFirst().orElseThrow();
+          assertTrue(start.getLsn().getSegment() < page.getLsn().getSegment());
+          assertTrue(page.getLsn().compareTo(end.getLsn()) < 0);
+          assertTrue(wal.getFlushedLsn().compareTo(end.getLsn()) >= 0);
+          var copy = root.resolve("copy");
+          WalTestUtils.copyDirtyStorage(root.resolve("source"), copy);
+          // Fixture-selected WAL prefix removal is not a production retention claim.
+          var walName = storage.getContextConfiguration().getValueAsString(
+              ContextConfiguration.WAL_BASE_NAME, ContextConfiguration.WAL_DEFAULT_NAME);
+          for (long segment : wal.nonActiveSegments()) {
+            if (segment < page.getLsn().getSegment()) {
+              Files.deleteIfExists(copy.resolve(
+                  walName + "." + segment + WriteAheadLog.WAL_SEGMENT_EXTENSION));
+            }
+          }
+          assertFalse("The leading unit start must be unavailable",
+              Files.exists(copy.resolve(walName + "." + start.getLsn().getSegment()
+                  + WriteAheadLog.WAL_SEGMENT_EXTENSION)));
+          var retainedSegment = walName + "." + page.getLsn().getSegment()
+              + WriteAheadLog.WAL_SEGMENT_EXTENSION;
+          assertEquals("Retain the writer page operations and commit byte for byte", -1,
+              Files.mismatch(root.resolve("source").resolve(retainedSegment),
+                  copy.resolve(retainedSegment)));
+        });
+      }
+    }
+    StorageBirthTestSupport.removeNameIdMaps(root.resolve("copy"));
+    var path = root.resolve("copy").resolve(DISK_NAME);
+    int payloadOffset = File.HEADER_SIZE + DurablePage.NEXT_FREE_POSITION + 2 * Integer.BYTES;
+    assertEquals("Present disk page must be stale before recovery", 7,
+        ByteBuffer.wrap(Files.readAllBytes(path)).order(ByteOrder.nativeOrder())
+            .getInt(payloadOffset));
+    open(root);
+    assertEquals("Partial leading writer unit must redo the present page", 42,
+        ByteBuffer.wrap(Files.readAllBytes(path)).order(ByteOrder.nativeOrder())
+            .getInt(payloadOffset));
+  }
+
+  /** Missing creation evidence must fail with the same actionable diagnosis on every open. */
+  @Test
+  public void repeatedMissingEvidenceKeepsWalAndRefusesEmptyCreation() throws Exception {
+    Path root = snapshot(wal -> {
+      begin(wal, UNIT);
+      update(wal, UNIT, FILE);
+      end(wal, UNIT);
+    });
+    // The fixture preserves WAL bytes, not the production automatic-retention protocol.
+    for (int attempt = 0; attempt < 2; attempt++) {
+      var failure = failsWithHistory(root, "page-0 allocation evidence is absent or unusable");
+      while (failure.getCause() != null) {
+        failure = failure.getCause();
+      }
+      assertTrue(failure.getMessage(),
+          failure.getMessage().contains("Restoration from backup is required"));
+      assertFalse("A failed attempt must not leave an empty replacement",
+          Files.exists(root.resolve("copy").resolve(DISK_NAME)));
+    }
   }
 
   /** A replay resolver failure retains its cause, exact record positions and recovery history. */

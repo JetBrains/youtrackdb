@@ -35,6 +35,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
@@ -49,6 +50,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.W
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -56,6 +58,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -121,6 +124,218 @@ public class LostFileCreationWALRecoveryTest {
   @Test(timeout = 120_000)
   public void replaysNewFileWithOneOfTwoPagesWritten() throws Exception {
     assertPendingFileRecovery(1);
+  }
+
+  /** The fixture preserves WAL bytes across a stop before redo and a stop after page-zero redo. */
+  @Test(timeout = 120_000)
+  public void repeatedRecoveryCompletesCreationAndPartlyWrittenRedo() throws Exception {
+    for (boolean partial : new boolean[] {false, true}) {
+      var root = Files.createDirectory(directory.resolve("repeat-" + partial));
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12040);
+      var diskName = PageFileNames.layout28DiskName(identity);
+      var source = root.resolve("source");
+      var first = root.resolve("recovered");
+      var second = root.resolve("second");
+      byte[] expected;
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString())) {
+        createPendingRecoverySource(manager);
+        try (var session = manager.open("source", "admin", "admin")) {
+          var storage = (DiskStorage) session.getStorage();
+          checkpointRecoverySource(storage);
+          WalTestUtils.withWalProtection(session, () -> {
+            var before = storage.getWALInstance().end();
+            long id = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+              long file = op.addFile(PageFileNames.layout28(identity), false);
+              writeRecoveryPage(op, file, 0, 42);
+              writeRecoveryPage(op, file, 1, 84);
+              return file;
+            });
+            storage.getWALInstance().flush();
+            copyRecoveryImage(storage, source, first);
+            assertCopiedCreatingUnit(storage, source, first,
+                storage.getWALInstance().next(before, 1000), PageFileNames.layout28(identity), 2);
+            assertFalse(Files.exists(first.resolve(diskName)));
+            storage.getWriteCache().flush(id);
+          });
+          expected = Files.readAllBytes(source.resolve(diskName));
+        }
+      }
+      boolean[] captured = {false};
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString())) {
+        observeRecoveryCache(manager, storage -> {
+          var real = storage.getReadCache();
+          var delegate = delegatesTo(real);
+          return mock(ReadCache.class, call -> {
+            if (call.getMethod().getName().equals("loadOrAddForWrite")
+                && storage.getWriteCache().internalFileId(call.getArgument(0))
+                    == identity.internalId()
+                && (long) call.getArgument(1) == (partial ? 1 : 0)
+                && StackWalker.getInstance().walk(frames -> frames.anyMatch(
+                    frame -> frame.getMethodName().equals("applyAtomicUnitRecords")))
+                && !captured[0]) {
+              var path = first.resolve(diskName);
+              assertTrue("Recovery must create the physical file before redo", Files.exists(path));
+              if (partial) {
+                storage.getWriteCache().flush(
+                    storage.getWriteCache().externalFileId(identity.internalId()));
+              }
+              copyRecoveryImage(storage, first, second);
+              if (partial) {
+                // Preloading persists both pages. Keep the existing second page pending redo.
+                var bytes = Files.readAllBytes(second.resolve(diskName));
+                int secondPage = File.HEADER_SIZE + storage.getWriteCache().pageSize();
+                assertEquals("Both preloaded pages must exist at the stop", expected.length,
+                    bytes.length);
+                assertArrayEquals("The completed first page must already match the writer",
+                    Arrays.copyOf(expected, secondPage), Arrays.copyOf(bytes, secondPage));
+                assertEquals("The existing second page must still await payload redo", 0,
+                    ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).getInt(
+                        secondPage + DurablePage.NEXT_FREE_POSITION + 2 * Integer.BYTES));
+              } else {
+                // Allocation can initialize a physical blank page before its first redo.
+                var bytes = Files.readAllBytes(second.resolve(diskName));
+                assertTrue("Creation must persist at least the file header",
+                    bytes.length >= File.HEADER_SIZE);
+                if (bytes.length > File.HEADER_SIZE) {
+                  assertEquals("Page-zero payload must not be replayed before capture", 0,
+                      ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).getInt(
+                          File.HEADER_SIZE
+                              + DurablePage.NEXT_FREE_POSITION
+                              + 2 * Integer.BYTES));
+                }
+              }
+              captured[0] = true;
+            }
+            return delegate.answer(call);
+          });
+        });
+        try (var session = manager.open("recovered", "admin", "admin")) {
+          assertTrue(session.getStorage().wereDataRestoredAfterOpen());
+        }
+      }
+      assertTrue("Capture must run inside page replay", captured[0]);
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString());
+          var session = manager.open("second", "admin", "admin")) {
+        assertTrue(session.getStorage().wereDataRestoredAfterOpen());
+        var bytes = Files.readAllBytes(second.resolve(diskName));
+        var storage = session.getStorage();
+        assertEquals("Second recovery must redo the existing second-page payload", 84,
+            ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).getInt(
+                File.HEADER_SIZE + storage.getWriteCache().pageSize()
+                    + DurablePage.NEXT_FREE_POSITION + 2 * Integer.BYTES));
+        assertArrayEquals("Second recovery must restore both complete pages", expected, bytes);
+      }
+    }
+  }
+
+  /** A real replay unlink survives another stop while an unrelated WAL-only file recovers. */
+  @Test(timeout = 120_000)
+  public void presentFileReplayUnlinkSurvivesSecondRecovery() throws Exception {
+    var dropped = new PageFileIdentity(PageFileRole.RECORD_DATA, 12041);
+    var live = new PageFileIdentity(PageFileRole.RECORD_DATA, 12042);
+    var source = directory.resolve("source");
+    var first = directory.resolve("recovered");
+    var second = directory.resolve("second");
+    var droppedName = PageFileNames.layout28DiskName(dropped);
+    var liveName = PageFileNames.layout28DiskName(live);
+    byte[] expected;
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      createPendingRecoverySource(manager);
+      try (var session = manager.open("source", "admin", "admin")) {
+        var storage = (DiskStorage) session.getStorage();
+        checkpointRecoverySource(storage);
+        // WAL retention is fixture-preserved. This does not test automatic retention.
+        WalTestUtils.withWalProtection(session, () -> {
+          long id = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            long file = op.addFile(PageFileNames.layout28(dropped), false);
+            writeRecoveryPage(op, file, 0, 42);
+            return file;
+          });
+          storage.getWriteCache().flush(id);
+          byte[] presentBytes = Files.readAllBytes(source.resolve(droppedName));
+          WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            op.deleteFile(id);
+            long file = op.addFile(PageFileNames.layout28(live), false);
+            writeRecoveryPage(op, file, 0, 84);
+            return file;
+          });
+          storage.getWALInstance().flush();
+          copyRecoveryImage(storage, source, first);
+          Files.write(first.resolve(droppedName), presentBytes);
+          assertTrue("The first recovery must physically remove a present file",
+              Files.isRegularFile(first.resolve(droppedName)));
+          assertFalse(Files.exists(first.resolve(liveName)));
+          storage.getWriteCache().flush(
+              storage.getWriteCache().fileIdByName(PageFileNames.layout28(live)));
+        });
+        expected = Files.readAllBytes(source.resolve(liveName));
+      }
+    }
+    boolean[] captured = {false};
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      observeRecoveryCache(manager, storage -> {
+        var real = storage.getReadCache();
+        var observed = mock(ReadCache.class, delegatesTo(real));
+        doAnswer(call -> {
+          long id = call.getArgument(0);
+          boolean target = storage.getWriteCache().internalFileId(id) == dropped.internalId();
+          if (target) {
+            assertTrue("The real unlink must start with a present disk file",
+                Files.isRegularFile(first.resolve(droppedName)));
+          }
+          real.deleteFileForReplay(id, call.getArgument(1));
+          if (target) {
+            assertFalse("The real unlink must remove the disk file",
+                Files.exists(first.resolve(droppedName)));
+            copyRecoveryImage(storage, first, second);
+            captured[0] = true;
+          }
+          return null;
+        }).when(observed).deleteFileForReplay(anyLong(), any());
+        return observed;
+      });
+      try (var session = manager.open("recovered", "admin", "admin")) {
+        assertTrue(session.getStorage().wereDataRestoredAfterOpen());
+      }
+    }
+    assertTrue("Capture must follow the real replay unlink", captured[0]);
+    assertFalse(Files.exists(second.resolve(droppedName)));
+    // A resolver interaction for obsolete redo is itself a failure, even if open would succeed.
+    try (var identities = org.mockito.Mockito.mockStatic(PageFileIdentity.class,
+        org.mockito.Mockito.CALLS_REAL_METHODS)) {
+      identities.when(() -> PageFileIdentity.decode(dropped.internalId())).thenAnswer(call -> {
+        assertFalse("Obsolete redo must skip file resolution",
+            StackWalker.getInstance().walk(frames -> frames.anyMatch(
+                frame -> frame.getMethodName().equals("resolveRecoveryFile"))));
+        return call.callRealMethod();
+      });
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString());
+          var session = manager.open("second", "admin", "admin")) {
+        assertTrue(session.getStorage().wereDataRestoredAfterOpen());
+        assertFalse(Files.exists(second.resolve(droppedName)));
+        assertArrayEquals(expected, Files.readAllBytes(second.resolve(liveName)));
+      }
+    }
+  }
+
+  @FunctionalInterface
+  private interface RecoveryCacheObserver {
+    ReadCache observe(DiskStorage storage) throws IOException;
+  }
+
+  private static void observeRecoveryCache(YouTrackDBImpl manager,
+      RecoveryCacheObserver observer) throws Exception {
+    var field = manager.internal.getClass().getDeclaredField("disk");
+    field.setAccessible(true);
+    var engine = spy((Engine) field.get(manager.internal));
+    doAnswer(call -> {
+      var storage = (DiskStorage) call.callRealMethod();
+      var cacheField = AbstractStorage.class.getDeclaredField("readCache");
+      cacheField.setAccessible(true);
+      cacheField.set(storage, observer.observe(storage));
+      return storage;
+    }).when(engine).createStorage(anyString(), anyLong(), anyLong(), anyInt(), any());
+    field.set(manager.internal, engine);
   }
 
   private void assertPendingFileRecovery(int writtenPages) throws Exception {

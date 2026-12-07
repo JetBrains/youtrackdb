@@ -2708,6 +2708,17 @@ public class RestoreLifecycleTest {
   /** A file absent from the full backup is created solely from a later increment's WAL. */
   @Test
   public void backupWalCreatesFileIntroducedAfterFullBackup() throws Exception {
+    assertIncrementalWalCreation(false);
+  }
+
+  /** Cancelled-file redo is skipped while a surviving WAL-only file restores from the increment. */
+  @Test
+  public void incrementalWalCancellationAndSurvivingCreationRestoreTogether() throws Exception {
+    assertIncrementalWalCreation(true);
+  }
+
+  private void assertIncrementalWalCreation(boolean cancel) throws Exception {
+    var cancelled = new PageFileIdentity(PageFileRole.RECORD_DATA, 12043);
     try (var manager = openManager()) {
       try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
           StorageFormat.LAYOUT_28)) {
@@ -2729,9 +2740,33 @@ public class RestoreLifecycleTest {
             && created.compareAndSet(false, true)) {
           var wal = storage.getWALInstance();
           var before = wal.end();
+          if (cancel) {
+            WalTestUtils.commitFixtureChange(manager, storage, op -> {
+              long file = op.addFile(PageFileNames.layout28(cancelled), false);
+              var page = op.allocatePageForWrite(file, 0);
+              try {
+                new PaginatedCollectionStateV2(page).setFileSize(99);
+              } finally {
+                op.releasePageFromWrite(page);
+              }
+              op.flushPendingOperations();
+              op.deleteFile(file);
+              return file;
+            });
+            assertFalse("The cancelled source file must have no disk path",
+                Files.exists(storage.getStoragePath()
+                    .resolve(PageFileNames.layout28DiskName(cancelled))));
+          }
           long id = writeBackupPages(manager, storage, BACKUP_FILE, true, 0x12345678);
           wal.flush();
           var records = wal.next(before, 1_000);
+          if (cancel) {
+            assertEquals("The increment must retain exactly one real cancellation record", 1,
+                records.stream().filter(record -> record instanceof FileDeletedWALRecord drop
+                    && storage.getWriteCache().internalFileId(drop.getFileId())
+                        == cancelled.internalId())
+                    .count());
+          }
           assertFalse("Real layout 28 WAL must omit creation records",
               records.stream().anyMatch(FileCreatedWALRecord.class::isInstance));
           assertTrue("Real writer WAL must retain page-zero allocation",
@@ -2752,6 +2787,10 @@ public class RestoreLifecycleTest {
           backupPath.resolve(increment), entries -> {
             assertFalse("The new file must not have archive admission",
                 entries.containsKey(PageFileNames.layout28(BACKUP_FILE)));
+            if (cancel) {
+              assertFalse("The cancelled file must not have archive admission",
+                  entries.containsKey(PageFileNames.layout28(cancelled)));
+            }
             assertTrue("The increment must contain the real writer WAL",
                 entries.keySet().stream().anyMatch(name -> name.endsWith(".wal")));
           });
@@ -2766,6 +2805,12 @@ public class RestoreLifecycleTest {
       assertEquals("The new file must retain its real page-operation payload", 0x12345678,
           readBackupPageValue(manager, (DiskStorage) storage,
               cache.externalFileId(BACKUP_FILE.internalId()), 0));
+      if (cancel) {
+        assertFalse("Cancelled redo must not recreate its disk file",
+            Files.exists(databasesPath.resolve(target)
+                .resolve(PageFileNames.layout28DiskName(cancelled))));
+        assertFalse(cache.exists(PageFileNames.layout28(cancelled)));
+      }
     }
   }
 
