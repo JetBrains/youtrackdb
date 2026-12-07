@@ -175,6 +175,7 @@ public class YqlExecutionPlanCache
       internal = ((InternalExecutionPlan) plan).copy(ctx);
       // This copy is never executed.
       internal.close();
+      ctx.detachPlanTemplate();
     }
     var entry = new StampedPlan(internal, buildGeneration, placements, binder);
     // Compare inside the map operation. An old publisher must not overwrite a newer build.

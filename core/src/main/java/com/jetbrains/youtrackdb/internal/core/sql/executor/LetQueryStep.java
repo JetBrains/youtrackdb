@@ -15,6 +15,7 @@ import com.jetbrains.youtrackdb.internal.core.sql.parser.SubQueryCollector;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import javax.annotation.Nullable;
 
 /**
  * Per-record LET step that executes a subquery for each row flowing through the
@@ -88,12 +89,12 @@ public class LetQueryStep extends AbstractExecutionStep {
   }
 
   /**
-   * Returns the preview execution plan, building it lazily on first access.
-   * The plan is never executed — it exists solely so that {@link #prettyPrint}
-   * can display the optimizer's decisions (class filters, index pre-filters,
-   * etc.) for the subquery.
+   * Returns a lazy preview for display only. Detached templates do not expose a preview.
    */
-  private InternalExecutionPlan getPreviewPlan() {
+  @Nullable private InternalExecutionPlan getPreviewPlan() {
+    if (ctx.isDetachedPlanTemplate()) {
+      return null;
+    }
     if (previewPlan == null) {
       var previewCtx = new BasicCommandContext();
       previewCtx.setDatabaseSession(ctx.getDatabaseSession());
@@ -174,18 +175,23 @@ public class LetQueryStep extends AbstractExecutionStep {
   @Override
   public String prettyPrint(int depth, int indent) {
     var spaces = ExecutionStepInternal.getIndent(depth, indent);
+    var preview = getPreviewPlan();
+    if (preview == null) {
+      return spaces + "+ LET (for each record): " + varName;
+    }
     return spaces
         + "+ LET (for each record)\n"
         + spaces
         + "  "
         + varName
         + " = \n"
-        + box(spaces + "    ", getPreviewPlan().prettyPrint(0, indent));
+        + box(spaces + "    ", preview.prettyPrint(0, indent));
   }
 
   @Override
   public List<ExecutionPlan> getSubExecutionPlans() {
-    return Collections.singletonList(getPreviewPlan());
+    var preview = getPreviewPlan();
+    return preview == null ? List.of() : Collections.singletonList(preview);
   }
 
   private String box(String spaces, String s) {

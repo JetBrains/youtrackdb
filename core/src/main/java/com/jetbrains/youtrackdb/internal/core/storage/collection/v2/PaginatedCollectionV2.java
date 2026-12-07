@@ -1781,8 +1781,21 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> doGetPhysicalPosition(position, atomicOperation),
+        () -> doGetPhysicalPositionOptimistic(position.collectionPosition, atomicOperation),
         () -> doGetPhysicalPosition(position, atomicOperation));
+  }
+
+  @Nullable private PhysicalPosition doGetPhysicalPositionOptimistic(
+      long collectionPosition, AtomicOperation atomicOperation) {
+    requireActiveForOptimisticLookup(atomicOperation);
+    final var entry = collectionPositionMap.getFilledOptimistic(
+        collectionPosition, atomicOperation);
+    if (entry == null) {
+      return null;
+    }
+
+    final var page = loadPageOptimistic(atomicOperation, fileId, entry.getPageIndex());
+    return readPhysicalPosition(collectionPosition, entry, new CollectionPage(page));
   }
 
   @Nullable private PhysicalPosition doGetPhysicalPosition(
@@ -1796,34 +1809,35 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       return null;
     }
 
-    final var pageIndex = positionEntry.getPageIndex();
-    final var recordPosition = positionEntry.getRecordPosition();
-
-    try (final var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
-      final var localPage = new CollectionPage(cacheEntry);
-      if (localPage.isDeleted(recordPosition)) {
-        return null;
-      }
-
-      if (localPage.getRecordByteValue(
-          recordPosition, -LongSerializer.LONG_SIZE - ByteSerializer.BYTE_SIZE)
-          == 0) {
-        return null;
-      }
-
-      final var physicalPosition = new PhysicalPosition();
-      physicalPosition.recordSize = -1;
-
-      physicalPosition.recordType = localPage.getRecordByteValue(recordPosition, 0);
-      physicalPosition.recordVersion = positionEntry.getRecordVersion();
-      physicalPosition.collectionPosition = position.collectionPosition;
-
-      assert assertVersionConsistency(
-          physicalPosition.recordVersion,
-          localPage.getRecordVersion(recordPosition));
-
-      return physicalPosition;
+    try (final var cacheEntry =
+        loadPageForRead(atomicOperation, fileId, positionEntry.getPageIndex())) {
+      return readPhysicalPosition(collectionPosition, positionEntry,
+          new CollectionPage(cacheEntry));
     }
+  }
+
+  @Nullable private static PhysicalPosition readPhysicalPosition(long collectionPosition,
+      CollectionPositionMapBucket.PositionEntry entry, CollectionPage page) {
+    final var recordPosition = entry.getRecordPosition();
+    if (page.isDeleted(recordPosition)) {
+      return null;
+    }
+
+    if (page.getRecordByteValue(
+        recordPosition, -LongSerializer.LONG_SIZE - ByteSerializer.BYTE_SIZE) == 0) {
+      return null;
+    }
+
+    final var physicalPosition = new PhysicalPosition();
+    physicalPosition.recordSize = -1;
+    physicalPosition.recordType = page.getRecordByteValue(recordPosition, 0);
+    physicalPosition.recordVersion = entry.getRecordVersion();
+    physicalPosition.collectionPosition = collectionPosition;
+
+    assert assertVersionConsistency(
+        physicalPosition.recordVersion, page.getRecordVersion(recordPosition));
+
+    return physicalPosition;
   }
 
   @Override
@@ -1831,8 +1845,20 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> doExists(collectionPosition, atomicOperation),
+        () -> doExistsOptimistic(collectionPosition, atomicOperation),
         () -> doExists(collectionPosition, atomicOperation));
+  }
+
+  private boolean doExistsOptimistic(long collectionPosition, AtomicOperation atomicOperation) {
+    requireActiveForOptimisticLookup(atomicOperation);
+    final var entry = collectionPositionMap.getFilledOptimistic(
+        collectionPosition, atomicOperation);
+    if (entry == null) {
+      return false;
+    }
+
+    final var page = loadPageOptimistic(atomicOperation, fileId, entry.getPageIndex());
+    return !new CollectionPage(page).isDeleted(entry.getRecordPosition());
   }
 
   private boolean doExists(long collectionPosition, @Nonnull AtomicOperation atomicOperation)
@@ -2703,15 +2729,28 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       @Nonnull AtomicOperation atomicOperation) throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> doGetRecordStatus(collectionPosition, atomicOperation),
+        () -> {
+          requireActiveForOptimisticLookup(atomicOperation);
+          return toRecordStatus(
+              collectionPositionMap.getWithStatusOptimistic(collectionPosition, atomicOperation)
+                  .status());
+        },
         () -> doGetRecordStatus(collectionPosition, atomicOperation));
+  }
+
+  private static void requireActiveForOptimisticLookup(AtomicOperation atomicOperation) {
+    if (!atomicOperation.isActive()) {
+      // Let the pinned lookup decide whether it needs to use the operation.
+      throw OptimisticReadFailedException.INSTANCE;
+    }
   }
 
   private RECORD_STATUS doGetRecordStatus(long collectionPosition,
       @Nonnull AtomicOperation atomicOperation) throws IOException {
-    final var status =
-        collectionPositionMap.getStatus(collectionPosition, atomicOperation);
+    return toRecordStatus(collectionPositionMap.getStatus(collectionPosition, atomicOperation));
+  }
 
+  private RECORD_STATUS toRecordStatus(byte status) {
     return switch (status) {
       case CollectionPositionMapBucket.NOT_EXISTENT -> RECORD_STATUS.NOT_EXISTENT;
       case CollectionPositionMapBucket.ALLOCATED -> RECORD_STATUS.ALLOCATED;

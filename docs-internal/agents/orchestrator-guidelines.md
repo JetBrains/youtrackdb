@@ -9,6 +9,12 @@ Before creating or linking a YTDB issue, read the
 [issue tracking rules](../dev-workflow/issue-tracking.md).
 Read the same rules before starting implementation of a change with a YTDB issue.
 
+During initial design of each change, read
+[Sub-issue split](../dev-workflow/track-development.md#sub-issue-split).
+Read it again before you request final acceptance for a sub-issue.
+After you verify the merge of a sub-issue's pull request into `develop`, read
+[Close ancestor issues](../dev-workflow/issue-tracking.md#close-ancestor-issues).
+
 The orchestrator does not wait for continuous integration (CI) builds and does not check their
 status. See `docs-internal/dev-workflow/track-development.md` § CI build handling.
 
