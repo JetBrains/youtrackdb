@@ -50,6 +50,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.M
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.EmptyWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import java.io.DataInputStream;
@@ -1814,6 +1815,8 @@ public class AbstractStorageWALCutTest {
       final var declared = AbstractStorage.class.getDeclaredField(field);
       setPrivateField(storage, field, mock(declared.getType()));
     }
+    when(storage.atomicOperationsManager.getBTreeFileStates())
+        .thenReturn(new BTreeFileStates.Registry(writeCache));
     storage.status = Storage.STATUS.OPEN;
   }
 

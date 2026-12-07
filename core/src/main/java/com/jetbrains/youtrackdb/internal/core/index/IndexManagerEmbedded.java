@@ -29,6 +29,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Identifiable;
 import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.InvalidIndexEngineIdException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexBuildStateStore;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.TxSchemaState;
@@ -873,6 +874,8 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
       algorithm = Indexes.chooseDefaultIndexAlgorithm(type);
     }
 
+    final int indexVersion = newIndexVersion(type, algorithm);
+
     if (session.getTransactionInternal().isActive()) {
       // De-guarded: a schema transaction no longer throws here. A create is itself a schema write,
       // so seed the tx-local schema state and record the index definition against its owning class
@@ -936,7 +939,8 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
       var deferredCollections =
           resolveDeferredCollectionNames(collectionIdsToIndex, session);
       deferredHandle.markDeferred(
-          new IndexMetadata(iName, indexDefinition, deferredCollections, type, algorithm, -1,
+          new IndexMetadata(iName, indexDefinition, deferredCollections, type, algorithm,
+              indexVersion,
               metadata));
       // Record the created index into the tx-local overlay so the owning class's raw index set
       // resolves the new index during the transaction, then force-rebuild the snapshot so the next
@@ -975,7 +979,7 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
                 collectionsToIndex,
                 indexType,
                 indexAlgorithm,
-                -1,
+                indexVersion,
                 metadata);
 
         index = createIndexFromMetadata(transaction, storage, im);
@@ -1000,6 +1004,24 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
     idx.fillIndex(session, progressListener);
 
     return idx;
+  }
+
+  private static int newIndexVersion(String type, @Nullable String algorithm) {
+    if (!DefaultIndexFactory.BTREE_ALGORITHM.equals(algorithm) || type.isEmpty()) {
+      return -1;
+    }
+
+    // Match the creation lookup's case-sensitive pair in registry order.
+    // The creation path reports an unsupported pair.
+    var factories = Indexes.getAllFactories();
+    while (factories.hasNext()) {
+      var factory = factories.next();
+      if (factory.getTypes().contains(type) && factory.getAlgorithms().contains(algorithm)) {
+        return factory.getClass() == DefaultIndexFactory.class
+            ? BTreeIndexEngine.LAZY_PAGES_VERSION : -1;
+      }
+    }
+    return -1;
   }
 
   /**

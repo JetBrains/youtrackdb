@@ -3244,6 +3244,7 @@ public class DiskStorage extends AbstractStorage {
           ((CollectionBasedStorageConfiguration) configuration).close(atomicOperation);
         });
 
+    atomicOperationsManager.getBTreeFileStates().clear();
     configuration = null;
 
     return new IncrementalRestorePreprocessingResult(contextConfiguration, charset, locale);

@@ -3,12 +3,14 @@ package com.jetbrains.youtrackdb.internal.core.index.engine.v1;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.internal.core.index.engine.V1IndexEngine;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree.FormatPolicy;
 import org.junit.Test;
 
 /**
@@ -16,11 +18,8 @@ import org.junit.Test;
  *
  * <p>Covers:
  * <ul>
- *   <li>{@link BTreeSingleValueIndexEngine} constructor: rejects version != 3/4 with
- *       {@link IllegalStateException}.</li>
- *   <li>{@link BTreeMultiValueIndexEngine} constructor: rejects versions 1/2/3 with
- *       {@link IllegalArgumentException}, rejects any other unsupported version with
- *       {@link IllegalStateException}.</li>
+ *   <li>Each engine accepts its supported versions and reports the error for each rejected
+ *       version.</li>
  *   <li>{@link SingleValueIndexEngine#isMultiValue()} default: returns {@code false}.</li>
  *   <li>{@link MultiValueIndexEngine#isMultiValue()} default: returns {@code true}.</li>
  *   <li>{@link V1IndexEngine#getEngineAPIVersion()} default: returns {@code V1IndexEngine.API_VERSION}.</li>
@@ -29,24 +28,25 @@ import org.junit.Test;
  */
 public class BTreeEngineConstructorValidationTest {
 
-  // Explicit layout 30 gives each tree its data-role lock, for both accepted single versions.
+  /** Every layout-30 tree uses its engine format policy and its own data-role lock. */
   @Test
   public void layout30EnginesUseSeparateRoleLockDomains() throws Exception {
     var storage = BTreeEngineTestFixtures.createMockStorage();
     when(storage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
-    for (int version : new int[] {3, 4}) {
+    for (int version : new int[] {3, 4, 5}) {
       var single = new BTreeSingleValueIndexEngine(1, 123, "logical", storage, version);
-      assertEquals("ytdb-p28-index-123-tree-data.cbt", tree(single, "sbTree").getLockName());
+      assertTree(single, "sbTree", "ytdb-p28-index-123-tree-data.cbt", version);
     }
-    var multi = new BTreeMultiValueIndexEngine(2, 123, "logical", storage, 4);
-    var regular = tree(multi, "svTree");
-    var nullKeys = tree(multi, "nullTree");
-    assertEquals("ytdb-p28-index-123-tree-data.cbt", regular.getLockName());
-    assertEquals("ytdb-p28-index-123-null-key-data.cbt", nullKeys.getLockName());
-    assertNotEquals(regular.getLockName(), nullKeys.getLockName());
+    for (int version : new int[] {4, 5}) {
+      var multi = new BTreeMultiValueIndexEngine(2, 123, "logical", storage, version);
+      var regular = assertTree(multi, "svTree", "ytdb-p28-index-123-tree-data.cbt", version);
+      var nullKeys = assertTree(multi, "nullTree", "ytdb-p28-index-123-null-key-data.cbt",
+          version);
+      assertNotEquals(regular.getLockName(), nullKeys.getLockName());
+    }
   }
 
-  // Layout 29 and an unstubbed layout both retain the legacy constructor and lock spelling.
+  /** Layout 29 and an unstubbed layout use legacy lock names and per-engine format policies. */
   @Test
   public void legacyAndUnstubbedLayoutsKeepLegacyTreeDomains() throws Exception {
     for (var format : new StorageFormat[] {null, StorageFormat.LAYOUT_29}) {
@@ -54,20 +54,27 @@ public class BTreeEngineConstructorValidationTest {
       if (format != null) {
         when(storage.getStorageFormat()).thenReturn(format);
       }
-      for (int version : new int[] {3, 4}) {
+      for (int version : new int[] {3, 4, 5}) {
         var single = new BTreeSingleValueIndexEngine(1, 123, "logical", storage, version);
-        assertEquals("ie_123.cbt", tree(single, "sbTree").getLockName());
+        assertTree(single, "sbTree", "ie_123.cbt", version);
       }
-      var multi = new BTreeMultiValueIndexEngine(2, 123, "logical", storage, 4);
-      assertEquals("ie_123.cbt", tree(multi, "svTree").getLockName());
-      assertEquals("ie_123$null.cbt", tree(multi, "nullTree").getLockName());
+      for (int version : new int[] {4, 5}) {
+        var multi = new BTreeMultiValueIndexEngine(2, 123, "logical", storage, version);
+        assertTree(multi, "svTree", "ie_123.cbt", version);
+        assertTree(multi, "nullTree", "ie_123$null.cbt", version);
+      }
     }
   }
 
-  private static StorageComponent tree(Object engine, String fieldName) throws Exception {
+  private static BTree<?> assertTree(Object engine, String fieldName, String lockName, int version)
+      throws Exception {
     var field = engine.getClass().getDeclaredField(fieldName);
     field.setAccessible(true);
-    return (StorageComponent) field.get(engine);
+    var tree = (BTree<?>) field.get(engine);
+    assertEquals(lockName, tree.getLockName());
+    assertEquals(fieldName + " policy for version " + version,
+        version == 5 ? FormatPolicy.LAZY_PAGES : FormatPolicy.EAGER_PAGES, tree.getFormatPolicy());
+    return tree;
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -98,8 +105,7 @@ public class BTreeEngineConstructorValidationTest {
   }
 
   /**
-   * Any version other than 3 or 4 must throw {@link IllegalStateException} with
-   * a message that identifies the invalid version number.
+   * Version 2 is rejected by the single-value engine.
    */
   @Test(expected = IllegalStateException.class)
   public void singleValue_version2_throwsIllegalStateException() {
@@ -130,7 +136,7 @@ public class BTreeEngineConstructorValidationTest {
   // ═══════════════════════════════════════════════════════════════════════
 
   /**
-   * Version 4 is the only accepted version for multi-value; constructs without error.
+   * The multi-value engine accepts version 4.
    */
   @Test
   public void multiValue_version4_constructsSuccessfully() {
@@ -140,42 +146,38 @@ public class BTreeEngineConstructorValidationTest {
     assertEquals("Engine name must match constructor arg", "mv-v4", engine.getName());
   }
 
-  /**
-   * Version 1 is rejected with {@link IllegalArgumentException} ("Unsupported version of
-   * index: 1") — legacy format that was removed.
-   */
-  @Test(expected = IllegalArgumentException.class)
-  public void multiValue_version1_throwsIllegalArgumentException() {
-    new BTreeMultiValueIndexEngine(
-        0, 0, "mv", BTreeEngineTestFixtures.createMockStorage(), 1);
+  /** Multi-value versions 1 to 3 report that the index version is unsupported. */
+  @Test
+  public void multiValueRejectsOldVersionsWithUnsupportedIndexError() {
+    var storage = BTreeEngineTestFixtures.createMockStorage();
+    for (int version : new int[] {1, 2, 3}) {
+      var error = assertThrows(IllegalArgumentException.class,
+          () -> new BTreeMultiValueIndexEngine(0, 0, "mv", storage, version));
+      assertEquals(IllegalArgumentException.class, error.getClass());
+      assertEquals("Unsupported version of index : " + version, error.getMessage());
+    }
   }
 
-  /**
-   * Version 2 is rejected with {@link IllegalArgumentException}.
-   */
-  @Test(expected = IllegalArgumentException.class)
-  public void multiValue_version2_throwsIllegalArgumentException() {
-    new BTreeMultiValueIndexEngine(
-        0, 0, "mv", BTreeEngineTestFixtures.createMockStorage(), 2);
+  /** Other unsupported multi-value formats report an invalid tree version. */
+  @Test
+  public void multiValueRejectsOtherUnsupportedVersionsWithInvalidTreeError() {
+    var storage = BTreeEngineTestFixtures.createMockStorage();
+    for (int version : new int[] {-1, 0, 6, 99}) {
+      var error = assertThrows(IllegalStateException.class,
+          () -> new BTreeMultiValueIndexEngine(0, 0, "mv", storage, version));
+      assertEquals(IllegalStateException.class, error.getClass());
+      assertEquals("Invalid tree version " + version, error.getMessage());
+    }
   }
 
-  /**
-   * Version 3 is rejected with {@link IllegalArgumentException}.
-   */
-  @Test(expected = IllegalArgumentException.class)
-  public void multiValue_version3_throwsIllegalArgumentException() {
-    new BTreeMultiValueIndexEngine(
-        0, 0, "mv", BTreeEngineTestFixtures.createMockStorage(), 3);
-  }
-
-  /**
-   * A completely unknown version (e.g. 99) falls through to the {@code else} branch
-   * and throws {@link IllegalStateException}.
-   */
-  @Test(expected = IllegalStateException.class)
-  public void multiValue_version99_throwsIllegalStateException() {
-    new BTreeMultiValueIndexEngine(
-        0, 0, "mv", BTreeEngineTestFixtures.createMockStorage(), 99);
+  /** Version 6 is not a supported continuation of the new single-value format. */
+  @Test
+  public void singleValueRejectsVersion6() {
+    var error = assertThrows(IllegalStateException.class,
+        () -> new BTreeSingleValueIndexEngine(0, 0, "sv",
+            BTreeEngineTestFixtures.createMockStorage(), 6));
+    assertEquals(IllegalStateException.class, error.getClass());
+    assertEquals("Invalid tree version 6", error.getMessage());
   }
 
   // ═══════════════════════════════════════════════════════════════════════

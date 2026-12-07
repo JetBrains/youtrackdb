@@ -261,8 +261,10 @@ public final class GremlinPlanCache
     if (!internal.canBeCached()) {
       return;
     }
-    var copy = internal.copy(new BasicCommandContext(db));
+    var ctx = new BasicCommandContext(db);
+    var copy = internal.copy(ctx);
     copy.close();
+    ctx.detachPlanTemplate();
     var entry = new Entry<InternalExecutionPlan>(copy, scope.generation, scope.view, true, list);
     cache.asMap().compute(fingerprint,
         (key, previous) -> replacement(previous, entry, db, scope, planLists));

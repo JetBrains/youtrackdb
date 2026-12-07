@@ -31,7 +31,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.File;
-import java.io.InputStream;
 import java.util.concurrent.CompletableFuture;
 
 import static org.hamcrest.CoreMatchers.is;
@@ -110,8 +109,9 @@ public abstract class AbstractGremlinServerIntegrationTest {
             if (GREMLIN_SERVER_EPOLL) {
                 oSettings.useEpollEventLoop = true;
             }
+            oSettings.port = 0;
             this.server = new GremlinServer(oSettings);
-            server.start().join();
+            TestClientFactory.startServer(server).join();
         }
     }
 
@@ -119,10 +119,19 @@ public abstract class AbstractGremlinServerIntegrationTest {
         startServerAsync().join();
     }
 
+    protected void startServerOnSamePort() throws Exception {
+        startServerAsync(TestClientFactory.getPort()).join();
+    }
+
     public CompletableFuture<ServerGremlinExecutor> startServerAsync() throws Exception {
+        return startServerAsync(0);
+    }
+
+    private CompletableFuture<ServerGremlinExecutor> startServerAsync(final int port) throws Exception {
         var filePath = "classpath:" + GremlinServer.class.getPackageName().replace(".", "/") + "/gremlin-server-integration.yaml";
         final Settings settings = Settings.read(filePath);
         overriddenSettings = overrideSettings(settings);
+        overriddenSettings.port = port;
         ServerTestHelper.rewritePathsInGremlinServerSettings(overriddenSettings);
         if (GREMLIN_SERVER_EPOLL) {
             overriddenSettings.useEpollEventLoop = true;
@@ -134,7 +143,7 @@ public abstract class AbstractGremlinServerIntegrationTest {
 
         this.server = new GremlinServer(overriddenSettings);
 
-        return server.start();
+        return TestClientFactory.startServer(server);
     }
 
     @After
@@ -144,12 +153,10 @@ public abstract class AbstractGremlinServerIntegrationTest {
     }
 
     public void stopServer() throws Exception {
-        // calling close() on TinkerGraph does not free resources quickly enough. adding a clear() call let's gc
-        // cleanup earlier
-        server.getServerGremlinExecutor().getGraphManager().getAsBindings().values().stream()
-                .filter(g -> g instanceof AbstractTinkerGraph).forEach(g -> ((AbstractTinkerGraph) g).clear());
-
         if (server != null) {
+            // Clear TinkerGraph contents so garbage collection can reclaim them sooner.
+            server.getServerGremlinExecutor().getGraphManager().getAsBindings().values().stream()
+                    .filter(g -> g instanceof AbstractTinkerGraph).forEach(g -> ((AbstractTinkerGraph) g).clear());
             server.stop().join();
         }
 
