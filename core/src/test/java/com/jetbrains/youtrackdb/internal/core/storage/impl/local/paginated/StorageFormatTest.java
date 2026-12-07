@@ -45,6 +45,7 @@ public class StorageFormatTest {
     assertUnsupported(Integer.MIN_VALUE);
     assertUnsupported(29);
     assertUnsupported(30);
+    assertUnsupported(31);
     assertUnsupported(Integer.MAX_VALUE);
   }
 

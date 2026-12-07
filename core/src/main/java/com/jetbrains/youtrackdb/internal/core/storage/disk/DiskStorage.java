@@ -57,6 +57,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTra
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerStartup;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.PageRetentionState;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.PeriodicFlushTask;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLog;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogGL;
@@ -401,6 +402,9 @@ public class DiskStorage extends AbstractStorage {
 
   private Future<?> fuzzyCheckpointTask;
   private Future<?> recordsGcTask;
+
+  // Cold-open tests sample the real task before it is handed to the scheduler.
+  @Nullable Consumer<PeriodicFlushTask> beforeFirstCacheSubmissionForTesting;
 
   private final long walMaxSegSize;
   private final long doubleWriteLogMaxSegSize;
@@ -1617,14 +1621,16 @@ public class DiskStorage extends AbstractStorage {
             context.getIoExecutor(),
             tracker,
             contextConfiguration.getValueAsInteger(
-                GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT));
+                GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT),
+            getStorageFormat(),
+            this::hasRecordedForceFailure,
+            beforeFirstCacheSubmissionForTesting);
 
     // Failure cleanup must see the constructed cache even when registry loading fails.
     writeCache = wowCache;
     if (startupOwner != null) {
       startupOwner.cache = wowCache;
     }
-    wowCache.setStorageFormat(getStorageFormat(), this::hasRecordedForceFailure);
     wowCache.loadRegisteredFiles();
     wowCache.addBackgroundExceptionListener(this);
     wowCache.addPageIsBrokenListener(this);

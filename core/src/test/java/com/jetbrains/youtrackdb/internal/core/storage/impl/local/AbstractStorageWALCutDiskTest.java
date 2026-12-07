@@ -2140,11 +2140,7 @@ public class AbstractStorageWALCutDiskTest {
       var disk = (DiskStorage) session.getStorage();
       var storage = (AbstractStorage) disk;
       var cache = (WOWCache) storage.getWriteCache();
-      var checks = new AtomicLong();
-      cache.setStorageFormat(StorageFormat.LAYOUT_27, () -> {
-        checks.incrementAndGet();
-        throw new AssertionError("Legacy cache must not check the record");
-      });
+      assertNull(field(WOWCache.class, "requiredForceFailed").get(cache));
       var dwl = field(WOWCache.class, "doubleWriteLog").get(cache);
       field(DoubleWriteLogGL.class, "maxSegSize").setLong(dwl, 1);
       cache.flush(addLegacyPage(storage, "legacy-first"));
@@ -2157,7 +2153,6 @@ public class AbstractStorageWALCutDiskTest {
       storage.shutdown();
       assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
       assertTrue(segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty());
-      assertEquals(0, checks.get());
     });
   }
 
