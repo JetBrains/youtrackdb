@@ -39,6 +39,13 @@ public enum GlobalConfiguration {
       Boolean.class,
       false),
 
+  ENVIRONMENT_HOST_CONTROLS_PROCESS_EXIT(
+      "youtrackdb.environment.hostControlsProcessExit",
+      "Leaves signal handling and process exit to the host program."
+          + " The engine installs no signal handlers or shutdown hook.",
+      Boolean.class,
+      false),
+
   ENVIRONMENT_LOCK_MANAGER_CONCURRENCY_LEVEL(
       "youtrackdb.environment.lock.concurrency.level",
       "Concurrency level of lock manager",

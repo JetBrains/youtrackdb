@@ -156,6 +156,7 @@ public class YqlExecutionPlanCache
     internal = internal.copy(ctx);
     // this copy is never used, so it has to be closed to free resources
     internal.close();
+    ctx.detachPlanTemplate();
     var entry = new StampedPlan(internal, buildGeneration, placements);
     // Compare inside the map operation. An old publisher must not overwrite a newer build.
     // There is no post-insert cleanup: a late stale entry misses until a fresh build replaces it.

@@ -1,5 +1,7 @@
 package com.jetbrains.youtrackdb.internal.core.storage.collection.v2;
 
+import static net.bytebuddy.matcher.ElementMatchers.named;
+import static net.bytebuddy.matcher.ElementMatchers.takesArguments;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
@@ -12,8 +14,11 @@ import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
+import com.jetbrains.youtrackdb.internal.common.serialization.types.ByteSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
+import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
 import com.jetbrains.youtrackdb.internal.core.storage.PhysicalPosition;
 import com.jetbrains.youtrackdb.internal.core.storage.RawPageBuffer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
@@ -21,21 +26,29 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailed
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailureCounters;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailureCounters.Cause;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPage;
+import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPositionMapBucket;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.PaginatedCollection;
+import com.jetbrains.youtrackdb.internal.core.storage.collection.PaginatedCollection.RECORD_STATUS;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.CollectionAccessProbe.PageRequest;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationTestBridge;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import it.unimi.dsi.fastutil.ints.IntSets;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import net.bytebuddy.agent.ByteBuddyAgent;
+import net.bytebuddy.agent.builder.AgentBuilder;
+import net.bytebuddy.asm.Advice;
 import org.assertj.core.api.Assertions;
+import org.assertj.core.api.SoftAssertions;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Before;
@@ -54,12 +67,11 @@ import org.junit.experimental.categories.Category;
  * <p>The following optimistic code paths are covered:
  * <ul>
  *   <li>{@code readRecord} / {@code doReadRecordOptimistic} / {@code doReadRecordOptimisticInner}
- *   <li>{@code getPhysicalPosition} / {@code doGetPhysicalPosition}
- *   <li>{@code exists} / {@code doExists}
+ *   <li>{@code getPhysicalPosition}, {@code exists}
  *   <li>{@code getFirstPosition}, {@code getLastPosition}
  *   <li>{@code higherPositions}, {@code ceilingPositions}, {@code lowerPositions},
  *       {@code floorPositions}
- *   <li>{@code getRecordStatus} / {@code doGetRecordStatus}
+ *   <li>{@code getRecordStatus}
  *   <li>{@code getEntries} / {@code doGetEntries}
  *   <li>{@code nextPage} / {@code doNextPage}
  * </ul>
@@ -127,8 +139,8 @@ public class PaginatedCollectionV2OptimisticReadTest {
           op -> collection.open(op));
 
       // Warm-up: read all existing records to populate the read cache
-      // with all collection pages. The optimistic path only works for
-      // pages already in the read cache.
+      // with all collection pages.
+      // Warm the collection pages so these tests exercise cache hits.
       atomicOps().executeInsideAtomicOperation(op -> {
         var first = collection.getFirstPosition(op);
         var last = collection.getLastPosition(op);
@@ -262,9 +274,8 @@ public class PaginatedCollectionV2OptimisticReadTest {
       Assertions.assertThat(probe.extents).containsExactly(map, map, data, fsm, dirty);
     });
 
-    // Base 3a12fe9dd5: getWithStatusOptimistic loads the map root and bucket,
-    // and doReadRecordOptimisticInner reads the only data page. doExists uses
-    // the pinned map and data loads instead. Neither reads the physical horizon.
+    // Both reads request the map root, map bucket and data page optimistically.
+    // Neither read queries file extents.
     probe.clear();
     atomicOps().executeInsideAtomicOperation(op -> {
       var observed = probe.observe(op);
@@ -277,8 +288,8 @@ public class PaginatedCollectionV2OptimisticReadTest {
 
       probe.clear();
       Assert.assertTrue(collection.exists(0, observed));
-      assertRequests(probe, new PageRequest("pinned", map, 0),
-          new PageRequest("pinned", map, 1), new PageRequest("pinned", data, 1));
+      assertRequests(probe, new PageRequest("optimistic", map, 0),
+          new PageRequest("optimistic", map, 1), new PageRequest("optimistic", data, 1));
       Assertions.assertThat(probe.extents).isEmpty();
     });
 
@@ -292,6 +303,350 @@ public class PaginatedCollectionV2OptimisticReadTest {
     });
     assertWarmCreateRequests(probe, data, map, fsm, reserved, 1);
     assertWarmCreateRequests(probe, data, map, fsm, null, 2);
+  }
+
+  @Test
+  public void testSingleRecordLookupsOptimisticAndPinnedForAllMapStates() throws IOException {
+    var empty = new CollectionAccessProbe(storage, collection);
+    assertLookupPaths(empty, 0, null, false, RECORD_STATUS.NOT_EXISTENT, 0, false);
+
+    createPointLookupRecord();
+    var present = createPointLookupRecord();
+    Assertions.assertThat(present.collectionPosition).isPositive();
+    var allocated = atomicOps().calculateInsideAtomicOperation(
+        op -> collection.allocatePosition((byte) 2, op));
+    var removed = createPointLookupRecord();
+    atomicOps().executeInsideAtomicOperation(
+        op -> Assert.assertTrue(collection.deleteRecord(op, removed.collectionPosition)));
+
+    flushToReadCache();
+    var probe = new CollectionAccessProbe(storage, collection);
+    assertLookupPaths(probe, present.collectionPosition, present, true, RECORD_STATUS.PRESENT, 2,
+        true);
+    assertLookupPaths(probe, allocated.collectionPosition, null, false, RECORD_STATUS.ALLOCATED, 2,
+        false);
+    assertLookupPaths(probe, removed.collectionPosition, null, false, RECORD_STATUS.REMOVED, 2,
+        false);
+    assertLookupPaths(probe, removed.collectionPosition + 1, null, false,
+        RECORD_STATUS.NOT_EXISTENT,
+        2, false);
+    assertLookupPaths(probe, CollectionPositionMapBucket.MAX_ENTRIES, null, false,
+        RECORD_STATUS.NOT_EXISTENT, 1, false);
+    assertLookupPaths(probe, -1, null, false, RECORD_STATUS.NOT_EXISTENT, 0, false);
+  }
+
+  @Test
+  public void testWarmSingleRecordLookupsPreservePinnedBehaviorAfterOperationEnds()
+      throws IOException {
+    var record = createPointLookupRecord();
+    flushToReadCache();
+    var probe = new CollectionAccessProbe(storage, collection);
+    var position = record.collectionPosition;
+    assertLookupPaths(probe, position, record, true, RECORD_STATUS.PRESENT, 2, true);
+    Assert.assertTrue(rootsPresent());
+
+    var operation = startOperation();
+    var observed = probe.observe(operation);
+    endOperation(operation, true);
+    Assert.assertFalse(operation.isActive());
+
+    var pinnedRoot = new PageRequest("pinned", fileId(".cpm"), 0);
+    var inactiveMessage = "Atomic operation is not active and can not be used";
+    var errors = new SoftAssertions();
+    probe.clear();
+    errors.assertThat(Assertions.catchThrowable(
+        () -> collection.getPhysicalPosition(record, observed))).as("getPhysicalPosition")
+        .isInstanceOf(DatabaseException.class).hasMessageContaining(inactiveMessage);
+    errors.assertThat(probe.pages).as("getPhysicalPosition requests").containsExactly(pinnedRoot);
+
+    probe.clear();
+    errors.assertThat(Assertions.catchThrowable(() -> collection.exists(position, observed)))
+        .as("exists").isInstanceOf(DatabaseException.class).hasMessageContaining(inactiveMessage);
+    errors.assertThat(probe.pages).as("exists requests").containsExactly(pinnedRoot);
+
+    probe.clear();
+    errors.assertThat(Assertions.catchThrowable(
+        () -> collection.getRecordStatus(position, observed))).as("getRecordStatus")
+        .isInstanceOf(DatabaseException.class).hasMessageContaining(inactiveMessage);
+    errors.assertThat(probe.pages).as("getRecordStatus requests").containsExactly(pinnedRoot);
+
+    probe.clear();
+    errors.assertThat(collection.getRecordStatus(-1, observed))
+        .isEqualTo(RECORD_STATUS.NOT_EXISTENT);
+    errors.assertThat(probe.pages).as("negative status requests").isEmpty();
+    errors.assertAll();
+  }
+
+  @Test
+  public void testSingleRecordLookupsOptimisticAndPinnedForFilledEntriesWithUnusualDataSlots()
+      throws IOException {
+    var record = createPointLookupRecord();
+    flushToReadCache();
+    var data = collection.getFileId();
+    var probe = new CollectionAccessProbe(storage, collection);
+
+    // The only record occupies slot 0 on the first data page.
+    for (byte flag : new byte[] {0, 2}) {
+      atomicOps().executeInsideAtomicOperation(op -> {
+        try (var entry = op.loadPageForWrite(data, 1, 1, true)) {
+          var page = new CollectionPage(entry);
+          var bytes = page.deleteRecord(0, true);
+          Assert.assertNotNull(bytes);
+          bytes[bytes.length - LongSerializer.LONG_SIZE - ByteSerializer.BYTE_SIZE] = flag;
+          Assert.assertEquals(0, page.appendRecord(record.recordVersion, bytes, 0,
+              IntSets.emptySet()));
+        }
+      });
+      assertLookupPaths(probe, record.collectionPosition, flag == 0 ? null : record, true,
+          RECORD_STATUS.PRESENT, 2, true);
+    }
+
+    atomicOps().executeInsideAtomicOperation(op -> {
+      try (var entry = op.loadPageForWrite(data, 1, 1, true)) {
+        Assert.assertNotNull(new CollectionPage(entry).deleteRecord(0, true));
+      }
+    });
+    assertLookupPaths(probe, record.collectionPosition, null, false, RECORD_STATUS.PRESENT, 2,
+        true);
+  }
+
+  @Test
+  public void testSingleRecordLookupsOptimisticThenPinnedWhenARequiredPageHasOwnChanges()
+      throws IOException {
+    var record = createPointLookupRecord();
+    flushToReadCache();
+    var map = fileId(".cpm");
+    var data = collection.getFileId();
+    var probe = new CollectionAccessProbe(storage, collection);
+    assertLookupPaths(probe, record.collectionPosition, record, true, RECORD_STATUS.PRESENT, 2,
+        true);
+
+    var operation = startOperation();
+    try {
+      var observed = probe.observe(operation);
+      try (var entry = operation.loadPageForWrite(data, 1, 1, true)) {
+        Assert.assertNotNull(new CollectionPage(entry).deleteRecord(0, true));
+      }
+      var dataRetry = List.of(new PageRequest("optimistic", map, 0),
+          new PageRequest("optimistic", map, 1), new PageRequest("pinned", map, 0),
+          new PageRequest("pinned", map, 1), new PageRequest("pinned", data, 1));
+      probe.clear();
+      Assert.assertNull(collection.getPhysicalPosition(record, observed));
+      Assertions.assertThat(probe.pages).containsExactlyElementsOf(dataRetry);
+      probe.clear();
+      Assert.assertFalse(collection.exists(record.collectionPosition, observed));
+      Assertions.assertThat(probe.pages).containsExactlyElementsOf(dataRetry);
+
+      try (var entry = operation.loadPageForWrite(map, 1, 1, true)) {
+        new CollectionPositionMapBucket(entry).remove(0, operation.getCommitTs());
+      }
+      probe.clear();
+      Assert.assertEquals(RECORD_STATUS.REMOVED,
+          collection.getRecordStatus(record.collectionPosition, observed));
+      Assertions.assertThat(probe.pages).containsExactly(new PageRequest("optimistic", map, 0),
+          new PageRequest("pinned", map, 0), new PageRequest("pinned", map, 1));
+    } finally {
+      endOperation(operation, false);
+    }
+  }
+
+  @Test
+  public void testInvalidBucketForcesPinnedRetryBeforeOptimisticDataRequest() throws IOException {
+    var record = createPointLookupRecord();
+    flushToReadCache();
+    var map = fileId(".cpm");
+    var data = collection.getFileId();
+    var probe = new CollectionAccessProbe(storage, collection);
+    var retry = List.of(new PageRequest("optimistic", map, 0),
+        new PageRequest("optimistic", map, 1), new PageRequest("pinned", map, 0),
+        new PageRequest("pinned", map, 1), new PageRequest("pinned", data, 1));
+
+    atomicOps().executeInsideAtomicOperation(op -> {
+      var observed = probe.observe(op);
+      var expectedPhysical = collection.getPhysicalPosition(record, observed);
+      Assert.assertNotNull(expectedPhysical);
+      var expectedExists = collection.exists(record.collectionPosition, observed);
+      Assert.assertTrue(expectedExists);
+      var expectedRecord = collection.readRecord(record.collectionPosition, observed).toRawBuffer();
+
+      var instrumentation = ByteBuddyAgent.install();
+      var strategy = AgentBuilder.RedefinitionStrategy.RETRANSFORMATION;
+      var transformer = new AgentBuilder.Default().disableClassFormatChanges()
+          .with(strategy)
+          .type(named(CollectionPositionMapBucket.class.getName()))
+          .transform((builder, type, loader, module, domain) -> builder.visit(
+              Advice.to(BucketReadAdvice.class).on(
+                  named("getEntryWithStatus").and(takesArguments(int.class)))))
+          .installOn(instrumentation);
+
+      bucketReadProbe.set(probe);
+      try {
+        probe.invalidateOptimisticPageOnValidation(map, 1);
+        var traces = new SoftAssertions();
+        probe.clear();
+        assertPhysicalResult(expectedPhysical, collection.getPhysicalPosition(record, observed));
+        assertInvalidBucketRetry(traces, probe, "getPhysicalPosition", retry);
+
+        probe.clear();
+        Assert.assertEquals(expectedExists, collection.exists(record.collectionPosition, observed));
+        assertInvalidBucketRetry(traces, probe, "exists", retry);
+
+        probe.clear();
+        Assert.assertEquals(expectedRecord,
+            collection.readRecord(record.collectionPosition, observed).toRawBuffer());
+        assertInvalidBucketRetry(traces, probe, "readRecord", retry);
+        traces.assertAll();
+      } finally {
+        bucketReadProbe.remove();
+        Assert.assertTrue(transformer.reset(instrumentation, strategy));
+      }
+    });
+  }
+
+  private static void assertInvalidBucketRetry(SoftAssertions traces, CollectionAccessProbe probe,
+      String lookup, List<PageRequest> retry) {
+    traces.assertThat(probe.injectedEntries).as("%s injected bucket entries", lookup).isOne();
+    traces.assertThat(probe.injectedValidationChecks).as("%s injected bucket validations", lookup)
+        .isOne();
+    traces.assertThat(probe.pages).as("%s requests", lookup).containsExactlyElementsOf(retry);
+  }
+
+  private static final ThreadLocal<CollectionAccessProbe> bucketReadProbe = new ThreadLocal<>();
+
+  public static class BucketReadAdvice {
+
+    // Leave the real payload intact. Invalidate only after the real bucket read returns.
+    @Advice.OnMethodExit(inline = false)
+    public static void afterBucketRead() {
+      var probe = bucketReadProbe.get();
+      if (probe != null) {
+        probe.finishOptimisticBucketRead();
+      }
+    }
+  }
+
+  @Test
+  public void testSingleRecordLookupsPinBeforeRootPublicationThenReadOptimistically()
+      throws IOException {
+    var record = createPointLookupRecord();
+    flushToReadCache();
+    var map = fileId(".cpm");
+    var data = collection.getFileId();
+    var probe = new CollectionAccessProbe(storage, collection);
+    assertLookupAfterOpen(probe,
+        op -> assertPhysicalResult(record, collection.getPhysicalPosition(record, op)),
+        map, map, data);
+    assertLookupAfterOpen(probe, op -> Assert.assertTrue(
+        collection.exists(record.collectionPosition, op)), map, map, data);
+    assertLookupAfterOpen(probe, op -> Assert.assertEquals(RECORD_STATUS.PRESENT,
+        collection.getRecordStatus(record.collectionPosition, op)), map, map);
+  }
+
+  private PhysicalPosition createPointLookupRecord() throws IOException {
+    return atomicOps().calculateInsideAtomicOperation(
+        op -> collection.createRecord(new byte[] {9}, (byte) 7, null, op));
+  }
+
+  private void assertLookupPaths(CollectionAccessProbe probe, long position,
+      PhysicalPosition physical, boolean exists, RECORD_STATUS status, int mapPages,
+      boolean readDataPage) throws IOException {
+    var map = fileId(".cpm");
+    var mapRequests = new ArrayList<PageRequest>();
+    for (int page = 0; page < mapPages; page++) {
+      mapRequests.add(new PageRequest("optimistic", map, page));
+    }
+    var dataRequests = new ArrayList<>(mapRequests);
+    if (readDataPage) {
+      dataRequests.add(new PageRequest("optimistic", collection.getFileId(), 1));
+    }
+    var alwaysPinned = position < 0 ? List.of(new PageRequest("pinned", map, 0))
+        : List.<PageRequest>of();
+    var extents = position >= 0 && mapPages == 0 ? List.of(map) : List.<Long>of();
+
+    assertWithAndWithoutEpoch(probe, dataRequests, alwaysPinned, extents,
+        op -> assertPhysicalResult(physical,
+            collection.getPhysicalPosition(new PhysicalPosition(position), op)));
+    assertWithAndWithoutEpoch(probe, dataRequests, alwaysPinned, extents,
+        op -> Assert.assertEquals(exists, collection.exists(position, op)));
+    assertWithAndWithoutEpoch(probe, mapRequests, List.of(), extents,
+        op -> Assert.assertEquals(status, collection.getRecordStatus(position, op)));
+  }
+
+  private void assertWithAndWithoutEpoch(CollectionAccessProbe probe, List<PageRequest> optimistic,
+      List<PageRequest> alwaysPinned, List<Long> extents, PointLookupCheck check)
+      throws IOException {
+    var epoch = AtomicOperationTestBridge.applyPhaseEpoch(atomicOps(), collection.getLockName());
+    atomicOps().executeInsideAtomicOperation(op -> {
+      var observed = probe.observe(op);
+      probe.clear();
+      check.read(observed);
+      var first = new ArrayList<>(optimistic);
+      first.addAll(alwaysPinned);
+      Assertions.assertThat(probe.pages).containsExactlyElementsOf(first);
+      Assertions.assertThat(probe.extents).containsExactlyElementsOf(extents);
+
+      probe.clear();
+      epoch.enterApplyPhase();
+      try {
+        check.read(observed);
+        var retry = new ArrayList<>(first);
+        retry.addAll(pinnedRequests(optimistic));
+        Assertions.assertThat(probe.pages).containsExactlyElementsOf(retry);
+        var retryExtents = new ArrayList<>(extents);
+        retryExtents.addAll(extents);
+        Assertions.assertThat(probe.extents).containsExactlyElementsOf(retryExtents);
+      } finally {
+        epoch.exitApplyPhase();
+      }
+    });
+  }
+
+  private void assertLookupAfterOpen(CollectionAccessProbe probe, PointLookupCheck check,
+      long... requestFiles) throws IOException {
+    collection.close();
+    atomicOps().executeInsideAtomicOperation(collection::open);
+    Assert.assertFalse(rootsPresent());
+
+    var optimistic = new ArrayList<PageRequest>();
+    for (int i = 0; i < requestFiles.length; i++) {
+      optimistic.add(new PageRequest("optimistic", requestFiles[i], i == 0 ? 0 : 1));
+    }
+    atomicOps().executeInsideAtomicOperation(op -> {
+      var observed = probe.observe(op);
+      probe.clear();
+      check.read(observed);
+      Assert.assertTrue(rootsPresent());
+      Assertions.assertThat(probe.pages).containsExactlyElementsOf(pinnedRequests(optimistic));
+      Assertions.assertThat(probe.extents).startsWith(requestFiles[0], requestFiles[0]);
+
+      probe.clear();
+      check.read(observed);
+      Assertions.assertThat(probe.pages).containsExactlyElementsOf(optimistic);
+      Assertions.assertThat(probe.extents).isEmpty();
+    });
+  }
+
+  private static List<PageRequest> pinnedRequests(List<PageRequest> optimistic) {
+    return optimistic.stream()
+        .map(r -> new PageRequest("pinned", r.file(), r.page()))
+        .toList();
+  }
+
+  private static void assertPhysicalResult(PhysicalPosition expected, PhysicalPosition actual) {
+    if (expected == null) {
+      Assert.assertNull(actual);
+    } else {
+      Assert.assertNotNull(actual);
+      Assert.assertEquals(expected.collectionPosition, actual.collectionPosition);
+      Assert.assertEquals(expected.recordType, actual.recordType);
+      Assert.assertEquals(expected.recordVersion, actual.recordVersion);
+      Assert.assertEquals(-1, actual.recordSize);
+    }
+  }
+
+  @FunctionalInterface
+  private interface PointLookupCheck {
+    void read(AtomicOperation operation) throws IOException;
   }
 
   private void assertWarmCreateRequests(CollectionAccessProbe probe, long data, long map, long fsm,

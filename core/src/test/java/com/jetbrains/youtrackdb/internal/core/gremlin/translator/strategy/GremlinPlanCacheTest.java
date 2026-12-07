@@ -9,8 +9,12 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
+import com.jetbrains.youtrackdb.internal.core.CachedPlanReachability;
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
+import com.jetbrains.youtrackdb.internal.core.db.AbstractMetadataUpdateCache;
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.db.SessionPoolImpl;
 import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOutputType;
@@ -69,6 +73,118 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
   public void enableTranslator() {
     support.setTranslatorEnabled(true);
     GremlinPlanCache.instance(graphSession()).invalidate();
+  }
+
+  /** Both resident caches release the publisher and a different session reuses the index plan. */
+  @Test
+  public void residentTemplatesDoNotRetainClosedPublisher() throws Exception {
+    seedOrderedGraph();
+    var main = graphSession();
+    var cache = GremlinPlanCache.instance(main);
+    cache.invalidate();
+    DatabaseSessionEmbedded publisher;
+    var nestedKey = "nested-index-plan";
+    try (var other = new SessionPoolImpl(youTrackDB, databaseName, adminUser, adminPassword)
+        .asGraph()) {
+      var tx = (YTDBTransaction) other.tx();
+      tx.readWrite();
+      publisher = tx.getDatabaseSession();
+      assertThat(publisher).isNotSameAs(main);
+      publisher.getConfiguration().setValue(
+          GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED, true);
+
+      assertThat(other.traversal().V().hasLabel("Src").toList()).hasSize(1);
+      var indexed = retentionIndexTraversal(other.traversal()).asAdmin();
+      indexed.applyStrategies();
+      assertThat(indexed.getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
+      var indexPlan = ((YTDBMatchPlanStep<?, ?>) indexed.getStartStep()).getPlan();
+      assertThat(indexPlan.prettyPrint(0, 2)).contains("Tgt.score");
+      assertThat(indexed.toList()).hasSize(6);
+
+      // Publish a nested physical plan around the indexed MATCH plan built by the real traversal.
+      var ctx = new BasicCommandContext(publisher);
+      var nested = new SelectExecutionPlan(ctx);
+      nested.chain(new SubQueryStep(indexPlan.copy(ctx), ctx, ctx, false));
+      cache.putInternal(nestedKey, nested, publisher, cache.getGeneration());
+      nested.close();
+    }
+
+    var plans = CachedPlanReachability.residents(cache, AbstractMetadataUpdateCache.class, "cache");
+    var translations =
+        CachedPlanReachability.residents(cache, GremlinPlanCache.class, "translationCache");
+    assertThat(plans).hasSize(3);
+    assertThat(plans.containsKey(nestedKey)).isTrue();
+    assertThat(translations).hasSize(2);
+    var residentPlans = plans.values().stream()
+        .map(entry -> (InternalExecutionPlan) ((GremlinPlanCache.Entry<?>) entry).value).toList();
+    var residentSteps = residentPlans.stream().flatMap(plan -> plan.getSteps().stream()).toList();
+    var subquery = residentSteps.stream().filter(SubQueryStep.class::isInstance)
+        .findFirst().orElseThrow();
+    var childField = SubQueryStep.class.getDeclaredField("subExecutionPlan");
+    childField.setAccessible(true);
+    var child = (InternalExecutionPlan) childField.get(subquery);
+    assertThat(child.getSteps()).isNotEmpty();
+    assertThat(child.prettyPrint(0, 2)).contains("Tgt.score");
+    assertThat(residentSteps).anyMatch(step -> !(step instanceof SubQueryStep)
+        && ((ExecutionStepInternal) step).prettyPrint(0, 2).contains("Tgt.score"));
+    assertThat(translations.values()).anyMatch(entry -> ((GremlinPlanCache.Entry<
+        ?>) entry).value instanceof GremlinTranslationTemplate.Translate translate
+        && translate.planTemplate().prettyPrint(0, 2).contains("Tgt.score"));
+
+    // The walk covers all resident values, so its reach is limited to the shapes published here.
+    CachedPlanReachability.assertDetached(publisher,
+        Map.of("Gremlin plan cache", plans, "Gremlin translation cache", translations));
+
+    main.activateOnCurrentThread();
+    var hits = cache.getTranslationHits();
+    var physicalLookups = cache.getHits() + cache.getMisses();
+    assertThat(retentionIndexTraversal(graph.traversal()).toList()).hasSize(6)
+        .allSatisfy(vertex -> assertThat(vertex.<Integer>value("score")).isEqualTo(3));
+    assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+    assertThat(cache.getHits() + cache.getMisses()).isEqualTo(physicalLookups);
+  }
+
+  private static GraphTraversal<Vertex, Vertex> retentionIndexTraversal(
+      GraphTraversalSource source) {
+    return source.V().hasLabel("Tgt").has("score", 3);
+  }
+
+  /** EXPLAIN on a resident index intersection omits estimates that need a session. */
+  @Test
+  public void residentMatchIndexIntersectionOmitsSessionEstimates() throws Exception {
+    seedOrderedGraph();
+    var traversal = graph.traversal().V().hasLabel("Src").has("name", "source")
+        .out("LINK").hasLabel("Tgt").has("score", 3);
+    var plan = residentPlan(traversal);
+    assertThat(plan.prettyPrint(0, 2)).contains("intersection: index Tgt.score")
+        .doesNotContain("selectivity=", "estHits=");
+  }
+
+  /** An admitted Boolean filter stays cacheable when inspected without a session. */
+  @Test
+  public void residentBooleanFilterPreservesAdmissionResult() throws Exception {
+    var article = graph.addVertex(T.label, "Article", "slug", "yes");
+    article.addEdge("category", graph.addVertex(T.label, "Category", "uid", "u"));
+    graph.addVertex(T.label, "Article", "slug", "no");
+    graph.tx().commit();
+
+    var traversal = graph.traversal().V().hasLabel("Article")
+        .or(__.out("category").has("uid", "u"), __.has("slug", "yes"));
+    var plan = residentPlan(traversal);
+    assertThat(plan.prettyPrint(0, 2)).contains("BOOLEAN OR", "BOOLEAN FILTER");
+    assertThat(plan.canBeCached()).isTrue();
+  }
+
+  private InternalExecutionPlan residentPlan(GraphTraversal<?, ?> traversal) throws Exception {
+    var admin = traversal.asAdmin();
+    GremlinToMatchStrategy.instance().apply(admin);
+    assertThat(admin.getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
+    var plan = ((YTDBMatchPlanStep<?, ?>) admin.getStartStep()).getPlan();
+    var cache = GremlinPlanCache.instance(graphSession());
+    var plans = CachedPlanReachability.residents(cache, AbstractMetadataUpdateCache.class, "cache");
+    assertThat(plans.values()).anyMatch(entry -> ((GremlinPlanCache.Entry<?>) entry).value == plan);
+    assertThat(plan.getContext().isDetachedPlanTemplate()).isTrue();
+    return plan;
   }
 
   /** Capacity-one translation eviction must lose the old shape and admit its fresh replacement. */
@@ -1326,11 +1442,13 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
         single.shaping());
     var built = new ArrayList<InternalExecutionPlan>();
     var strategy = new GremlinToMatchStrategy(t -> multi, (db, translation, start) -> {
-      var ordered = GremlinToMatchStrategy.buildPlanEntry(db, translation, start).value;
-      assertThat(ordered.getSteps()).anyMatch(IndexOrderedEdgeStep.class::isInstance);
+      var entry = GremlinToMatchStrategy.buildPlanEntry(db, translation, start);
+      assertThat(entry.sharedPlanTemplate).isTrue();
+      assertThat(entry.value.getSteps()).anyMatch(IndexOrderedEdgeStep.class::isInstance);
       var ctx = new BasicCommandContext(db);
       var outer = new SelectExecutionPlan(ctx);
-      outer.chain(wrap.apply(ordered, ctx));
+      // The builder owns the wrapper and the nested execution copy.
+      outer.chain(wrap.apply(entry.value.copy(ctx), ctx));
       assertThat(outer.canBeCached()).isTrue();
       assertThat(outer.getSteps()).noneMatch(IndexOrderedEdgeStep.class::isInstance);
       built.add(outer);
