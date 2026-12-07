@@ -1916,9 +1916,10 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       return;
     }
 
-    // Detach before invoking any callback. Rollback skips commitChanges and needs deactivation.
+    // Detach callbacks and prevent registration during delivery, including on rollback.
+    // Keep staged ranges until the manager publishes them on success or clears them at cleanup.
     commitResultCallbacks = null;
-    deactivate();
+    active = false;
     for (var entry : callbacks.entrySet()) {
       long fileId = entry.getKey();
       try {

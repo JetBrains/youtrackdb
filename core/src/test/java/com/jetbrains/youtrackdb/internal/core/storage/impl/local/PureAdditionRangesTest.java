@@ -492,11 +492,12 @@ public class PureAdditionRangesTest {
       var storage = spy(create(db, "publishFault", DatabaseType.DISK));
       var ranges = spy(storage.getPureAdditionRanges());
       doReturn(ranges).when(storage).getPureAdditionRanges();
-      var table = mock(AtomicOperationsTable.class);
-      var snapshot = storage.getAtomicOperationsManager().captureSnapshot();
-      when(table.snapshotAtomicOperationTableState(anyLong())).thenReturn(snapshot);
+      var table = spy(new AtomicOperationsTable(
+          Integer.MAX_VALUE, storage.getIdGen().getLastId() + 1));
       var manager = new AtomicOperationsManager(storage, table);
+      var snapshot = manager.captureSnapshot();
       var op = manager.startAtomicOperation();
+      assertEquals(snapshot, op.getAtomicOperationsSnapshot());
       manager.startToApplyOperations(op);
       assertThrows(NullPointerException.class, () -> op.stagePureAddition(null));
       var other = RID.of(21, 7);

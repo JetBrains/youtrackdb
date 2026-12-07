@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -24,6 +25,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag;
 import com.jetbrains.youtrackdb.internal.core.exception.SecurityException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EdgeEntityImpl;
@@ -31,6 +33,9 @@ import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.record.binary.RecordSerializerBinaryV1;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.LinkBagUpdateSerializationOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation.CommitResult;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationTestBridge;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.AbsoluteChange;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkBagPointer;
 import com.jetbrains.youtrackdb.internal.core.tx.Transaction;
@@ -754,6 +759,92 @@ public class PureAdditionCommitTest {
     session.begin();
     assertThrows(RecordNotFoundException.class, () -> load(from));
     assertEquals(0, ((LinkBag) load(to).getPropertyInternal("in_")).size());
+  }
+
+  @Test
+  public void staleOutgoingAdditionMergesAfterWinnerInitializesPageFreeIndex() throws Exception {
+    seed(-1, 1);
+    var item = session.createClass("Item");
+    item.createProperty("key", PropertyType.STRING);
+    item.createIndex("Item.key", INDEX_TYPE.UNIQUE, "key");
+    var index = session.getSharedContext().getIndexManager().getIndex("Item.key");
+    assertEquals(BTreeIndexEngine.LAZY_PAGES_VERSION, index.getVersion());
+    var storage = session.getStorage();
+    var indexEngine = storage.getIndexEngine(index.getIndexId());
+    var treeField = indexEngine.getClass().getDeclaredField("sbTree");
+    treeField.setAccessible(true);
+    var tree = (BTree<?>) treeField.get(indexEngine);
+    var cache = storage.getWriteCache();
+    assertEquals("The winner must take the first-write callback path", 0,
+        cache.getFilledUpTo(tree.getFileId()));
+
+    session.begin();
+    var stale = load(from);
+    var expected = new HashSet<>(bagEntries(stale, Direction.OUT));
+    var staleEdge = addEdges(session, stale, false, Direction.OUT).get(Direction.OUT);
+    long winnerVersion;
+    try (var other = engine.openNoAuthorization("vertices")) {
+      other.begin();
+      var winner = (VertexEntityImpl) other.load(from);
+      var winnerEdge = addEdges(other, winner, false, Direction.OUT).get(Direction.OUT);
+      other.newEntity("Item").setProperty("key", "first");
+      other.commit();
+      winnerVersion = winner.getVersion();
+      expected.add(winnerEdge);
+    }
+    assertTrue("The winning commit initialized the index",
+        cache.getFilledUpTo(tree.getFileId()) > 0);
+
+    session.activateOnCurrentThread();
+    session.commit();
+    session.begin();
+    expected.add(staleEdge);
+    var stored = load(from);
+    long mergeVersion = session.load(staleEdge).getVersion();
+    assertTrue(mergeVersion > winnerVersion);
+    assertEquals(mergeVersion, stored.getVersion());
+    assertBag(stored, Direction.OUT, expected);
+    session.commit();
+  }
+
+  @Test
+  public void rollbackAndInDoubtWithCallbacksLeaveTheEarlierRangeUnchanged() throws IOException {
+    seed(-1, 1);
+    session.begin();
+    load(from).addEdge(load(to));
+    session.commit();
+    var original = ranges().get(from);
+    var storage = session.getStorage();
+    var operations = storage.getAtomicOperationsManager();
+    var results = new ArrayList<CommitResult>();
+    operations.executeInsideAtomicOperation(op -> {
+      storage.stagePureAddition(op, from, original.end(), op.getCommitTs());
+      var fileId = op.addFile("rolled-back.dat", true);
+      op.registerCommitResult(fileId, (id, result) -> results.add(result));
+      op.rollbackInProgress();
+    });
+    assertEquals(List.of(CommitResult.ROLLED_BACK), results);
+    assertSame(original, ranges().get(from));
+
+    var failure = new AssertionError("in page apply");
+    assertSame(failure, assertThrows(AssertionError.class,
+        () -> operations.executeInsideAtomicOperation(op -> {
+          storage.stagePureAddition(op, from, original.end(), op.getCommitTs());
+          var fileId = op.addFile("in-doubt.dat", true);
+          var page = op.allocatePageForWrite(fileId, 0);
+          page.getChanges().setByteValue(null, (byte) 31, 100);
+          op.releasePageFromWrite(page);
+          op.registerCommitResult(fileId, (id, result) -> results.add(result));
+          AtomicOperationTestBridge.installPageApplyHook(op,
+              new AtomicOperationTestBridge.TestPageApplyHook() {
+                @Override
+                public void beforePageApply(long fileId, long pageIndex) {
+                  throw failure;
+                }
+              });
+        })));
+    assertEquals(List.of(CommitResult.ROLLED_BACK, CommitResult.IN_DOUBT), results);
+    assertSame(original, ranges().get(from));
   }
 
   @Test
