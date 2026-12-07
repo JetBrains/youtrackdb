@@ -3464,9 +3464,8 @@ public class MatchPreFilterSchemaVariationsTest extends MatchPreFilterTestBase {
   }
 
   /**
-   * Combo: optional edge with back-reference @rid = $matched.X.@rid.
-   * Tests that the optional LEFT semantics (null on miss) work correctly
-   * with the EdgeRidLookup intersection active.
+   * The correlated optional hash join returns null when the back-reference does not match.
+   * The earlier edge keeps all likers because it has no back-reference prefilter.
    */
   @Test
   public void combo_optional_backRef() {
@@ -3511,15 +3510,14 @@ public class MatchPreFilterSchemaVariationsTest extends MatchPreFilterTestBase {
 
     session.begin();
     // alice → wrote → msg → liked by → liker → knows → ?{@rid=$matched.author, optional}
-    var result = session.query(
-        "MATCH {class: OBPerson, as: author, where: (name = 'alice')}"
-            + ".out('OBWrote'){as: msg}"
-            + ".in('OBLiked'){as: liker}"
-            + ".out('OBKnows'){as: knowsAuthor,"
-            + "  where: (@rid = $matched.author.@rid), optional: true}"
-            + " RETURN liker.name as likerName,"
-            + "  knowsAuthor.name as knowsName")
-        .toList();
+    var query = "MATCH {class: OBPerson, as: author, where: (name = 'alice')}"
+        + ".out('OBWrote'){as: msg}"
+        + ".in('OBLiked'){as: liker}"
+        + ".out('OBKnows'){as: knowsAuthor,"
+        + "  where: (@rid = $matched.author.@rid), optional: true}"
+        + " RETURN liker.name as likerName,"
+        + "  knowsAuthor.name as knowsName";
+    var result = session.query(query).toList();
 
     // bob liked m1, bob knows alice → knowsAuthor = alice
     // carol liked m1, carol does NOT know alice → knowsAuthor = null
@@ -3534,14 +3532,9 @@ public class MatchPreFilterSchemaVariationsTest extends MatchPreFilterTestBase {
       }
     }
 
-    assertPlanHasIntersection(
-        "MATCH {class: OBPerson, as: author, where: (name = 'alice')}"
-            + ".out('OBWrote'){as: msg}"
-            + ".in('OBLiked'){as: liker}"
-            + ".out('OBKnows'){as: knowsAuthor,"
-            + "  where: (@rid = $matched.author.@rid), optional: true}"
-            + " RETURN liker.name, knowsAuthor.name",
-        "Plan should show intersection for optional back-ref");
+    var plan = explainPlan(query);
+    assertTrue(plan, plan.contains("CORRELATED OPTIONAL HASH JOIN liker → knowsAuthor"));
+    assertFalse(plan, plan.contains("intersection:"));
     session.commit();
   }
 

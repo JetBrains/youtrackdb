@@ -235,6 +235,64 @@ public class EdgeTraversal {
    */
   private double indexLookupSelectivity = Double.NaN;
 
+  // True only when the index child, rather than a sibling lookup, justified the build.
+  private boolean indexLookupVerified;
+  @Nullable private HashMap<Object, Boolean> verifiedByKey;
+  @Nullable private HashMap<Object, RetainedLookup> retainedByKey;
+
+  /** Scalar preparation for a deferred build or a ratio rejection. */
+  private record RetainedLookup(
+      int estimate, int total, int rejectedThrough, @Nullable PreparedLookup composite) {
+  }
+
+  /** Composite child decisions need their own estimates and cache keys. */
+  private record PreparedLookup(
+      RidFilterDescriptor descriptor, Object key, int estimate, int total,
+      boolean reverseMeasured, java.util.List<PreparedLookup> children) {
+
+    static PreparedLookup prepare(RidFilterDescriptor desc, Object key, CommandContext ctx) {
+      if (desc instanceof RidFilterDescriptor.EdgeRidLookup edge) {
+        var reverse = edge.prepare(ctx, key);
+        if (reverse != null) {
+          return new PreparedLookup(desc, key, reverse.estimate(), reverse.total(),
+              true, java.util.List.of());
+        }
+      }
+      if (desc instanceof RidFilterDescriptor.Composite composite
+          && !composite.descriptors().isEmpty()) {
+        var children = new java.util.ArrayList<PreparedLookup>();
+        int estimate = -1;
+        boolean reverseMeasured = false;
+        for (int i = 0; i < composite.descriptors().size(); i++) {
+          var childKey = key instanceof java.util.List<?> keys ? keys.get(i) : null;
+          var child = prepare(composite.descriptors().get(i), childKey, ctx);
+          children.add(child);
+          reverseMeasured |= child.reverseMeasured;
+          if (child.estimate >= 0 && (estimate < 0 || child.estimate < estimate)) {
+            estimate = child.estimate;
+          }
+        }
+        return new PreparedLookup(desc, key, estimate, estimate, reverseMeasured, children);
+      }
+      int estimate = desc.estimatedSize(ctx, key);
+      return new PreparedLookup(desc, key, estimate, estimate, false, java.util.List.of());
+    }
+
+    @Nullable RidSet resolve(CommandContext ctx) {
+      if (!children.isEmpty()) {
+        RidSet result = null;
+        for (var child : children) {
+          result = TraversalPreFilterHelper.intersect(result, child.resolve(ctx));
+        }
+        return result;
+      }
+      if (reverseMeasured && total > TraversalPreFilterHelper.maxRidSetSize()) {
+        return null;
+      }
+      return descriptor.resolve(ctx, key);
+    }
+  }
+
   /**
    * Amortization mode for an {@link RidFilterDescriptor.IndexLookup}-bearing
    * descriptor. Resolved from {@link #forecastN} vs the runtime-computed
@@ -549,9 +607,12 @@ public class EdgeTraversal {
     }
     // Index selectivity was already checked during resolution. Reverse-edge overlap
     // needs a second check against the actual set size for this source vertex.
-    boolean indexLookupVerified = desc instanceof RidFilterDescriptor.IndexLookup
-        || (desc instanceof RidFilterDescriptor.Composite c && c.findIndexLookup() != null);
-    if (!indexLookupVerified && !desc.passesSelectivityCheck(ridSet.size(), linkBagSize, ctx)) {
+    boolean passes = (desc instanceof RidFilterDescriptor.Composite composite
+        && composite.findIndexLookup() != null)
+            ? composite.anyChildPassesExcluding(
+                RidFilterDescriptor.IndexLookup.class, ridSet.size(), linkBagSize, ctx)
+            : desc.passesSelectivityCheck(ridSet.size(), linkBagSize, ctx);
+    if (!indexLookupVerified && !passes) {
       recordPreFilterSkip(PreFilterSkipReason.OVERLAP_RATIO_TOO_HIGH);
       return null;
     }
@@ -675,19 +736,19 @@ public class EdgeTraversal {
 
   /**
    * Resolves the intersection descriptor with lazy resolution and a
-   * fixed-capacity cache. Uses a three-way decision based on a cheap
+   * fixed-capacity cache. Uses a cheap
    * size estimate to avoid wasted materialization:
    *
    * <ol>
    *   <li><b>Cache hit</b> — return immediately. The caller performs
-   *       a per-vertex ratio check in {@code applyPreFilter()}.</li>
+   *       a per-vertex ratio check in {@link #resolvePreFilter}.</li>
    *   <li><b>Absolute cap exceeded</b> (estimate &gt; maxRidSetSize) —
    *       cache {@code null} permanently. No vertex of any link bag
    *       size would benefit from a RidSet this large.</li>
    *   <li><b>Per-vertex ratio check against estimate</b> — if this
    *       vertex's link bag is too small relative to the estimated
-   *       RidSet size, return {@code null} without caching (a later
-   *       vertex with a larger link bag may trigger resolution).</li>
+   *       RidSet size, keep the measured sizes but return no RID set.
+   *       A larger forward bag can trigger a build from the current reverse fields.</li>
    *   <li><b>Build amortization guard (IndexLookup only)</b> —
    *       accumulates link bag sizes across vertices and defers
    *       materialization until the total justifies the build cost.
@@ -716,6 +777,8 @@ public class EdgeTraversal {
       return null;
     }
     var key = desc.cacheKey(ctx);
+    indexLookupVerified = key != null && verifiedByKey != null
+        && Boolean.TRUE.equals(verifiedByKey.get(key));
 
     // 1. Cache hit — return immediately.
     //    Caller does per-vertex ratio check in applyPreFilter().
@@ -724,23 +787,66 @@ public class EdgeTraversal {
       return hit.ridSet();
     }
 
-    // 2. Cheap size estimate — no full materialization.
-    //    Pass the cache key so EdgeRidLookup can reuse the pre-computed
-    //    target RID instead of re-evaluating the expression.
-    int estimatedSize = desc.estimatedSize(ctx, key);
-
-    // 3. Absolute cap exceeded — safe to cache null permanently.
-    if (rejectIfCapExceeded(estimatedSize, key)) {
+    var retained = key != null && retainedByKey != null ? retainedByKey.get(key) : null;
+    // A ratio rejection holds for the same or a smaller forward bag, not a larger one.
+    if (retained != null && linkBagSize > 0 && linkBagSize <= retained.rejectedThrough()) {
+      recordPreFilterSkip(PreFilterSkipReason.OVERLAP_RATIO_TOO_HIGH);
       return null;
     }
 
-    // 4. Descriptor-specific selectivity check against estimate.
-    if (!evaluateDescriptorSelectivity(desc, estimatedSize, linkBagSize, key, ctx)) {
+    // Measure without collecting RIDs. Only a composite needs a prepared child tree.
+    int estimatedSize;
+    int capSize;
+    boolean reverseMeasured;
+    PreparedLookup composite = null;
+    if (retained != null) {
+      estimatedSize = retained.estimate();
+      capSize = retained.total();
+      composite = retained.composite();
+      reverseMeasured = true;
+    } else if (desc instanceof RidFilterDescriptor.EdgeRidLookup edge) {
+      var field = edge.singleReverseField(ctx);
+      if (field != null) {
+        estimatedSize = edge.singleFieldSize(ctx, key, field);
+        capSize = estimatedSize;
+        reverseMeasured = true;
+      } else {
+        var reverse = edge.prepare(ctx, key);
+        estimatedSize = reverse == null ? desc.estimatedSize(ctx, key) : reverse.estimate();
+        capSize = reverse == null ? estimatedSize : reverse.total();
+        reverseMeasured = reverse != null;
+      }
+    } else if (desc instanceof RidFilterDescriptor.Composite) {
+      composite = PreparedLookup.prepare(desc, key, ctx);
+      estimatedSize = composite.estimate();
+      capSize = composite.total();
+      reverseMeasured = composite.reverseMeasured();
+    } else {
+      estimatedSize = desc.estimatedSize(ctx, key);
+      capSize = estimatedSize;
+      reverseMeasured = false;
+    }
+
+    if (rejectIfCapExceeded(capSize, key)) {
+      return null;
+    }
+    if (!evaluateDescriptorSelectivity(desc, estimatedSize, linkBagSize, key, ctx, composite)) {
+      boolean ratioRejected = lastSkipReason == PreFilterSkipReason.OVERLAP_RATIO_TOO_HIGH;
+      boolean firstDeferral = retained == null
+          && lastSkipReason == PreFilterSkipReason.BUILD_NOT_AMORTIZED;
+      // A Composite rescue can fail after the index guard already cached a null result.
+      if (reverseMeasured && key != null && (ratioRejected || firstDeferral)
+          && !cache.containsKey(key) && canCache(key)) {
+        if (retainedByKey == null) {
+          retainedByKey = new HashMap<>();
+        }
+        retainedByKey.put(key, new RetainedLookup(
+            estimatedSize, capSize, ratioRejected ? linkBagSize : 0, composite));
+      }
       return null;
     }
 
-    // 5. First big-enough hit — resolve (materialize) and cache.
-    return materializeAndCache(desc, key, ctx);
+    return materializeAndCache(desc, key, ctx, composite);
   }
 
   /**
@@ -802,7 +908,7 @@ public class EdgeTraversal {
     }
     recordPreFilterSkip(PreFilterSkipReason.CAP_EXCEEDED);
     if (key != null && cache != null && canCache(key)) {
-      cache.put(key, null);
+      cacheResolution(key, null);
       rememberCachedSkipReason(key, PreFilterSkipReason.CAP_EXCEEDED);
     }
     return true;
@@ -834,7 +940,7 @@ public class EdgeTraversal {
    */
   private boolean evaluateDescriptorSelectivity(
       RidFilterDescriptor desc, int estimatedSize, int linkBagSize,
-      @Nullable Object key, CommandContext ctx) {
+      @Nullable Object key, CommandContext ctx, @Nullable PreparedLookup prepared) {
     RidFilterDescriptor.IndexLookup indexLookup = null;
     boolean isComposite = false;
     if (desc instanceof RidFilterDescriptor.IndexLookup il) {
@@ -850,18 +956,27 @@ public class EdgeTraversal {
       if (decision == AmortizationDecision.REJECT && isComposite) {
         // Composite rescue: the IndexLookup child failed, but a sibling
         // (e.g. EdgeRidLookup back-reference) may still justify the build.
-        var composite = (RidFilterDescriptor.Composite) desc;
-        if (estimatedSize >= 0
-            && !composite.anyChildPassesExcluding(
-                RidFilterDescriptor.IndexLookup.class,
-                estimatedSize, linkBagSize, ctx)) {
+        boolean siblingPasses = false;
+        assert prepared != null;
+        for (var child : prepared.children()) {
+          if (!(child.descriptor() instanceof RidFilterDescriptor.IndexLookup)) {
+            int childEstimate = child.estimate();
+            if (childEstimate < 0
+                || child.descriptor().passesSelectivityCheck(childEstimate, linkBagSize, ctx)) {
+              siblingPasses = true;
+              break;
+            }
+          }
+        }
+        if (!siblingPasses) {
           recordPreFilterSkip(PreFilterSkipReason.OVERLAP_RATIO_TOO_HIGH);
           return false;
         }
         // Non-IndexLookup child passes → fall through to materialise.
         return true;
       }
-      return decision == AmortizationDecision.PROCEED;
+      indexLookupVerified = decision == AmortizationDecision.PROCEED;
+      return indexLookupVerified;
     }
 
     if (estimatedSize >= 0
@@ -883,14 +998,15 @@ public class EdgeTraversal {
    * freshly-materialised RidSet rather than silently dropping it.
    */
   @Nullable private RidSet materializeAndCache(
-      RidFilterDescriptor desc, @Nullable Object key, CommandContext ctx) {
+      RidFilterDescriptor desc, @Nullable Object key, CommandContext ctx,
+      @Nullable PreparedLookup prepared) {
     // Measure build wallclock only when the owning query asked for PROFILE.
     // {@code preFilterBuildTimeNanos} is consumed exclusively by the PROFILE
     // pretty-printer in {@code MatchStep}, so off-profile measurements would
     // be pure overhead. The pair adds ~130 ns/build; trivial in absolute
     // terms but unnecessary on the default path.
     long buildStart = profilingEnabled ? System.nanoTime() : 0L;
-    var ridSet = desc.resolve(ctx, key);
+    var ridSet = prepared == null ? desc.resolve(ctx, key) : prepared.resolve(ctx);
     if (profilingEnabled) {
       preFilterBuildTimeNanos += System.nanoTime() - buildStart;
     }
@@ -911,8 +1027,14 @@ public class EdgeTraversal {
       recordPreFilterSkip(PreFilterSkipReason.BUILD_FAILED);
     }
     if (key != null && cache != null && canCache(key)) {
-      cache.put(key, ridSet);
+      cacheResolution(key, ridSet);
       if (ridSet != null) {
+        if (indexLookupVerified) {
+          if (verifiedByKey == null) {
+            verifiedByKey = new HashMap<>();
+          }
+          verifiedByKey.put(key, true);
+        }
         // Drop any stale rejection reason from a prior REJECT before this
         // rescue path materialised a real RidSet at the same key.
         if (cachedSkipReasons != null) {
@@ -937,7 +1059,18 @@ public class EdgeTraversal {
    * <p>Caller must already have null-checked {@link #cache}.
    */
   private boolean canCache(Object key) {
-    return cache.size() < CACHE_CAPACITY || cache.containsKey(key);
+    int size = (cache == null ? 0 : cache.size())
+        + (retainedByKey == null ? 0 : retainedByKey.size());
+    return size < CACHE_CAPACITY || (cache != null && cache.containsKey(key))
+        || (retainedByKey != null && retainedByKey.containsKey(key));
+  }
+
+  private void cacheResolution(Object key, @Nullable RidSet ridSet) {
+    // The maps are disjoint, so their sizes give the number of occupied slots.
+    if (retainedByKey != null) {
+      retainedByKey.remove(key);
+    }
+    cache.put(key, ridSet);
   }
 
   /**
@@ -1066,7 +1199,7 @@ public class EdgeTraversal {
     if (indexLookupSelectivity < 0) {
       recordPreFilterSkip(PreFilterSkipReason.STATS_UNAVAILABLE);
       if (key != null && cache != null && canCache(key)) {
-        cache.put(key, null);
+        cacheResolution(key, null);
         rememberCachedSkipReason(key, PreFilterSkipReason.STATS_UNAVAILABLE);
       }
       return AmortizationDecision.REJECT;
@@ -1078,7 +1211,7 @@ public class EdgeTraversal {
             > TraversalPreFilterHelper.indexLookupMaxSelectivity()) {
       recordPreFilterSkip(PreFilterSkipReason.SELECTIVITY_TOO_LOW);
       if (key != null && cache != null && canCache(key)) {
-        cache.put(key, null);
+        cacheResolution(key, null);
         rememberCachedSkipReason(key, PreFilterSkipReason.SELECTIVITY_TOO_LOW);
       }
       return AmortizationDecision.REJECT;
@@ -1264,7 +1397,19 @@ public class EdgeTraversal {
     return edge.toString();
   }
 
-  /** Returns a shallow copy with deep-copied mutable fields (filter, RID). */
+  @Nullable private static RidFilterDescriptor copyDescriptor(
+      @Nullable RidFilterDescriptor descriptor) {
+    if (descriptor instanceof RidFilterDescriptor.EdgeRidLookup lookup) {
+      return lookup.copyForExecution();
+    }
+    if (descriptor instanceof RidFilterDescriptor.Composite composite) {
+      return new RidFilterDescriptor.Composite(
+          composite.descriptors().stream().map(EdgeTraversal::copyDescriptor).toList());
+    }
+    return descriptor;
+  }
+
+  /** Returns a shallow copy with deep-copied mutable fields (filter, RID, lookup cache). */
   public EdgeTraversal copy() {
     var copy = new EdgeTraversal(edge, out);
 
@@ -1277,7 +1422,7 @@ public class EdgeTraversal {
     if (leftRid != null) {
       copy.leftRid = leftRid.copy();
     }
-    copy.intersectionDescriptor = intersectionDescriptor;
+    copy.intersectionDescriptor = copyDescriptor(intersectionDescriptor);
     copy.semiJoinDescriptor = semiJoinDescriptor;
     copy.acceptedCollectionIds = acceptedCollectionIds;
     copy.consumed = consumed;
