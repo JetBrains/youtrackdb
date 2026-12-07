@@ -40,6 +40,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
+import com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryStorage;
 import java.io.IOException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -334,7 +335,13 @@ public class IndexHistogramManager extends StorageComponent {
    * Called by the engine during index creation.
    */
   public void createStatsFile(AtomicOperation op) throws IOException {
-    createEmptyStatsPage(op, false);
+    registerStatsFile(op, false);
+    var cacheEntry = allocatePageForWrite(op, fileId, 0);
+    try {
+      new HistogramStatsPage(cacheEntry).writeEmpty(serializerId);
+    } finally {
+      releasePageFromWrite(op, cacheEntry);
+    }
 
     // Install empty snapshot in cache
     var emptySnapshot = createEmptySnapshot();
@@ -342,9 +349,8 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   /**
-   * Creates the .ixs file and writes initial counters without building a
-   * histogram. Used for the migration path when an existing index has no
-   * .ixs file yet.
+   * Registers a missing .ixs file and stores its entry counts. A fresh disk file
+   * stays empty for new-index counts. Does not build a histogram.
    *
    * <p>After calling this method, the snapshot in the CHM cache contains
    * the provided counters with no histogram. The first planner access
@@ -360,7 +366,7 @@ public class IndexHistogramManager extends StorageComponent {
    */
   public void createStatsFileWithCounters(AtomicOperation op,
       long totalCount, long distinctCount, long nullCount) throws IOException {
-    createEmptyStatsPage(op, true);
+    registerStatsFile(op, true);
 
     // Install snapshot with initial counters (no histogram)
     var stats = new IndexStatistics(totalCount, distinctCount, nullCount);
@@ -923,7 +929,7 @@ public class IndexHistogramManager extends StorageComponent {
   /**
    * Publishes a prepared fill result after the caller has locked the index trees.
    *
-   * @return whether the prepared image was published and written
+   * @return whether the prepared image was published
    */
   public boolean publishHistogramAfterFill(AtomicOperation op, PreparedHistogram prepared)
       throws IOException {
@@ -1898,11 +1904,7 @@ public class IndexHistogramManager extends StorageComponent {
 
   // ---- Internal: page I/O ----
 
-  /**
-   * Creates the .ixs file with an initial empty page. Shared by
-   * {@link #createStatsFile} and {@link #createStatsFileWithCounters}.
-   */
-  private void createEmptyStatsPage(AtomicOperation op, boolean reconstruct) throws IOException {
+  private void registerStatsFile(AtomicOperation op, boolean reconstruct) throws IOException {
     if (identity != null) {
       storage.getAtomicOperationsManager().acquireExclusiveLockTillOperationComplete(op, this);
     }
@@ -1910,14 +1912,6 @@ public class IndexHistogramManager extends StorageComponent {
     // reuse a matching deletion entry. Both paths hold the storage state write lock.
     fileId = reconstruct && identity != null
         ? reconstructAuxiliary(op, identity) : addFile(op, getFullName(), identity);
-    // The new file has no other writers. Append its initial statistics page at page zero.
-    var cacheEntry = allocatePageForWrite(op, fileId, 0);
-    try {
-      var page = new HistogramStatsPage(cacheEntry);
-      page.writeEmpty(serializerId);
-    } finally {
-      releasePageFromWrite(op, cacheEntry);
-    }
   }
 
   private HistogramSnapshot createEmptySnapshot() {
@@ -2010,12 +2004,47 @@ public class IndexHistogramManager extends StorageComponent {
       HistogramSnapshot snapshot) throws IOException {
     storage.getAtomicOperationsManager()
         .acquireExclusiveLockTillOperationComplete(op, this);
-    writeSnapshotUnderLock(op, snapshot);
+    // Memory clear needs an initial frame. Reuse can also retain an old disk image.
+    writeSnapshotUnderLock(op, snapshot,
+        storage instanceof DirectMemoryStorage || hasRetainedStatsPage());
+  }
+
+  private boolean hasRetainedStatsPage() {
+    if (!writeCache.exists(fileId)) {
+      return false;
+    }
+    // Registration resets the caller's logical extent even when it retains the file.
+    // Probe the committed extent separately. The write still uses the caller's overlay.
+    var probe = storage.getAtomicOperationsManager().startAtomicOperation();
+    try {
+      return physicalSize(probe, fileId, PhysicalReadIntent.DEFENSIVE_PRESENCE) > 0;
+    } finally {
+      probe.deactivate();
+    }
+  }
+
+  private static boolean hasNewIndexStatistics(HistogramSnapshot snapshot) {
+    // Match the persisted fields in HistogramStatsPage.writeSnapshot.
+    var stats = snapshot.stats();
+    return stats.totalCount() == 0 && stats.distinctCount() == 0 && stats.nullCount() == 0
+        && snapshot.mutationsSinceRebalance() == 0 && snapshot.totalCountAtLastBuild() == 0
+        && snapshot.histogram() == null && snapshot.hllSketch() == null && !snapshot.hllOnPage1();
   }
 
   private void writeSnapshotUnderLock(AtomicOperation op, HistogramSnapshot snapshot)
       throws IOException {
-    var cacheEntry = loadPageForWrite(op, fileId, 0, true);
+    writeSnapshotUnderLock(op, snapshot, false);
+  }
+
+  private void writeSnapshotUnderLock(AtomicOperation op, HistogramSnapshot snapshot,
+      boolean writeEmptyImage) throws IOException {
+    // The operation's extent includes pages it has allocated but not yet committed.
+    long pages = physicalSize(op, fileId, PhysicalReadIntent.DEFENSIVE_PRESENCE);
+    if (pages == 0 && !writeEmptyImage && hasNewIndexStatistics(snapshot)) {
+      return;
+    }
+    var cacheEntry = pages == 0
+        ? allocatePageForWrite(op, fileId, 0) : loadPageForWrite(op, fileId, 0, true);
     try {
       var page = new HistogramStatsPage(cacheEntry);
       page.writeSnapshot(snapshot, serializerId,
@@ -2024,14 +2053,11 @@ public class IndexHistogramManager extends StorageComponent {
       releasePageFromWrite(op, cacheEntry);
     }
 
-    // Write HLL to page 1 when spilled. The .ixs file starts with only
-    // page 0; the first spill allocates page 1, subsequent flushes
-    // re-write the existing page 1. Discriminate at the caller because
-    // allocatePageForWrite cannot load an already-committed page 1.
-    // The manager lock keeps the page count stable through the allocate or load call.
+    // Write a spilled sketch after its page 0 image, in the same atomic operation.
+    // The manager lock protects the choice between allocating and loading page 1.
     if (snapshot.hllOnPage1() && snapshot.hllSketch() != null) {
       CacheEntry page1Entry;
-      if (op.filledUpTo(fileId) > 1) {
+      if (pages > 1) {
         page1Entry = loadPageForWrite(op, fileId, 1, true);
       } else {
         page1Entry = allocatePageForWrite(op, fileId, 1);

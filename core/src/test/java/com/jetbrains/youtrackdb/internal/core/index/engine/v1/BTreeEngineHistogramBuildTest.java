@@ -254,6 +254,7 @@ public class BTreeEngineHistogramBuildTest {
     when(pointer.getBuffer()).thenReturn(
         ByteBuffer.allocateDirect(DurablePage.MAX_PAGE_SIZE_BYTES).order(ByteOrder.nativeOrder()));
     when(page.getCachePointer()).thenReturn(pointer);
+    when(op.filledUpTo(42L)).thenReturn(1L);
     when(op.loadPageForWrite(42L, 0L, 1, true)).thenReturn(page);
   }
 

@@ -1001,6 +1001,7 @@ public class IndexHistogramDurabilityTest {
     when(pointer.getBuffer()).thenReturn(
         ByteBuffer.allocateDirect(DurablePage.MAX_PAGE_SIZE_BYTES).order(ByteOrder.nativeOrder()));
     when(page.getCachePointer()).thenReturn(pointer);
+    when(write.filledUpTo(42L)).thenReturn(1L);
     when(write.loadPageForWrite(42L, 0L, 1, true)).thenReturn(page);
 
     var serializer = IntegerSerializer.INSTANCE;
