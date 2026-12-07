@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
@@ -28,13 +29,30 @@ final class CollectionAccessProbe {
   /** Every extent query on an observed operation, including answers from local state. */
   final List<Long> operationExtents = Collections.synchronizedList(new ArrayList<>());
   private final WriteCache writeCache;
+  private PageRequest invalidOnValidation;
+  private boolean bucketReadPending;
+  private boolean bucketPayloadRead;
+  int injectedEntries;
+  int injectedValidationChecks;
 
   CollectionAccessProbe(AbstractStorage storage, PaginatedCollectionV2 collection) {
     var reads = storage.getReadCache();
     var observed = mock(ReadCache.class, delegatesTo(reads));
     doAnswer(call -> {
-      record("optimistic", call);
-      return reads.getCacheEntryOptimistic(call.getArgument(0), call.getArgument(1));
+      var request = record("optimistic", call);
+      var entry = reads.getCacheEntryOptimistic(request.file(), request.page());
+      if (entry != null && request.equals(invalidOnValidation)) {
+        // Keep the frame readable. Model eviction after the bucket copies out its payload.
+        var invalid = mock(CacheEntry.class, delegatesTo(entry));
+        doAnswer(ignored -> {
+          injectedValidationChecks++;
+          return !bucketPayloadRead && entry.isAlive();
+        }).when(invalid).isAlive();
+        injectedEntries++;
+        bucketReadPending = true;
+        return invalid;
+      }
+      return entry;
     }).when(observed).getCacheEntryOptimistic(anyLong(), anyLong());
 
     for (var component : List.of(collection, field(PaginatedCollectionV2.class, collection,
@@ -72,10 +90,27 @@ final class CollectionAccessProbe {
     pages.clear();
     extents.clear();
     operationExtents.clear();
+    injectedEntries = 0;
+    injectedValidationChecks = 0;
+    bucketReadPending = false;
+    bucketPayloadRead = false;
   }
 
-  private void record(String kind, InvocationOnMock call) {
-    pages.add(new PageRequest(kind, call.getArgument(0), call.getArgument(1)));
+  void finishOptimisticBucketRead() {
+    if (bucketReadPending) {
+      bucketPayloadRead = true;
+      bucketReadPending = false;
+    }
+  }
+
+  void invalidateOptimisticPageOnValidation(long file, long page) {
+    invalidOnValidation = new PageRequest("optimistic", file, page);
+  }
+
+  private PageRequest record(String kind, InvocationOnMock call) {
+    var request = new PageRequest(kind, call.getArgument(0), call.getArgument(1));
+    pages.add(request);
+    return request;
   }
 
   private static Object field(Class<?> type, Object target, String name) {

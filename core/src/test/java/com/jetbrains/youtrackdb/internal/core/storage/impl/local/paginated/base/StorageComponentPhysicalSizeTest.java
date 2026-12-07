@@ -2,6 +2,8 @@ package com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -9,6 +11,7 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
@@ -17,6 +20,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.util.Map;
@@ -234,6 +238,28 @@ public class StorageComponentPhysicalSizeTest {
     return (Map<Long, ?>) f.get(op);
   }
 
+  @Test
+  public void defaultTrimReadsLogicalCountBeforeExtentEvenAtZero() throws IOException {
+    int pageSize = 4096;
+    when(mockWriteCache.pageSize()).thenReturn(pageSize);
+    for (long extent : new long[] {3, 0}) {
+      var op = mock(AtomicOperation.class);
+      var entry = mock(CacheEntry.class);
+      when(op.loadPageForRead(FILE_ID, 0)).thenReturn(entry);
+      when(op.filledUpTo(FILE_ID)).thenReturn(extent);
+
+      component.verifyAndTruncateOrphans(op, mockReadCache, mockWriteCache);
+
+      var order = inOrder(op);
+      order.verify(op).loadPageForRead(FILE_ID, 0);
+      order.verify(op).releasePageFromRead(entry);
+      order.verify(op).filledUpTo(FILE_ID);
+      verify(op).filledUpTo(FILE_ID);
+      verify(mockReadCache).shrinkFile(FILE_ID, 2L * pageSize, mockWriteCache);
+      clearInvocations(mockReadCache);
+    }
+  }
+
   private static long composeFileId(long fileId, int storageId) {
     return (((long) storageId) << 32) | fileId;
   }
@@ -246,6 +272,18 @@ public class StorageComponentPhysicalSizeTest {
   private static class TestStorageComponent extends StorageComponent {
     TestStorageComponent(AbstractStorage storage) {
       super(storage, "test", ".tst", "test.lock", true);
+    }
+
+    @Override
+    protected long getFileId() {
+      return FILE_ID;
+    }
+
+    @Override
+    protected int readLogicalPageCountFromEntryPoint(AtomicOperation op) throws IOException {
+      var page = op.loadPageForRead(FILE_ID, 0);
+      op.releasePageFromRead(page);
+      return 1;
     }
 
     long callPhysicalSize(AtomicOperation op, long fileId, PhysicalReadIntent intent) {

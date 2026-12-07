@@ -464,8 +464,7 @@ public class AsyncFileTest {
     // to M pages (0 < M < K). The fix to AsyncFile.shrink must:
     //   (a) report the new logical size as M*pageSize via getFileSize(),
     //   (b) actually truncate the underlying file channel to
-    //       M*pageSize + HEADER_SIZE (so getUnderlyingFileSize() returns
-    //       M*pageSize, since the accessor subtracts HEADER_SIZE).
+    //       M*pageSize.
     // Before the fix, shrink unconditionally reset the in-memory size to 0
     // regardless of the target argument, so a subsequent allocateSpace would
     // have returned a position that overlaps the still-physically-present
@@ -478,7 +477,7 @@ public class AsyncFileTest {
     file.create();
 
     // Allocate AND write K pages so the underlying file channel physically
-    // holds kPages * pageSize bytes (plus HEADER_SIZE). allocateSpace alone
+    // holds kPages * pageSize bytes. allocateSpace alone
     // only bumps the in-memory size counter — the channel grows on write.
     final var pageContent = new byte[pageSize];
     new Random(42L).nextBytes(pageContent);
@@ -490,7 +489,7 @@ public class AsyncFileTest {
     file.synch();
     Assert.assertEquals(kPages * pageSize, file.getFileSize());
     Assert.assertEquals(
-        "sanity: physical file (minus header) must equal logical before shrink",
+        "physical file size must equal logical size before shrink",
         (long) kPages * pageSize, file.getUnderlyingFileSize());
 
     file.shrink((long) mPages * pageSize);
@@ -499,7 +498,7 @@ public class AsyncFileTest {
         "logical size must equal the partial shrink target",
         (long) mPages * pageSize, file.getFileSize());
     Assert.assertEquals(
-        "underlying file (minus the storage header) must be truncated to the target",
+        "physical file must be truncated to the target",
         (long) mPages * pageSize, file.getUnderlyingFileSize());
 
     file.close();
@@ -1838,6 +1837,50 @@ public class AsyncFileTest {
   }
 
   @Test
+  public void singleAndBatchWritesPlacePagesAtRawOffsets() throws Exception {
+    final int pageSize = 2048;
+    final var file = new AsyncFile(buildDirectoryPath, pageSize, false, executor, STORAGE_NAME);
+    file.create();
+    try {
+      Assert.assertEquals(0L, Files.size(buildDirectoryPath));
+      final var expected = new byte[3 * pageSize];
+      java.util.Arrays.fill(expected, 0, pageSize, (byte) 1);
+      java.util.Arrays.fill(expected, pageSize, 2 * pageSize, (byte) 2);
+      java.util.Arrays.fill(expected, 2 * pageSize, expected.length, (byte) 3);
+      file.allocateSpace(expected.length);
+      file.write(pageSize, ByteBuffer.wrap(expected, pageSize, pageSize).slice());
+      file.write(List.of(
+          new RawPairLongObject<>(0, ByteBuffer.wrap(expected, 0, pageSize).slice()),
+          new RawPairLongObject<>(2L * pageSize,
+              ByteBuffer.wrap(expected, 2 * pageSize, pageSize).slice())))
+          .await();
+      Assert.assertArrayEquals(expected, Files.readAllBytes(buildDirectoryPath));
+      final var middlePage = ByteBuffer.allocate(pageSize);
+      file.read(pageSize, middlePage, true);
+      Assert.assertArrayEquals(java.util.Arrays.copyOfRange(expected, pageSize, 2 * pageSize),
+          middlePage.array());
+      file.shrink(0);
+      Assert.assertEquals(0L, Files.size(buildDirectoryPath));
+    } finally {
+      file.close();
+    }
+  }
+
+  @Test
+  public void reopeningSameHandleRejectsWholePagesBeyondLogicalSize() throws Exception {
+    final int pageSize = 2048;
+    final var file = new AsyncFile(buildDirectoryPath, pageSize, false, executor, STORAGE_NAME);
+    file.create();
+    file.close();
+
+    Files.write(buildDirectoryPath, new byte[pageSize], StandardOpenOption.APPEND);
+    Assert.assertThrows(IllegalStateException.class, file::open);
+    Assert.assertFalse(file.isOpen());
+    Assert.assertEquals(0L, file.getFileSize());
+    Assert.assertEquals(pageSize, Files.size(buildDirectoryPath));
+  }
+
+  @Test
   public void testOpenReopensFileWithPartialPageTruncation() throws Exception {
     // Verifies that opening an existing file whose physical content area is not aligned
     // to the page size triggers the truncation path in initSize() (lines that truncate
@@ -1860,21 +1903,19 @@ public class AsyncFileTest {
     file.synch();
     file.close();
 
-    // Append extra bytes directly to the underlying OS file so the content area
-    // (physical size - HEADER_SIZE) is no longer a multiple of PAGE_SIZE.
-    // HEADER_SIZE = 1024, so the file is currently 1024 + 512 = 1536 bytes.
-    // Appending 100 bytes makes it 1636; content area = 612, 612 % 512 != 0.
+    // Append 100 bytes so the raw length of 612 bytes is no longer page aligned.
     final var extraBytes = new byte[100];
     Files.write(buildDirectoryPath.toFile().toPath(), extraBytes, StandardOpenOption.APPEND);
 
-    // Open a new AsyncFile on the same path — initSize() must detect the misalignment,
-    // truncate back to 1024 + 512 = 1536 bytes, and log a warning.
+    // Reopen the file and verify that the partial page is gone.
     final AsyncFile reopened = new AsyncFile(
         buildDirectoryPath, PAGE_SIZE, false, executor, STORAGE_NAME);
     reopened.open();
 
     // After truncation the logical file size must equal exactly one page
     Assert.assertEquals(PAGE_SIZE, reopened.getFileSize());
+    Assert.assertEquals(PAGE_SIZE, Files.size(buildDirectoryPath));
+    Assert.assertArrayEquals(data, Files.readAllBytes(buildDirectoryPath));
 
     reopened.close();
   }

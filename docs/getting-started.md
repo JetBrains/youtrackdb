@@ -40,6 +40,8 @@ root directory for database storage (not significant for in-memory databases).
 `openTraversal()` returns a `YTDBGraphTraversalSource` — the entry point for both
 Gremlin traversals and YQL queries.
 
+If your program manages process exit, see [Let the host control signals and process exit](../embedded/README.md#let-the-host-control-signals-and-process-exit).
+
 ## 2. Define a Schema
 
 Classes in YouTrackDB are analogous to tables in a relational database.

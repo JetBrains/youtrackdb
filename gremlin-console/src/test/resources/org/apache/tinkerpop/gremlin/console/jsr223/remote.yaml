@@ -16,5 +16,5 @@
 # under the License.
 
 hosts: [localhost]
-port: 45940
+port: ${port}
 serializer: { className: org.apache.tinkerpop.gremlin.util.ser.GraphBinaryMessageSerializerV1, config: { serializeResultToString: true }}

@@ -123,8 +123,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     if (identity == null) {
       return;
     }
-    if (storage.getStorageFormat() != StorageFormat.LAYOUT_28) {
-      throw new StorageException(storage.getName(), "Page-file identities require layout 28");
+    if (storage.getStorageFormat() != StorageFormat.LAYOUT_30) {
+      throw new StorageException(storage.getName(), "Page-file identities require layout 30");
     }
     if (!extension.equals(identity.role().layout27Extension())
         || !java.util.List.of(allowedRoles).contains(identity.role())) {
@@ -467,6 +467,10 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * logical horizon (the partial-flush "orphan" pages that survive a crash between an
    * allocator-only physical extend and the corresponding logical-counter advance).
    *
+   * <p>Components that allow an absent entry point check the physical extent first. A zero extent
+   * runs only the sibling hook. The corruption check reuses a positive extent. The logical
+   * count and page size determine the truncate target.
+   *
    * <p>The {@code max(pageSize, ...)} floor preserves the EP page itself on the fresh-component
    * branch ({@code logicalPages == 0}): a healthy CPMV2 or PCV2 computes a target of
    * {@code 1 * pageSize}, which keeps the EP / state page and is a no-op against current
@@ -492,8 +496,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * <p>Both shapes are handled identically here: skip-with-WARN, leaving the truncate for
    * operator review. Asymmetry note: BTree / SLBB EPs {@code init()} their counter to
    * {@code 1}, so {@code logicalPages == 0} is itself anomalous; CPMV2 / PCV2 EPs
-   * initialize their counters to {@code 0}. A collection file without pages needs no
-   * entry-point load or shrink. The second clause distinguishes an initialized empty
+   * initialize their counters to {@code 0}. An opted-in component with zero extent needs
+   * no entry-point read or shrink. The second clause distinguishes an initialized empty
    * collection file (one EP page) from a file with a zero counter and an orphan tail.
    *
    * <p>EP-read failures (e.g., a corrupted EP page surfaced by
@@ -554,7 +558,7 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     verifyAndTruncateOrphansSiblings(atomicOperation, readCache, writeCache);
   }
 
-  /** Whether an absent entry point is valid and sibling files need independent checks. */
+  /** Whether zero extent permits skipping the entry-point read while still checking siblings. */
   protected boolean allowsPagelessOrphanCheck() {
     return false;
   }

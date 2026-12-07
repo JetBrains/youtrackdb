@@ -1247,8 +1247,8 @@ public class RestoreLifecycleTest {
         assertRestoredLayoutAndData(manager, target, format);
       }
     }
-    assertNotEquals(StorageFormat.LAYOUT_27.layoutVersion(),
-        StorageFormat.LAYOUT_28.layoutVersion());
+    assertNotEquals(StorageFormat.LAYOUT_29.layoutVersion(),
+        StorageFormat.LAYOUT_30.layoutVersion());
   }
 
   // The actual disk restore must rebuild the identity-keyed loaded map and resolve stored bags.
@@ -1259,7 +1259,7 @@ public class RestoreLifecycleTest {
     int collectionId;
     try (var manager = openManager()) {
       try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
-          StorageFormat.LAYOUT_28)) {
+          StorageFormat.LAYOUT_30)) {
         createSourceDatabase(manager);
       }
       try (var session = (DatabaseSessionEmbedded) manager.open(SOURCE, ADMIN, PASSWORD)) {
@@ -1568,7 +1568,7 @@ public class RestoreLifecycleTest {
   }
 
   private static StorageFormat opposite(StorageFormat format) {
-    return format == StorageFormat.LAYOUT_27 ? StorageFormat.LAYOUT_28 : StorageFormat.LAYOUT_27;
+    return format == StorageFormat.LAYOUT_29 ? StorageFormat.LAYOUT_30 : StorageFormat.LAYOUT_29;
   }
 
   /** Reads configuration through storage independently of both bootstrap records and the descriptor. */

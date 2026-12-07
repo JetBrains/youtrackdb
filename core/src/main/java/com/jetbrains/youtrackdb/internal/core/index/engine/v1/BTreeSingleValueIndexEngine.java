@@ -52,7 +52,7 @@ public final class BTreeSingleValueIndexEngine
 
   /**
    * The engine's stable, never-reused file base id. All storage-component names derive from it
-   * through role identities on layout 28 and {@code ie_<fileBaseId>} on layout 27.
+   * through role identities on layout 30 and {@code ie_<fileBaseId>} on layout 29.
    * The logical index name ({@link #name}) never touches a file:
    * a drop-and-recreate of a same-named index gets fresh files, and a rename never moves any.
    */
@@ -90,14 +90,17 @@ public final class BTreeSingleValueIndexEngine
     this.storage = storage;
     this.engineReference = storage.allocateIndexEngineReference(id, API_VERSION);
 
-    if (version == 3 || version == 4) {
+    if (version == 3 || version == IMPLICIT_VERSION || version == LAZY_PAGES_VERSION) {
+      final var formatPolicy = version == LAZY_PAGES_VERSION
+          ? BTree.FormatPolicy.LAZY_PAGES : BTree.FormatPolicy.EAGER_PAGES;
       final var stem = AbstractStorage.indexEngineFileStem(fileBaseId);
-      this.sbTree = storage.getStorageFormat() == StorageFormat.LAYOUT_28
+      this.sbTree = storage.getStorageFormat() == StorageFormat.LAYOUT_30
           ? new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
               storage.getComponentsFactory().binarySerializerFactory,
               new PageFileIdentity(PageFileRole.INDEX_DATA, fileBaseId),
-              new PageFileIdentity(PageFileRole.INDEX_NULL_BUCKET, fileBaseId))
-          : new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage);
+              new PageFileIdentity(PageFileRole.INDEX_NULL_BUCKET, fileBaseId), formatPolicy)
+          : new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, formatPolicy,
+              storage);
       this.sbTree.setHistoryFileBaseId(this.fileBaseId);
       // User-facing diagnostics report the index's logical name, never the ie_<n> file stem.
       this.sbTree.setDisplayName(name);
@@ -215,6 +218,16 @@ public final class BTreeSingleValueIndexEngine
 
   @Override
   public void load(IndexEngineData data, @Nonnull AtomicOperation atomicOperation) {
+    load(data, atomicOperation, false);
+  }
+
+  @Override
+  public void loadForDiskOpen(IndexEngineData data, AtomicOperation atomicOperation) {
+    load(data, atomicOperation, true);
+  }
+
+  private void load(IndexEngineData data, AtomicOperation atomicOperation,
+      boolean checkDataFiles) {
     assert data.getFileBaseId() == fileBaseId
         : "engine constructed for fileBaseId " + fileBaseId + " but loaded with "
             + data.getFileBaseId();
@@ -226,6 +239,9 @@ public final class BTreeSingleValueIndexEngine
     // name, which keys no file.
     sbTree.load(AbstractStorage.indexEngineFileStem(fileBaseId), keySize + 1, sbTypes,
         new IndexMultiValuKeySerializer(), atomicOperation);
+    if (checkDataFiles) {
+      ((BTree<?>) sbTree).checkDataFileAtOpen(atomicOperation, name);
+    }
 
     // Read persisted visible count from the BTree entry point page — O(1)
     // instead of the previous O(n) visibility-filtered scan.

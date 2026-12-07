@@ -420,12 +420,23 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
     }
   }
 
+  @Nullable CollectionPositionMapBucket.PositionEntry getFilledOptimistic(
+      final long collectionPosition, final AtomicOperation atomicOperation) {
+    if (collectionPosition < 0) {
+      // The pinned lookup checks the root before rejecting a negative position.
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+    final var result = getWithStatusOptimistic(collectionPosition, atomicOperation);
+    return result.status() == CollectionPositionMapBucket.FILLED ? result.entry() : null;
+  }
+
   /**
    * Optimistic variant of {@link #getWithStatus} that uses {@code loadPageOptimistic()}
    * instead of CAS-pinned page loads. Stamps are added to the caller's
    * {@link com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope}.
    *
-   * @throws OptimisticReadFailedException on cache miss, stamp failure, or out-of-range
+   * @return the entry and its status, or NOT_EXISTENT for an out-of-range position
+   * @throws OptimisticReadFailedException if the read needs to retry under lock
    */
   @Nonnull
   CollectionPositionMapBucket.EntryWithStatus getWithStatusOptimistic(
@@ -451,7 +462,10 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
 
     final var pageView = loadPageOptimistic(atomicOperation, fileId, pageIndex);
     final var bucket = new CollectionPositionMapBucket(pageView);
-    return bucket.getEntryWithStatus(index);
+    final var result = bucket.getEntryWithStatus(index);
+    // Do not let a pointer from a changed bucket select the next page to load.
+    atomicOperation.getOptimisticReadScope().validateLastOrThrow();
+    return result;
   }
 
   /**

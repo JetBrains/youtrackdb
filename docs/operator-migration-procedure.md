@@ -9,13 +9,19 @@ of YouTrackDB and reimport it using the current one.").
 
 ## Storage layout admission
 
-This build creates storage layout 27 by default and accepts exactly layouts 27 and 28.
-Layout 28 is selected only by tests. Stored layouts 25 and 26 are rejected without
-in-place migration. Export with the release that created the database and import into a
-fresh database with the new release.
+This build creates storage layout 29 by default and accepts exactly layouts 29 and 30.
+Both layouts use a three-level free-space map. Only tests select layout 30.
+Layout 30 uses identity-owned page-file names.
 
-Both layouts use a three-level free-space map. Layout 27 is the production default.
-Layout 28 uses identity-owned page-file names and remains test-selected only.
+This build refuses to open databases with older layouts.
+Export the database with the older YouTrackDB version.
+Import the export into a fresh database with the new version.
+
+This build cannot restore a physical backup with an older layout.
+If you only have an older backup, restore it with the older YouTrackDB version first.
+Export the restored database with that version.
+Import the export with the new version.
+Create a new backup after migration.
 
 ## Convert to a different page size
 

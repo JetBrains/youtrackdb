@@ -134,7 +134,7 @@ public class PaginatedCollectionV2VerifyAndTruncateOrphansTest {
   @Test
   public void explicitFamiliesUseExactHandlesForCreateOpenPresenceAndDelete() throws IOException {
     when(mockStorage.getStorageFormat()).thenReturn(
-        StorageFormat.LAYOUT_28);
+        StorageFormat.LAYOUT_30);
     when(mockWriteCache.getId()).thenReturn(17);
     for (var dataRole : new PageFileRole[] {
         PageFileRole.CONFIG_DATA,
@@ -194,7 +194,7 @@ public class PaginatedCollectionV2VerifyAndTruncateOrphansTest {
   // Missing explicit auxiliaries use reconstruction only after both primary handles are open.
   @Test
   public void configurationReopenReconstructsOnlyMissingAuxiliaries() throws IOException {
-    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_28);
+    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
     when(mockWriteCache.getId()).thenReturn(17);
     var roles = new PageFileRole[] {PageFileRole.CONFIG_DATA, PageFileRole.CONFIG_POSITION_MAP,
         PageFileRole.CONFIG_FREE_SPACE_MAP, PageFileRole.CONFIG_DIRTY_PAGE_BIT_SET};
@@ -255,7 +255,7 @@ public class PaginatedCollectionV2VerifyAndTruncateOrphansTest {
   }
 
   private void assertRegistrationError(PageFileRole failingRole) throws IOException {
-    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_28);
+    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
     when(mockWriteCache.getId()).thenReturn(17);
     var dataRole = PageFileRole.fromCode(failingRole.kind(), 0);
     for (int code = 0; code < 4; code++) {
@@ -296,7 +296,7 @@ public class PaginatedCollectionV2VerifyAndTruncateOrphansTest {
   // Legacy configuration creation must allocate by name in data, position, free, dirty order.
   @Test
   public void legacyConfigurationAuxiliariesKeepCreationOrder() throws IOException {
-    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_27);
+    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_29);
     when(atomicOperation.addFile("config.cd", false)).thenReturn(FILE_ID);
     when(atomicOperation.addFile("config.ccm", false)).thenReturn(CPM_FILE_ID);
     when(atomicOperation.addFile("config.fcm", false)).thenReturn(FSM_FILE_ID);
@@ -341,7 +341,7 @@ public class PaginatedCollectionV2VerifyAndTruncateOrphansTest {
   @Test
   public void directAuxiliaryRenamePreservesExplicitFilesAndRenamesLegacyFiles()
       throws IOException {
-    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_28);
+    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
     when(mockWriteCache.getId()).thenReturn(17);
     for (var role : new PageFileRole[] {
         PageFileRole.POSITION_MAP, PageFileRole.FREE_SPACE_MAP, PageFileRole.DIRTY_PAGE_BIT_SET,
@@ -398,14 +398,14 @@ public class PaginatedCollectionV2VerifyAndTruncateOrphansTest {
   // Position-map construction validates the role, extension and storage format.
   @Test
   public void positionMapConstructorValidatesExplicitIdentity() {
-    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_28);
+    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
     org.junit.Assert.assertThrows(IllegalArgumentException.class,
         () -> new CollectionPositionMapV2(mockStorage, "wrong", "domain", ".cd",
             new PageFileIdentity(PageFileRole.CONFIG_DATA, 0)));
     org.junit.Assert.assertThrows(IllegalArgumentException.class,
         () -> new CollectionPositionMapV2(mockStorage, "wrong", "domain", ".wrong",
             new PageFileIdentity(PageFileRole.POSITION_MAP, 0)));
-    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_27);
+    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_29);
     org.junit.Assert.assertThrows(
         com.jetbrains.youtrackdb.internal.core.exception.StorageException.class,
         () -> new CollectionPositionMapV2(mockStorage, "wrong", "domain", ".cpm",
