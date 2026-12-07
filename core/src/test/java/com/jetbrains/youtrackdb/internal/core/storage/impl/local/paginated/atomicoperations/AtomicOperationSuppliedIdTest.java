@@ -5,6 +5,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -15,6 +16,8 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doNothing;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -38,11 +41,13 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogNoOP;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AtomicOperationIdGen;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
@@ -57,7 +62,9 @@ import java.nio.file.Files;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -105,12 +112,16 @@ public class AtomicOperationSuppliedIdTest {
   }
 
   private AtomicOperationBinaryTracking operation(ReadCache readCache, WriteCache writeCache) {
-    var op = new AtomicOperationBinaryTracking(storage, readCache, writeCache, wal, 1,
+    var op = newOperation(readCache, writeCache);
+    op.startToApplyOperations(42);
+    return op;
+  }
+
+  private AtomicOperationBinaryTracking newOperation(ReadCache readCache, WriteCache writeCache) {
+    return new AtomicOperationBinaryTracking(storage, readCache, writeCache, wal, 1,
         new AtomicOperationsSnapshot(0, 100, new LongOpenHashSet(), 0),
         new ConcurrentSkipListMap<>(), new ConcurrentSkipListMap<>(), new AtomicLong(),
         new ConcurrentSkipListMap<>(), new ConcurrentSkipListMap<>(), new AtomicLong());
-    op.startToApplyOperations(42);
-    return op;
   }
 
   private void end(AtomicOperation op) throws IOException {
@@ -712,6 +723,150 @@ public class AtomicOperationSuppliedIdTest {
       assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
       pool.clear();
     }
+  }
+
+  @Test
+  public void layout28ApplyFailureRetainsPrimaryWhenBookingReleaseFails() throws Exception {
+    assertLayout28ReleaseFailure(true);
+  }
+
+  @Test
+  public void layout28BookingReleaseFailureAfterApplyKeepsAppliedState() throws Exception {
+    assertLayout28ReleaseFailure(false);
+  }
+
+  private void assertLayout28ReleaseFailure(boolean failApply) throws Exception {
+    var executor = Executors.newCachedThreadPool();
+    var pool = new ByteBufferPool(4096);
+    wal = spy(new MemoryWriteAheadLog());
+    doReturn(new LogSequenceNumber(0, Integer.MAX_VALUE)).when(wal).getFlushedLsn();
+    // Hold back the memory WAL's inline persistence callback to observe COMMITTED distinctly.
+    doNothing().when(wal).addEventAt(any(), any());
+    when(storage.getWALInstance()).thenReturn(wal);
+    when(storage.getIdGen()).thenReturn(new AtomicOperationIdGen());
+    var operations = new AtomicOperationsTable(100, 0);
+    var manager = new AtomicOperationsManager(storage, operations);
+    when(storage.getAtomicOperationsManager()).thenReturn(manager);
+    var component = new StorageComponent(storage, "completion", ".dat", "completion", true) {
+    };
+    var disk = spy(new WOWCache(4096, false, pool, wal, new DoubleWriteLogNoOP(), 0, 10000,
+        100, diskDirectory.getRoot().toPath(), "completion", new ClosableLinkedContainer<>(1024), 1,
+        ContextConfiguration.DOUBLE_WRITE_LOG_DEFAULT_NAME, ChecksumMode.StoreAndVerify,
+        null, null, false, executor));
+    var read = spy(new LockFreeReadCache(pool, 64L * 1024 * 1024, 4096));
+    try {
+      disk.setStorageFormat(StorageFormat.LAYOUT_28);
+      disk.loadRegisteredFiles();
+      disk.pauseBackgroundFlush();
+      var op = spy(newOperation(read, disk));
+      manager.acquireExclusiveLockTillOperationComplete(op, component);
+
+      long segment = wal.activeSegment();
+      var files = new PageFileIdentity[failApply ? 2 : 1];
+      var ids = new long[files.length];
+      var cleanup = new IllegalStateException("booking release");
+      var releases = new AtomicInteger();
+      var cancelled = new String[2];
+      for (int i = 0; i < cancelled.length; i++) {
+        var identity = new PageFileIdentity(PageFileRole.FREE_SPACE_MAP, 900 + i);
+        var name = PageFileNames.layout28(identity);
+        cancelled[i] = name;
+        doAnswer(invocation -> {
+          WriteCache.FileBooking booking = (WriteCache.FileBooking) invocation.callRealMethod();
+          return new WriteCache.FileBooking(booking.fileId(), () -> {
+            booking.release().run();
+            // Fault the first of these releases, whichever booking drains first.
+            if (releases.incrementAndGet() == 1) {
+              if (!failApply) {
+                // A state check after exception delivery cannot prove this ordering.
+                assertAppliedPageAndTableState(read, disk, ids[0], operations, segment);
+              }
+              throw cleanup;
+            }
+          });
+        }).when(disk).bookFileIdWithOwnership(eq(name), any(), eq(false));
+        op.deleteFile(op.addFile(name, identity.internalId(), false, false));
+        assertEquals(Integer.valueOf(-identity.internalId()), disk.registeredFileId(name));
+      }
+
+      for (int i = 0; i < files.length; i++) {
+        files[i] = new PageFileIdentity(PageFileRole.RECORD_DATA, 910 + i);
+        ids[i] = op.addFile(PageFileNames.layout28(files[i]), files[i].internalId(), false, false);
+        var page = op.allocatePageForWrite(ids[i], 0);
+        try {
+          new PaginatedCollectionStateV2(page).setFileSize(137);
+        } finally {
+          op.releasePageFromWrite(page);
+        }
+      }
+      var apply = new IOException("second file installation");
+      var installs = new AtomicInteger();
+      if (failApply) {
+        doAnswer(invocation -> {
+          if (installs.incrementAndGet() == 2) {
+            throw apply;
+          }
+          return invocation.callRealMethod();
+        }).when(read).addFile(anyString(), anyLong(), eq(disk), anyBoolean(), any());
+      }
+
+      var freezer = AtomicOperationsManager.class.getDeclaredField("writeOperationsFreezer");
+      freezer.setAccessible(true);
+      var count = freezer.getType().getDeclaredField("operationsCount");
+      count.setAccessible(true);
+      var admissions = (LongAdder) count.get(freezer.get(manager));
+      assertEquals(0, admissions.sum());
+      manager.startToApplyOperations(op);
+      assertEquals(segment, operations.getSegmentEarliestOperationInProgress());
+      assertEquals(1, admissions.sum());
+      assertTrue(component.isExclusiveOwner());
+
+      if (failApply) {
+        assertSame(apply,
+            assertThrows(IOException.class, () -> manager.endAtomicOperation(op, null)));
+        assertArrayEquals(new Throwable[] {cleanup}, apply.getSuppressed());
+        assertEquals(2, installs.get());
+        assertTrue(disk.exists(ids[0]) != disk.exists(ids[1]));
+        assertEquals(segment, operations.getSegmentEarliestOperationInProgress());
+      } else {
+        assertSame(cleanup, assertThrows(IllegalStateException.class,
+            () -> manager.endAtomicOperation(op, null)));
+        assertEquals(0, cleanup.getSuppressed().length);
+        assertAppliedPageAndTableState(read, disk, ids[0], operations, segment);
+      }
+      for (int i = 0; i < files.length; i++) {
+        assertEquals(disk.exists(ids[i]) ? Integer.valueOf(files[i].internalId()) : null,
+            disk.registeredFileId(PageFileNames.layout28(files[i])));
+      }
+      assertEquals(2, releases.get());
+      for (var name : cancelled) {
+        assertNull(disk.registeredFileId(name));
+      }
+      assertFalse(component.isExclusiveOwner());
+      verify(op).deactivate();
+      assertEquals(0, admissions.sum());
+    } finally {
+      read.deleteStorage(disk);
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+      pool.clear();
+    }
+  }
+
+  private static void assertAppliedPageAndTableState(ReadCache read, WriteCache disk,
+      long id, AtomicOperationsTable operations, long segment) {
+    try {
+      var page = read.loadForRead(id, 0, disk, true);
+      try {
+        assertEquals(137, new PaginatedCollectionStateV2(page).getFileSize());
+      } finally {
+        read.releaseFromRead(page);
+      }
+    } catch (IOException e) {
+      throw new AssertionError("Could not read the applied page", e);
+    }
+    assertEquals(-1, operations.getSegmentEarliestOperationInProgress());
+    assertEquals(segment, operations.getSegmentEarliestNotPersistedOperation());
   }
 
   private static void initStatePage(AtomicOperation op, long id) throws IOException {
