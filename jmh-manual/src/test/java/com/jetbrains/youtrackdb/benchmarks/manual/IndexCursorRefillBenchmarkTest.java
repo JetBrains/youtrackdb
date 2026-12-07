@@ -19,8 +19,10 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -111,12 +113,10 @@ public class IndexCursorRefillBenchmarkTest {
           List.of(Outcome.SUCCESS));
       assertEquals("Warmup must not print a report", List.of(), reports.lines());
 
-      runReaders(state, IterationType.MEASUREMENT,
+      var totals = runReaders(state, IterationType.MEASUREMENT,
           List.of(Outcome.SUCCESS, Outcome.FALLBACK_VALIDATION),
           List.of(Outcome.SUCCESS, Outcome.SUCCESS, Outcome.LOCKED_FILE_NOT_READY));
-      var expected = expectedReport(2,
-          List.of(Outcome.SUCCESS, Outcome.SUCCESS, Outcome.SUCCESS,
-              Outcome.FALLBACK_VALIDATION, Outcome.LOCKED_FILE_NOT_READY));
+      var expected = expectedReport(2, totals);
       assertEquals("Measurement must print one report with both readers and their exact deltas",
           List.of(expected), reports.lines());
     }
@@ -138,23 +138,22 @@ public class IndexCursorRefillBenchmarkTest {
         assertEquals(51, new IndexCursorRefillBenchmark().left51(state, reader, control));
         RefillOutcomeCounters.record(Outcome.SUCCESS);
       }
-      assertEquals(List.of(expectedReport(1, List.of())), reports.lines());
+      assertEquals(List.of(expectedReport(1, Map.of())), reports.lines());
     }
     assertFalse(Files.exists(state.directory));
   }
 
-  private static String expectedReport(int readers, List<Outcome> outcomes) {
+  private static String expectedReport(int readers, Map<Outcome, Long> totals) {
     var expected = new StringBuilder("writer commits/s=0.000 | readers=")
         .append(readers).append(" | reader refills:");
     for (var outcome : Outcome.values()) {
-      long count = outcomes.stream().filter(observed -> observed == outcome).count();
-      expected.append(' ').append(outcome).append('=').append(count);
+      expected.append(' ').append(outcome).append('=').append(totals.getOrDefault(outcome, 0L));
     }
     return expected.toString();
   }
 
-  private static void runReaders(Fixture state, IterationType type, List<Outcome> firstOutcomes,
-      List<Outcome> secondOutcomes) throws Exception {
+  private static Map<Outcome, Long> runReaders(Fixture state, IterationType type,
+      List<Outcome> firstOutcomes, List<Outcome> secondOutcomes) throws Exception {
     state.setup(params(2));
     var seededDirectory = state.directory;
     var benchmark = new IndexCursorRefillBenchmark();
@@ -163,19 +162,21 @@ public class IndexCursorRefillBenchmarkTest {
     var params = iteration(type);
     // The fixture owner is not a reader. Its counts must not appear in the report.
     RefillOutcomeCounters.record(Outcome.FALLBACK_LOCAL_CHANGES);
+    var totals = new EnumMap<Outcome, Long>(Outcome.class);
     try (var pool = Executors.newFixedThreadPool(2)) {
       var first = pool.submit(
           () -> runReader(state, benchmark, control, barrier, params, firstOutcomes, true));
       var second = pool.submit(
           () -> runReader(state, benchmark, control, barrier, params, secondOutcomes, false));
-      assertEquals(51L, first.get().longValue());
-      assertEquals(51L, second.get().longValue());
+      totals.putAll(first.get());
+      second.get().forEach((outcome, count) -> totals.merge(outcome, count, Long::sum));
     }
     assertEquals("Readers must share the one seeded database", seededDirectory, state.directory);
     assertFalse(Files.exists(seededDirectory));
+    return totals;
   }
 
-  private static long runReader(Fixture state, IndexCursorRefillBenchmark benchmark,
+  private static Map<Outcome, Long> runReader(Fixture state, IndexCursorRefillBenchmark benchmark,
       Control control, CyclicBarrier barrier, IterationParams params, List<Outcome> outcomes,
       boolean first) throws Exception {
     RefillOutcomeCounters.record(Outcome.SUCCESS);
@@ -189,8 +190,14 @@ public class IndexCursorRefillBenchmarkTest {
         control.startMeasurement = true;
       }
       barrier.await(HANG_GUARD_MINUTES, TimeUnit.MINUTES);
-      long count = benchmark.left51(state, reader, control);
-      outcomes.forEach(RefillOutcomeCounters::record);
+      // Sample only this scan on its reader thread, apart from the injected outcomes.
+      var expected = snapshotRefillCounts();
+      assertEquals(51, benchmark.left51(state, reader, control));
+      expected.replaceAll((outcome, baseline) -> RefillOutcomeCounters.count(outcome) - baseline);
+      for (var outcome : outcomes) {
+        RefillOutcomeCounters.record(outcome);
+        expected.merge(outcome, 1L, Long::sum);
+      }
       barrier.await(HANG_GUARD_MINUTES, TimeUnit.MINUTES);
       if (first) {
         control.stopMeasurement = true;
@@ -203,8 +210,16 @@ public class IndexCursorRefillBenchmarkTest {
         RefillOutcomeCounters.record(Outcome.SUCCESS);
       }
       // The second reader samples in teardown without a call after stop.
-      return count;
+      return expected;
     }
+  }
+
+  private static Map<Outcome, Long> snapshotRefillCounts() {
+    var counts = new EnumMap<Outcome, Long>(Outcome.class);
+    for (var outcome : Outcome.values()) {
+      counts.put(outcome, RefillOutcomeCounters.count(outcome));
+    }
+    return counts;
   }
 
   @Test

@@ -400,6 +400,9 @@ public interface AtomicOperation {
    */
   boolean hasChangesForPage(long fileId, long pageIndex);
 
+  /** Returns whether this operation added, deleted, or reused the file. */
+  boolean hasFileLifecycleChange(long fileId);
+
   /**
    * Returns the optimistic read scope for accumulating page stamps during multi-page
    * optimistic reads. The scope is reused across attempts within the same operation.

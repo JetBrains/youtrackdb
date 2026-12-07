@@ -123,6 +123,12 @@ public class CellBTreeSingleValueDefaultTest {
     }
 
     @Override
+    public Stream<RawPair<String, RID>> iterateEntriesMajorLocked(
+        String key, boolean inclusive, boolean ascending, @Nonnull AtomicOperation op) {
+      return Stream.empty();
+    }
+
+    @Override
     public void acquireAtomicExclusiveLock(@Nonnull AtomicOperation op) {
     }
 

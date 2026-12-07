@@ -43,6 +43,9 @@ import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.Bi
 import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailedException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters.Outcome;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
@@ -60,6 +63,7 @@ import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -103,6 +107,7 @@ import javax.annotation.Nullable;
  */
 public final class BTree<K> extends StorageComponent implements CellBTreeSingleValue<K> {
 
+  private static final int FORWARD_REFILL_PAGE_LIMIT = 8;
   private static final int SPLITERATOR_CACHE_SIZE =
       GlobalConfiguration.INDEX_CURSOR_PREFETCH_SIZE.getValueAsInteger();
   // Cached per-instance in create()/load() instead of reading from
@@ -148,6 +153,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   }
 
   private final FormatPolicy formatPolicy;
+  private final boolean lockedForwardRefills;
 
   public BTree(
       @Nonnull final String name,
@@ -161,6 +167,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
       FormatPolicy formatPolicy, AbstractStorage storage) {
     super(storage, name, dataFileExtension, name + dataFileExtension, true);
     this.formatPolicy = formatPolicy;
+    this.lockedForwardRefills = false;
     this.dataIdentity = null;
     this.nullIdentity = null;
     acquireExclusiveLock();
@@ -195,6 +202,14 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   public BTree(String name, String dataFileExtension, String nullFileExtension,
       AbstractStorage storage, BinarySerializerFactory serializerFactory,
       PageFileIdentity dataIdentity, PageFileIdentity nullIdentity, FormatPolicy formatPolicy) {
+    this(name, dataFileExtension, nullFileExtension, storage, serializerFactory, dataIdentity,
+        nullIdentity, formatPolicy, false);
+  }
+
+  public BTree(String name, String dataFileExtension, String nullFileExtension,
+      AbstractStorage storage, BinarySerializerFactory serializerFactory,
+      PageFileIdentity dataIdentity, PageFileIdentity nullIdentity, FormatPolicy formatPolicy,
+      boolean lockedForwardRefills) {
     super(storage, name, dataFileExtension,
         dataIdentity == null ? name + dataFileExtension : PageFileNames.layout28(dataIdentity),
         true);
@@ -204,6 +219,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     this.dataIdentity = dataIdentity;
     this.nullIdentity = nullIdentity;
     this.formatPolicy = formatPolicy;
+    this.lockedForwardRefills = lockedForwardRefills;
     acquireExclusiveLock();
     try {
       this.serializerFactory = serializerFactory;
@@ -2509,6 +2525,18 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         atomicOperation);
   }
 
+  /** Creates a locked cursor for a statistics build. */
+  @Override
+  public Stream<RawPair<K, RID>> iterateEntriesMajorLocked(
+      K key, boolean inclusive, boolean ascSortOrder, AtomicOperation op) {
+    if (!ascSortOrder) {
+      return StreamSupport.stream(iterateEntriesMajorDesc(key, inclusive, op), false);
+    }
+    key = keySerializer.preprocess(serializerFactory, key, (Object[]) keyTypes);
+    return StreamSupport.stream(new SpliteratorForward<>(this,
+        enhanceCompositeKeyMajorAsc(key, inclusive), null, inclusive, false, op, true), false);
+  }
+
   /**
    * Creates a forward cursor for a statistics build. The guard runs under the shared lock at
    * the first fetch and every refill, but not while the cursor returns buffered entries.
@@ -3339,7 +3367,12 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   }
 
   void fetchNextForwardCachePortion(SpliteratorForward<K> iter,
-      @Nonnull AtomicOperation atomicOperation) {
+      AtomicOperation atomicOperation, boolean lockedScan) {
+    var outcome = tryForwardCachePortion(iter, atomicOperation, lockedScan);
+    RefillOutcomeCounters.record(outcome);
+    if (outcome == Outcome.SUCCESS) {
+      return;
+    }
     prepareForwardCacheFetch(iter);
     try {
       fetchForwardCachePortionInner(iter, atomicOperation);
@@ -3348,8 +3381,206 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     }
   }
 
+  private Outcome tryForwardCachePortion(SpliteratorForward<K> iter, AtomicOperation op,
+      boolean lockedScan) {
+    if (lockedScan || lockedForwardRefills) {
+      return Outcome.LOCKED_SCAN_POLICY;
+    }
+    if (!op.isActive()) {
+      return Outcome.LOCKED_NO_ACTIVE_OPERATION;
+    }
+    if (!readCache.supportsOptimisticReads()) {
+      return Outcome.LOCKED_UNSUPPORTED_CACHE;
+    }
+    var scope = op.getOptimisticReadScope();
+    if (scope.isAttemptActive()) {
+      return Outcome.LOCKED_NESTED_ATTEMPT;
+    }
+    long id = fileId;
+    if (id == 0 || op.hasFileLifecycleChange(id)) {
+      return Outcome.LOCKED_FILE_NOT_READY;
+    }
+    if (isExclusiveOwner()) {
+      return Outcome.LOCKED_EXCLUSIVE_TREE_LOCK;
+    }
+
+    var binding = fileStates;
+    BTreeFileStates.File file = null;
+    Snapshot before = null;
+    if (formatPolicy == FormatPolicy.LAZY_PAGES) {
+      if (binding == null) {
+        return Outcome.LOCKED_FILE_NOT_READY;
+      }
+      file = binding.data();
+      before = file.snapshot();
+      if (file.id() != id || file.state(before) != State.INITIALISED) {
+        return Outcome.LOCKED_FILE_NOT_READY;
+      }
+    }
+
+    scope.beginAttempt(getApplyPhaseEpoch());
+    CursorContinuation next;
+    try {
+      next = scanForwardOptimistic(iter, op, scope, id);
+      scope.validateOrThrow();
+      // Binding checks do not cover the apply-to-publication interval in YTDB-1915.
+      if (file != null && (binding != fileStates || before != file.snapshot())) {
+        return Outcome.FALLBACK_VALIDATION;
+      }
+      recordOptimisticAccesses(scope);
+    } catch (RefillRejected rejected) {
+      return rejected.outcome;
+    } catch (RuntimeException | AssertionError rejected) {
+      // Replay on the locked path to report errors from the actual operation view.
+      return Outcome.FALLBACK_VALIDATION;
+    } finally {
+      scope.endAttempt();
+    }
+
+    iter.publishStagedBatch(next);
+    return Outcome.SUCCESS;
+  }
+
+  private static final class RefillRejected extends RuntimeException {
+
+    private static final RefillRejected LOCAL_CHANGES =
+        new RefillRejected(Outcome.FALLBACK_LOCAL_CHANGES);
+    private static final RefillRejected READ_LIMIT =
+        new RefillRejected(Outcome.FALLBACK_PAGE_READ_LIMIT);
+
+    private final Outcome outcome;
+
+    private RefillRejected(Outcome outcome) {
+      super(null, null, false, false);
+      this.outcome = outcome;
+    }
+  }
+
+  private CursorContinuation scanForwardOptimistic(SpliteratorForward<K> iter, AtomicOperation op,
+      OptimisticReadScope scope, long id) {
+    var page = iter.stagingPage();
+    var batch = iter.stageBatch();
+    var previous = iter.getContinuation();
+    var next = previous;
+    long pageIndex = previous == null ? ROOT_INDEX : previous.pageIndex();
+    boolean checkingHint = previous != null;
+    boolean seeking = true;
+    K seekKey = iter.getFromKey();
+    int depth = 0;
+    for (;;) {
+      // Only keyed root descent counts toward the same depth limit as findBucket.
+      if (!checkingHint && seeking && seekKey != null && ++depth > MAX_PATH_LENGTH) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+      if (scope.count() == FORWARD_REFILL_PAGE_LIMIT) {
+        throw RefillRejected.READ_LIMIT;
+      }
+      if (pageIndex < ROOT_INDEX || pageIndex > Integer.MAX_VALUE) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+      if (op.hasChangesForPage(id, pageIndex)) {
+        throw RefillRejected.LOCAL_CHANGES;
+      }
+      var source = recordOptimisticPage(scope, id, pageIndex);
+      page.readHeader(source, scope);
+
+      int slot = 0;
+      if (checkingHint) {
+        checkingHint = false;
+        if (!matchesForwardHint(page, source, scope, previous)) {
+          seekKey = keySerializer.deserializeNativeObject(serializerFactory, previous.key(), 0);
+          pageIndex = ROOT_INDEX;
+          continue;
+        }
+        slot = previous.itemIndex();
+        seeking = false;
+      } else if (seeking) {
+        int found = seekKey == null ? -1 : findForwardSlot(page, source, scope, seekKey);
+        int insertion = forwardStartSlot(found, true);
+        if (!page.leaf) {
+          boolean right = found >= 0 || insertion == page.size;
+          pageIndex = page.child(source, scope, Math.min(insertion, page.size - 1), right);
+          continue;
+        }
+        slot = forwardStartSlot(found, previous == null && iter.isFromKeyInclusive());
+        seeking = false;
+      } else if (!page.leaf) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+
+      int firstSlot = slot;
+      boolean reachedBound = false;
+      for (; slot < page.size && batch.size() < SPLITERATOR_CACHE_SIZE; slot++) {
+        page.readKey(source, scope, slot, keySerializer, serializerFactory);
+        var key = page.key(keySerializer, serializerFactory);
+        if (pastForwardBound(iter, key)) {
+          reachedBound = true;
+          break;
+        }
+        batch.add(new RawPair<>(key, page.value()));
+      }
+      if (slot != firstSlot) {
+        // The bound probe overwrites the scratch holding the last accepted key.
+        if (reachedBound) {
+          page.readKey(source, scope, slot - 1, keySerializer, serializerFactory);
+        }
+        next = new CursorContinuation((int) pageIndex, slot, page.anchor());
+      }
+      if (reachedBound || batch.size() >= SPLITERATOR_CACHE_SIZE) {
+        return next;
+      }
+      pageIndex = page.rightSibling();
+      if (pageIndex == -1) {
+        return next;
+      }
+    }
+  }
+
+  private boolean matchesForwardHint(CellBTreeSingleValueBucketV3.CursorPage page,
+      ByteBuffer source, OptimisticReadScope scope, CursorContinuation previous) {
+    int anchorSlot = previous.itemIndex() - 1;
+    if (!page.leaf || anchorSlot < 0 || anchorSlot >= page.size) {
+      return false;
+    }
+    page.readKey(source, scope, anchorSlot, keySerializer, serializerFactory);
+    return page.matches(previous.key());
+  }
+
+  private int findForwardSlot(CellBTreeSingleValueBucketV3.CursorPage page,
+      ByteBuffer source, OptimisticReadScope scope, K seekKey) {
+    int low = 0;
+    int high = page.size - 1;
+    while (low <= high) {
+      int mid = (low + high) >>> 1;
+      page.readKey(source, scope, mid, keySerializer, serializerFactory);
+      var key = page.key(keySerializer, serializerFactory);
+      int cmp = comparator.compare(key, seekKey);
+      if (cmp < 0) {
+        low = mid + 1;
+      } else if (cmp > 0) {
+        high = mid - 1;
+      } else {
+        return mid;
+      }
+    }
+    return -low - 1;
+  }
+
+  private static int forwardStartSlot(int found, boolean inclusive) {
+    return found < 0 ? -found - 1 : inclusive ? found : found + 1;
+  }
+
+  private boolean pastForwardBound(SpliteratorForward<K> iter, K key) {
+    if (iter.getToKey() == null) {
+      return false;
+    }
+    int cmp = comparator.compare(key, iter.getToKey());
+    return iter.isToKeyInclusive() ? cmp > 0 : cmp >= 0;
+  }
+
   void fetchNextForwardCachePortionForHistogram(SpliteratorForward<K> iter,
       AtomicOperation atomicOperation, Runnable readGuard) {
+    RefillOutcomeCounters.record(Outcome.LOCKED_SCAN_POLICY);
     acquireSharedLock();
     try {
       readGuard.run();
@@ -3407,12 +3638,8 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     var key = continuation == null ? iter.getFromKey()
         : keySerializer.deserializeNativeObject(serializerFactory, continuation.key(), 0);
     var position = findBucket(key, atomicOperation);
-    int itemIndex = position.getItemIndex();
-    if (itemIndex < 0) {
-      itemIndex = -itemIndex - 1;
-    } else if (continuation != null || !iter.isFromKeyInclusive()) {
-      itemIndex++;
-    }
+    int itemIndex = forwardStartSlot(position.getItemIndex(),
+        continuation == null && iter.isFromKeyInclusive());
     readKeysFromBucketsForward(atomicOperation, iter, (int) position.getPageIndex(), itemIndex,
         null);
   }
@@ -3447,12 +3674,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         for (; itemIndex < bucketSize && cache.size() < SPLITERATOR_CACHE_SIZE; itemIndex++) {
           @SuppressWarnings("ObjectAllocationInLoop")
           var entry = bucket.getEntry(itemIndex, keySerializer, serializerFactory);
-          if (iter.getToKey() != null) {
-            int comparison = comparator.compare(entry.key, iter.getToKey());
-            if (iter.isToKeyInclusive() ? comparison > 0 : comparison >= 0) {
-              reachedBound = true;
-              break;
-            }
+          if (pastForwardBound(iter, entry.key)) {
+            reachedBound = true;
+            break;
           }
 
           //noinspection ObjectAllocationInLoop

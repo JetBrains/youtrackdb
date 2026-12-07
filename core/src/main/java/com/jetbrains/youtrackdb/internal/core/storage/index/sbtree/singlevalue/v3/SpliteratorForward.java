@@ -26,8 +26,11 @@ sealed class SpliteratorForward<K> implements Spliterator<RawPair<K, RID>>
   private CursorContinuation continuation;
 
   private final AtomicOperation atomicOperation;
+  private final boolean lockedScan;
+  private CellBTreeSingleValueBucketV3.CursorPage stagingPage;
 
-  private final List<RawPair<K, RID>> dataCache = new ArrayList<>();
+  private List<RawPair<K, RID>> dataCache = new ArrayList<>();
+  private List<RawPair<K, RID>> stagedBatch;
   private Iterator<RawPair<K, RID>> cacheIterator = Collections.emptyIterator();
 
   SpliteratorForward(
@@ -36,7 +39,13 @@ sealed class SpliteratorForward<K> implements Spliterator<RawPair<K, RID>>
       final K toKey,
       final boolean fromKeyInclusive,
       final boolean toKeyInclusive, AtomicOperation atomicOperation) {
-    btree = BTree;
+    this(BTree, fromKey, toKey, fromKeyInclusive, toKeyInclusive, atomicOperation, false);
+  }
+
+  SpliteratorForward(BTree<K> tree, K fromKey, K toKey, boolean fromKeyInclusive,
+      boolean toKeyInclusive, AtomicOperation atomicOperation, boolean lockedScan) {
+    btree = tree;
+    this.lockedScan = lockedScan;
     this.fromKey = fromKey;
     this.toKey = toKey;
 
@@ -71,7 +80,30 @@ sealed class SpliteratorForward<K> implements Spliterator<RawPair<K, RID>>
   }
 
   void fetchNextCachePortion(BTree<K> tree, AtomicOperation op) {
-    tree.fetchNextForwardCachePortion(this, op);
+    tree.fetchNextForwardCachePortion(this, op, lockedScan);
+  }
+
+  List<RawPair<K, RID>> stageBatch() {
+    if (stagedBatch == null) {
+      stagedBatch = new ArrayList<>();
+    } else {
+      stagedBatch.clear();
+    }
+    return stagedBatch;
+  }
+
+  CellBTreeSingleValueBucketV3.CursorPage stagingPage() {
+    if (stagingPage == null) {
+      stagingPage = new CellBTreeSingleValueBucketV3.CursorPage();
+    }
+    return stagingPage;
+  }
+
+  void publishStagedBatch(CursorContinuation next) {
+    var previous = dataCache;
+    dataCache = stagedBatch;
+    stagedBatch = previous;
+    continuation = next;
   }
 
   static final class Guarded<K> extends SpliteratorForward<K> {

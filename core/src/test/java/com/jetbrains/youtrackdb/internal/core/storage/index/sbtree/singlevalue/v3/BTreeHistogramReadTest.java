@@ -29,6 +29,8 @@ import com.jetbrains.youtrackdb.internal.core.index.IndexesSnapshot;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.impl.index.IndexMultiValuKeySerializer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters.Outcome;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
@@ -274,7 +276,7 @@ public class BTreeHistogramReadTest {
       var checks = new AtomicInteger();
       var queryReader = spy(op);
       var guardedReader = spy(op);
-      try (var queryStream = tree.iterateEntriesMajor(start, true, true, queryReader);
+      try (var queryStream = tree.iterateEntriesMajorLocked(start, true, true, queryReader);
           var guardedStream = tree.iterateEntriesMajorForHistogram(start, true, guardedReader,
               countingGuard(checks))) {
         var queryCursor = queryStream.spliterator();
@@ -292,6 +294,7 @@ public class BTreeHistogramReadTest {
 
         doThrow(cause).when(queryReader).loadPageForRead(eq(tree.getFileId()), anyLong());
         failPageLoadAfterCheck(guardedReader, cause, checks, 2);
+        long before = RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY);
         var queryFailure = assertReadFailure(() -> queryCursor.tryAdvance(row -> {
           throw new AssertionError("The failed query refill returned a row");
         }), cause);
@@ -300,6 +303,7 @@ public class BTreeHistogramReadTest {
           throw new AssertionError("The failed guarded refill returned a row");
         }), cause);
         assertThat(guardedFailure).hasMessage(queryFailure.getMessage());
+        assertThat(RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY) - before).isEqualTo(2);
       }
     });
   }

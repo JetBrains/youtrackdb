@@ -20,6 +20,8 @@ import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.impl.index.IndexMultiValuKeySerializer;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters.Outcome;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
@@ -512,13 +514,17 @@ public class BTreeReadMethodsTest {
                 int start = bucket.size() - batchesOnLeaf * batch;
                 var keys = forward ? ascending : ascending.reversed();
                 String first = keys.get(start);
-                var cursor = tree.iterateEntriesBetween(forward ? first : null, true,
-                    forward ? null : first, true, forward, reader).spliterator();
+                var cursor = (forward ? tree.iterateEntriesMajorLocked(first, true, true, reader)
+                    : tree.iterateEntriesBetween(null, true, first, true, false, reader))
+                    .spliterator();
                 assertThat(takeKeys(cursor, batch))
                     .containsExactlyElementsOf(keys.subList(start, start + batch));
                 pages.clear();
+                long before = RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY);
                 assertThat(takeKeys(cursor, batch))
                     .containsExactlyElementsOf(keys.subList(start + batch, start + 2 * batch));
+                assertThat(RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY) - before)
+                    .isEqualTo(forward ? 1L : 0L);
                 assertThat(pages).containsExactlyElementsOf(
                     batchesOnLeaf == 1 ? List.of(page, sibling) : List.of(page));
               }
@@ -661,11 +667,14 @@ public class BTreeReadMethodsTest {
             }).doAnswer(call -> op.loadPageForRead(tree.getFileId(), sibling))
                 .when(reader).loadPageForRead(eq(tree.getFileId()), eq(sibling));
             String first = keys.get(start);
-            var cursor = tree.iterateEntriesBetween(forward ? first : null, true,
-                forward ? null : first, true, forward, reader).spliterator();
+            var cursor = (forward ? tree.iterateEntriesMajorLocked(first, true, true, reader)
+                : tree.iterateEntriesBetween(null, true, first, true, false, reader)).spliterator();
+            long before = RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY);
             var delivered = new ArrayList<String>();
             assertThatThrownBy(() -> cursor.tryAdvance(pair -> delivered.add(pair.first())))
                 .hasCause(failure);
+            assertThat(RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY) - before)
+                .isEqualTo(forward ? 1L : 0L);
             assertThat(delivered).isEmpty();
             assertThat(takeKeys(cursor, keys.size() + 1)).as("keys after failed first refill")
                 .containsExactlyElementsOf(keys.subList(start, keys.size()));

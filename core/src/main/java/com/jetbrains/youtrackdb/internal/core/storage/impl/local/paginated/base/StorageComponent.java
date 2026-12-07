@@ -44,6 +44,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -682,7 +683,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     assert pageIndex >= 0 && pageIndex <= Integer.MAX_VALUE
         : "pageIndex out of int range: " + pageIndex;
 
-    atomicOperation.getOptimisticReadScope().checkFailed();
+    final var scope = atomicOperation.getOptimisticReadScope();
+    scope.checkFailed();
 
     // If the current transaction has uncommitted WAL changes for this page,
     // the optimistic path would return stale committed data. Force fallback.
@@ -691,6 +693,16 @@ public abstract class StorageComponent extends SharedResourceAbstract {
           .failure(OptimisticReadFailureCounters.Cause.LOCAL_CHANGES);
     }
 
+    final var buffer = recordOptimisticPage(scope, fileId, pageIndex);
+    int recorded = scope.count() - 1;
+    final var frame = scope.getFrame(recorded);
+    return new PageView(buffer, frame, scope.getStamp(recorded), scope.getEntry(recorded));
+  }
+
+  /** Records an unpinned page and returns its buffer. The caller checks local page changes. */
+  protected ByteBuffer recordOptimisticPage(
+      OptimisticReadScope scope, long fileId, long pageIndex) {
+    scope.checkFailed();
     final var entry = readCache.getCacheEntryOptimistic(fileId, pageIndex);
     final var pointer = entry == null ? null : entry.getCachePointer();
     final PageFrame frame = pointer == null ? null : pointer.getPageFrame();
@@ -710,10 +722,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
       throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.COORDINATES);
     }
 
-    final OptimisticReadScope scope = atomicOperation.getOptimisticReadScope();
     scope.record(frame, stamp, entry);
-
-    return new PageView(frame.getBuffer(), frame, stamp, entry);
+    return frame.getBuffer();
   }
 
   /**
@@ -1062,7 +1072,7 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * Records accesses for the cache entries that the outermost attempt validated.
    * The pinned read path already records accesses for pinned pages.
    */
-  private void recordOptimisticAccesses(final OptimisticReadScope scope) {
+  protected final void recordOptimisticAccesses(final OptimisticReadScope scope) {
     if (!scope.isOutermostAttempt()) {
       return;
     }

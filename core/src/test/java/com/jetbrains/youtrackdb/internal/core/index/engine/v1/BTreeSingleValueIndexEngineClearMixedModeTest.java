@@ -47,14 +47,8 @@ import org.junit.Test;
  * because {@code clear()} writes nothing to {@code getTotalDelta() /
  * getNullDelta()}.
  *
- * <p>Concurrency-contract caveat. Like the sibling tests in
- * {@link BTreeEngineHistogramBuildTest}, the Mockito fixture short-circuits
- * {@code doClearTree}: the mock tree returns {@code 0L} from {@code size()}
- * by default, so the while-loop body never runs and the per-tree exclusive
- * lock cited in the production comment of
- * {@code BTreeSingleValueIndexEngine.clear()} is not acquired here. These
- * tests pin the mechanical contract only. The lock-window race is exercised
- * by {@code BTreeSingleValueIndexEngineClearRollbackTest}.
+ * <p>The mocked tree returns zero from {@code size()}, so clear takes the tree lock
+ * but does not enter the iterate-and-remove loop.
  *
  * <p>Where to add new pin tests. This class is the canonical home for
  * mixed-mode {@code clear()} pin tests on the SV engine: mechanical holder
@@ -153,6 +147,7 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     // is skipped) and the post-doClearTree firstKey() read inside the
     // postcondition assert. verifyNoMoreInteractions below locks the full
     // interaction set on the sbTree mock.
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
     verifyNoMoreInteractions(f.sbTree);
@@ -236,6 +231,7 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     // times(1) and verifyNoMoreInteractions catch that.
     verify(f.sbTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
     verifyNoMoreInteractions(f.sbTree);
@@ -285,6 +281,7 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     // set symmetric with the holder-shape test.
     verify(f.sbTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
     verifyNoMoreInteractions(f.sbTree);
@@ -314,6 +311,7 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     assertEquals(0L, f.engine.getNullCount(f.op));
     verify(f.sbTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
     verifyNoMoreInteractions(f.sbTree);
@@ -347,6 +345,7 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     assertEquals(7L, f.engine.getNullCount(f.op));
     verify(f.sbTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
     verifyNoMoreInteractions(f.sbTree);

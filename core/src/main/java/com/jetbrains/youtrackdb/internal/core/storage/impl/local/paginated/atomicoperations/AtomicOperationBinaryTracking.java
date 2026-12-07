@@ -818,6 +818,12 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   }
 
   @Override
+  public boolean hasFileLifecycleChange(long fileId) {
+    return lifecycleFileIds != null
+        && lifecycleFileIds.contains(checkFileIdCompatibility(fileId, storageId));
+  }
+
+  @Override
   public boolean hasChangesForPage(long fileId, final long pageIndex) {
     // Intentionally skips checkIfActive() — this is called on the optimistic
     // hot path and the caller is always within an active operation context.

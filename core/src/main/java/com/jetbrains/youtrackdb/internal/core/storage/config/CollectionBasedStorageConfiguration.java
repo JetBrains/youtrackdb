@@ -218,7 +218,8 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
           new PageFileIdentity(PageFileRole.PROPERTY_DATA,
               PageFileIdentity.CONFIGURATION_COMPONENT_ID),
           new PageFileIdentity(PageFileRole.PROPERTY_NULL_BUCKET,
-              PageFileIdentity.CONFIGURATION_COMPONENT_ID));
+              PageFileIdentity.CONFIGURATION_COMPONENT_ID),
+          BTree.FormatPolicy.EAGER_PAGES, true);
     } else {
       collection =
           StorageCollectionFactory.createCollection(
@@ -231,7 +232,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
               DIRTY_PAGE_FILE_EXTENSION);
       btree =
           new BTree<>(COMPONENT_NAME, TREE_DATA_FILE_EXTENSION, TREE_NULL_FILE_EXTENSION, storage,
-              null);
+              null, null, null, BTree.FormatPolicy.EAGER_PAGES, true);
     }
     this.storage = storage;
   }

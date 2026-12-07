@@ -87,6 +87,10 @@ public interface CellBTreeSingleValue<K> {
   Stream<RawPair<K, RID>> iterateEntriesMajor(K key, boolean inclusive, boolean ascSortOrder,
       @Nonnull AtomicOperation atomicOperation);
 
+  /** Creates a cursor whose refills use the shared tree lock. */
+  Stream<RawPair<K, RID>> iterateEntriesMajorLocked(K key, boolean inclusive, boolean ascSortOrder,
+      @Nonnull AtomicOperation atomicOperation);
+
   @Nullable K firstKey(@Nonnull AtomicOperation atomicOperation);
 
   @Nullable K lastKey(@Nonnull AtomicOperation atomicOperation);
