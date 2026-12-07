@@ -64,6 +64,8 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -742,18 +744,34 @@ public class IndexHistogramDurabilityTest {
 
   @Test
   public void saveWaitingForStatisticsManagerLockWritesPostClearImage() throws Exception {
+    saveWaitingForStatisticsManagerLock(false);
+  }
+
+  @Test
+  public void firstSaveWaitingForStatisticsManagerLockKeepsClearedFilePageFree() throws Exception {
+    saveWaitingForStatisticsManagerLock(true);
+  }
+
+  private void saveWaitingForStatisticsManagerLock(boolean firstSave) throws Exception {
     var dbName = "saveWaitingForStatisticsManagerLock";
     var config = YouTrackDBConfig.builder()
         .addGlobalConfigurationParameter(
             GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL, Integer.MAX_VALUE)
         .build();
     ytdb.create(dbName, DatabaseType.DISK, config, ADMIN, ADMIN_PWD, "admin");
+    Path path;
     try (var session = ytdb.open(dbName, ADMIN, ADMIN_PWD)) {
       createSchemaAndData(session, 2);
       var engine = (BTreeIndexEngine) IndexEngineTestSupport.engine(session, "TestClassvalIdx");
       var manager = engine.getHistogramManager();
       manager.setBackgroundExecutor(null);
-      manager.flushIfDirtyOrFail();
+      var storage = (DiskStorage) session.getStorage();
+      var writes = storage.getWriteCache();
+      path = storage.getStoragePath()
+          .resolve(writes.nativeFileNameById(writes.fileIdByName(manager.getFullName())));
+      if (!firstSave) {
+        manager.flushIfDirtyOrFail();
+      }
       manager.setDirtyMutationsForTest(3);
 
       Worker save;
@@ -770,18 +788,23 @@ public class IndexHistogramDurabilityTest {
             manager.getDirtyMutations());
         session.getStorage()
             .clearIndex(IndexEngineTestSupport.externalIdentifier(session, "TestClassvalIdx"));
-        createSchemaAndData(session, 1);
-        assertTrue("The save must have post-clear work to write", manager.getDirtyMutations() > 0);
+        if (!firstSave) {
+          createSchemaAndData(session, 1);
+          assertTrue("The save must have post-clear work to write",
+              manager.getDirtyMutations() > 0);
+        }
       } finally {
         manager.unlockExclusive();
       }
       save.result().get(10, TimeUnit.SECONDS);
-      assertEquals("The save must claim the post-clear work", 0, manager.getDirtyMutations());
+      assertEquals("The save must not retain pre-clear work", 0, manager.getDirtyMutations());
     }
 
     ytdb.internal.forceDatabaseClose(dbName);
+    assertEquals(firstSave ? 0 : DurablePage.MAX_PAGE_SIZE_BYTES, Files.size(path));
     try (var session = ytdb.open(dbName, ADMIN, ADMIN_PWD)) {
-      assertEquals(1, getHistogramManager(session, "TestClassvalIdx").getStatistics().totalCount());
+      assertEquals(firstSave ? 0 : 1,
+          getHistogramManager(session, "TestClassvalIdx").getStatistics().totalCount());
     }
   }
 

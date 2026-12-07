@@ -40,7 +40,6 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
-import com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryStorage;
 import java.io.IOException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -331,21 +330,11 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   /**
-   * Creates the .ixs file and writes an initial empty statistics page.
-   * Called by the engine during index creation.
+   * Registers the page-free .ixs file and publishes the statistics of a new index.
    */
   public void createStatsFile(AtomicOperation op) throws IOException {
     registerStatsFile(op, false);
-    var cacheEntry = allocatePageForWrite(op, fileId, 0);
-    try {
-      new HistogramStatsPage(cacheEntry).writeEmpty(serializerId);
-    } finally {
-      releasePageFromWrite(op, cacheEntry);
-    }
-
-    // Install empty snapshot in cache
-    var emptySnapshot = createEmptySnapshot();
-    cache.put(engineId, emptySnapshot);
+    cache.put(engineId, createEmptySnapshot());
   }
 
   /**
@@ -374,7 +363,7 @@ public class IndexHistogramManager extends StorageComponent {
         stats, null, 0, 0, 0, false, null, false);
     cache.put(engineId, snapshot);
 
-    // Persist the counters to the page
+    // Save the counters if they require a new page or the file already has one.
     writeSnapshotToPage(op, snapshot);
   }
 
@@ -1019,8 +1008,8 @@ public class IndexHistogramManager extends StorageComponent {
   // ---- Reset ----
 
   /**
-   * Resets all statistics after index clear/truncate. Zeroes counters,
-   * discards histogram, persists empty page to .ixs.
+   * Resets the statistics and unsaved changes after index clear or truncate.
+   * Stores an empty image only if the .ixs file already has a page.
    */
   public void resetOnClear(AtomicOperation op) throws IOException {
     lockExclusive();
@@ -1031,7 +1020,7 @@ public class IndexHistogramManager extends StorageComponent {
       }
       dirtyMutations = new AtomicLong();
 
-      if (fileId != -1) {
+      if (fileId != -1 && physicalSize(op, fileId, PhysicalReadIntent.DEFENSIVE_PRESENCE) > 0) {
         var cacheEntry = loadPageForWrite(op, fileId, 0, true);
         try {
           var page = new HistogramStatsPage(cacheEntry);
@@ -2004,9 +1993,7 @@ public class IndexHistogramManager extends StorageComponent {
       HistogramSnapshot snapshot) throws IOException {
     storage.getAtomicOperationsManager()
         .acquireExclusiveLockTillOperationComplete(op, this);
-    // Memory clear needs an initial frame. Reuse can also retain an old disk image.
-    writeSnapshotUnderLock(op, snapshot,
-        storage instanceof DirectMemoryStorage || hasRetainedStatsPage());
+    writeSnapshotUnderLock(op, snapshot, hasRetainedStatsPage());
   }
 
   private boolean hasRetainedStatsPage() {

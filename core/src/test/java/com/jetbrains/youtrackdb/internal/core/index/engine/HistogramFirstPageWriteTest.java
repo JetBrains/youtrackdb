@@ -22,6 +22,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.WalTestUtils;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AbstractPageWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
@@ -137,6 +138,111 @@ public class HistogramFirstPageWriteTest {
     assertThat(Files.size(discarded)).isEqualTo(PAGE_SIZE);
     assertColdImage("withoutWal", later);
     assertEncryption(copiedPage(withWal, source));
+  }
+
+  @Test
+  public void clearingAnUntouchedIndexKeepsItsStatisticsFileAtZeroBytes() throws Exception {
+    startManager();
+    db.create(DB, DatabaseType.DISK, "admin", "admin", "admin");
+    Path path;
+    try (var session = open(DB)) {
+      createEmptyIndex(session);
+      path = statsPath(session);
+      var storage = session.getStorage();
+      storage.clearIndex(storage.loadIndexEngine(INDEX));
+    }
+    closeManager();
+    assertThat(Files.size(path)).isZero();
+    assertColdImage(DB, EMPTY);
+  }
+
+  @Test
+  public void committedPageFreeClearResetsAndReplacesDirtyChangesWithoutPageRecords()
+      throws Exception {
+    checkPageFreeClear(false);
+  }
+
+  @Test
+  public void rolledBackPageFreeClearKeepsTheFileAtZeroBytes() throws Exception {
+    checkPageFreeClear(true);
+  }
+
+  private void checkPageFreeClear(boolean rollback) throws Exception {
+    var path = createIndex(false);
+    assertThat(Files.size(path)).isZero();
+    try (var session = open(DB)) {
+      var storage = (DiskStorage) session.getStorage();
+      var manager = manager(session);
+      session.begin();
+      session.execute("insert into Item set value = 'first'").close();
+      session.commit();
+      assertThat(manager.getStatistics().totalCount()).isOne();
+      assertThat(manager.getDirtyMutations()).isPositive();
+      var dirtyField = IndexHistogramManager.class.getDeclaredField("dirtyMutations");
+      dirtyField.setAccessible(true);
+      var oldCounter = dirtyField.get(manager);
+      long id = statsFileId(session);
+      WalTestUtils.withWalProtection(session, () -> {
+        var before = storage.getWALInstance().end();
+        long unit = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
+          engine(session).clear(storage, op);
+          assertThat(Files.size(path)).isZero();
+          if (rollback) {
+            op.rollbackInProgress();
+          }
+          return op.getCommitTs();
+        });
+        if (!rollback) {
+          var records = readWalAfter(storage, before);
+          assertAllocations(records, unit, id);
+          assertThat(records.stream().filter(AbstractPageWALRecord.class::isInstance)
+              .map(AbstractPageWALRecord.class::cast)
+              .filter(record -> record.getOperationUnitId() == unit && record.getFileId() == id))
+              .isEmpty();
+        }
+      });
+      assertImage(manager, EMPTY);
+      assertThat(manager.getDirtyMutations()).isZero();
+      assertThat(dirtyField.get(manager)).isNotSameAs(oldCounter);
+    }
+    closeManager();
+    assertThat(Files.size(path)).isZero();
+    assertColdImage(DB, EMPTY);
+  }
+
+  @Test
+  public void clearAndLaterSaveKeepTheFirstPageUntilDrop() throws Exception {
+    var path = createIndex(false);
+    assertThat(Files.size(path)).isZero();
+    try (var session = open(DB)) {
+      session.begin();
+      session.execute("insert into Item set value = 'first'").close();
+      session.commit();
+      manager(session).flushIfDirtyOrFail();
+    }
+    closeManager();
+    assertThat(Files.size(path)).isEqualTo(PAGE_SIZE);
+    try (var session = open(DB)) {
+      assertThat(manager(session).getStatistics().totalCount()).isOne();
+      var storage = session.getStorage();
+      storage.clearIndex(storage.loadIndexEngine(INDEX));
+    }
+    closeManager();
+    assertThat(Files.size(path)).isEqualTo(PAGE_SIZE);
+    assertColdImage(DB, EMPTY);
+    try (var session = open(DB)) {
+      var manager = manager(session);
+      manager.setDirtyMutationsForTest(1);
+      manager.flushIfDirtyOrFail();
+    }
+    closeManager();
+    assertThat(Files.size(path)).isEqualTo(PAGE_SIZE);
+    try (var session = open(DB)) {
+      assertImage(manager(session), EMPTY);
+      session.execute("drop index Item.value").close();
+    }
+    closeManager();
+    assertThat(path).doesNotExist();
   }
 
   @Test
@@ -307,7 +413,20 @@ public class HistogramFirstPageWriteTest {
     try (var session = open(DB)) {
       install(manager(session), image(new IndexStatistics(9, 9, 0), null, 0, 0, null, false));
       manager(session).flushIfDirtyOrFail();
-      rebuildAfterRemoval(session, true);
+      rebuildAfterRemoval(session, true, false);
+    }
+    closeManager();
+    assertThat(Files.size(path)).isEqualTo(PAGE_SIZE);
+    assertColdImage(DB, EMPTY);
+  }
+
+  @Test
+  public void clearUsesTheFirstPageRebuiltAfterSameOperationRemoval() throws Exception {
+    var path = createIndex(false);
+    try (var session = open(DB)) {
+      install(manager(session), image(new IndexStatistics(9, 9, 0), null, 0, 0, null, false));
+      manager(session).flushIfDirtyOrFail();
+      rebuildAfterRemoval(session, true, true);
     }
     closeManager();
     assertThat(Files.size(path)).isEqualTo(PAGE_SIZE);
@@ -320,15 +439,25 @@ public class HistogramFirstPageWriteTest {
     db.create(DB, DatabaseType.MEMORY, "admin", "admin", "admin");
     try (var session = open(DB)) {
       createEmptyIndex(session);
-      rebuildAfterRemoval(session, false);
-      session.getStorage().getAtomicOperationsManager().executeInsideAtomicOperation(
-          op -> manager(session).resetOnClear(op));
+      var storage = session.getStorage();
+      storage.clearIndex(storage.loadIndexEngine(INDEX));
+      session.begin();
+      for (int i = 0; i < 1000; i++) {
+        session.execute("insert into Item set value = ?", "key" + i).close();
+      }
+      session.commit();
+      var manager = manager(session);
+      manager.flushIfDirtyOrFail();
+      assertThat(manager.analyzeIndex().histogram()).isNotNull();
+      storage.clearIndex(storage.loadIndexEngine(INDEX));
+      rebuildAfterRemoval(session, false, false);
+      storage.clearIndex(storage.loadIndexEngine(INDEX));
       assertImage(manager(session), EMPTY);
     }
   }
 
-  private static void rebuildAfterRemoval(DatabaseSessionEmbedded session, boolean sameOperation)
-      throws Exception {
+  private static void rebuildAfterRemoval(DatabaseSessionEmbedded session, boolean sameOperation,
+      boolean clear) throws Exception {
     var storage = session.getStorage();
     var operations = storage.getAtomicOperationsManager();
     var manager = manager(session);
@@ -346,7 +475,11 @@ public class HistogramFirstPageWriteTest {
           op.deleteFile(id);
         }
         assertThat(manager.statsFileExists(op)).isFalse();
-        manager.createStatsFileWithCounters(op, 0, 0, 0);
+        manager.createStatsFileWithCounters(op, clear ? 4 : 0, clear ? 4 : 0, 0);
+        if (clear) {
+          assertThat(op.filledUpTo(id)).isOne();
+          manager.resetOnClear(op);
+        }
       });
     } finally {
       lock.exclusiveUnlock();

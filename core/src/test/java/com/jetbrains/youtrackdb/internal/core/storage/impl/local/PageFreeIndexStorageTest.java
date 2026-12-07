@@ -28,6 +28,7 @@ import com.jetbrains.youtrackdb.internal.core.exception.CommandInterruptedExcept
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.index.Indexes;
+import com.jetbrains.youtrackdb.internal.core.index.engine.IndexStatistics;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeMultiValueIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeSingleValueIndexEngine;
@@ -736,28 +737,76 @@ public class PageFreeIndexStorageTest {
   public void backupRestoresPageFreeIndexThenItsFirstEntry() throws Exception {
     createDatabase(DatabaseType.DISK);
     var backup = directory.newFolder().toPath();
+    var unchangedIndex = "Extra.unchanged";
+    String fullUnit;
     RID row;
     try (var session = open(DATABASE)) {
       createClass(session);
       createSingle(session);
+      // This index has no entries in either backup unit.
+      session.execute("create class Extra").close();
+      session.execute("create property Extra.unchanged STRING").close();
+      session.execute("create index Extra.unchanged on Extra (unchanged) NOTUNIQUE").close();
       assertIndex(session, SINGLE, 5, "backed up", List.of(), 0, 0, 0, 0);
-      session.getStorage().backup(backup);
+      fullUnit = session.getStorage().fullBackup(backup);
     }
     db.restore("restoredEmpty", backup.toString());
+    Path emptySingle;
+    Path emptyUnchanged;
     try (var restored = open("restoredEmpty")) {
       assertIndex(restored, SINGLE, 5, "backed up", List.of(), 0, 0, 0, 0);
+      emptySingle = statisticsFilePath(restored, SINGLE);
+      emptyUnchanged = statisticsFilePath(restored, unchangedIndex);
+    }
+    db.internal.forceDatabaseClose("restoredEmpty");
+    assertThat(Files.size(emptySingle)).isZero();
+    assertThat(Files.size(emptyUnchanged)).isZero();
+    try (var restored = open("restoredEmpty")) {
+      assertNewIndexStatistics(restored, SINGLE);
+      assertNewIndexStatistics(restored, unchangedIndex);
     }
     try (var session = open(DATABASE)) {
       session.begin();
       row = insert(session, "single", "backed up");
       session.commit();
       assertIndex(session, SINGLE, 5, "backed up", List.of(row), 1, 0, 2, 0);
-      session.getStorage().backup(backup);
+      // This empty index exists only in the incremental unit, not in the full backup.
+      session.execute("create property Extra.value STRING").close();
+      session.execute("create index Extra.value on Extra (value) NOTUNIQUE").close();
+      assertThat(session.getStorage().backup(backup)).endsWith("-1-" + DATABASE + ".ibu");
+      assertThat(backup.resolve(fullUnit)).exists();
     }
     db.restore("restoredFilled", backup.toString());
+    Path incrementalOnly;
+    Path inBothUnits;
     try (var restored = open("restoredFilled")) {
       assertIndex(restored, SINGLE, 5, "backed up", List.of(row), 1, 0, 2, 0);
+      incrementalOnly = statisticsFilePath(restored, "Extra.value");
+      inBothUnits = statisticsFilePath(restored, unchangedIndex);
     }
+    db.internal.forceDatabaseClose("restoredFilled");
+    assertThat(Files.size(incrementalOnly)).isZero();
+    assertThat(Files.size(inBothUnits))
+        .as("statistics file size for %s after restoring the backup chain", unchangedIndex)
+        .isZero();
+    try (var restored = open("restoredFilled")) {
+      assertNewIndexStatistics(restored, "Extra.value");
+      assertNewIndexStatistics(restored, unchangedIndex);
+    }
+  }
+
+  private static Path statisticsFilePath(DatabaseSessionEmbedded session, String index)
+      throws Exception {
+    var manager = engine(session, index).getHistogramManager();
+    var id = session.getStorage().getWriteCache().fileIdByName(manager.getFullName());
+    return dataFile(session, index, id).path();
+  }
+
+  private static void assertNewIndexStatistics(DatabaseSessionEmbedded session, String index)
+      throws Exception {
+    var manager = engine(session, index).getHistogramManager();
+    assertThat(manager.getStatistics()).isEqualTo(new IndexStatistics(0, 0, 0));
+    assertThat(manager.getHistogram()).isNull();
   }
 
   @Test
