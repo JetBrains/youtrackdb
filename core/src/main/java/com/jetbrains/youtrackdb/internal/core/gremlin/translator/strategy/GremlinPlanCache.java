@@ -373,6 +373,15 @@ public final class GremlinPlanCache
     }
     var list = template instanceof GremlinTranslationTemplate.Translate translated
         && translated.runtimeRidList() != null && translated.runtimeRidList().listLength() > 0;
+    if (list && translationLists.limit > 0
+        && translationLists.count.get() >= translationLists.limit) {
+      // Skip compute for a new list when the share is full.
+      // Use compute to replace a resident list entry.
+      var previous = translationCache.getIfPresent(shapeKey);
+      if (previous == null || !previous.list) {
+        return valid(previous, db, scope) ? previous.value : null;
+      }
+    }
     if (!list || translationLists.limit > 0) {
       var entry = new Entry<>(template, scope.generation, scope.view, false, list);
       translationCache.asMap().compute(shapeKey,

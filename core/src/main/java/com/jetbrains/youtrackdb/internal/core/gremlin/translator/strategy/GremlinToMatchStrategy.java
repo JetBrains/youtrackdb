@@ -381,6 +381,9 @@ public final class GremlinToMatchStrategy
   // Package-private seam observes extraction through the whole strategy application.
   java.util.function.Consumer<GremlinShapeExtractor.Extraction> extractionObserver;
 
+  // Test-only seam to change the schema view after a valid list template lookup.
+  volatile Runnable afterListTranslationLookup;
+
   /** Production components with translation-map routing selected by an isolated test source. */
   static GremlinToMatchStrategy withTranslationCache(boolean enabled) {
     return new GremlinToMatchStrategy(PRODUCTION_TRANSLATOR, PRODUCTION_PLAN_BUILDER, enabled);
@@ -494,7 +497,6 @@ public final class GremlinToMatchStrategy
       runtimeStart = RuntimeRidStartEligibility.evaluateList(
           traversal, () -> session.getMetadata().getImmutableSchemaSnapshot());
     }
-    // List plans can be reused without retaining either a positive or a negative translation.
     boolean listStart = runtimeStart != null && runtimeStart.list() != null;
     // Resolve all order settings once for this compilation. The shape key below and the walk
     // further down both read these values. Two independent reads could straddle a runtime flip
@@ -537,7 +539,7 @@ public final class GremlinToMatchStrategy
         extraction = extraction == null ? emitted.extraction() : extraction;
         extractionObserver.accept(extraction);
       }
-      if (!listStart && populateTranslationCache && eligible
+      if (populateTranslationCache && eligible
           && (emitted == null ? extraction.complete() : emitted.complete())) {
         var lookupKey = emitted == null ? extraction.lookupKey() : emitted.lookupKey();
         var cached = cache.getTranslationInternal(lookupKey, session, cacheScope);
@@ -547,32 +549,51 @@ public final class GremlinToMatchStrategy
         if (!cache.canUse(session, cacheScope)) {
           cached = null;
         }
-        if (cached instanceof GremlinTranslationTemplate.Decline) {
+        if (!listStart && cached instanceof GremlinTranslationTemplate.Decline) {
           metrics.recordDeclineTraversal(traversal);
           return;
         }
         if (cached instanceof GremlinTranslationTemplate.Translate translate) {
           // Complete structural identity needs no MATCH bindings for a resident native decision.
-          if (translate.decision().plain() && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())
+          if (!listStart && translate.decision().plain()
+              && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())
               && cache.canUse(session, cacheScope)) {
             metrics.recordRuleNative();
             return;
           }
-          extraction = extraction == null ? emitted.extraction() : extraction;
-          var boundShaping = extraction.runtimeRidSlot() == translate.runtimeRidSlot()
-              && extraction.bindings().size() == translate.bindingCount()
-              && matchingLayout(extraction.hasContributions(), translate.hasContributions())
-              && extraction.propertyMapBulkingCapacity()
-                  == translate.shaping().propertyMapBulkingCapacity()
-                      ? OrderedFilterBinding.fromExtraction(translate.shaping(), extraction) : null;
-          if (boundShaping != null && cache.canUse(session, cacheScope)) {
-            spliceFromTranslationCache(traversal, translate, extraction.bindings(), boundShaping);
-            metrics.recordSuccess();
-            return;
+          if (listStart) {
+            var hook = afterListTranslationLookup;
+            if (hook != null) {
+              hook.run();
+            }
           }
-          // Metadata can change during binding harvest. A stale stamp is an ordinary miss.
-          if (boundShaping == null) {
-            reportAgreementFailure("Translation cache binding agreement failed", session);
+          extraction = extraction == null ? emitted.extraction() : extraction;
+          int runtimeSlot = extraction.runtimeRidSlot(); // Triggers deferred binding harvest.
+          // A stale list scope after harvest is a miss, even if the bindings disagree.
+          if (!listStart || cache.canUse(session, cacheScope)) {
+            var boundShaping = runtimeSlot == translate.runtimeRidSlot()
+                && (!listStart || matchingListHit(runtimeStart, extraction, translate, runtimeSlot))
+                && extraction.bindings().size() == translate.bindingCount()
+                && matchingLayout(extraction.hasContributions(), translate.hasContributions())
+                && extraction.propertyMapBulkingCapacity()
+                    == translate.shaping().propertyMapBulkingCapacity()
+                        ? OrderedFilterBinding.fromExtraction(translate.shaping(), extraction)
+                        : null;
+            // Check again after rebuilding shaping, before reporting or installing a boundary.
+            if ((listStart || boundShaping != null) && cache.canUse(session, cacheScope)) {
+              if (boundShaping != null) {
+                spliceFromTranslationCache(traversal, translate, extraction.bindings(),
+                    boundShaping);
+                metrics.recordSuccess();
+              } else {
+                reportAgreementFailure("Translation cache binding agreement failed", session);
+                retryLiteral(traversal);
+              }
+              return;
+            }
+            if (!listStart && boundShaping == null) {
+              reportAgreementFailure("Translation cache binding agreement failed", session);
+            }
           }
         }
       }
@@ -588,14 +609,14 @@ public final class GremlinToMatchStrategy
         metrics.recordDeclineTraversal(traversal);
         return;
       }
-      if (listStart && !matchingListStart(runtimeStart, extraction, translation)) {
-        reportAgreementFailure("Cold RID list binding agreement failed", session);
-        retryLiteral(traversal);
-        return;
-      }
       GremlinPlanCache.Entry<InternalExecutionPlan> listPlan = null;
       if (listStart) {
         if (!cache.canUse(session, cacheScope)) {
+          retryLiteral(traversal);
+          return;
+        }
+        if (!matchingListStart(runtimeStart, extraction, translation)) {
+          reportAgreementFailure("Cold RID list binding agreement failed", session);
           retryLiteral(traversal);
           return;
         }
@@ -645,6 +666,16 @@ public final class GremlinToMatchStrategy
             .equals(starts.get(alias))
         && extraction.bindings().get(slot) == list
         && translation.inputParameters().get(slot) == list;
+  }
+
+  private static boolean matchingListHit(RuntimeRidStartEligibility.EligibleStart admitted,
+      GremlinShapeExtractor.Extraction extraction, GremlinTranslationTemplate.Translate template,
+      int slot) {
+    var list = admitted.list();
+    return slot >= 0 && extraction.runtimeListOwner() == admitted.startStep()
+        && RuntimeRidStart.forList(StartStepRecogniser.BOUNDARY_ALIAS, admitted.listClass(),
+            slot, list.size()).equals(template.runtimeRidList())
+        && extraction.bindings().get(slot) == list;
   }
 
   /** The complete contribution boundary, gate, fold mode and every slot role must agree. */
@@ -847,7 +878,7 @@ public final class GremlinToMatchStrategy
       if (!absenceAgrees) {
         reportAgreementFailure("Ordered expand contradicts extraction absence", session);
       }
-      boolean retentionEligible = listPlan == null && populateTranslationCache
+      boolean retentionEligible = populateTranslationCache
           && cacheScope.eligible
           && planned.generation == cacheScope.generation && planned.view == cacheScope.view
           && copyOnOpen && extraction.complete() && absenceAgrees;
@@ -865,7 +896,7 @@ public final class GremlinToMatchStrategy
       }
       var decision = PlainBoundaryClassifier.classify(plan, translation);
       // The structural pass traverses the whole plan before optional native planning.
-      boolean proofEligible = retentionEligible && bindingsAgree
+      boolean proofEligible = listPlan == null && retentionEligible && bindingsAgree
           && translation.cacheEligible() && polymorphic
           && GremlinPlanCache.instance(session).canUse(session, cacheScope);
       if (proofEligible && !decision.plain()) {
@@ -910,9 +941,13 @@ public final class GremlinToMatchStrategy
                 OrderedFilterBinding.unbound(translation.shaping()),
                 translation.inputParameters().size(),
                 translation.hasContributions(),
-                decision, extraction.runtimeRidSlot()),
+                decision, extraction.runtimeRidSlot(),
+                listPlan == null ? null
+                    : requireInputs(translation).runtimeRidStarts()
+                        .get(StartStepRecogniser.BOUNDARY_ALIAS)),
             session, cacheScope);
-        if (resident instanceof GremlinTranslationTemplate.Translate winner) {
+        // Only the non-list path can use a resident decision to choose native execution.
+        if (listPlan == null && resident instanceof GremlinTranslationTemplate.Translate winner) {
           decision = winner.decision();
           retainedDecision = true;
         }
@@ -928,7 +963,8 @@ public final class GremlinToMatchStrategy
         decision = PlainPlanDecision.rejected(Reason.START_ACCESS, null);
       }
       // Publish before choosing native so the next invocation can reuse the same proof and plan.
-      if (decision.plain() && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())) {
+      if (listPlan == null && decision.plain()
+          && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())) {
         return false;
       }
       replaceAllStepsWithBoundary(traversal, plan, bound, copyOnOpen);
