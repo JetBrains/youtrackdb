@@ -139,8 +139,8 @@ public class PaginatedCollectionV2OptimisticReadTest {
           op -> collection.open(op));
 
       // Warm-up: read all existing records to populate the read cache
-      // with all collection pages. The optimistic path only works for
-      // pages already in the read cache.
+      // with all collection pages.
+      // Warm the collection pages so these tests exercise cache hits.
       atomicOps().executeInsideAtomicOperation(op -> {
         var first = collection.getFirstPosition(op);
         var last = collection.getLastPosition(op);

@@ -431,12 +431,14 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
   }
 
   /**
-   * Optimistic variant of {@link #getWithStatus} that uses {@code loadPageOptimistic()}
-   * instead of CAS-pinned page loads. Stamps are added to the caller's
+   * Optimistic variant of {@link #getWithStatus}. It uses {@code loadPageOptimistic()}
+   * to read buckets and record stamps in the caller's
    * {@link com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope}.
+   * An uncached bucket can load under a temporary pin.
    *
-   * @return the entry and its status, or NOT_EXISTENT for an out-of-range position
-   * @throws OptimisticReadFailedException if the read needs to retry under lock
+   * @return the entry and its status, or {@code NOT_EXISTENT} for an out-of-range position
+   * @throws OptimisticReadFailedException if the optimistic read cannot complete or validate
+   *     and must retry under lock
    */
   @Nonnull
   CollectionPositionMapBucket.EntryWithStatus getWithStatusOptimistic(
@@ -469,8 +471,8 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
   }
 
   /**
-   * Optimistic variant of {@link #getLastPage} — reads file size from the entry point
-   * page without CAS pinning.
+   * Optimistic variant of {@link #getLastPage}. It reads the file size from the entry
+   * point page. An uncached entry point can load under a temporary pin.
    */
   private long getLastPageOptimistic(final AtomicOperation atomicOperation) {
     final var pageView = loadPageOptimistic(atomicOperation, fileId, 0);
