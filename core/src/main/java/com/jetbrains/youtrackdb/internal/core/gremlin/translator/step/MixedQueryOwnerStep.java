@@ -76,6 +76,13 @@ public final class MixedQueryOwnerStep<E> extends AbstractStep<E, E> implements 
     }
 
     @Override
+    protected IllegalStateException preparationRefusal() {
+      synchronized (MixedQueryOwnerStep.this) {
+        return preparationRefusal;
+      }
+    }
+
+    @Override
     public Traverser.Admin<E> next() {
       return processNextStart();
     }
@@ -123,7 +130,9 @@ public final class MixedQueryOwnerStep<E> extends AbstractStep<E, E> implements 
     if (!prepared) {
       // Root locking exposes scalar dispatch before child lock callbacks have completed.
       if (preparationRefusal == null) {
-        preparationRefusal = new IllegalStateException("Mixed query preparation is not complete");
+        preparationRefusal = new IllegalStateException(
+            "A read was attempted before the mixed query was ready."
+                + " This traversal cannot finish preparation. Use a fresh traversal.");
       }
       throw preparationRefusal;
     }

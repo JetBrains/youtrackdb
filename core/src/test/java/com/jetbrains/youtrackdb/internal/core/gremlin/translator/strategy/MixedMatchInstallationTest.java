@@ -9,6 +9,7 @@ import static com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy
 import static com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.MixedMatchInstallation.Result.WRONG_ROOT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -43,7 +44,6 @@ import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.step.branch.OptionalStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.branch.RepeatStep;
-import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.IdentityStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.InjectStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.EmptyStep;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
@@ -493,8 +493,10 @@ public class MixedMatchInstallationTest {
   public void caughtBusyAdoptionDuringSplicePreventsPullAndTransfer() throws Exception {
     var root = new FaultRoot();
     root.source = spy(new InjectStep<>(root, "value"));
-    var suffix = spy(new IdentityStep<String>(root));
+    var child = __.<String>is("value").asAdmin();
+    var suffix = spy(new OptionalStep<>(root, child));
     root.addStep(root.source).addStep(suffix);
+    var provider = spy(GremlinToMatchStrategy.instance());
     var sideEffects = root.getSideEffects();
     sideEffects.register("childOnly", () -> "value", null);
     var receiver = new RepeatStep<String>(new DefaultTraversal<>());
@@ -505,25 +507,31 @@ public class MixedMatchInstallationTest {
     root.beforeRemove = () -> {
       var refusal =
           assertThrows(IllegalStateException.class, () -> receiver.setRepeatTraversal(root));
-      assertThat(refusal).hasMessageContaining("busy partial traversal");
+      assertThat(refusal).hasMessageContaining(
+          "Cannot adopt this partial traversal during preparation or reset. Use a fresh traversal.");
       refusals.add(refusal);
       assertThat(receiver.getGlobalChildren()).isEmpty();
       assertThat(receiver.getTraversal().getSideEffects().keys()).isEmpty();
       assertThat(root.getSideEffects()).isSameAs(sideEffects);
       assertThat(root.mutations).isEmpty();
       assertLinks(root, List.of(root.source, suffix));
+      assertThat(child.getParent()).isSameAs(suffix);
     };
-    root.duringOrderedProvider(() -> {
+    root.duringOrderedProvider(provider, () -> {
       try (var prepared = selected(root, plan)) {
         assertThat(MixedMatchInstallation.install(root, prepared)).isEqualTo(INSTALLED);
       }
       var boundary = (YTDBMatchPlanStep<?, ?>) root.getStartStep();
       assertLinks(root, List.of(boundary, suffix));
+      assertThat(suffix.getLocalChildren().getFirst()).isSameAs(child);
+      assertThat(child.getParent()).isSameAs(suffix);
       // Observe first use and release on the exact boundary that the splice installed.
       boundary.bindPartialStartup(startup);
       verify(plan, never()).close();
     });
     var failure = assertThrows(IllegalStateException.class, root::applyStrategies);
+    // Observe the provider that ran the splice, not a later strategy that never ran on the root.
+    verify(provider, never()).apply(same(child));
     assertThat(failure.getCause()).isSameAs(refusals.getFirst());
     assertThat(root.isLocked()).isFalse();
     for (Runnable read : List.<Runnable>of(root::next, root::nextTraverser, root::hasNext)) {
@@ -538,6 +546,26 @@ public class MixedMatchInstallationTest {
     assertDisposedWithoutOpening(plan);
     root.close();
     assertDisposedWithoutOpening(plan);
+  }
+
+  @Test
+  public void healthySpliceDispatchesTheProviderToTheExactRetainedChild() throws Exception {
+    try (var root = root(false)) {
+      var suffix = (TraversalParent) root.getEndStep();
+      var child = suffix.getLocalChildren().getFirst();
+      var provider = spy(GremlinToMatchStrategy.instance());
+      var plan = mock(InternalExecutionPlan.class);
+      root.duringOrderedProvider(provider, () -> {
+        try (var prepared = selected(root, plan)) {
+          assertThat(MixedMatchInstallation.install(root, prepared)).isEqualTo(INSTALLED);
+        }
+      });
+
+      root.applyStrategies();
+
+      verify(provider).apply(same(child));
+      assertThat(root.isLocked()).isTrue();
+    }
   }
 
   @Test
@@ -763,7 +791,10 @@ public class MixedMatchInstallationTest {
     final RuntimeException secondary = new IllegalStateException("secondary");
 
     void duringOrderedProvider(Runnable callback) {
-      var provider = GremlinToMatchStrategy.instance();
+      duringOrderedProvider(GremlinToMatchStrategy.instance(), callback);
+    }
+
+    void duringOrderedProvider(GremlinToMatchStrategy provider, Runnable callback) {
       setStrategies(new DefaultTraversalStrategies().addStrategies(provider));
       GremlinToMatchStrategy.InactivePartial.bind(this, provider, root -> callback.run());
     }

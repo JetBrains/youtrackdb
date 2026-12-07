@@ -69,10 +69,12 @@ public class AddPropertyStepPlaceholder<S extends Element> extends SideEffectSte
         if (keyObject instanceof GValue) {
             throw new IllegalArgumentException("GValue is not allowed for property keys");
         }
-        try (final ChildAdmission admission = integrateProperty(keyObject, valueObject)) {
+        final Traversal.Admin<?, ?> wrappedChild = wrappedTraversal(valueObject);
+        try (final ChildAdmission admission = integrateProperty(keyObject, valueObject, wrappedChild)) {
             this.key = keyObject;
             this.value = valueObject;
             this.cardinality = cardinality;
+            admission.publish(wrappedChild);
         }
     }
 
@@ -284,18 +286,26 @@ public class AddPropertyStepPlaceholder<S extends Element> extends SideEffectSte
         if (key instanceof GValue) {
             throw new IllegalArgumentException("GValue cannot be used as a property key");
         }
-        try (final ChildAdmission admission = integrateProperty(key, value)) {
+        final Traversal.Admin<?, ?> wrappedChild = wrappedTraversal(value);
+        try (final ChildAdmission admission = integrateProperty(key, value, wrappedChild)) {
             if (properties.containsKey(key)) {
                 throw new IllegalArgumentException("Only single value meta-properties are supported");
             }
             properties.put(key, Collections.singletonList(value));
+            admission.publish(wrappedChild);
         }
     }
 
-    private ChildAdmission integrateProperty(final Object key, final Object value) {
+    private static Traversal.Admin<?, ?> wrappedTraversal(final Object value) {
+        return value instanceof GValue<?> g && g.get() instanceof Traversal<?, ?> t ? t.asAdmin() : null;
+    }
+
+    private ChildAdmission integrateProperty(final Object key, final Object value,
+                                             final Traversal.Admin<?, ?> wrappedChild) {
         final Traversal.Admin<?, ?> keyChild = key instanceof Traversal<?, ?> t ? t.asAdmin() : null;
         final Traversal.Admin<?, ?> valueChild = value instanceof Traversal<?, ?> t ? t.asAdmin() : null;
-        final ChildAdmission admission = ChildAdmission.reserve(keyChild, valueChild);
+        // Reserve the wrapped payload here, but leave parenting it to concrete conversion.
+        final ChildAdmission admission = ChildAdmission.reserve(keyChild, valueChild != null ? valueChild : wrappedChild);
         try {
             if (keyChild != null) {
                 this.integrateChild(keyChild, admission);

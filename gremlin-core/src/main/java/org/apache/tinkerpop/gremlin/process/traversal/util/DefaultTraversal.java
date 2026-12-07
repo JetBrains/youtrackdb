@@ -106,6 +106,11 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
         }
 
         public abstract E nextScalar();
+
+        /** Read the provider's latched refusal without completing preparation or pulling. */
+        protected IllegalStateException preparationRefusal() {
+            return null;
+        }
     }
 
     private static final class PartialPreparation {
@@ -156,7 +161,9 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
                 throw new IllegalStateException("Cannot adopt an installed partial traversal");
             }
             if (owner != null) {
-                final var refusal = new IllegalStateException("Cannot adopt a busy partial traversal");
+                final var refusal = new IllegalStateException(watchChildRefusal
+                        ? "Cannot adopt this partial traversal during preparation or reset. Use a fresh traversal."
+                        : "Cannot adopt a busy partial traversal");
                 if (watchChildRefusal && failure == null) {
                     failure = refusal;
                 }
@@ -200,7 +207,7 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
 
         void checkHealthy() {
             if (failure != null) {
-                throw new IllegalStateException("Partial traversal installation failed. Use a fresh traversal.", failure);
+                throw new IllegalStateException("Partial traversal failed. Use a fresh traversal.", failure);
             }
         }
     }
@@ -632,7 +639,20 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
 
         // lock the traversal and its children for execution, finalizing the copy of any data from parent to child
         // as needed
-        this.lock();
+        try {
+            this.lock();
+        } catch (final RuntimeException | Error failure) {
+            if (partial != null && partial.finalizer != null && this.finalEndStep instanceof PartialPullStep<?> pull) {
+                final IllegalStateException refusal = pull.preparationRefusal();
+                if (refusal != null && refusal != failure) {
+                    // Keep the exact owner's earlier refusal primary. The enclosing failure path
+                    // stores it and adds any plan release failure to the same diagnostic.
+                    refusal.addSuppressed(failure);
+                    throw refusal;
+                }
+            }
+            throw failure;
+        }
     }
 
     private void resetTraverserRequirements() {

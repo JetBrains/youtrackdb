@@ -38,15 +38,19 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.ConcurrentModificationException;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.ListIterator;
 import java.util.Map;
 import java.util.Objects;
 import java.util.RandomAccess;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -120,9 +124,16 @@ public class Parameters implements Cloneable, Serializable {
      * @param newKey the new name of the key
      */
     public void rename(final Object oldKey, final Object newKey) {
-        try (final ChildAdmission admission = reserve(Collections.singletonList(newKey))) {
-            publish(admission, newKey);
+        // An occupied destination keeps its existing key unless the removal vacates that slot.
+        if (!(newKey instanceof Traversal.Admin<?, ?> child)
+                || (!Objects.equals(oldKey, newKey) && this.parameters.containsKey(newKey))) {
             this.parameters.put(newKey, this.parameters.remove(oldKey));
+            return;
+        }
+        try (final ChildAdmission admission = ChildAdmission.reserve(child)) {
+            final List<Object> values = this.parameters.remove(oldKey);
+            admission.publish(child);
+            this.parameters.put(newKey, values);
         }
     }
 
@@ -231,12 +242,22 @@ public class Parameters implements Cloneable, Serializable {
             if (replacedKey != null) {
                 remove(replacedKey);
             }
-            setReserved(parent, admission, operands);
+            setSnapshot(parent, admission, operands);
         }
     }
 
-    /** Commit an operation-owned snapshot using its existing admission. */
+    /** Validate forwarded operands before publishing from the same snapshot. */
     public void setReserved(final TraversalParent parent, final ChildAdmission admission, final Object... keyValues) {
+        final Object[] operands = keyValues.clone();
+        for (final Object operand : operands) {
+            if (operand instanceof Traversal.Admin<?, ?> child) {
+                admission.checkOperand(child);
+            }
+        }
+        setSnapshot(parent, admission, operands);
+    }
+
+    private void setSnapshot(final TraversalParent parent, final ChildAdmission admission, final Object[] keyValues) {
         for (int ix = 0; ix < keyValues.length; ix = ix + 2) {
             if (!(keyValues[ix] instanceof String) && !(keyValues[ix] instanceof T) && !(keyValues[ix] instanceof Traversal))
                 throw new IllegalArgumentException("The provided key/value array must have a String, T, or Traversal on even array indices");
@@ -433,15 +454,17 @@ public class Parameters implements Cloneable, Serializable {
     }
 
     private static <E> List<E> writableView(final List<E> values) {
-        return values == null ? null : new ParameterList<>(values);
+        return values == null ? null : new ParameterList<>(values, values.getClass() == ArrayList.class);
     }
 
     /** Live view. Retention alone does not integrate a child or rebuild the parameter cache. */
     private static final class ParameterList<E> extends AbstractList<E> implements RandomAccess, Serializable {
         private final List<E> values;
+        private final boolean arrayListStorage;
 
-        private ParameterList(final List<E> values) {
+        private ParameterList(final List<E> values, final boolean arrayListStorage) {
             this.values = values;
+            this.arrayListStorage = arrayListStorage;
         }
 
         @Override
@@ -452,6 +475,95 @@ public class Parameters implements Cloneable, Serializable {
         @Override
         public int size() {
             return values.size();
+        }
+
+        // Use the backing cursors so independent views share the backing list's fail-fast state.
+        @Override
+        public Iterator<E> iterator() {
+            return new ParameterIterator<>(values.iterator());
+        }
+
+        @Override
+        public ListIterator<E> listIterator(final int index) {
+            return new ParameterListIterator(values.listIterator(index));
+        }
+
+        private class ParameterIterator<I extends Iterator<E>> implements Iterator<E> {
+            final I delegate;
+
+            private ParameterIterator(final I delegate) {
+                this.delegate = delegate;
+            }
+
+            @Override
+            public boolean hasNext() {
+                return delegate.hasNext();
+            }
+
+            @Override
+            public E next() {
+                return delegate.next();
+            }
+
+            @Override
+            public void forEachRemaining(final Consumer<? super E> action) {
+                delegate.forEachRemaining(action);
+            }
+
+            @Override
+            public void remove() {
+                delegate.remove();
+                modCount++;
+            }
+        }
+
+        private final class ParameterListIterator extends ParameterIterator<ListIterator<E>>
+                implements ListIterator<E> {
+            private ParameterListIterator(final ListIterator<E> delegate) {
+                super(delegate);
+            }
+
+            @Override
+            public boolean hasPrevious() {
+                return delegate.hasPrevious();
+            }
+
+            @Override
+            public E previous() {
+                return delegate.previous();
+            }
+
+            @Override
+            public int nextIndex() {
+                return delegate.nextIndex();
+            }
+
+            @Override
+            public int previousIndex() {
+                return delegate.previousIndex();
+            }
+
+            @Override
+            public void set(final E value) {
+                write(value, delegate::set);
+            }
+
+            @Override
+            public void add(final E value) {
+                write(value, delegate::add);
+                modCount++;
+            }
+
+            private void write(final E value, final Consumer<E> edit) {
+                if (value instanceof Traversal.Admin<?, ?> child) {
+                    try (final ChildAdmission admission = ChildAdmission.reserve(child)) {
+                        edit.accept(value);
+                        admission.publish(child);
+                    }
+                } else {
+                    edit.accept(value);
+                }
+            }
         }
 
         @Override
@@ -495,26 +607,74 @@ public class Parameters implements Cloneable, Serializable {
         }
 
         @Override
+        public void clear() {
+            values.clear();
+            modCount++;
+        }
+
+        @Override
         public List<E> subList(final int fromIndex, final int toIndex) {
-            return writableView(values.subList(fromIndex, toIndex));
+            return new ParameterList<>(values.subList(fromIndex, toIndex), arrayListStorage);
         }
 
         @Override
         public List<E> reversed() {
-            return writableView(values.reversed());
+            return new ParameterList<>(values.reversed(), arrayListStorage);
         }
 
         @Override
         public void replaceAll(final UnaryOperator<E> operator) {
             Objects.requireNonNull(operator);
-            final List<E> replacements = new ArrayList<>(size());
-            for (final E value : values) {
-                replacements.add(operator.apply(value));
+            try (final var pending = new Replacement()) {
+                try {
+                    // Delegate the order. A reversed view can replace in backing order.
+                    values.replaceAll(value -> {
+                        pending.commitStore();
+                        final E result = operator.apply(value);
+                        pending.reserveResult(result);
+                        return result;
+                    });
+                } catch (final ConcurrentModificationException failure) {
+                    if (arrayListStorage) {
+                        // ArrayList and its views store a returned result before checking modCount.
+                        // A callback that throws leaves no pending result.
+                        pending.commitStore();
+                    }
+                    throw failure;
+                }
+                pending.commitStore();
             }
-            try (final ChildAdmission admission = reserve(replacements)) {
-                replacements.forEach(value -> publish(admission, value));
-                final var replacement = replacements.iterator();
-                values.replaceAll(ignored -> replacement.next());
+        }
+
+        /** Hold only the result between its callback and confirmation of the backing store. */
+        private static final class Replacement implements AutoCloseable {
+            private Traversal.Admin<?, ?> child;
+            private ChildAdmission admission;
+
+            private void reserveResult(final Object result) {
+                if (result instanceof Traversal.Admin<?, ?> operand) {
+                    admission = ChildAdmission.reserve(operand);
+                    child = operand;
+                }
+            }
+
+            private void commitStore() {
+                if (admission != null) {
+                    final ChildAdmission reserved = admission;
+                    admission = null;
+                    try (reserved) {
+                        reserved.publish(child);
+                    } finally {
+                        child = null;
+                    }
+                }
+            }
+
+            @Override
+            public void close() {
+                if (admission != null) {
+                    admission.close();
+                }
             }
         }
     }

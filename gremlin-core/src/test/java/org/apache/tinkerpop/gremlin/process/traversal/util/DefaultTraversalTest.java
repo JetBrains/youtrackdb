@@ -58,6 +58,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.map.MatchStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.MergeEdgeStepPlaceholder;
 import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.AddPropertyStepPlaceholder;
 import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.InjectStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.util.EmptyStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.Parameters;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.DefaultGraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
@@ -80,6 +81,7 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.ConcurrentModificationException;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -420,6 +422,64 @@ public class DefaultTraversalTest {
     }
 
     @Test
+    public void forwardedParametersCheckAllExactOperandsBeforeAnyPublication() {
+        final var receiver = new AddVertexStep<>(new DefaultTraversal<>(), (String) null);
+        for (final TraversalParent parent : Arrays.asList(receiver, null)) {
+            final var parameters = new Parameters();
+            final var earlier = (DefaultTraversal<?, ?>) __.select("earlyScope").asAdmin();
+            final var later = (DefaultTraversal<?, ?>) __.select("lateScope").asAdmin();
+            PartialAccess.enableAdoptablePreparation(earlier);
+            PartialAccess.enableAdoptablePreparation(later);
+            for (final boolean reserveEarlier : List.of(false, true)) {
+                final Object[] pairs = reserveEarlier
+                        ? new Object[]{"prior", 2, earlier, "value", "late", later}
+                        : new Object[]{"prior", 2, "late", later};
+                try (final var admission = reserveEarlier ? ChildAdmission.reserve(earlier) : ChildAdmission.reserve()) {
+                    assertThrows(IllegalStateException.class, () -> parameters.setReserved(parent, admission, pairs));
+                }
+                assertTrue(parameters.isEmpty());
+                assertTrue(parameters.getTraversals().isEmpty());
+                assertTrue(parameters.getReferencedLabels().isEmpty());
+                for (final var child : List.of(earlier, later)) {
+                    assertTrue(child.isRoot());
+                    final var preserved = PartialAccess.beginTerminalPreparation(child);
+                    assertNotNull(preserved);
+                    preserved.release();
+                }
+            }
+            try (final var admission = ChildAdmission.reserve(earlier, later)) {
+                parameters.setReserved(parent, admission, "prior", 2, earlier, "value", "late", later);
+            }
+            assertSame(earlier, parameters.getRaw("prior", "late").keySet().iterator().next());
+            assertSame(later, parameters.get("late", null).getFirst());
+            assertEquals(Set.of("earlyScope", "lateScope"), parameters.getReferencedLabels());
+            for (final var child : List.of(earlier, later)) {
+                assertSame(parent == null ? EmptyStep.instance() : parent, child.getParent());
+                assertNull(PartialAccess.beginTerminalPreparation(child));
+            }
+        }
+    }
+
+    @Test
+    public void forwardedParametersPublishTheSnapshotEvenIfIntegrationChangesTheCallerArray() {
+        final var receiver = spy(new AddVertexStep<>(new DefaultTraversal<>(), (String) null));
+        final var parameters = new Parameters();
+        final var earlier = (DefaultTraversal<?, ?>) __.identity().asAdmin();
+        final var later = (DefaultTraversal<?, ?>) __.inject("original").asAdmin();
+        final var replacement = __.inject("replacement").asAdmin();
+        final Object[] pairs = {"early", earlier, "late", later};
+        doAnswer(call -> {
+            pairs[3] = replacement;
+            return call.callRealMethod();
+        }).when(receiver).integrateChild(same(earlier));
+        try (final var admission = ChildAdmission.reserve()) {
+            parameters.setReserved(receiver, admission, pairs);
+        }
+        assertSame(replacement, pairs[3]);
+        assertSame(later, parameters.get("late", null).getFirst());
+    }
+
+    @Test
     public void rejectedVertexLabelReplacementKeepsDefaultAndUserLabelFlag() {
         final var host = new DefaultTraversal<>();
         final var vertex = new AddVertexStep<>(host, (String) null);
@@ -461,8 +521,6 @@ public class DefaultTraversalTest {
         final var active = PartialAccess.beginTerminalPreparation(busy);
         try {
             assertThrows(IllegalStateException.class, () -> raw.addAll(Arrays.asList(child, busy)));
-            assertThrows(IllegalStateException.class,
-                    () -> values.reversed().replaceAll(v -> v.equals(2) ? child : busy));
             assertThrows(IllegalStateException.class, () -> raw.subList(0, 1).set(0, busy));
             assertThrows(IllegalStateException.class, () -> values.listIterator().add(busy));
             assertThrows(IllegalStateException.class, () -> parameters.rename("k", busy));
@@ -487,6 +545,267 @@ public class DefaultTraversalTest {
         assertNull(PartialAccess.beginTerminalPreparation(busy));
         values.reversed().addFirst(3);
         assertEquals(List.of(1, child, 3), raw);
+    }
+
+    @Test
+    public void parameterReplaceAllKeepsBackingOrderAndCommittedPrefixAcrossViews() {
+        for (int shape = 0; shape < 4; shape++) {
+            final var parameters = new Parameters();
+            parameters.set(null, "k", 1, "k", 2, "k", 3, "k", 4, "k", 5);
+            final var alias = parameters.getRaw().get("k");
+            final var values = parameters.get("k", null);
+            final var view = switch (shape) {
+                case 0 -> values;
+                case 1 -> values.reversed();
+                case 2 -> values.subList(0, 3).reversed();
+                default -> values.reversed().subList(1, 5).reversed().subList(0, 3).reversed();
+            };
+            final var first = (DefaultTraversal<?, ?>) __.inject("first").asAdmin();
+            final var busy = (DefaultTraversal<?, ?>) __.inject("busy").asAdmin();
+            PartialAccess.enableAdoptablePreparation(first);
+            PartialAccess.enableAdoptablePreparation(busy);
+            final var parent = busy.getParent();
+            final var calls = new ArrayList<>();
+            try (final var active = ChildAdmission.reserve(busy)) {
+                assertEquals("Cannot adopt a busy partial traversal",
+                        assertThrows(IllegalStateException.class, () -> view.replaceAll(value -> {
+                            calls.add(value);
+                            if (value.equals(1)) {
+                                return first;
+                            }
+                            assertEquals(2, value);
+                            assertSame(first, alias.getFirst());
+                            assertNull(PartialAccess.beginTerminalPreparation(first));
+                            return busy;
+                        })).getMessage());
+                assertEquals(List.of(1, 2), calls);
+                assertSame(first, alias.getFirst());
+                assertEquals(List.of(2, 3, 4, 5), alias.subList(1, 5));
+                assertSame(parent, busy.getParent());
+                active.checkOperand(busy);
+                assertThrows(IllegalStateException.class, () -> ChildAdmission.reserve(busy));
+            }
+            final var retry = PartialAccess.beginTerminalPreparation(busy);
+            assertNotNull(retry);
+            retry.release();
+            view.replaceAll(value -> value.equals(2) ? busy : value);
+            assertSame(busy, alias.get(1));
+            assertSame(parent, busy.getParent());
+            assertNull(PartialAccess.beginTerminalPreparation(busy));
+        }
+    }
+
+    @Test
+    public void parameterReplaceAllRetiresTheStoredResultEvenWhenNestedReplacementInvalidatesBulkCall() {
+        final var parameters = new Parameters();
+        parameters.set(null, "k", 1);
+        final var alias = parameters.getRaw().get("k");
+        final var values = parameters.get("k", null);
+        final var child = (DefaultTraversal<?, ?>) __.identity().asAdmin();
+        PartialAccess.enableAdoptablePreparation(child);
+
+        assertThrows(ConcurrentModificationException.class, () -> values.replaceAll(value -> {
+            alias.replaceAll(current -> current);
+            return child;
+        }));
+
+        assertSame(child, alias.getFirst());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+    }
+
+    @Test
+    public void parameterReplaceAllDoesNotRetireAnOperandIfTheCallbackThrowsBeforeItsStore() {
+        final var parameters = new Parameters();
+        final var child = (DefaultTraversal<?, ?>) __.identity().asAdmin();
+        parameters.set(null, "k", child);
+        PartialAccess.enableAdoptablePreparation(child);
+        final var values = parameters.get("k", null);
+        final var failure = new IllegalArgumentException("callback");
+        assertSame(failure, assertThrows(IllegalArgumentException.class, () -> values.replaceAll(value -> {
+            assertSame(child, value);
+            throw failure;
+        })));
+        assertSame(child, values.getFirst());
+        final var preserved = PartialAccess.beginTerminalPreparation(child);
+        assertNotNull(preserved);
+        preserved.release();
+    }
+
+    @Test
+    public void parameterReplaceAllReportsCaughtBusyRefusalWithoutReplacingAnEarlierFailure() {
+        final var parameters = new Parameters();
+        parameters.set(null, "k", 1, "k", 2, "k", 3);
+        final var values = parameters.get("k", null);
+        for (final boolean resetting : List.of(false, true)) {
+            for (final boolean earlierFailure : List.of(false, true)) {
+                final var child = partialRoot();
+                final var parent = new OptionalStep<>(new DefaultTraversal<>(), new DefaultTraversal<>());
+                final var refusals = new ArrayList<IllegalStateException>();
+                final Runnable attempt = () -> {
+                    if (earlierFailure) {
+                        refusals.add(assertThrows(IllegalStateException.class, () -> parent.integrateChild(child)));
+                    }
+                    refusals.add(assertThrows(IllegalStateException.class, () -> values.replaceAll(value -> {
+                        if (value.equals(1)) {
+                            return "stored";
+                        }
+                        assertEquals(2, value);
+                        assertEquals("stored", values.getFirst());
+                        return child;
+                    })));
+                };
+                if (resetting) {
+                    final var start = spy(new InjectStep<>(child, "start"));
+                    doAnswer(call -> {
+                        attempt.run();
+                        return call.callRealMethod();
+                    }).when(start).reset();
+                    child.addStep(start);
+                } else {
+                    setPreparation(child, attempt);
+                }
+
+                final Runnable operation = resetting ? child::reset : child::applyStrategies;
+                final var failed = assertThrows(IllegalStateException.class, operation::run);
+                assertEquals(earlierFailure ? 2 : 1, refusals.size());
+                assertSame(refusals.getFirst(), failed.getCause());
+                assertEquals("Cannot adopt this partial traversal during preparation or reset. Use a fresh traversal.",
+                        refusals.getLast().getMessage());
+                assertEquals(List.of("stored", 2, 3), values);
+                assertTrue(child.isRoot());
+                assertSame(refusals.getFirst(), assertThrows(IllegalStateException.class, child::reset).getCause());
+                values.set(0, 1);
+            }
+        }
+    }
+
+    @Test
+    public void parameterIteratorsFailFastAfterRemovalThroughAnotherView() {
+        final var parameters = new Parameters();
+        parameters.set(null, "k", 1, "k", 2);
+        final var iterator = parameters.get("k", null).iterator();
+        assertEquals(1, iterator.next());
+        parameters.getRaw().get("k").removeLast();
+        assertThrows(ConcurrentModificationException.class, iterator::next);
+    }
+
+    @Test
+    public void rangedReverseIteratorKeepsItsPositionAndBindingOnRefusedWrites() {
+        final var parameters = new Parameters();
+        parameters.set(null, "k", 0, "k", 1, "k", 2, "k", 3);
+        final var values = parameters.get("k", null);
+        final var cursor = values.subList(1, 3).reversed().listIterator(0);
+        final var added = (DefaultTraversal<?, ?>) __.inject("added").asAdmin();
+        final var replaced = (DefaultTraversal<?, ?>) __.inject("replaced").asAdmin();
+        PartialAccess.enableAdoptablePreparation(added);
+        PartialAccess.enableAdoptablePreparation(replaced);
+        assertThrows(IllegalStateException.class, () -> cursor.set(replaced));
+        try (final var active = ChildAdmission.reserve(added, replaced)) {
+            assertEquals(2, cursor.next());
+            assertEquals("Cannot adopt a busy partial traversal",
+                    assertThrows(IllegalStateException.class, () -> cursor.add(added)).getMessage());
+            assertEquals("Cannot adopt a busy partial traversal",
+                    assertThrows(IllegalStateException.class, () -> cursor.set(replaced)).getMessage());
+            assertEquals(1, cursor.nextIndex());
+            assertEquals(List.of(0, 1, 2, 3), values);
+        }
+        cursor.set(replaced);
+        cursor.add(added);
+        assertSame(added, cursor.previous());
+        assertSame(replaced, values.get(3));
+        cursor.remove();
+        assertEquals(List.of(0, 1, replaced, 3), values);
+        assertNull(PartialAccess.beginTerminalPreparation(added));
+        assertNull(PartialAccess.beginTerminalPreparation(replaced));
+    }
+
+    @Test
+    public void parameterRenameClaimsOnlyTheExactKeyItInserts() {
+        final var parameters = new Parameters();
+        final var retained = (DefaultTraversal<?, ?>) __.identity().asAdmin();
+        final var argument = (DefaultTraversal<?, ?>) __.identity().asAdmin();
+        assertNotSame(retained, argument);
+        assertEquals((Object) retained, argument);
+        parameters.set(null, retained, "old value", "source", "new value");
+        final var originalParent = argument.getParent();
+        PartialAccess.enableAdoptablePreparation(argument);
+        final var active = PartialAccess.beginTerminalPreparation(argument);
+        try {
+            parameters.rename("source", argument);
+            assertSame(retained, parameters.getRaw().keySet().iterator().next());
+            assertEquals(List.of("new value"), parameters.get(retained, null));
+            assertFalse(parameters.contains("source"));
+            assertSame(originalParent, argument.getParent());
+        } finally {
+            active.release();
+        }
+
+        final var retry = PartialAccess.beginTerminalPreparation(argument);
+        assertNotNull(retry);
+        try {
+            // Removing the equal old key frees the slot, so this rename would insert the argument.
+            assertThrows(IllegalStateException.class, () -> parameters.rename(retained, argument));
+            assertSame(retained, parameters.getRaw().keySet().iterator().next());
+            assertEquals(List.of("new value"), parameters.get(retained, null));
+        } finally {
+            retry.release();
+        }
+        parameters.rename(retained, argument);
+        assertSame(argument, parameters.getRaw().keySet().iterator().next());
+        assertEquals(List.of("new value"), parameters.get(argument, null));
+        assertSame(originalParent, argument.getParent());
+        assertNull(PartialAccess.beginTerminalPreparation(argument));
+
+        parameters.rename("absent", retained);
+        assertSame(argument, parameters.getRaw().keySet().iterator().next());
+        assertTrue(parameters.contains(argument));
+        assertNull(parameters.getRaw().get(argument));
+    }
+
+    @Test
+    public void parameterViewClearDelegatesOnceWithoutIndexedRemovals() {
+        final var bulkClears = new AtomicInteger();
+        final var rangeClears = new AtomicInteger();
+        final var indexedRemovals = new AtomicInteger();
+        final var backing = new ArrayList<Object>(List.of(0, 1, 2, 3)) {
+            @Override
+            public void clear() {
+                bulkClears.incrementAndGet();
+                super.clear();
+            }
+
+            @Override
+            protected void removeRange(final int fromIndex, final int toIndex) {
+                rangeClears.incrementAndGet();
+                super.removeRange(fromIndex, toIndex);
+            }
+
+            @Override
+            public Object remove(final int index) {
+                indexedRemovals.incrementAndGet();
+                return super.remove(index);
+            }
+        };
+        final var parameters = new Parameters() {
+            {
+                this.parameters.put("key", backing);
+            }
+        };
+        final var view = parameters.get("key", null);
+        final var alias = parameters.getRaw().get("key");
+        view.subList(1, 3).clear();
+        assertEquals(1, rangeClears.get());
+        assertEquals(List.of(0, 3), alias);
+
+        final var iterator = view.iterator();
+        assertEquals(0, iterator.next());
+
+        view.clear();
+
+        assertEquals(0, indexedRemovals.get());
+        assertEquals(1, bulkClears.get());
+        assertTrue(alias.isEmpty());
+        assertThrows(ConcurrentModificationException.class, iterator::next);
     }
 
     @Test
@@ -639,6 +958,8 @@ public class DefaultTraversalTest {
         final var holder = new AddVertexStepPlaceholder<>(host, (String) null);
         final var prior = GValue.of("id", 1);
         holder.setElementId(prior);
+        holder.addProperty("p", prior);
+        final var list = holder.getPropertiesWithGValues().get("p");
         final var child = new DefaultTraversal<>();
         final var parent = child.getParent();
         PartialAccess.enableAdoptablePreparation(child);
@@ -646,6 +967,8 @@ public class DefaultTraversalTest {
         try {
             holder.updateVariable("different", child);
             assertSame(prior, holder.getElementIdWithGValue());
+            assertSame(list, holder.getPropertiesWithGValues().get("p"));
+            assertSame(prior, list.getFirst());
             assertSame(parent, child.getParent());
         } finally {
             active.release();
@@ -682,6 +1005,88 @@ public class DefaultTraversalTest {
         assertSame(wrapper, manager.getGValues().stream()
                 .filter(v -> "property".equals(v.getName())).findFirst().orElseThrow());
         assertSame(child, holder.getProperties().get(key).getFirst());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+    }
+
+    @Test
+    public void wrappedStandalonePropertyConstructorRefusesBeforeEffectsAndRetainsExactOperandOnRetry() {
+        final var host = new DefaultTraversal<>();
+        final var key = __.inject("key").asAdmin();
+        final var keyParent = key.getParent();
+        final var child = new DefaultTraversal<>();
+        final var childParent = child.getParent();
+        final var wrapper = GValue.of("property", child);
+        final var manager = host.getGValueManager();
+
+        refuseWhileBusy(child, () -> new AddPropertyStepPlaceholder<>(host, null, key, wrapper));
+        assertSame(keyParent, key.getParent());
+        assertSame(childParent, child.getParent());
+        assertTrue(manager.getGValues().isEmpty());
+
+        final var holder = new AddPropertyStepPlaceholder<>(host, null, key, wrapper);
+        assertSame(key, holder.getKey());
+        assertSame(holder, key.getParent());
+        assertSame(wrapper, holder.getValueWithGValue());
+        assertSame(wrapper, manager.getGValues().iterator().next());
+        assertSame(child, wrapper.get());
+        assertSame(childParent, child.getParent());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+    }
+
+    @Test
+    public void wrappedStandaloneMetapropertySetterRefusesBeforeEffectsAndRetainsExactOperandOnRetry() {
+        final var host = new DefaultTraversal<>();
+        final var holder = new AddPropertyStepPlaceholder<>(host, null, "key", "value");
+        final var key = __.inject("meta").asAdmin();
+        final var keyParent = key.getParent();
+        final var child = new DefaultTraversal<>();
+        final var childParent = child.getParent();
+        final var wrapper = GValue.of("meta", child);
+        final var manager = host.getGValueManager();
+
+        refuseWhileBusy(child, () -> holder.addProperty(key, wrapper));
+        assertSame(keyParent, key.getParent());
+        assertSame(childParent, child.getParent());
+        assertTrue(manager.getGValues().isEmpty());
+        assertTrue(holder.getPropertiesWithGValues().isEmpty());
+
+        holder.addProperty(key, wrapper);
+        assertSame(key, holder.getPropertiesWithGValues().keySet().iterator().next());
+        assertSame(holder, key.getParent());
+        assertSame(wrapper, holder.getPropertiesWithGValues().get(key).getFirst());
+        assertSame(wrapper, manager.getGValues().iterator().next());
+        assertSame(child, wrapper.get());
+        assertSame(childParent, child.getParent());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+    }
+
+    @Test
+    public void propertyOnlyUpdateRefusesBeforeEarlierLabelWriteAndRetainsExactOperandOnRetry() {
+        final var host = new DefaultTraversal<>();
+        final var prior = GValue.of("shared", "original");
+        final var holder = new AddVertexStepPlaceholder<>(host, prior);
+        final var id = GValue.of("id", 1);
+        holder.setElementId(id);
+        holder.addProperty("p", prior);
+        final var list = holder.getPropertiesWithGValues().get("p");
+        final var child = new DefaultTraversal<>();
+        final var parent = child.getParent();
+        final var manager = host.getGValueManager();
+
+        refuseWhileBusy(child, () -> holder.updateVariable("shared", child));
+        assertSame(prior, holder.getLabelWithGValue());
+        assertSame(id, holder.getElementIdWithGValue());
+        assertSame(list, holder.getPropertiesWithGValues().get("p"));
+        assertSame(prior, list.getFirst());
+        assertEquals(Set.of(prior, id), manager.getGValues());
+        assertTrue(manager.getGValues().stream().anyMatch(v -> v == prior));
+        assertTrue(manager.getGValues().stream().anyMatch(v -> v == id));
+        assertSame(parent, child.getParent());
+
+        holder.updateVariable("shared", child);
+        assertSame(child, ((GValue<?>) holder.getLabelWithGValue()).get());
+        assertSame(child, ((GValue<?>) holder.getPropertiesWithGValues().get("p").getFirst()).get());
+        assertSame(parent, child.getParent());
         assertNull(PartialAccess.beginTerminalPreparation(child));
     }
 
@@ -1075,7 +1480,9 @@ public class DefaultTraversalTest {
             assertSame(assertThrows(IllegalStateException.class, operation::run).getCause(), refusals.getFirst());
             assertTrue(child.isRoot());
             assertFalse(child.isLocked());
-            assertSame(refusals.getFirst(), assertThrows(IllegalStateException.class, child::reset).getCause());
+            final var reentry = assertThrows(IllegalStateException.class, child::reset);
+            assertSame(refusals.getFirst(), reentry.getCause());
+            assertEquals("Partial traversal failed. Use a fresh traversal.", reentry.getMessage());
         }
     }
 

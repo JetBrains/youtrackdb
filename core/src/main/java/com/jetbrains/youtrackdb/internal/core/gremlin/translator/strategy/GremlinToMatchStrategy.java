@@ -443,9 +443,10 @@ public final class GremlinToMatchStrategy
       recordTranslationError(traversal);
       return;
     }
-    // Ordinary full declines never touch the private route. Keep installer failures outside
-    // the full translator's best-effort catch so concrete preparation can fail closed.
-    if (partial != null && !(traversal.getStartStep() instanceof YTDBMatchPlanStep<?, ?>)) {
+    // Only the authorized ordered callback may continue after a normal full decline.
+    // Direct calls have no callback, and full translation errors never reach this check.
+    // Keep installer failures outside the full translator's catch so preparation can fail closed.
+    if (partial != null && !(traversal.getStartStep() instanceof AbstractMatchPlanStep<?, ?>)) {
       partial.accept(traversal);
     }
   }

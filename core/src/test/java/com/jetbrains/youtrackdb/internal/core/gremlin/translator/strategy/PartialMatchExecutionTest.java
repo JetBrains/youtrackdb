@@ -30,6 +30,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOutputType;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MixedQueryOwnerStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MultiPlanMatchStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.step.filter.YTDBHasLabelStep;
@@ -768,17 +769,25 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       assertThat(installed).hasSize(1);
       var boundary = installed.getFirst();
       assertThat(refusals).hasSize(1);
-      assertThat(refusals.getFirst()).hasMessage("Mixed query preparation is not complete");
+      assertThat(refusals.getFirst()).hasMessage(
+          "A read was attempted before the mixed query was ready."
+              + " This traversal cannot finish preparation. Use a fresh traversal.");
       if (schedule == PreparationProbe.CHILD_THROWS) {
-        assertThat(failure).isSameAs(childFailure);
-        assertThat(failure.getSuppressed()).containsExactly(cleanupFailure);
+        assertPreparationFailure(failure, refusals.getFirst(), childFailure, cleanupFailure);
+        assertPreparationFailure(assertThrows(IllegalStateException.class, root::next),
+            refusals.getFirst(), childFailure, cleanupFailure);
+        assertPreparationFailure(assertThrows(IllegalStateException.class, root::nextTraverser),
+            refusals.getFirst(), childFailure, cleanupFailure);
+        assertPreparationFailure(assertThrows(IllegalStateException.class, root::hasNext),
+            refusals.getFirst(), childFailure, cleanupFailure);
       } else {
         assertThat(failure).isSameAs(refusals.getFirst());
+        assertThat(assertThrows(IllegalStateException.class, root::next)).hasCause(failure);
+        assertThat(assertThrows(IllegalStateException.class, root::nextTraverser))
+            .hasCause(failure);
+        assertThat(assertThrows(IllegalStateException.class, root::hasNext)).hasCause(failure);
       }
       assertThat(root.isLocked()).isFalse();
-      assertThat(assertThrows(IllegalStateException.class, root::next)).hasCause(failure);
-      assertThat(assertThrows(IllegalStateException.class, root::nextTraverser)).hasCause(failure);
-      assertThat(assertThrows(IllegalStateException.class, root::hasNext)).hasCause(failure);
       assertThat(transfers).isEmpty();
       verify(boundary, never()).next();
       verify(boundary, never()).hasNext();
@@ -791,6 +800,20 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       verify(plan).close();
       assertThat(session.getActiveTransaction()).isSameAs(original);
     }
+  }
+
+  private static void assertPreparationFailure(Throwable report, IllegalStateException refusal,
+      Throwable childFailure, Throwable cleanupFailure) {
+    assertThat(report).isInstanceOf(IllegalStateException.class)
+        .hasMessageContaining("Use a fresh traversal");
+    if (report != refusal) {
+      assertThat(report).hasCause(refusal);
+    }
+    var secondary = new ArrayList<>(List.of(refusal.getSuppressed()));
+    if (report != refusal) {
+      secondary.addAll(List.of(report.getSuppressed()));
+    }
+    assertThat(secondary).contains(childFailure, cleanupFailure);
   }
 
   @Test
@@ -1440,6 +1463,31 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       assertThat(boundary.isMixedBoundary()).isFalse();
       assertThat(query.toList()).extracting(Vertex::id).containsExactly(targetId, targetId);
     }
+  }
+
+  @Test
+  public void fullUnionWinsAtTheOrderedProviderSlotWithoutPartialWork() {
+    var query = prefix(1).union(__.out("mixedVisit"), __.out("mixedVisit"));
+    var root = (DefaultTraversal<?, ?>) query.asAdmin();
+    var cache = GremlinPlanCache.instance(YTDBStrategyUtil.resolveYtdbSession(root));
+    long lookups = cache.getTranslationHits() + cache.getTranslationMisses();
+    int[] continuations = {0};
+    var prepare = spy(new PrivateCandidatePreparation(new PrivatePrefixDiscovery()));
+    try (var extract = mockStatic(GremlinShapeExtractor.class, CALLS_REAL_METHODS)) {
+      GremlinToMatchStrategy.InactivePartial.bind(root, GremlinToMatchStrategy.instance(),
+          traversal -> {
+            continuations[0]++;
+            prepare.prepare(traversal, new PrivateCandidatePreparation.Policy(Set.of(1))).close();
+          });
+      root.applyStrategies();
+      assertThat(root.getStartStep()).isInstanceOf(MultiPlanMatchStep.class);
+      assertThat(continuations[0]).as("partial continuation entries").isZero();
+      verifyNoInteractions(prepare);
+      extract.verify(
+          () -> GremlinShapeExtractor.extractPartial(any(), any(), any(), any(), any()), never());
+      assertThat(cache.getTranslationHits() + cache.getTranslationMisses()).isEqualTo(lookups);
+    }
+    assertThat(query.toList()).extracting(Vertex::label).containsOnly("MixedTarget").hasSize(4);
   }
 
   @Test

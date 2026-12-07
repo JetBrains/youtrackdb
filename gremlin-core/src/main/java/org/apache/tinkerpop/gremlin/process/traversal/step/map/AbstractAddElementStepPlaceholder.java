@@ -379,7 +379,8 @@ public abstract class AbstractAddElementStepPlaceholder<S, E extends Element, X 
 
     @Override
     public void updateVariable(String name, Object value) {
-        if (matchesIdVariable(name) && value instanceof Traversal<?, ?> operand) {
+        // A property match can retain this traversal after an earlier label write.
+        if (value instanceof Traversal<?, ?> operand && (matchesIdVariable(name) || matchesPropertyVariable(name))) {
             final Traversal.Admin<?, ?> child = operand.asAdmin();
             try (final ChildAdmission admission = ChildAdmission.reserve(child)) {
                 writeVariable(name, value, admission, child);
@@ -402,15 +403,28 @@ public abstract class AbstractAddElementStepPlaceholder<S, E extends Element, X 
         return elementId instanceof GValue<?> id && name.equals(id.getName());
     }
 
+    private boolean matchesPropertyVariable(final String name) {
+        for (final List<Object> values : properties.values()) {
+            for (final Object value : values) {
+                if (value instanceof GValue<?> g && name.equals(g.getName())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private void writeVariable(final String name, final Object value,
             final ChildAdmission admission, final Traversal.Admin<?, ?> child) {
+        boolean pending = admission != null;
         if (label instanceof GValue && name.equals(((GValue<?>) label).getName())) {
             label = GValue.of(name, value);
         }
         if (matchesIdVariable(name)) {
             final GValue<?> replacement = GValue.of(name, value);
-            if (admission != null) {
+            if (pending) {
                 admission.publish(child);
+                pending = false;
             }
             elementId = replacement;
         }
@@ -418,6 +432,10 @@ public abstract class AbstractAddElementStepPlaceholder<S, E extends Element, X 
             for (final Object propertyVal : entry.getValue()) {
                 if (propertyVal instanceof GValue && name.equals(((GValue<?>) propertyVal).getName())) {
                     properties.put(entry.getKey(), Collections.singletonList(GValue.of(name, value)));
+                    if (pending) {
+                        admission.publish(child);
+                        pending = false;
+                    }
                 }
             }
         }

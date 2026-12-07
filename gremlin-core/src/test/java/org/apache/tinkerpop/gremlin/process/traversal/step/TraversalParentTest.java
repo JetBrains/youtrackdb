@@ -19,6 +19,7 @@
 package org.apache.tinkerpop.gremlin.process.traversal.step;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -116,6 +117,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.service.Service;
 import org.apache.tinkerpop.gremlin.structure.service.ServiceRegistry;
+import org.apache.tinkerpop.gremlin.structure.util.empty.EmptyGraph;
 
 import org.apache.tinkerpop.gremlin.structure.util.GraphFactoryTest;
 import org.junit.BeforeClass;
@@ -1045,6 +1047,7 @@ public class TraversalParentTest {
         enableAdoption.invoke(null, idle);
         program.setComputerTraversal(idle);
         assertNull(PartialAccess.beginTerminalPreparation(idle));
+        verifyBuilderRetriesSameAdoptableOriginal(builder, configuration, enableAdoption);
 
         // An explicit copy is ordinary input even while its unlocked original has an active owner.
         final var original = computerInput(true);
@@ -1059,6 +1062,53 @@ public class TraversalParentTest {
             assertSame(holder, original.getEndStep());
         } finally {
             active.release();
+        }
+    }
+
+    private static void verifyBuilderRetriesSameAdoptableOriginal(
+            final TraversalVertexProgram.Builder builder, final Configuration configuration,
+            final Method enableAdoption) throws ReflectiveOperationException {
+        final String key = TraversalVertexProgram.TRAVERSAL;
+        for (final boolean reducible : List.of(true, false)) {
+            builder.traversal(__.constant("prior").asAdmin());
+            final Object prior = configuration.getProperty(key);
+            assertNotNull(prior);
+            final var original = computerInput(reducible);
+            final var parent = original.getParent();
+            final var strategies = original.getStrategies();
+            final var lastStep = original.getEndStep();
+            assertEquals(reducible, lastStep instanceof GValueHolder);
+            enableAdoption.invoke(null, original);
+            final var active = PartialAccess.beginTerminalPreparation(original);
+            assertNotNull(active);
+            try {
+                final var refusal = assertThrows(IllegalStateException.class, () -> builder.traversal(original));
+                assertEquals("Cannot adopt a busy partial traversal", refusal.getMessage());
+                assertSame(prior, configuration.getProperty(key));
+                assertEquals("unchanged", configuration.getProperty("sentinel"));
+                assertSame(parent, original.getParent());
+                assertSame(strategies, original.getStrategies());
+                assertSame(lastStep, original.getEndStep());
+                assertFalse(original.isLocked());
+            } finally {
+                active.release();
+            }
+
+            final var preserved = PartialAccess.beginTerminalPreparation(original);
+            assertNotNull(preserved);
+            preserved.release();
+
+            // The retry must publish new state and retire this exact original's binding.
+            configuration.clearProperty(key);
+            builder.traversal(original);
+            assertNull(PartialAccess.beginTerminalPreparation(original));
+            final var expected = (reducible ? __.identity().limit(2L) : __.identity()).asAdmin();
+            assertEquals(expected.getSteps(), original.getSteps());
+            assertNotNull(configuration.getProperty(key));
+            // Read through the builder's storage boundary. The execution copy is checked by value.
+            final var execution = PureTraversal.loadState(configuration, key, EmptyGraph.instance()).get();
+            assertEquals(expected.getSteps(), execution.getSteps());
+            assertTrue(execution.getParent() instanceof TraversalVertexProgramStep);
         }
     }
 
