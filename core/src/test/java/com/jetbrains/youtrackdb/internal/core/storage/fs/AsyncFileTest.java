@@ -192,6 +192,52 @@ public class AsyncFileTest {
   }
 
   @Test
+  public void shrinkingSyncedFileRequiresAnotherSynchronization() throws Exception {
+    int pageSize = 1024;
+    var file = new AsyncFile(buildDirectoryPath, pageSize, false, executor, STORAGE_NAME, true);
+    file.create();
+    try {
+      file.allocateSpace(2 * pageSize);
+      file.write(0, ByteBuffer.allocate(2 * pageSize));
+      file.synch();
+      Assert.assertFalse(file.needsSynchronizationOnClose());
+
+      file.shrink(pageSize);
+      Assert.assertTrue("The truncate must be synchronized", file.needsSynchronizationOnClose());
+      file.synch();
+      Assert.assertFalse(file.needsSynchronizationOnClose());
+      Assert.assertEquals(
+          com.jetbrains.youtrackdb.internal.core.storage.fs.File.HEADER_SIZE + (long) pageSize,
+          Files.size(buildDirectoryPath));
+    } finally {
+      file.close();
+    }
+  }
+
+  @Test
+  public void shrinkAtOrAboveCurrentSizeLeavesSyncedFileClean() throws Exception {
+    int pageSize = 1024;
+    var file = new AsyncFile(buildDirectoryPath, pageSize, false, executor, STORAGE_NAME, true);
+    file.create();
+    try {
+      file.allocateSpace(pageSize);
+      file.write(0, ByteBuffer.allocate(pageSize));
+      file.synch();
+      Assert.assertFalse(file.needsSynchronizationOnClose());
+
+      file.shrink(pageSize);
+      Assert.assertFalse(file.needsSynchronizationOnClose());
+      file.shrink(2L * pageSize);
+      Assert.assertFalse(file.needsSynchronizationOnClose());
+      Assert.assertEquals(
+          com.jetbrains.youtrackdb.internal.core.storage.fs.File.HEADER_SIZE + (long) pageSize,
+          Files.size(buildDirectoryPath));
+    } finally {
+      file.close();
+    }
+  }
+
+  @Test
   public void testWrite() throws Exception {
     final AsyncFile file =
         new AsyncFile(buildDirectoryPath, 1, false, executor, STORAGE_NAME);

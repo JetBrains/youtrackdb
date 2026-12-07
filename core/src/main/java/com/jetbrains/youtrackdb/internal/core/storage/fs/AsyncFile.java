@@ -436,6 +436,8 @@ public final class AsyncFile implements File {
       // the size for subsequent allocateSpace calls.
       this.size.set(size);
       fileChannel.truncate(size + HEADER_SIZE);
+      // The next synchronization must force the new length even if no page is written.
+      dirtyCounter.incrementAndGet();
     } finally {
       lock.exclusiveUnlock();
     }

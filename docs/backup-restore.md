@@ -296,10 +296,16 @@ Restore checks each page index before writing the page. The page index starts at
 It must be less than the stored length divided by the page size. It must also be at
 most 2,147,483,647.
 
-An invalid length or page index stops restore with an error that names the unit and the file.
+After restore writes the page records for a version 8 file entry, it removes all pages
+at or beyond the stored length. Restore never extends a file to the stored length.
+A file can be shorter than its stored length.
+A stored length of zero is valid. Restore keeps that file with no pages before WAL replay.
 
-A stored length of zero is valid. If a zero-length entry names a missing or empty
-file, that file has no pages before restore replays the unit's WAL.
+Restore removes the pages before it replays the same unit's WAL. The unit's length check
+does not remove pages that its WAL adds. A later unit applies its own stored length.
+
+An invalid length, an invalid page index, or a failure to remove pages stops restore.
+The cause of the restore error names the backup unit and the file.
 
 ## Restarting an interrupted restore
 

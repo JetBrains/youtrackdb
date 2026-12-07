@@ -17,6 +17,7 @@ import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YouTrackDB;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
@@ -30,6 +31,7 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPage;
@@ -51,12 +53,16 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.WalTestUtils;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AbstractPageWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileTruncatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.OperationUnitBodyRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.UpdatePageRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageChangesPortion;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecord;
@@ -82,6 +88,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -2135,10 +2142,15 @@ public class RestoreLifecycleTest {
             boolean corrupt = entry.getKey().equals(first.getKey());
             zip.putNextEntry(new java.util.zip.ZipEntry(
                 corrupt && variant == 0 ? "wrong.pcl" : entry.getKey()));
-            var idBytes = new byte[2 * Long.BYTES];
-            com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer
-                .serializeLiteral(entry.getValue() + (corrupt && variant == 1 ? 1 : 0), idBytes, 0);
-            zip.write(idBytes);
+            var prefix = new byte[2 * Long.BYTES];
+            LongSerializer.serializeLiteral(
+                entry.getValue() + (corrupt && variant == 1 ? 1 : 0), prefix, 0);
+            // An inventory-only entry preserves the current length. Only the detached file is
+            // empty. A zero length for a live component would remove its pages.
+            long byteLength = entry.getKey().equals(name)
+                ? 0 : cache.getFilledUpTo(entry.getValue()) * cache.pageSize();
+            LongSerializer.serializeLiteral(byteLength, prefix, Long.BYTES);
+            zip.write(prefix);
             zip.closeEntry();
           }
           for (var entry : segments.entrySet()) {
@@ -3237,6 +3249,633 @@ public class RestoreLifecycleTest {
       assertLayout27ChainActive(manager);
       assertLayout27PageValue(manager, WAL_ONLY_VALUE);
     }
+  }
+
+  /** A shorter incremental entry removes the tail and preserves the exact kept page values. */
+  @Test
+  public void layout28IncrementShortensFileAndKeepsPrefixPages() throws Exception {
+    assertLayout28IncrementShortensFile(2, false);
+  }
+
+  /** Restore synchronizes a file that the inventory-only increment only shortens. */
+  @Test
+  public void layout28IncrementSynchronizesShortenedFileBeforeActivation() throws Exception {
+    assertLayout28IncrementShortensFile(2, true);
+  }
+
+  /** Shrinking a populated file to zero before WAL replay leaves its registration and path. */
+  @Test
+  public void layout28ZeroLengthIncrementKeepsFileWithoutPagesBeforeWalReplay() throws Exception {
+    assertLayout28IncrementShortensFile(0, false);
+  }
+
+  /** A changed prefix page is already installed when its incremental entry trims the old tail. */
+  @Test
+  public void layout28IncrementInstallsChangedPageBeforeRemovingOldTail() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var source = (DiskStorage) storageOf(manager, SOURCE);
+      var sourceCache = source.getWriteCache();
+      var fileName = PageFileNames.layout28(BACKUP_FILE);
+      long sourceId = writeBackupPages(manager, source, BACKUP_FILE, true, 17, 31, 53, 71);
+      int pageSize = sourceCache.pageSize();
+      long targetBytes = 2L * pageSize;
+      int prefixBytes = 2 * Long.BYTES;
+      var full = backupPath.resolve(source.fullBackup(backupPath));
+      var fullEntry = BackupUnitFiles.archiveEntries(full).get(fileName);
+      assertEquals(4L * pageSize, LongSerializer.deserializeLiteral(fullEntry, Long.BYTES));
+      assertEquals(prefixBytes + 4 * (Long.BYTES + pageSize), fullEntry.length);
+
+      source.getReadCache().shrinkFile(sourceId, targetBytes, sourceCache);
+      WalTestUtils.commitFixtureChange(manager, source, op -> {
+        var page = op.loadPageForWrite(op.loadFile(fileName), 1, 1, true);
+        try {
+          new PaginatedCollectionStateV2(page).setFileSize(101);
+        } finally {
+          op.releasePageFromWrite(page);
+        }
+        return null;
+      });
+      var increment = backupPath.resolve(source.backup(backupPath));
+      var entries = BackupUnitFiles.archiveEntries(increment);
+      var entry = entries.get(fileName);
+      assertEquals(sourceId, LongSerializer.deserializeLiteral(entry, 0));
+      assertEquals(targetBytes, LongSerializer.deserializeLiteral(entry, Long.BYTES));
+      assertEquals("only page 1 may appear in the page stream",
+          prefixBytes + Long.BYTES + pageSize, entry.length);
+      assertEquals(1, LongSerializer.deserializeNative(entry, prefixBytes));
+      for (var record : readBackupWalRecords(backupWalEntries(entries))) {
+        assertFalse("WAL replay must not change the inherited tail: " + record,
+            switch (record) {
+              case AbstractPageWALRecord page ->
+                  sourceCache.fileIdsAreEqual(sourceId, page.getFileId())
+                      && page.getPageIndex() >= 2;
+              case FileTruncatedWALRecord truncate ->
+                  sourceCache.fileIdsAreEqual(sourceId, truncate.getFileId());
+              case FileCreatedWALRecord create ->
+                  sourceCache.fileIdsAreEqual(sourceId, create.getFileId());
+              case FileDeletedWALRecord delete ->
+                  sourceCache.fileIdsAreEqual(sourceId, delete.getFileId());
+              default -> false;
+            });
+      }
+
+      var checked = new AtomicInteger();
+      try (var observer =
+          observeRestoreReadCache(manager, (storage, real) -> mock(ReadCache.class, call -> {
+            if (call.getMethod().getName().equals("shrinkFile")) {
+              long id = call.getArgument(0);
+              long bytes = call.getArgument(1);
+              WriteCache cache = call.getArgument(2);
+              if (cache.internalFileId(id) == BACKUP_FILE.internalId() && bytes == targetBytes) {
+                assertEquals(4, cache.getFilledUpTo(id));
+                var page = real.loadForRead(id, 1, cache, true);
+                assertNotNull(page);
+                try {
+                  assertEquals("page 1 must be installed before shrink",
+                      101, new PaginatedCollectionStateV2(page).getFileSize());
+                } finally {
+                  real.releaseFromRead(page);
+                }
+                checked.incrementAndGet();
+              }
+            }
+            return delegatesTo(real).answer(call);
+          }))) {
+        manager.restore(target, backupPath.toString());
+      }
+
+      assertEquals("the shortening entry must call shrink", 1, checked.get());
+      var restored = (DiskStorage) storageOf(manager, target);
+      var cache = restored.getWriteCache();
+      long id = cache.fileIdByName(fileName);
+      assertEquals(2, cache.getFilledUpTo(id));
+      var path = restored.getStoragePath().resolve(PageFileNames.layout28DiskName(BACKUP_FILE));
+      assertEquals(File.HEADER_SIZE + targetBytes, Files.size(path));
+      assertEquals(17, readBackupPageValue(manager, restored, id, 0));
+      assertEquals(101, readBackupPageValue(manager, restored, id, 1));
+    }
+  }
+
+  /** Growth committed after the length sample survives removal of the old tail. */
+  @Test
+  public void layout28IncrementReplaysCommittedGrowthAfterRemovingOldTail() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var source = (DiskStorage) storageOf(manager, SOURCE);
+      var cache = source.getWriteCache();
+      var fileName = PageFileNames.layout28(BACKUP_FILE);
+      long id = writeBackupPages(manager, source, BACKUP_FILE, true, 17, 31, 53, 71);
+      int pageSize = cache.pageSize();
+      var full = backupPath.resolve(source.fullBackup(backupPath));
+      var fullEntry = BackupUnitFiles.archiveEntries(full).get(fileName);
+      assertEquals(4L * pageSize, LongSerializer.deserializeLiteral(fullEntry, Long.BYTES));
+      assertEquals(2 * Long.BYTES + 4 * (Long.BYTES + pageSize), fullEntry.length);
+
+      // Model a shorter source between units with the real cache shrink. The full unit still
+      // gives the target four old pages, so the one-page sample must actually trim it.
+      source.getReadCache().shrinkFile(id, pageSize, cache);
+      var sampled = new java.util.concurrent.atomic.AtomicBoolean();
+      var sampling = mock(WriteCache.class, delegatesTo(cache));
+      var writer = java.util.concurrent.Executors.newSingleThreadExecutor();
+      org.mockito.Mockito.doAnswer(call -> {
+        long sampledId = call.getArgument(0);
+        long extent = cache.physicalSizeForBackupSnapshot(sampledId);
+        if (sampledId == id && sampled.compareAndSet(false, true)) {
+          assertEquals(1, extent);
+          writer.submit(() -> WalTestUtils.commitFixtureChange(manager, source, op -> {
+            op.loadFile(fileName);
+            for (int pageIndex = 1; pageIndex <= 2; pageIndex++) {
+              var page = op.allocatePageForWrite(id, pageIndex);
+              try {
+                new PaginatedCollectionStateV2(page).setFileSize(100 + pageIndex);
+              } finally {
+                op.releasePageFromWrite(page);
+              }
+            }
+            return null;
+          })).get(30, java.util.concurrent.TimeUnit.SECONDS);
+          assertEquals(3, cache.physicalSizeForBackupSnapshot(id));
+        }
+        return extent;
+      }).when(sampling).physicalSizeForBackupSnapshot(org.mockito.ArgumentMatchers.anyLong());
+
+      var storage = (AbstractStorage) source;
+      Path increment;
+      try {
+        storage.writeCache = sampling;
+        increment = backupPath.resolve(source.backup(backupPath));
+      } finally {
+        storage.writeCache = cache;
+        writer.shutdownNow();
+        assertTrue(writer.awaitTermination(30, java.util.concurrent.TimeUnit.SECONDS));
+      }
+
+      assertTrue("growth must follow the first length sample", sampled.get());
+      assertEquals(BackupUnitFiles.VERSION_8, BackupUnitFiles.formatVersion(increment));
+      var entries = BackupUnitFiles.archiveEntries(increment);
+      var entry = entries.get(fileName);
+      assertEquals(id, LongSerializer.deserializeLiteral(entry, 0));
+      assertEquals(pageSize, LongSerializer.deserializeLiteral(entry, Long.BYTES));
+      assertEquals("the grown pages must not appear in the page stream", 2 * Long.BYTES,
+          entry.length);
+      var segments = backupWalEntries(entries);
+      assertFalse(segments.isEmpty());
+      var records = readBackupWalRecords(segments);
+      var allocations = records.stream().filter(PageAllocatedWALRecord.class::isInstance)
+          .map(PageAllocatedWALRecord.class::cast)
+          .filter(record -> cache.internalFileId(record.getFileId()) == BACKUP_FILE.internalId())
+          .toList();
+      assertEquals("WAL entries " + segments.keySet() + ", decoded records " + records,
+          List.of(1L, 2L),
+          allocations.stream().map(PageAllocatedWALRecord::getPageIndex).toList());
+      long unitId = allocations.getFirst().getOperationUnitId();
+      assertEquals(List.of(1L, 2L), records.stream().filter(PageOperation.class::isInstance)
+          .map(PageOperation.class::cast)
+          .filter(record -> record.getOperationUnitId() == unitId
+              && cache.internalFileId(record.getFileId()) == BACKUP_FILE.internalId())
+          .map(PageOperation::getPageIndex).sorted().toList());
+      assertTrue("the growth operation must finish within this WAL part",
+          records.stream().anyMatch(record -> record instanceof AtomicUnitEndRecord end
+              && end.getOperationUnitId() == unitId && !end.isRollback()));
+
+      manager.restore(target, backupPath.toString());
+      var restored = (DiskStorage) storageOf(manager, target);
+      var restoredCache = restored.getWriteCache();
+      long restoredId = restoredCache.fileIdByName(fileName);
+      assertEquals(3, restoredCache.getFilledUpTo(restoredId));
+      var path = restored.getStoragePath().resolve(PageFileNames.layout28DiskName(BACKUP_FILE));
+      assertEquals(File.HEADER_SIZE + 3L * pageSize, Files.size(path));
+      assertEquals(17, readBackupPageValue(manager, restored, restoredId, 0));
+      assertEquals(101, readBackupPageValue(manager, restored, restoredId, 1));
+      assertEquals(102, readBackupPageValue(manager, restored, restoredId, 2));
+    }
+  }
+
+  /** A real dirty page from the full unit must not return at the next disk flush. */
+  @Test
+  public void layout28IncrementDiscardsDirtyTailBeforeLaterFlush() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var source = (DiskStorage) storageOf(manager, SOURCE);
+      var fileName = PageFileNames.layout28(BACKUP_FILE);
+      writeBackupPages(manager, source, BACKUP_FILE, true, 17, 31, 53);
+      int pageSize = source.getWriteCache().pageSize();
+      source.fullBackup(backupPath);
+      var increment = backupPath.resolve(source.backup(backupPath));
+      // Model a source shortened between units. Real restore supplies the dirty tail when
+      // it installs the full unit's images, not from an out-of-bounds incremental record.
+      replaceInventoryLength(increment, fileName, pageSize);
+      assertNoBackupWalFileChanges(increment);
+
+      var paused = new java.util.concurrent.atomic.AtomicBoolean();
+      var checked = new AtomicInteger();
+      try (var observer =
+          observeRestoreReadCache(manager, (storage, real) -> mock(ReadCache.class, call -> {
+            var args = call.getArguments();
+            if (call.getMethod().getName().equals("loadOrAddForWrite")
+                && (long) args[1] == 0
+                && storage.getWriteCache().internalFileId((long) args[0])
+                    == BACKUP_FILE.internalId()
+                && paused.compareAndSet(false, true)) {
+              storage.getWriteCache().pauseBackgroundFlush();
+            }
+            if (call.getMethod().getName().equals("shrinkFile") && (long) args[1] == pageSize
+                && storage.getWriteCache().internalFileId((long) args[0])
+                    == BACKUP_FILE.internalId()) {
+              var cache = storage.getWriteCache();
+              assertEquals(3, cache.getFilledUpTo((long) args[0]));
+              long id = (long) args[0];
+              assertTrue("the restored tail must still be dirty when shrink begins",
+                  hasDirtyTail(cache, id, 2));
+              real.shrinkFile(id, pageSize, cache);
+              assertFalse("no dirty page past the stored length may survive shrink",
+                  hasDirtyTail(cache, id, 1));
+              checked.incrementAndGet();
+              return null;
+            }
+            return delegatesTo(real).answer(call);
+          }))) {
+        manager.restore(target, backupPath.toString());
+      }
+
+      var restored = (DiskStorage) storageOf(manager, target);
+      var cache = restored.getWriteCache();
+      try {
+        long restoredId = cache.fileIdByName(fileName);
+        cache.flush(restoredId);
+        assertEquals(1, cache.getFilledUpTo(restoredId));
+        var path = restored.getStoragePath().resolve(PageFileNames.layout28DiskName(BACKUP_FILE));
+        assertEquals(File.HEADER_SIZE + (long) pageSize, Files.size(path));
+        assertEquals(17, readBackupPageValue(manager, restored, restoredId, 0));
+        assertEquals(1, checked.get());
+      } finally {
+        cache.resumeBackgroundFlush();
+      }
+    }
+  }
+
+  /** A real pinned tail refuses removal and leaves the target available for a clean restart. */
+  @Test
+  public void layout28PinnedTailFailureClosesInactiveRestoreTarget() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var source = (DiskStorage) storageOf(manager, SOURCE);
+      var fileName = PageFileNames.layout28(BACKUP_FILE);
+      writeBackupPages(manager, source, BACKUP_FILE, true, 17, 31);
+      int pageSize = source.getWriteCache().pageSize();
+      source.fullBackup(backupPath);
+      var increment = backupPath.resolve(source.backup(backupPath));
+      // Model a shorter file in the incremental unit. Hold a read pin from its restored
+      // base image only during the real shrink. Release it before failed-restore cleanup.
+      replaceInventoryLength(increment, fileName, pageSize);
+      assertNoBackupWalFileChanges(increment);
+
+      var failed = new java.util.concurrent.atomic.AtomicReference<AbstractStorage>();
+      var pinnedFailure = new java.util.concurrent.atomic.AtomicReference<StorageException>();
+      try (var observer = observeRestoreReadCache(manager, (storage, real) -> {
+        failed.set(storage);
+        var delegate = delegatesTo(real);
+        return mock(ReadCache.class, call -> {
+          if (!call.getMethod().getName().equals("shrinkFile")) {
+            return delegate.answer(call);
+          }
+          long id = call.getArgument(0);
+          long bytes = call.getArgument(1);
+          WriteCache cache = call.getArgument(2);
+          if (cache.internalFileId(id) != BACKUP_FILE.internalId() || bytes != pageSize) {
+            real.shrinkFile(id, bytes, cache);
+            return null;
+          }
+          assertEquals(2, cache.getFilledUpTo(id));
+          var tail = real.loadForRead(id, 1, cache, true);
+          assertNotNull(tail);
+          try {
+            real.shrinkFile(id, bytes, cache);
+          } catch (StorageException e) {
+            assertEquals(StorageException.class, e.getClass());
+            assertEquals(new StorageException(cache.getStorageName(),
+                "Page with index 1 for file id " + id + " is used and cannot be removed")
+                .getMessage(), e.getMessage());
+            pinnedFailure.set(e);
+            throw e;
+          } finally {
+            real.releaseFromRead(tail);
+          }
+          return null;
+        });
+      })) {
+        var failure = assertThrows(StorageException.class,
+            () -> manager.restore(target, backupPath.toString()));
+        assertEquals(StorageException.class, failure.getClass());
+        assertNotNull(failure.getCause());
+        assertEquals(IOException.class, failure.getCause().getClass());
+        assertEquals("Backup unit " + increment.getFileName() + ", file " + fileName
+            + ": Could not remove pages past the stored length.", failure.getCause().getMessage());
+        assertNotNull(pinnedFailure.get());
+        assertSame(pinnedFailure.get(), failure.getCause().getCause());
+        assertEquals(Arrays.toString(failure.getSuppressed()), 0, failure.getSuppressed().length);
+        assertEquals(0, failure.getCause().getSuppressed().length);
+        assertEquals(0, pinnedFailure.get().getSuppressed().length);
+      }
+      assertInactiveRestoreReleasesResourcesAndRestarts(manager, failed.get(), fileName);
+    }
+  }
+
+  /** A checked failure from shrink keeps the unit and file context and permits a restart. */
+  @Test
+  public void layout28CheckedShrinkFailureClosesInactiveRestoreTarget() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var source = (DiskStorage) storageOf(manager, SOURCE);
+      var fileName = PageFileNames.layout28(BACKUP_FILE);
+      writeBackupPages(manager, source, BACKUP_FILE, true, 17, 31);
+      int pageSize = source.getWriteCache().pageSize();
+      source.fullBackup(backupPath);
+      var increment = backupPath.resolve(source.backup(backupPath));
+      replaceInventoryLength(increment, fileName, pageSize);
+      assertNoBackupWalFileChanges(increment);
+
+      var failed = new java.util.concurrent.atomic.AtomicReference<AbstractStorage>();
+      var injected = new IOException("injected shrink failure");
+      try (var observer = observeRestoreReadCache(manager, (storage, real) -> {
+        failed.set(storage);
+        return mock(ReadCache.class, call -> {
+          if (call.getMethod().getName().equals("shrinkFile")) {
+            long id = call.getArgument(0);
+            long bytes = call.getArgument(1);
+            WriteCache cache = call.getArgument(2);
+            if (cache.internalFileId(id) == BACKUP_FILE.internalId() && bytes == pageSize) {
+              assertEquals(2, cache.getFilledUpTo(id));
+              // Inject a checked I/O failure only for this shortening entry.
+              throw injected;
+            }
+          }
+          return delegatesTo(real).answer(call);
+        });
+      })) {
+        var failure = assertThrows(StorageException.class,
+            () -> manager.restore(target, backupPath.toString()));
+        assertNotNull(failure.getCause());
+        assertEquals(IOException.class, failure.getCause().getClass());
+        assertEquals("Backup unit " + increment.getFileName() + ", file " + fileName
+            + ": Could not remove pages past the stored length.", failure.getCause().getMessage());
+        assertSame(injected, failure.getCause().getCause());
+      }
+      assertInactiveRestoreReleasesResourcesAndRestarts(manager, failed.get(), fileName);
+    }
+  }
+
+  private void assertInactiveRestoreReleasesResourcesAndRestarts(YouTrackDBImpl manager,
+      AbstractStorage storage, String fileName) throws Exception {
+    assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+    assertEquals(0, readPagesFor(storage));
+    assertTrue(((Map<?, ?>) fieldValue(storage.getWriteCache(), "writeCachePages")).isEmpty());
+    assertTrue(((Map<?, ?>) fieldValue(storage.getWriteCache(), "dirtyPages")).isEmpty());
+    assertEquals(0, storage.getWriteCache().getExclusiveWriteCachePagesSize());
+    var wal = storage.getWALInstance();
+    assertEquals("Cannot preflight a closed disk WAL",
+        assertThrows(IllegalStateException.class, () -> wal.preflightCut(Long.MAX_VALUE))
+            .getMessage());
+    assertInterruptedRestoreAndRetry(manager, backupPath);
+    var restored = (DiskStorage) storageOf(manager, target);
+    var cache = restored.getWriteCache();
+    long restoredId = cache.fileIdByName(fileName);
+    assertEquals(1, cache.getFilledUpTo(restoredId));
+    assertEquals(17, readBackupPageValue(manager, restored, restoredId, 0));
+  }
+
+  /** The maximum shrink target reaches the cache unchanged, while a full-range extent skips it. */
+  @Test
+  public void layout28StoredLengthUsesExactAddressableShrinkBoundary() throws Exception {
+    try (var manager = openManager();
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var source = (DiskStorage) storageOf(manager, SOURCE);
+      var fileName = PageFileNames.layout28(BACKUP_FILE);
+      writeBackupPages(manager, source, BACKUP_FILE, true, 17);
+      int pageSize = source.getWriteCache().pageSize();
+      var full = backupPath.resolve(source.fullBackup(backupPath));
+      var increment = backupPath.resolve(source.backup(backupPath));
+      long fullRangeBytes = (Integer.MAX_VALUE + 1L) * pageSize;
+      long largestShrinkBytes = (long) Integer.MAX_VALUE * pageSize;
+      // Synthetic sparse extents avoid creating a huge source. Keep the writer's page-zero
+      // record in the base and the writer's inventory-only entry in the increment.
+      BackupUnitFiles.rewriteArchive(full, entries -> {
+        var entry = entries.get(fileName);
+        assertEquals(3 * Long.BYTES + pageSize, entry.length);
+        assertEquals(0, LongSerializer.deserializeNative(entry, 2 * Long.BYTES));
+        LongSerializer.serializeLiteral(fullRangeBytes, entry, Long.BYTES);
+      });
+      replaceInventoryLength(increment, fileName, largestShrinkBytes);
+      assertNoBackupWalFileChanges(increment);
+
+      var calls = new ArrayList<Long>();
+      try (var observer =
+          observeRestoreReadCache(manager, (storage, real) -> mock(ReadCache.class, call -> {
+            var args = call.getArguments();
+            if (call.getMethod().getName().equals("shrinkFile")
+                && storage.getWriteCache().internalFileId((long) args[0])
+                    == BACKUP_FILE.internalId()) {
+              calls.add((long) args[1]);
+            }
+            return delegatesTo(real).answer(call);
+          }))) {
+        manager.restore(target, backupPath.toString());
+      }
+
+      assertEquals(List.of(largestShrinkBytes), calls);
+      var restored = (DiskStorage) storageOf(manager, target);
+      var cache = restored.getWriteCache();
+      long id = cache.fileIdByName(fileName);
+      assertEquals(1, cache.getFilledUpTo(id));
+      var path = restored.getStoragePath().resolve(PageFileNames.layout28DiskName(BACKUP_FILE));
+      assertEquals(File.HEADER_SIZE + (long) pageSize, Files.size(path));
+      assertEquals(17, readBackupPageValue(manager, restored, id, 0));
+    }
+  }
+
+  private static boolean hasDirtyTail(WriteCache cache, long id, int fromPage) throws Exception {
+    var dirty = (Map<?, ?>) fieldValue(cache, "writeCachePages");
+    return dirty.values().stream().map(CachePointer.class::cast)
+        .anyMatch(pointer -> cache.fileIdsAreEqual(id, pointer.getFileId())
+            && pointer.getPageIndex() >= fromPage);
+  }
+
+  private static void replaceInventoryLength(Path unit, String fileName, long bytes)
+      throws IOException {
+    BackupUnitFiles.rewriteArchive(unit, entries -> {
+      var entry = entries.get(fileName);
+      assertEquals(2 * Long.BYTES, entry.length);
+      LongSerializer.serializeLiteral(bytes, entry, Long.BYTES);
+    });
+  }
+
+  private static AutoCloseable observeRestoreReadCache(YouTrackDBImpl manager,
+      java.util.function.BiFunction<AbstractStorage, ReadCache, ReadCache> wrapper)
+      throws Exception {
+    var internal = internalOf(manager);
+    var diskField = YouTrackDBInternalEmbedded.class.getDeclaredField("disk");
+    diskField.setAccessible(true);
+    var engine = (com.jetbrains.youtrackdb.internal.core.engine.Engine) diskField.get(internal);
+    var observer = org.mockito.Mockito.spy(engine);
+    var targetStorage = new java.util.concurrent.atomic.AtomicReference<AbstractStorage>();
+    var originalReads = new java.util.concurrent.atomic.AtomicReference<ReadCache>();
+    org.mockito.Mockito.doAnswer(call -> {
+      var storage = (AbstractStorage) call.callRealMethod();
+      var real = storage.getReadCache();
+      originalReads.set(real);
+      targetStorage.set(storage);
+      // Abort needs the concrete read cache to drain the target's shared read frames.
+      storage.observeFailedRestoreForTesting(failed -> failed.readCache = real);
+      storage.readCache = wrapper.apply(storage, real);
+      return storage;
+    }).when(observer).createStorage(org.mockito.ArgumentMatchers.anyString(),
+        org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.anyLong(),
+        org.mockito.ArgumentMatchers.anyInt(), org.mockito.ArgumentMatchers.same(internal));
+    diskField.set(internal, observer);
+    return () -> {
+      diskField.set(internal, engine);
+      var storage = targetStorage.get();
+      if (storage != null) {
+        storage.readCache = originalReads.get();
+        storage.observeFailedRestoreForTesting(null);
+      }
+    };
+  }
+
+  private void assertLayout28IncrementShortensFile(int keptPages, boolean observeSynchronization)
+      throws Exception {
+    var config = new BaseConfiguration();
+    if (observeSynchronization) {
+      config.setProperty(GlobalConfiguration.STORAGE_CALL_FSYNC.getKey(), true);
+    }
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(databasesPath.toString(), config);
+        var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+            StorageFormat.LAYOUT_28)) {
+      createSourceDatabase(manager);
+      var source = (DiskStorage) storageOf(manager, SOURCE);
+      var fileName = PageFileNames.layout28(BACKUP_FILE);
+      int[] values = {17, 31, 53, 71};
+      writeBackupPages(manager, source, BACKUP_FILE, true, values);
+      int pageSize = source.getWriteCache().pageSize();
+      int prefixSize = 2 * Long.BYTES;
+      var full = backupPath.resolve(source.fullBackup(backupPath));
+      var fullEntry = BackupUnitFiles.archiveEntries(full).get(fileName);
+      assertEquals((long) values.length * pageSize,
+          LongSerializer.deserializeLiteral(fullEntry, Long.BYTES));
+      assertEquals(prefixSize + values.length * (Long.BYTES + pageSize), fullEntry.length);
+
+      var increment = backupPath.resolve(source.backup(backupPath));
+      var incrementEntry = BackupUnitFiles.archiveEntries(increment).get(fileName);
+      assertEquals(prefixSize, incrementEntry.length);
+      assertEquals(LongSerializer.deserializeLiteral(fullEntry, 0),
+          LongSerializer.deserializeLiteral(incrementEntry, 0));
+
+      // The writer records the current logical length, which cannot shrink online.
+      // Model a shorter sample by replacing only the length in the real inventory entry.
+      BackupUnitFiles.rewriteArchive(increment, entries -> {
+        var entry = entries.get(fileName).clone();
+        LongSerializer.serializeLiteral((long) keptPages * pageSize, entry, Long.BYTES);
+        entries.put(fileName, entry);
+      });
+      assertNoBackupWalFileChanges(increment);
+
+      if (observeSynchronization) {
+        restoreAndCheckShrinkSynchronization(manager, (long) keptPages * pageSize);
+      } else {
+        manager.restore(target, backupPath.toString());
+      }
+      var restored = (DiskStorage) storageOf(manager, target);
+      var cache = restored.getWriteCache();
+      assertTrue(cache.exists(fileName));
+      long restoredId = cache.fileIdByName(fileName);
+      assertEquals(BACKUP_FILE.internalId(), cache.internalFileId(restoredId));
+      assertEquals(keptPages, cache.getFilledUpTo(restoredId));
+      var path = restored.getStoragePath().resolve(PageFileNames.layout28DiskName(BACKUP_FILE));
+      assertEquals(File.HEADER_SIZE + (long) keptPages * pageSize, Files.size(path));
+      for (int page = 0; page < keptPages; page++) {
+        assertEquals("page " + page, values[page],
+            readBackupPageValue(manager, restored, restoredId, page));
+      }
+    }
+  }
+
+  private void restoreAndCheckShrinkSynchronization(YouTrackDBImpl manager, long keptBytes)
+      throws Exception {
+    var shortenedFile = new AtomicReference<File>();
+    var statesAfterShrink = new ArrayList<Boolean>();
+    try (var observer =
+        observeRestoreReadCache(manager, (storage, real) -> mock(ReadCache.class, call -> {
+          if (call.getMethod().getName().equals("shrinkFile")) {
+            long id = call.getArgument(0);
+            long bytes = call.getArgument(1);
+            WriteCache cache = call.getArgument(2);
+            if (cache.internalFileId(id) == BACKUP_FILE.internalId() && bytes == keptBytes) {
+              // Persist and synchronize the base images before the inventory-only shrink.
+              cache.flush(id);
+              var file = restoreFileHandle(cache, id);
+              assertTrue(file.getUnderlyingFileSize() > keptBytes);
+              assertFalse(file.needsSynchronizationOnClose());
+              var result = delegatesTo(real).answer(call);
+              statesAfterShrink.add(file.needsSynchronizationOnClose());
+              shortenedFile.set(file);
+              return result;
+            }
+          }
+          return delegatesTo(real).answer(call);
+        }))) {
+      manager.restore(target, backupPath.toString());
+    }
+    assertEquals("The truncate must be synchronized", List.of(true), statesAfterShrink);
+    assertFalse("Activation must not leave the truncate pending",
+        shortenedFile.get().needsSynchronizationOnClose());
+  }
+
+  @SuppressWarnings("unchecked")
+  private static File restoreFileHandle(WriteCache cache, long id) throws Exception {
+    return ((ClosableLinkedContainer<Long, File>) fieldValue(cache, "files")).get(id);
+  }
+
+  private void assertNoBackupWalFileChanges(Path unit) throws IOException {
+    var records = readBackupWalRecords(backupWalEntries(BackupUnitFiles.archiveEntries(unit)));
+    // No WAL file operations means the observed file length is also its pre-replay length.
+    assertTrue("WAL replay must not change the file",
+        records.stream().noneMatch(OperationUnitBodyRecord.class::isInstance));
+  }
+
+  private static Map<String, byte[]> backupWalEntries(Map<String, byte[]> archive) {
+    var segments = new java.util.LinkedHashMap<>(archive);
+    segments.keySet().removeIf(n -> !n.endsWith(CASDiskWriteAheadLog.WAL_SEGMENT_EXTENSION));
+    return segments;
+  }
+
+  private List<WriteableWALRecord> readBackupWalRecords(Map<String, byte[]> segments)
+      throws IOException {
+    if (segments.isEmpty()) {
+      return List.of();
+    }
+    var records = new ArrayList<WriteableWALRecord>();
+    try (var wal = openBackupWal(copyBackupWalSegments(segments))) {
+      // A fetch can stop at the WAL page budget before it reaches the record limit.
+      var batch = wal.readForRecovery(wal.begin(), REPLAY_FETCH_LIMIT);
+      while (!batch.isEmpty()) {
+        records.addAll(batch);
+        batch = wal.nextForRecovery(batch.getLast().getLsn(), REPLAY_FETCH_LIMIT);
+      }
+    }
+    return records;
   }
 
   private static byte[] readLayout27PageImage(BackupChain chain) throws IOException {

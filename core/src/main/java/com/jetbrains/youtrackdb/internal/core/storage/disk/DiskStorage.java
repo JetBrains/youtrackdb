@@ -3602,6 +3602,16 @@ public class DiskStorage extends AbstractStorage {
             if (rb > 0) {
               throw new StorageException(name, "Can not read data from file " + fileName);
             } else {
+              // Trim only after applying all page images and before WAL replay can grow the file.
+              // Past the largest supported page index there is no tail to remove.
+              if (hasFileLength && lengthInPages <= Integer.MAX_VALUE) {
+                try {
+                  readCache.shrinkFile(fileId, lengthInPages * pageSize, writeCache);
+                } catch (IOException | RuntimeException e) {
+                  throw new IOException("Backup unit " + unitName + ", file " + fileName
+                      + ": Could not remove pages past the stored length.", e);
+                }
+              }
               processedFiles.add(fileName);
               continue entryLoop;
             }
