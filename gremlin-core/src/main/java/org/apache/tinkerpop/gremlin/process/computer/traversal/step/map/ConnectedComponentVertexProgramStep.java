@@ -30,6 +30,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.Configuring;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.Parameters;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.util.TraverserSet;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.PureTraversal;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Graph;
@@ -59,8 +60,11 @@ public final class ConnectedComponentVertexProgramStep extends VertexProgramStep
         if (keyValues[0].equals(ConnectedComponent.edges)) {
             if (!(keyValues[1] instanceof Traversal))
                 throw new IllegalArgumentException("ConnectedComponent.edges requires a Traversal as its argument");
-            this.edgeTraversal = new PureTraversal<>(((Traversal<Vertex,Edge>) keyValues[1]).asAdmin());
-            this.integrateChild(this.edgeTraversal.get());
+            final Traversal.Admin<Vertex, Edge> original = ((Traversal<Vertex, Edge>) keyValues[1]).asAdmin();
+            try (final ChildAdmission admission = ChildAdmission.reserve(original)) {
+                this.edgeTraversal = new PureTraversal<>(original, admission);
+                this.integrateChild(this.edgeTraversal.get());
+            }
         } else if (keyValues[0].equals(ConnectedComponent.propertyName)) {
             if (!(keyValues[1] instanceof String))
                 throw new IllegalArgumentException("ConnectedComponent.propertyName requires a String as its argument");

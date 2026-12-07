@@ -27,8 +27,10 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.util.Parameters;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.CallbackRegistry;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.Event;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.structure.Element;
+import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.VertexProperty;
 
 import java.util.ArrayList;
@@ -67,18 +69,11 @@ public class AddPropertyStepPlaceholder<S extends Element> extends SideEffectSte
         if (keyObject instanceof GValue) {
             throw new IllegalArgumentException("GValue is not allowed for property keys");
         }
-        this.key = keyObject;
-        if (this.key instanceof Traversal) {
-            this.integrateChild(((Traversal<?, ?>) this.key).asAdmin());
+        try (final ChildAdmission admission = integrateProperty(keyObject, valueObject)) {
+            this.key = keyObject;
+            this.value = valueObject;
+            this.cardinality = cardinality;
         }
-        if (valueObject instanceof GValue) {
-            traversal.getGValueManager().register((GValue<?>) valueObject);
-        }
-        this.value = valueObject;
-        if (this.value instanceof Traversal) {
-            this.integrateChild(((Traversal<?, ?>) this.value).asAdmin());
-        }
-        this.cardinality = cardinality;
     }
 
     @Override
@@ -218,22 +213,34 @@ public class AddPropertyStepPlaceholder<S extends Element> extends SideEffectSte
 
     @Override
     public AddPropertyStep<S> asConcreteStep() {
-        AddPropertyStep<S> step = new AddPropertyStep<>(traversal, cardinality, key, value instanceof GValue ? ((GValue<?>) value).get() : value);
+        return convert(false);
+    }
 
-        for (final Map.Entry<Object, List<Object>> entry : properties.entrySet()) {
-            for (Object value : entry.getValue()) {
-                step.addProperty(entry.getKey(), value instanceof GValue ? ((GValue<?>) value).get() : value);
-            }
+    @Override
+    public void reduce() {
+        if (getClass() != AddPropertyStepPlaceholder.class) {
+            GValueHolder.super.reduce();
+            return;
         }
+        final AddPropertyStep<S> step = convert(true);
+        step.setId(getId());
+        TraversalHelper.replaceStep(this, step, traversal);
+    }
 
-        for (Map.Entry<Object, List<Object>> entry : withConfiguration.getRaw().entrySet()) {
-            for (Object value : entry.getValue()) {
-                step.configure(entry.getKey(), value);
-            }
+    private AddPropertyStep<S> convert(final boolean reduce) {
+        final var projection = new Parameters.Conversion(
+                reduce ? traversal.getGValueManager().getGValues() : Set.of());
+        final Object[] primary = { T.key, key, T.value, projection.resolve(value) };
+        final Object[] meta = projection.properties(properties);
+        final Object[] configuration = withConfiguration.snapshotPairs();
+
+        try (final ChildAdmission admission = Parameters.reserveConversion(primary, meta, configuration)) {
+            projection.update(this);
+            final AddPropertyStep<S> step = new AddPropertyStep<>(traversal, cardinality, primary, meta, admission);
+            step.getParameters().setReserved(step, admission, configuration);
+            TraversalHelper.copyLabels(this, step, false);
+            return step;
         }
-
-        TraversalHelper.copyLabels(this, step, false);
-        return step;
     }
 
     @Override
@@ -277,19 +284,33 @@ public class AddPropertyStepPlaceholder<S extends Element> extends SideEffectSte
         if (key instanceof GValue) {
             throw new IllegalArgumentException("GValue cannot be used as a property key");
         }
-        if (key instanceof Traversal) {
-            this.integrateChild(((Traversal<?, ?>) key).asAdmin());
+        try (final ChildAdmission admission = integrateProperty(key, value)) {
+            if (properties.containsKey(key)) {
+                throw new IllegalArgumentException("Only single value meta-properties are supported");
+            }
+            properties.put(key, Collections.singletonList(value));
         }
-        if (value instanceof GValue) {
-            traversal.getGValueManager().register((GValue<?>) value);
+    }
+
+    private ChildAdmission integrateProperty(final Object key, final Object value) {
+        final Traversal.Admin<?, ?> keyChild = key instanceof Traversal<?, ?> t ? t.asAdmin() : null;
+        final Traversal.Admin<?, ?> valueChild = value instanceof Traversal<?, ?> t ? t.asAdmin() : null;
+        final ChildAdmission admission = ChildAdmission.reserve(keyChild, valueChild);
+        try {
+            if (keyChild != null) {
+                this.integrateChild(keyChild, admission);
+            }
+            if (value instanceof GValue) {
+                traversal.getGValueManager().register((GValue<?>) value);
+            }
+            if (valueChild != null) {
+                this.integrateChild(valueChild, admission);
+            }
+            return admission;
+        } catch (final RuntimeException | Error failure) {
+            admission.close();
+            throw failure;
         }
-        if (value instanceof Traversal) {
-            this.integrateChild(((Traversal<?, ?>) value).asAdmin());
-        }
-        if (properties.containsKey(key)) {
-            throw new IllegalArgumentException("Only single value meta-properties are supported");
-        }
-        properties.put(key, Collections.singletonList(value));
     }
 
     @Override

@@ -23,24 +23,32 @@ import org.apache.commons.lang3.ArrayUtils;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.Traverser;
 import org.apache.tinkerpop.gremlin.process.traversal.step.GValue;
+import org.apache.tinkerpop.gremlin.process.traversal.step.GValueHolder;
 import org.apache.tinkerpop.gremlin.process.traversal.step.Scoping;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalUtil;
 import org.apache.tinkerpop.gremlin.structure.Element;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.util.iterator.IteratorUtils;
 
 import java.io.Serializable;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.RandomAccess;
 import java.util.Set;
+import java.util.function.BiConsumer;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * The parameters held by a {@link Traversal}.
@@ -49,6 +57,8 @@ import java.util.function.Supplier;
  * @author Stephen Mallette (http://stephen.genoprime.com)
  */
 public class Parameters implements Cloneable, Serializable {
+
+    private static final long serialVersionUID = 6345356650103575453L;
 
     public static final Parameters EMPTY = new Parameters();
 
@@ -110,7 +120,10 @@ public class Parameters implements Cloneable, Serializable {
      * @param newKey the new name of the key
      */
     public void rename(final Object oldKey, final Object newKey) {
-        this.parameters.put(newKey, this.parameters.remove(oldKey));
+        try (final ChildAdmission admission = reserve(Collections.singletonList(newKey))) {
+            publish(admission, newKey);
+            this.parameters.put(newKey, this.parameters.remove(oldKey));
+        }
     }
 
     /**
@@ -135,7 +148,7 @@ public class Parameters implements Cloneable, Serializable {
      */
     public <E> List<E> get(final Object key, final Supplier<E> defaultValue) {
         final List<E> list = (List<E>) this.parameters.get(key);
-        return (null == list) ? (null == defaultValue ? Collections.emptyList() : Collections.singletonList(defaultValue.get())) : list;
+        return (null == list) ? (null == defaultValue ? Collections.emptyList() : Collections.singletonList(defaultValue.get())) : writableView(list);
     }
 
     /**
@@ -193,7 +206,7 @@ public class Parameters implements Cloneable, Serializable {
         final List<Object> exceptions = Arrays.asList(exceptKeys);
         final Map<Object, List<Object>> raw = new HashMap<>();
         for (Map.Entry<Object, List<Object>> entry : parameters.entrySet()) {
-            if (!exceptions.contains(entry.getKey())) raw.put(entry.getKey(), entry.getValue());
+            if (!exceptions.contains(entry.getKey())) raw.put(entry.getKey(), writableView(entry.getValue()));
         }
 
         return Collections.unmodifiableMap(raw);
@@ -203,9 +216,27 @@ public class Parameters implements Cloneable, Serializable {
      * Set parameters given key/value pairs.
      */
     public void set(final TraversalParent parent, final Object... keyValues) {
-        if (keyValues.length % 2 != 0)
-            throw Element.Exceptions.providedKeyValuesMustBeAMultipleOfTwo();
+        setReplacing(parent, null, keyValues);
+    }
 
+    /** Internal mutation-step operation that replaces a parameter only after admission. */
+    public void setReplacing(final TraversalParent parent, final T replacedKey, final Object... keyValues) {
+        if (keyValues.length % 2 != 0) {
+            throw Element.Exceptions.providedKeyValuesMustBeAMultipleOfTwo();
+        }
+
+        // Snapshot the caller's array so callbacks cannot substitute an unreserved operand.
+        final Object[] operands = keyValues.clone();
+        try (final ChildAdmission admission = reserve(Arrays.asList(operands))) {
+            if (replacedKey != null) {
+                remove(replacedKey);
+            }
+            setReserved(parent, admission, operands);
+        }
+    }
+
+    /** Commit an operation-owned snapshot using its existing admission. */
+    public void setReserved(final TraversalParent parent, final ChildAdmission admission, final Object... keyValues) {
         for (int ix = 0; ix < keyValues.length; ix = ix + 2) {
             if (!(keyValues[ix] instanceof String) && !(keyValues[ix] instanceof T) && !(keyValues[ix] instanceof Traversal))
                 throw new IllegalArgumentException("The provided key/value array must have a String, T, or Traversal on even array indices");
@@ -219,8 +250,19 @@ public class Parameters implements Cloneable, Serializable {
             for (int iy = 0; iy < 2; iy++) {
                 if (keyValues[ix + iy] instanceof Traversal.Admin) {
                     final Traversal.Admin t = (Traversal.Admin) keyValues[ix + iy];
-                    addTraversal(t);
-                    if (parent != null) parent.integrateChild(t);
+                    if (admission.hasReservations()) {
+                        if (parent == null) {
+                            admission.publish(t);
+                        } else {
+                            parent.integrateChild(t, admission);
+                        }
+                        addTraversal(t);
+                    } else {
+                        addTraversal(t);
+                        if (parent != null) {
+                            parent.integrateChild(t);
+                        }
+                    }
                 }
             }
 
@@ -240,7 +282,7 @@ public class Parameters implements Cloneable, Serializable {
      */
     public <S, E> List<Traversal.Admin<S, E>> getTraversals() {
         // stupid generics - just need to return "traversals"
-        return (List<Traversal.Admin<S, E>>) (Object) this.traversals;
+        return writableView((List<Traversal.Admin<S, E>>) (Object) this.traversals);
     }
 
     /**
@@ -301,6 +343,180 @@ public class Parameters implements Cloneable, Serializable {
 
     public String toString() {
         return this.parameters.toString();
+    }
+
+    /** Reserve the exact arguments that will be passed to the concrete step. */
+    public static ChildAdmission reserveConversion(final Object[]... groups) {
+        final List<Traversal.Admin<?, ?>> children = new ArrayList<>();
+        for (final Object[] group : groups) {
+            for (final Object operand : group) {
+                if (operand instanceof Traversal.Admin<?, ?> child) {
+                    children.add(child);
+                }
+            }
+        }
+        return ChildAdmission.reserveAll(children);
+    }
+
+    /** Copy configuration pairs without interpreting their values as holder variables. */
+    public Object[] snapshotPairs() {
+        final List<Object> pairs = new ArrayList<>();
+        getRaw().forEach((key, values) -> values.forEach(value -> {
+            pairs.add(key);
+            pairs.add(value);
+        }));
+        return pairs.toArray();
+    }
+
+    /** Read-only projection of the values used by mutation placeholder conversion. */
+    public static final class Conversion {
+        private final Map<String, Object> variables = new LinkedHashMap<>();
+
+        public Conversion(final Collection<GValue<?>> values) {
+            values.forEach(value -> variables.put(value.getName(), value.get()));
+        }
+
+        public Object resolve(final Object operand) {
+            if (operand instanceof GValue<?> value) {
+                return variables.containsKey(value.getName()) ? variables.get(value.getName()) : value.get();
+            }
+            return operand;
+        }
+
+        public Object[] properties(final Map<Object, List<Object>> properties) {
+            final List<Object> pairs = new ArrayList<>();
+            properties.forEach((key, values) -> {
+                // updateVariable replaces the whole list on the first matching variable update.
+                for (final Map.Entry<String, Object> variable : variables.entrySet()) {
+                    if (values.stream().anyMatch(value -> value instanceof GValue<?> g
+                            && variable.getKey().equals(g.getName()))) {
+                        pairs.add(key);
+                        pairs.add(variable.getValue());
+                        return;
+                    }
+                }
+                for (final Object value : values) {
+                    pairs.add(key);
+                    pairs.add(resolve(value));
+                }
+            });
+            return pairs.toArray();
+        }
+
+        public boolean hasUpdate(final GValue<?> value) {
+            return variables.containsKey(value.getName());
+        }
+
+        public void update(final GValueHolder<?, ?> holder) {
+            applyUpdates(holder::updateVariable);
+        }
+
+        public void applyUpdates(final BiConsumer<String, Object> update) {
+            variables.forEach(update);
+        }
+    }
+
+    private static ChildAdmission reserve(final Iterable<?> operands) {
+        final List<Traversal.Admin<?, ?>> children = new ArrayList<>();
+        for (final Object operand : operands) {
+            if (operand instanceof Traversal.Admin<?, ?> child) {
+                children.add(child);
+            }
+        }
+        return ChildAdmission.reserveAll(children);
+    }
+
+    private static void publish(final ChildAdmission admission, final Object operand) {
+        if (operand instanceof Traversal.Admin<?, ?> child) {
+            admission.publish(child);
+        }
+    }
+
+    private static <E> List<E> writableView(final List<E> values) {
+        return values == null ? null : new ParameterList<>(values);
+    }
+
+    /** Live view. Retention alone does not integrate a child or rebuild the parameter cache. */
+    private static final class ParameterList<E> extends AbstractList<E> implements RandomAccess, Serializable {
+        private final List<E> values;
+
+        private ParameterList(final List<E> values) {
+            this.values = values;
+        }
+
+        @Override
+        public E get(final int index) {
+            return values.get(index);
+        }
+
+        @Override
+        public int size() {
+            return values.size();
+        }
+
+        @Override
+        public E set(final int index, final E value) {
+            Objects.checkIndex(index, size());
+            try (final ChildAdmission admission = reserve(Collections.singletonList(value))) {
+                publish(admission, value);
+                return values.set(index, value);
+            }
+        }
+
+        @Override
+        public void add(final int index, final E value) {
+            addAll(index, Collections.singletonList(value));
+        }
+
+        @Override
+        public boolean addAll(final Collection<? extends E> incoming) {
+            return addAll(size(), incoming);
+        }
+
+        @Override
+        public boolean addAll(final int index, final Collection<? extends E> incoming) {
+            Objects.checkIndex(index, size() + 1);
+            final List<E> snapshot = new ArrayList<>(incoming);
+            try (final ChildAdmission admission = reserve(snapshot)) {
+                snapshot.forEach(value -> publish(admission, value));
+                final boolean changed = values.addAll(index, snapshot);
+                if (changed) {
+                    modCount++;
+                }
+                return changed;
+            }
+        }
+
+        @Override
+        public E remove(final int index) {
+            final E removed = values.remove(index);
+            modCount++;
+            return removed;
+        }
+
+        @Override
+        public List<E> subList(final int fromIndex, final int toIndex) {
+            return writableView(values.subList(fromIndex, toIndex));
+        }
+
+        @Override
+        public List<E> reversed() {
+            return writableView(values.reversed());
+        }
+
+        @Override
+        public void replaceAll(final UnaryOperator<E> operator) {
+            Objects.requireNonNull(operator);
+            final List<E> replacements = new ArrayList<>(size());
+            for (final E value : values) {
+                replacements.add(operator.apply(value));
+            }
+            try (final ChildAdmission admission = reserve(replacements)) {
+                replacements.forEach(value -> publish(admission, value));
+                final var replacement = replacements.iterator();
+                values.replaceAll(ignored -> replacement.next());
+            }
+        }
     }
 
     private void addTraversal(final Traversal.Admin t) {

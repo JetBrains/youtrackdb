@@ -24,6 +24,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.step.branch.BranchStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.branch.LocalStep;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 
 import java.util.Collections;
@@ -99,9 +100,27 @@ public interface TraversalParent extends PopContaining, AutoCloseable {
     }
 
     public default <S, E> Traversal.Admin<S, E> integrateChild(final Traversal.Admin<?, ?> childTraversal) {
-        if (null == childTraversal)
+        if (childTraversal == null) {
             return null;
-        childTraversal.setParent(this);
+        }
+        try (final ChildAdmission admission = ChildAdmission.reserve(childTraversal)) {
+            return this.integrateReservedChild(childTraversal, admission);
+        }
+    }
+
+    /** Internal integration for a built-in operation that has already reserved its operands. */
+    default <S, E> Traversal.Admin<S, E> integrateChild(final Traversal.Admin<?, ?> childTraversal,
+                                                       final ChildAdmission admission) {
+        return admission.hasReservations()
+                ? this.integrateReservedChild(childTraversal, admission) : this.integrateChild(childTraversal);
+    }
+
+    private <S, E> Traversal.Admin<S, E> integrateReservedChild(final Traversal.Admin<?, ?> childTraversal,
+                                                               final ChildAdmission admission) {
+        if (childTraversal == null) {
+            return null;
+        }
+        admission.setParent(childTraversal, this);
         childTraversal.getSideEffects().mergeInto(this.asStep().getTraversal().getSideEffects());
         childTraversal.setSideEffects(this.asStep().getTraversal().getSideEffects());
         final GValueManager childManager = childTraversal.getGValueManager();

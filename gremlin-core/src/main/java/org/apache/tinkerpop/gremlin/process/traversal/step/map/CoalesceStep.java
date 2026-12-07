@@ -22,6 +22,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.Traverser;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
 import org.apache.tinkerpop.gremlin.util.iterator.EmptyIterator;
 
@@ -42,9 +43,11 @@ public class CoalesceStep<S, E> extends FlatMapStep<S, E> implements TraversalPa
     @SafeVarargs
     public CoalesceStep(final Traversal.Admin traversal, final Traversal.Admin<S, E>... coalesceTraversals) {
         super(traversal);
-        this.coalesceTraversals = Arrays.asList(coalesceTraversals);
-        for (final Traversal.Admin<S, ?> conjunctionTraversal : this.coalesceTraversals) {
-            this.integrateChild(conjunctionTraversal);
+        // Admission and retention use the same slots, independent of the caller's array.
+        final List<Traversal.Admin<S, E>> children = Arrays.asList(coalesceTraversals.clone());
+        try (final ChildAdmission admission = ChildAdmission.reserveAll(children)) {
+            children.forEach(child -> this.integrateChild(child, admission));
+            this.coalesceTraversals = children;
         }
     }
 

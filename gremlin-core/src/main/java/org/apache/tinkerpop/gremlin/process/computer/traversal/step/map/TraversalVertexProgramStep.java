@@ -28,6 +28,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategies;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.PureTraversal;
 import org.apache.tinkerpop.gremlin.structure.Graph;
 import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
@@ -46,16 +47,29 @@ public final class TraversalVertexProgramStep extends VertexProgramStep implemen
 
     public TraversalVertexProgramStep(final Traversal.Admin traversal, final Traversal.Admin<?, ?> computerTraversal) {
         super(traversal);
-        this.computerTraversal = new PureTraversal<>(computerTraversal);
-        this.integrateChild(this.computerTraversal.get());
+        this.setComputerTraversal(computerTraversal);
+    }
+
+    /** Internal builder handoff for the original reserved before strategy changes. */
+    public TraversalVertexProgramStep(final Traversal.Admin traversal,
+                                      final Traversal.Admin<?, ?> computerTraversal,
+                                      final ChildAdmission admission) {
+        super(traversal);
+        this.setComputerTraversal(computerTraversal, admission);
     }
 
     public List<Traversal.Admin<?, ?>> getGlobalChildren() {
         return Collections.singletonList(this.computerTraversal.get());
     }
 
-    public void setComputerTraversal(final Traversal.Admin<?,?> computerTraversal) {
-        this.computerTraversal = new PureTraversal<>(computerTraversal);
+    public void setComputerTraversal(final Traversal.Admin<?, ?> computerTraversal) {
+        try (final ChildAdmission admission = ChildAdmission.reserve(computerTraversal)) {
+            this.setComputerTraversal(computerTraversal, admission);
+        }
+    }
+
+    private void setComputerTraversal(final Traversal.Admin<?, ?> original, final ChildAdmission admission) {
+        this.computerTraversal = new PureTraversal<>(original, admission);
         this.integrateChild(this.computerTraversal.get());
     }
 

@@ -33,6 +33,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.ListCallba
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Graph;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.apache.tinkerpop.gremlin.structure.util.Attachable;
@@ -60,6 +61,23 @@ public class AddEdgeStep<S> extends ScalarMapStep<S, Edge> implements AddEdgeSte
     public AddEdgeStep(final Traversal.Admin traversal, final Traversal.Admin<S,String> edgeLabelTraversal) {
         super(traversal);
         this.internalParameters.set(this, T.label, edgeLabelTraversal);
+    }
+
+    AddEdgeStep(final Traversal.Admin traversal, final Object label,
+            final Object[] parameters, final ChildAdmission admission) {
+        super(traversal);
+        this.internalParameters.setReserved(this, admission, T.label, label);
+        this.internalParameters.setReserved(this, admission, parameters);
+    }
+
+    void configureEndpoints(final ChildAdmission admission,
+            final Traversal.Admin<?, ?> from, final Traversal.Admin<?, ?> to) {
+        if (from != null) {
+            this.internalParameters.setReserved(this, admission, FROM, from);
+        }
+        if (to != null) {
+            this.internalParameters.setReserved(this, admission, TO, to);
+        }
     }
 
     @Override

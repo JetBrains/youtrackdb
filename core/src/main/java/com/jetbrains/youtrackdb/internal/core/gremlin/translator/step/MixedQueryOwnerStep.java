@@ -16,6 +16,8 @@ import org.apache.tinkerpop.gremlin.structure.util.CloseableIterator;
 public final class MixedQueryOwnerStep<E> extends AbstractStep<E, E> implements AutoCloseable {
 
   private volatile YTDBMatchPlanStep<?, ?> boundary;
+  private boolean prepared;
+  private IllegalStateException preparationRefusal;
   private boolean pulling;
   private boolean ended;
   private YTDBMatchPlanStep<?, ?> releaseOnReturn;
@@ -38,9 +40,17 @@ public final class MixedQueryOwnerStep<E> extends AbstractStep<E, E> implements 
     boundary.attachPartialOwner(this);
   }
 
-  /** Creates root pull dispatch without changing the traversal tail or suffix links. */
+  /** Creates the exact scalar dispatch without opening either pull path. */
   public PartialPullStep<E> newPullStep() {
     return new PullStep();
+  }
+
+  /** Enables both pull paths after dispatch is staged and the children are locked. */
+  public synchronized void completePreparation() {
+    if (preparationRefusal != null) {
+      throw preparationRefusal;
+    }
+    prepared = true;
   }
 
   private final class PullStep extends PartialPullStep<E> {
@@ -109,6 +119,13 @@ public final class MixedQueryOwnerStep<E> extends AbstractStep<E, E> implements 
     if (ended) {
       throw new IllegalStateException(
           "The original transaction for the partial MATCH is not active");
+    }
+    if (!prepared) {
+      // Root locking exposes scalar dispatch before child lock callbacks have completed.
+      if (preparationRefusal == null) {
+        preparationRefusal = new IllegalStateException("Mixed query preparation is not complete");
+      }
+      throw preparationRefusal;
     }
     if (boundary != null) {
       boundary.requireLivePartialOwnership();
@@ -302,6 +319,8 @@ public final class MixedQueryOwnerStep<E> extends AbstractStep<E, E> implements 
     var clone = (MixedQueryOwnerStep<E>) super.clone();
     // Traversal preparation binds a copied owner only after verifying its own boundary.
     clone.boundary = null;
+    clone.prepared = false;
+    clone.preparationRefusal = null;
     clone.held = null;
     clone.pulling = false;
     clone.ended = false;

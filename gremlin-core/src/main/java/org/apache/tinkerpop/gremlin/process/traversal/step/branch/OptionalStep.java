@@ -24,6 +24,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traverser;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.AbstractStep;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
 
 import java.util.Collections;
@@ -40,7 +41,10 @@ public final class OptionalStep<S> extends AbstractStep<S, S> implements Travers
 
     public OptionalStep(final Traversal.Admin traversal, final Traversal.Admin<S, S> optionalTraversal) {
         super(traversal);
-        this.optionalTraversal = optionalTraversal;
+        try (final ChildAdmission admission = ChildAdmission.reserve(optionalTraversal)) {
+            admission.publish(optionalTraversal);
+            this.optionalTraversal = optionalTraversal;
+        }
     }
 
     @Override

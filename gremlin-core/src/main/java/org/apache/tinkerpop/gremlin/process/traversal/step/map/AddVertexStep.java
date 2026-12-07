@@ -27,6 +27,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.Event;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.EventUtil;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.ListCallbackRegistry;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
@@ -57,6 +58,16 @@ public class AddVertexStep<S> extends ScalarMapStep<S, Vertex> implements AddVer
         super(traversal);
         this.internalParameters.set(this, T.label, null == vertexLabelTraversal ? Vertex.DEFAULT_LABEL : vertexLabelTraversal);
         userProvidedLabel = vertexLabelTraversal != null;
+    }
+
+    AddVertexStep(final Traversal.Admin traversal, final Object label,
+            final Object[] parameters, final ChildAdmission admission) {
+        super(traversal);
+        this.internalParameters.setReserved(this, admission, T.label, label == null ? Vertex.DEFAULT_LABEL : label);
+        userProvidedLabel = label != null;
+        for (int i = 0; i < parameters.length; i += 2) {
+            configureInternalParams(admission, parameters[i], parameters[i + 1]);
+        }
     }
 
     @Override
@@ -96,12 +107,18 @@ public class AddVertexStep<S> extends ScalarMapStep<S, Vertex> implements AddVer
     }
 
     private void configureInternalParams(final Object... keyValues) {
-        if (keyValues[0] == T.label) userProvidedLabel = true;
+        configureInternalParams(null, keyValues);
+    }
 
+    private void configureInternalParams(final ChildAdmission admission, final Object... keyValues) {
         if (keyValues[0] == T.label && this.internalParameters.contains(T.label)) {
             if (this.internalParameters.contains(T.label, Vertex.DEFAULT_LABEL)) {
-                this.internalParameters.remove(T.label);
-                this.internalParameters.set(this, keyValues);
+                if (admission == null) {
+                    this.internalParameters.setReplacing(this, T.label, keyValues);
+                } else {
+                    this.internalParameters.remove(T.label);
+                    this.internalParameters.setReserved(this, admission, keyValues);
+                }
             } else {
                 throw new IllegalArgumentException(String.format("Vertex T.label has already been set to [%s] and cannot be overridden with [%s]",
                         this.internalParameters.getRaw().get(T.label).get(0), keyValues[1]));
@@ -109,8 +126,13 @@ public class AddVertexStep<S> extends ScalarMapStep<S, Vertex> implements AddVer
         } else if (keyValues[0] == T.id && this.internalParameters.contains(T.id)) {
             throw new IllegalArgumentException(String.format("Vertex T.id has already been set to [%s] and cannot be overridden with [%s]",
                     this.internalParameters.getRaw().get(T.id).get(0), keyValues[1]));
-        } else {
+        } else if (admission == null) {
             this.internalParameters.set(this, keyValues);
+        } else {
+            this.internalParameters.setReserved(this, admission, keyValues);
+        }
+        if (keyValues[0] == T.label) {
+            userProvidedLabel = true;
         }
     }
 

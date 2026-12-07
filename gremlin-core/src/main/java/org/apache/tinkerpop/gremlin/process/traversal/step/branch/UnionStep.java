@@ -24,6 +24,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.Traverser;
 import org.apache.tinkerpop.gremlin.process.traversal.TraverserGenerator;
 import org.apache.tinkerpop.gremlin.process.traversal.lambda.ConstantTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
 
 import java.util.Collections;
@@ -52,9 +53,17 @@ public class UnionStep<S, E> extends BranchStep<S, E, Pick> {
     public UnionStep(final Traversal.Admin traversal, final boolean isStart, final Traversal.Admin<?, E>... unionTraversals) {
         super(traversal);
         this.isStart = isStart;
-        this.setBranchTraversal(new ConstantTraversal<>(Pick.any));
-        for (final Traversal.Admin<?, E> union : unionTraversals) {
-            this.addChildOption(Pick.any, (Traversal.Admin) union);
+        // Use the same operands for admission and construction, even if a callback edits the input array.
+        final Traversal.Admin<?, E>[] operands = unionTraversals.clone();
+        try (final ChildAdmission admission = ChildAdmission.reserve(operands)) {
+            this.setBranchTraversal(new ConstantTraversal<>(Pick.any));
+            for (final Traversal.Admin<?, E> union : operands) {
+                if (admission.hasReservations()) {
+                    this.addAdmittedOption(Pick.any, null, (Traversal.Admin) union, admission);
+                } else {
+                    this.addChildOption(Pick.any, (Traversal.Admin) union);
+                }
+            }
         }
     }
 

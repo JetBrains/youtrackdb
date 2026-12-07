@@ -78,6 +78,31 @@ public final class GValueConstantTraversal<S, E> extends AbstractLambdaTraversal
         return end;
     }
 
+    /** Prepare the exact child for an update without changing this wrapper. */
+    public PreparedUpdate prepareUpdate(final Object value) {
+        return new PreparedUpdate((GValue<E>) GValue.of(end.getName(), value));
+    }
+
+    public final class PreparedUpdate {
+        private final GValue<E> value;
+        private final ConstantTraversal<S, E> child;
+
+        private PreparedUpdate(final GValue<E> value) {
+            this.value = value;
+            this.child = new ConstantTraversal<>(value.get());
+        }
+
+        public ConstantTraversal<S, E> child() {
+            return child;
+        }
+
+        /** Install the prepared value and child on the originating wrapper after admission. */
+        public void commit() {
+            end = value;
+            constantTraversal = child;
+        }
+    }
+
     public void updateVariable(String name, Object value) {
         if (name.equals(end.getName())) {
             end = (GValue<E>) GValue.of(name, value);

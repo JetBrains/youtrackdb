@@ -19,6 +19,7 @@
 package org.apache.tinkerpop.gremlin.process.traversal.util;
 
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 
 import java.io.Serializable;
 import java.util.ArrayList;
@@ -31,11 +32,16 @@ import java.util.Objects;
  */
 public final class TraversalRing<A, B> implements Serializable, Cloneable {
 
-    private List<Traversal.Admin<A, B>> traversals = new ArrayList<>();
+    private List<Traversal.Admin<A, B>> traversals;
     private int currentTraversal = -1;
 
     public TraversalRing(final Traversal.Admin<A, B>... traversals) {
-        Collections.addAll(this.traversals, traversals);
+        final List<Traversal.Admin<A, B>> children = new ArrayList<>(traversals.length);
+        Collections.addAll(children, traversals);
+        try (final ChildAdmission admission = ChildAdmission.reserveAll(children)) {
+            children.forEach(admission::publish);
+            this.traversals = children;
+        }
     }
 
     public Traversal.Admin<A, B> next() {
@@ -60,13 +66,19 @@ public final class TraversalRing<A, B> implements Serializable, Cloneable {
     }
 
     public void addTraversal(final Traversal.Admin<A, B> traversal) {
-        this.traversals.add(traversal);
+        try (final ChildAdmission admission = ChildAdmission.reserve(traversal)) {
+            admission.publish(traversal);
+            this.traversals.add(traversal);
+        }
     }
 
     public void replaceTraversal(final Traversal.Admin<A, B> oldTraversal, final Traversal.Admin<A, B> newTraversal) {
         for (int i = 0, j = this.traversals.size(); i < j; i++) {
             if (Objects.equals(oldTraversal, this.traversals.get(i))) {
-                this.traversals.set(i, newTraversal);
+                try (final ChildAdmission admission = ChildAdmission.reserve(newTraversal)) {
+                    admission.publish(newTraversal);
+                    this.traversals.set(i, newTraversal);
+                }
                 break;
             }
         }

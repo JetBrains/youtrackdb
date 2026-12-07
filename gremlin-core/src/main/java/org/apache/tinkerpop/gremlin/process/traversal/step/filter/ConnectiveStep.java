@@ -22,6 +22,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.AbstractStep;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
 
 import java.util.ArrayList;
@@ -41,8 +42,12 @@ public abstract class ConnectiveStep<S> extends FilterStep<S> implements Travers
 
     public ConnectiveStep(final Traversal.Admin traversal, final Traversal<S, ?>... traversals) {
         super(traversal);
-        this.traversals = Stream.of(traversals).map(Traversal::asAdmin).collect(Collectors.toList());
-        this.traversals.forEach(this::integrateChild);
+        final List<Traversal.Admin<S, ?>> children = Stream.of(traversals)
+                .map(Traversal::asAdmin).collect(Collectors.toList());
+        try (final ChildAdmission admission = ChildAdmission.reserveAll(children)) {
+            children.forEach(child -> this.integrateChild(child, admission));
+            this.traversals = children;
+        }
     }
 
     @Override

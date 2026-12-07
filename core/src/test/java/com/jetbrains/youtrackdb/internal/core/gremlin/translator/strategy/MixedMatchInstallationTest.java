@@ -12,9 +12,11 @@ import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded.PartialQueryStartup;
@@ -39,10 +41,14 @@ import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.DefaultGraphTrav
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
+import org.apache.tinkerpop.gremlin.process.traversal.step.branch.OptionalStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.branch.RepeatStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.IdentityStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.InjectStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.EmptyStep;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.PartialAccess;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversalStrategies;
 import org.apache.tinkerpop.gremlin.process.traversal.util.FastNoSuchElementException;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.junit.Test;
@@ -112,12 +118,19 @@ public class MixedMatchInstallationTest {
 
   @Test
   public void terminalsLosingToPreparationCannotTakeCleanupOwnership() throws Exception {
-    var root = root();
-    // First exercise the original unlocked strategy overlap on the native topology.
+    var root = new FaultRoot();
+    root.source = spy(new InjectStep<>(root, "value"));
+    var suffix = spy(new OptionalStep<>(root, __.<String>is("value").asAdmin()));
+    root.addStep(root.source).addStep(suffix);
+    root.as("retained");
+    // Exercise the unlocked strategy overlap on the native topology.
     var plan = mock(InternalExecutionPlan.class);
-    root.duringStrategies(() -> {
+    root.duringOrderedProvider(() -> {
       assertTerminalsRefused(root);
-      try (var prepared = selected(root, plan)) {
+      try (var factory = mockStatic(YTDBMatchPlanStep.class, call -> {
+        var result = call.callRealMethod();
+        return result instanceof YTDBMatchPlanStep<?, ?> boundary ? spy(boundary) : result;
+      }); var prepared = selected(root, plan)) {
         assertThat(MixedMatchInstallation.install(root, prepared)).isEqualTo(INSTALLED);
       }
       // Supply the first-use claim so the unstarted mock plan has a real close witness.
@@ -127,12 +140,23 @@ public class MixedMatchInstallationTest {
     root.afterLock = () -> {
       assertThat(root.isLocked()).isTrue();
       assertThat(root.getEndStep()).isInstanceOf(MixedQueryOwnerStep.class);
+      var boundary = (YTDBMatchPlanStep<?, ?>) root.getStartStep();
+      assertThat(boundary.getPlan()).isSameAs(plan);
+      assertThat(boundary.getNextStep()).isSameAs(suffix);
+      // The winning thread stays in preparation until the overlapping terminals return.
       assertTerminalsRefused(root);
+      verify(boundary, never()).next();
+      verify(boundary, never()).hasNext();
+      verify(boundary, never()).close();
+      verify(suffix, never()).next();
+      verify(suffix, never()).hasNext();
       verify(plan, never()).start();
       verify(plan, never()).close();
     };
     root.applyStrategies();
+    assertThat(root.closeCalls).isZero();
     root.close();
+    assertThat(root.closeCalls).isOne();
     assertDisposedWithoutOpening(plan);
   }
 
@@ -419,7 +443,7 @@ public class MixedMatchInstallationTest {
   @Test
   public void incompleteRecoveryCannotLookLikeExhaustionToTerminal() {
     for (var damage : List.of(Damage.THROWING, Damage.NONE)) {
-      var root = root();
+      var root = root(false);
       var plan = mock(InternalExecutionPlan.class);
       root.fault = Fault.AFTER_REMOVE;
       root.primary = new NoSuchElementException("mutation");
@@ -427,7 +451,7 @@ public class MixedMatchInstallationTest {
       if (damage == Damage.NONE) {
         doThrow(root.secondary).when(plan).close();
       }
-      root.duringStrategies(() -> {
+      root.duringOrderedProvider(() -> {
         try (var prepared = selected(root, plan)) {
           MixedMatchInstallation.install(root, prepared);
         }
@@ -442,11 +466,11 @@ public class MixedMatchInstallationTest {
 
   @Test
   public void strategyCatchingDamagedInstallCannotReadOrResumeNativePreparation() {
-    var root = root();
+    var root = root(false);
     var plan = mock(InternalExecutionPlan.class);
     root.fault = Fault.AFTER_REMOVE;
     root.damage = Damage.THROWING;
-    root.duringStrategies(() -> {
+    root.duringOrderedProvider(() -> {
       try (var prepared = selected(root, plan)) {
         assertThat(assertThrows(IllegalStateException.class,
             () -> MixedMatchInstallation.install(root, prepared))).isSameAs(root.primary);
@@ -462,6 +486,57 @@ public class MixedMatchInstallationTest {
     assertThrows(IllegalStateException.class, root::reset);
     assertNoNativePull(root);
     verify(root.source, never()).reset();
+    assertDisposedWithoutOpening(plan);
+  }
+
+  @Test
+  public void caughtBusyAdoptionDuringSplicePreventsPullAndTransfer() throws Exception {
+    var root = new FaultRoot();
+    root.source = spy(new InjectStep<>(root, "value"));
+    var suffix = spy(new IdentityStep<String>(root));
+    root.addStep(root.source).addStep(suffix);
+    var sideEffects = root.getSideEffects();
+    sideEffects.register("childOnly", () -> "value", null);
+    var receiver = new RepeatStep<String>(new DefaultTraversal<>());
+    var refusals = new ArrayList<IllegalStateException>();
+    var plan = mock(InternalExecutionPlan.class);
+    var startup = mock(PartialQueryStartup.class);
+    root.mutations.clear();
+    root.beforeRemove = () -> {
+      var refusal =
+          assertThrows(IllegalStateException.class, () -> receiver.setRepeatTraversal(root));
+      assertThat(refusal).hasMessageContaining("busy partial traversal");
+      refusals.add(refusal);
+      assertThat(receiver.getGlobalChildren()).isEmpty();
+      assertThat(receiver.getTraversal().getSideEffects().keys()).isEmpty();
+      assertThat(root.getSideEffects()).isSameAs(sideEffects);
+      assertThat(root.mutations).isEmpty();
+      assertLinks(root, List.of(root.source, suffix));
+    };
+    root.duringOrderedProvider(() -> {
+      try (var prepared = selected(root, plan)) {
+        assertThat(MixedMatchInstallation.install(root, prepared)).isEqualTo(INSTALLED);
+      }
+      var boundary = (YTDBMatchPlanStep<?, ?>) root.getStartStep();
+      assertLinks(root, List.of(boundary, suffix));
+      // Observe first use and release on the exact boundary that the splice installed.
+      boundary.bindPartialStartup(startup);
+      verify(plan, never()).close();
+    });
+    var failure = assertThrows(IllegalStateException.class, root::applyStrategies);
+    assertThat(failure.getCause()).isSameAs(refusals.getFirst());
+    assertThat(root.isLocked()).isFalse();
+    for (Runnable read : List.<Runnable>of(root::next, root::nextTraverser, root::hasNext)) {
+      assertThat(assertThrows(IllegalStateException.class, read::run).getCause()).isSameAs(failure);
+    }
+    assertThat(root.isClosed()).isFalse();
+    assertThat(root.closeCalls).isZero();
+    verifyNoInteractions(startup);
+    verify(suffix, never()).hasNext();
+    verify(suffix, never()).next();
+    assertNoNativePull(root);
+    assertDisposedWithoutOpening(plan);
+    root.close();
     assertDisposedWithoutOpening(plan);
   }
 
@@ -590,11 +665,17 @@ public class MixedMatchInstallationTest {
   }
 
   private static FaultRoot root() {
+    return root(true);
+  }
+
+  private static FaultRoot root(boolean bind) {
     var root = new FaultRoot();
     root.source = spy(new InjectStep<>(root, "value"));
     root.addStep(root.source);
     root.optional(__.is("value")).as("retained");
-    PartialAccess.enablePartialPreparation(root);
+    if (bind) {
+      PartialAccess.enablePartialPreparation(root);
+    }
     return root;
   }
 
@@ -680,6 +761,12 @@ public class MixedMatchInstallationTest {
     RuntimeException primary = new IllegalStateException("mutation");
     RuntimeException ownerInsertionFailure;
     final RuntimeException secondary = new IllegalStateException("secondary");
+
+    void duringOrderedProvider(Runnable callback) {
+      var provider = GremlinToMatchStrategy.instance();
+      setStrategies(new DefaultTraversalStrategies().addStrategies(provider));
+      GremlinToMatchStrategy.InactivePartial.bind(this, provider, root -> callback.run());
+    }
 
     void duringStrategies(Runnable callback) {
       var strategies = mock(TraversalStrategies.class);

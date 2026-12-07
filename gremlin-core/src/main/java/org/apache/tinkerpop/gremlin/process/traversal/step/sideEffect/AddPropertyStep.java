@@ -26,6 +26,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.*;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.decoration.EventStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
 import org.apache.tinkerpop.gremlin.structure.Edge;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.structure.Element;
 import org.apache.tinkerpop.gremlin.structure.Property;
 import org.apache.tinkerpop.gremlin.structure.T;
@@ -56,6 +57,14 @@ public class AddPropertyStep<S extends Element> extends SideEffectStep<S> implem
         super(traversal);
         this.internalParameters.set(this, T.key, keyObject, T.value, valueObject);
         this.cardinality = cardinality;
+    }
+
+    AddPropertyStep(final Traversal.Admin traversal, final VertexProperty.Cardinality cardinality,
+            final Object[] primary, final Object[] meta, final ChildAdmission admission) {
+        super(traversal);
+        this.internalParameters.setReserved(this, admission, primary);
+        this.cardinality = cardinality;
+        this.internalParameters.setReserved(this, admission, meta);
     }
 
     @Override

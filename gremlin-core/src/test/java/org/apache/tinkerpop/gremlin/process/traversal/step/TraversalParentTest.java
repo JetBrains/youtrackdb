@@ -18,13 +18,30 @@
  */
 package org.apache.tinkerpop.gremlin.process.traversal.step;
 
+import java.lang.reflect.Field;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
+import org.apache.commons.configuration2.Configuration;
 import org.apache.commons.configuration2.MapConfiguration;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.TraversalVertexProgram;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.step.map.ConnectedComponent;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.step.map.ConnectedComponentVertexProgramStep;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.step.map.PageRank;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.step.map.PageRankVertexProgramStep;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.step.map.PeerPressure;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.step.map.PeerPressureVertexProgramStep;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.step.map.ShortestPath;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.step.map.ShortestPathVertexProgramStep;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.step.map.TraversalVertexProgramStep;
+import org.apache.tinkerpop.gremlin.process.computer.util.AbstractVertexProgramBuilder;
 import org.apache.tinkerpop.gremlin.process.traversal.Operator;
 import org.apache.tinkerpop.gremlin.process.traversal.Pick;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
@@ -92,6 +109,9 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.filter.WherePredicate
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.WhereTraversalStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.ComputerAwareStep;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.GValueReductionStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.PartialAccess;
+import org.apache.tinkerpop.gremlin.process.traversal.util.PureTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.service.Service;
@@ -106,6 +126,12 @@ import org.junit.runners.Parameterized;
 import static org.apache.tinkerpop.gremlin.process.traversal.AnonymousTraversalSource.traversal;
 import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -924,11 +950,18 @@ public class TraversalParentTest {
                         List.of(generateWhereChildTraversal("a", "c", __.out().asAdmin())),
                         null, null
                 },
+                // These configurations are exercised directly without submitting a computer job.
+                {TraversalVertexProgramStep.class, null, null, null, null, null},
         });
     }
 
     @Test
-    public void doTest() {
+    public void doTest() throws ReflectiveOperationException {
+        if (traversal == null) {
+            verifyComputerOriginalAdmission();
+            return;
+        }
+
         verifyExpectedParents(expectedGlobalChildren, expectedLocalChildren, "(pre-strategy application)");
 
         traversal = traversal.clone();
@@ -947,6 +980,146 @@ public class TraversalParentTest {
         verifyExpectedParents(postStrategyExpectedGlobalChildren == null ? expectedGlobalChildren : postStrategyExpectedGlobalChildren,
                 postStrategyExpectedLocalChildren == null ? expectedLocalChildren : postStrategyExpectedLocalChildren,
                 "(cloned traversal, pre-strategy application)");
+    }
+
+    private static void verifyComputerOriginalAdmission() throws ReflectiveOperationException {
+        final var parent = new DefaultTraversal<>();
+        final List<Object> constructed = new ArrayList<>();
+        verifyComputerInput("pure wrapper", input -> constructed.add(new PureTraversal<>(input)),
+                () -> List.copyOf(constructed));
+        verifyComputerInput("program step construction",
+                input -> constructed.add(new TraversalVertexProgramStep(parent, input)),
+                () -> List.copyOf(constructed));
+
+        final var program = new TraversalVertexProgramStep(parent, __.identity().asAdmin());
+        verifyComputerInput("program step replacement", program::setComputerTraversal,
+                () -> List.of(program.computerTraversal, program.getGlobalChildren().get(0)));
+
+        final var pageRank = new PageRankVertexProgramStep(parent, 0.85);
+        verifyComputerInput("PageRank edges", input -> pageRank.configure(PageRank.edges, input),
+                pageRank::getLocalChildren);
+        final var connected = new ConnectedComponentVertexProgramStep(parent);
+        // ConnectedComponent does not expose its stored edge wrapper as a local child.
+        final Field edgeTraversal = ConnectedComponentVertexProgramStep.class.getDeclaredField("edgeTraversal");
+        edgeTraversal.setAccessible(true);
+        verifyComputerInput("ConnectedComponent edges",
+                input -> connected.configure(ConnectedComponent.edges, input),
+                () -> List.of(readField(edgeTraversal, connected)));
+        final var peerPressure = new PeerPressureVertexProgramStep(parent);
+        verifyComputerInput("PeerPressure edges",
+                input -> peerPressure.configure(PeerPressure.edges, input), peerPressure::getLocalChildren);
+        final var shortest = new ShortestPathVertexProgramStep(parent);
+        for (final String option : List.of(ShortestPath.target, ShortestPath.edges, ShortestPath.distance)) {
+            verifyComputerInput(option, input -> shortest.configure(option, input), shortest::getLocalChildren);
+        }
+
+        // Seed the builder with the same child form used by clone-only program generation.
+        final var clone = program.computerTraversal.getPure();
+        clone.setParent(program);
+        final var builder = TraversalVertexProgram.build().traversal(clone).configure("sentinel", "unchanged");
+        final Field field = AbstractVertexProgramBuilder.class.getDeclaredField("configuration");
+        field.setAccessible(true);
+        final Configuration configuration = (Configuration) field.get(builder);
+        verifyComputerInput("program builder", builder::traversal, () -> {
+            final List<Object> settings = new ArrayList<>();
+            configuration.getKeys().forEachRemaining(key -> {
+                settings.add(key);
+                settings.add(configuration.getProperty(key));
+            });
+            return settings;
+        });
+
+        // A clone callback must still see retirement during the committed handoff.
+        final var idle = new DefaultTraversal<Object, Object>() {
+            @Override
+            public DefaultTraversal<Object, Object> clone() {
+                final var refusal = assertThrows(IllegalStateException.class,
+                        () -> PartialAccess.beginTerminalPreparation(this));
+                assertEquals("Partial traversal binding was retired by child adoption", refusal.getMessage());
+                return super.clone();
+            }
+        };
+        final var enableAdoption = PartialAccess.class.getDeclaredMethod(
+                "enableAdoptablePreparation", DefaultTraversal.class);
+        enableAdoption.setAccessible(true);
+        enableAdoption.invoke(null, idle);
+        program.setComputerTraversal(idle);
+        assertNull(PartialAccess.beginTerminalPreparation(idle));
+
+        // An explicit copy is ordinary input even while its unlocked original has an active owner.
+        final var original = computerInput(true);
+        final Step<?, ?> holder = original.getEndStep();
+        PartialAccess.enablePartialPreparation(original);
+        final var active = PartialAccess.beginTerminalPreparation(original);
+        assertNotNull(active);
+        try {
+            final var copy = original.clone();
+            final var wrapper = new PureTraversal<>(copy);
+            assertFalse(wrapper.get().getEndStep() instanceof GValueHolder);
+            assertSame(holder, original.getEndStep());
+        } finally {
+            active.release();
+        }
+    }
+
+    private static void verifyComputerInput(final String route, final Consumer<Traversal.Admin<?, ?>> operation,
+                                            final Supplier<List<?>> receiver) {
+        for (final boolean reducible : List.of(true, false)) {
+            final var original = computerInput(reducible);
+            final var strategySet = original.getStrategies();
+            final var effects = original.getSideEffects();
+            final var variables = original.getGValueManager();
+            final var values = List.copyOf(variables.getGValues());
+            final var bytecode = original.getBytecode().clone();
+            final var parent = original.getParent();
+            final Step<?, ?> lastStep = original.getEndStep();
+            assertEquals(route, reducible, lastStep instanceof GValueHolder);
+            final List<?> prior = receiver.get();
+
+            PartialAccess.enablePartialPreparation(original);
+            final var active = PartialAccess.beginTerminalPreparation(original);
+            assertNotNull(active);
+            try {
+                final var refusal = assertThrows(route, IllegalStateException.class,
+                        () -> operation.accept(original));
+                assertEquals(route, "Cannot adopt a busy partial traversal", refusal.getMessage());
+                final List<?> after = receiver.get();
+                assertEquals(route, prior.size(), after.size());
+                for (int i = 0; i < prior.size(); i++) {
+                    assertSame(route, prior.get(i), after.get(i));
+                }
+                assertSame(route, lastStep, original.getEndStep());
+                assertSame(route, strategySet, original.getStrategies());
+                assertSame(route, effects, original.getSideEffects());
+                assertSame(route, variables, original.getGValueManager());
+                assertEquals(route, values, List.copyOf(variables.getGValues()));
+                assertEquals(route, bytecode, original.getBytecode());
+                assertSame(route, parent, original.getParent());
+                assertFalse(route, original.isLocked());
+            } finally {
+                active.release();
+            }
+
+            final var ordinary = computerInput(reducible);
+            operation.accept(ordinary);
+            assertFalse(route, ordinary.getEndStep() instanceof GValueHolder);
+            final List<?> accepted = receiver.get();
+            assertTrue(route, prior.size() != accepted.size()
+                    || IntStream.range(0, prior.size()).anyMatch(i -> prior.get(i) != accepted.get(i)));
+        }
+    }
+
+    private static Object readField(final Field field, final Object receiver) {
+        try {
+            return field.get(receiver);
+        } catch (final IllegalAccessException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static DefaultTraversal<?, ?> computerInput(final boolean reducible) {
+        final var identity = __.identity();
+        return (DefaultTraversal<?, ?>) (reducible ? identity.limit(GValue.of("limit", 2L)) : identity).asAdmin();
     }
 
     private void verifyExpectedParents(List<Traversal.Admin<?,?>> expectedGlobalChildren, List<Traversal.Admin<?,?>> expectedLocalChildren, String messageSuffix) {

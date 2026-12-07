@@ -19,6 +19,8 @@
 
 package org.apache.tinkerpop.gremlin.process.traversal.util;
 
+import org.apache.tinkerpop.gremlin.process.computer.traversal.step.map.TraversalVertexProgramStep;
+import org.apache.tinkerpop.gremlin.process.traversal.Merge;
 import org.apache.tinkerpop.gremlin.process.traversal.Operator;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
@@ -27,14 +29,45 @@ import org.apache.tinkerpop.gremlin.process.traversal.TraversalSideEffects;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategies;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.Traverser;
+import org.apache.tinkerpop.gremlin.process.traversal.lambda.GValueConstantTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.lambda.IdentityTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.step.GValue;
+import org.apache.tinkerpop.gremlin.process.traversal.step.GValueHolder;
+import org.apache.tinkerpop.gremlin.process.traversal.step.branch.OptionalStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.branch.UnionStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.AndStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.ConnectiveStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.DiscardStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.WhereTraversalStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AbstractAddEdgeStepPlaceholder;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AbstractAddElementStepPlaceholder;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddElementStepContract;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddEdgeStartStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddEdgeStartStepPlaceholder;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddEdgeStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddEdgeStepContract;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddEdgeStepPlaceholder;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddVertexStartStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddVertexStartStepPlaceholder;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddVertexStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddVertexStepContract;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.AddVertexStepPlaceholder;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.CoalesceStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.ConcatStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.MatchStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.MergeEdgeStepPlaceholder;
+import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.AddPropertyStepPlaceholder;
 import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.InjectStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.util.Parameters;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.DefaultGraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.PartialAccess;
 import org.apache.tinkerpop.gremlin.structure.Graph;
+import org.apache.tinkerpop.gremlin.structure.T;
+import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.apache.tinkerpop.gremlin.structure.util.empty.EmptyGraph;
 import org.apache.tinkerpop.gremlin.util.Serializer;
 import org.apache.tinkerpop.gremlin.util.function.ConstantSupplier;
@@ -43,11 +76,13 @@ import org.hamcrest.CoreMatchers;
 import org.junit.Test;
 
 import java.io.ByteArrayInputStream;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -55,6 +90,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -66,7 +104,9 @@ import static org.hamcrest.number.OrderingComparison.lessThan;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -338,6 +378,851 @@ public class DefaultTraversalTest {
         assertFalse(root.isLocked());
     }
 
+    @Test
+    public void lateParameterRefusalPreservesParentCacheAndEarlierExactBinding() {
+        final var receiver = new AddVertexStep<>(new DefaultTraversal<>(), (String) null);
+        final Parameters parameters = receiver.getParameters();
+        parameters.set(receiver, "prior", 1);
+        final var earlier = (DefaultTraversal<?, ?>) __.select("earlyScope").asAdmin();
+        final var later = (DefaultTraversal<?, ?>) __.select("lateScope").asAdmin();
+        PartialAccess.enableAdoptablePreparation(earlier);
+        PartialAccess.enableAdoptablePreparation(later);
+        final var active = PartialAccess.beginTerminalPreparation(later);
+        try {
+            final var refusal = assertThrows(IllegalStateException.class,
+                    () -> parameters.set(receiver, earlier, 2, "late", later));
+            assertEquals("Cannot adopt a busy partial traversal", refusal.getMessage());
+            assertEquals(Map.of("prior", List.of(1)), parameters.getRaw());
+            assertTrue(parameters.getTraversals().isEmpty());
+            assertTrue(parameters.getReferencedLabels().isEmpty());
+            assertTrue(earlier.isRoot());
+            final var earlierToken = PartialAccess.beginTerminalPreparation(earlier);
+            assertTrue(earlierToken != null);
+            earlierToken.release();
+
+            assertThrows(IllegalStateException.class, () -> parameters.set(null, "late", later));
+            assertFalse(parameters.contains("late"));
+        } finally {
+            active.release();
+        }
+
+        parameters.set(receiver, earlier, 2, "duplicate", earlier);
+        assertSame(receiver, earlier.getParent());
+        assertSame(earlier, parameters.getTraversals().get(0));
+        assertSame(earlier, parameters.getTraversals().get(1));
+        assertEquals(Set.of("earlyScope"), parameters.getReferencedLabels());
+        assertNull(PartialAccess.beginTerminalPreparation(earlier));
+
+        parameters.set(null, "detached", later);
+        assertSame(later, parameters.get("detached", null).getFirst());
+        assertTrue(later.isRoot());
+        assertNull(PartialAccess.beginTerminalPreparation(later));
+    }
+
+    @Test
+    public void rejectedVertexLabelReplacementKeepsDefaultAndUserLabelFlag() {
+        final var host = new DefaultTraversal<>();
+        final var vertex = new AddVertexStep<>(host, (String) null);
+        final var start = new AddVertexStartStep(host, (String) null);
+        final var label = (DefaultTraversal<?, ?>) __.inject("person").asAdmin();
+        PartialAccess.enableAdoptablePreparation(label);
+        final var active = PartialAccess.beginTerminalPreparation(label);
+        try {
+            for (final AddVertexStepContract<?> receiver : List.of(vertex, start)) {
+                assertThrows(IllegalStateException.class, () -> receiver.addProperty(T.label, label));
+                assertEquals(Vertex.DEFAULT_LABEL, receiver.getLabel());
+                assertFalse(receiver.hasUserProvidedLabel());
+                assertTrue(receiver.getLocalChildren().isEmpty());
+            }
+            assertTrue(label.isRoot());
+        } finally {
+            active.release();
+        }
+
+        vertex.addProperty(T.label, label);
+        assertTrue(vertex.hasUserProvidedLabel());
+        assertSame(label, vertex.getLabel());
+        assertSame(label, vertex.getLocalChildren().getFirst());
+        assertSame(vertex, label.getParent());
+        start.addProperty(T.label, "person");
+        assertEquals("person", start.getLabel());
+    }
+
+    @Test
+    public void liveParameterViewsRefuseLateWritesAndStillPublishOrdinaryValues() {
+        final Parameters parameters = new Parameters();
+        parameters.set(null, "k", 1, "k", 2);
+        final List<Object> values = parameters.get("k", null);
+        final List<Object> raw = parameters.getRaw().get("k");
+        final var child = (DefaultTraversal<?, ?>) __.identity().asAdmin();
+        final var busy = (DefaultTraversal<?, ?>) __.identity().asAdmin();
+        PartialAccess.enableAdoptablePreparation(child);
+        PartialAccess.enableAdoptablePreparation(busy);
+        final var active = PartialAccess.beginTerminalPreparation(busy);
+        try {
+            assertThrows(IllegalStateException.class, () -> raw.addAll(Arrays.asList(child, busy)));
+            assertThrows(IllegalStateException.class,
+                    () -> values.reversed().replaceAll(v -> v.equals(2) ? child : busy));
+            assertThrows(IllegalStateException.class, () -> raw.subList(0, 1).set(0, busy));
+            assertThrows(IllegalStateException.class, () -> values.listIterator().add(busy));
+            assertThrows(IllegalStateException.class, () -> parameters.rename("k", busy));
+            assertEquals(List.of(1, 2), values);
+            assertSame(values.getFirst(), raw.getFirst());
+
+            final List<Traversal.Admin<Object, Object>> cached = parameters.getTraversals();
+            assertThrows(IllegalStateException.class, () -> cached.add((Traversal.Admin) busy));
+            assertTrue(cached.isEmpty());
+            final var before = PartialAccess.beginTerminalPreparation(child);
+            assertTrue(before != null);
+            before.release();
+        } finally {
+            active.release();
+        }
+
+        raw.subList(1, 2).set(0, child);
+        assertSame(child, values.getLast());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+        parameters.getTraversals().add((Traversal.Admin) busy);
+        assertSame(busy, parameters.getTraversals().getFirst());
+        assertNull(PartialAccess.beginTerminalPreparation(busy));
+        values.reversed().addFirst(3);
+        assertEquals(List.of(1, child, 3), raw);
+    }
+
+    @Test
+    public void busyMutationOperandsLeaveEarlierChildrenAndExistingOptionsUntouched() {
+        final var host = new DefaultTraversal<>();
+        final var earlier = (DefaultTraversal<?, ?>) __.inject("key").asAdmin();
+        final var later = (DefaultTraversal<?, ?>) __.identity().asAdmin();
+        final var vertex = new AddVertexStepPlaceholder<>(host, (String) null);
+        final var property = new AddPropertyStepPlaceholder<>(host, null, "name", "old");
+        final var merge = new MergeEdgeStepPlaceholder<>(host, false);
+        final Traversal.Admin<?, Map<Object, Object>> prior =
+                __.<Map<Object, Object>>constant(Map.of()).asAdmin();
+        merge.setOnCreate(prior);
+        PartialAccess.enableAdoptablePreparation(earlier);
+        PartialAccess.enableAdoptablePreparation(later);
+        final var active = PartialAccess.beginTerminalPreparation(later);
+        try {
+            assertThrows(IllegalStateException.class,
+                    () -> new AddPropertyStepPlaceholder<>(host, null, earlier, later));
+            assertThrows(IllegalStateException.class, () -> property.addProperty(earlier, later));
+            assertThrows(IllegalStateException.class, () -> vertex.addProperty(earlier, later));
+            assertThrows(IllegalStateException.class, () -> vertex.setLabel(later));
+            assertThrows(IllegalStateException.class, () -> vertex.setElementId(later));
+            assertThrows(IllegalStateException.class, () -> merge.setOnCreate((Traversal.Admin) later));
+            assertEquals(Vertex.DEFAULT_LABEL, vertex.getLabel());
+            assertNull(vertex.getElementId());
+            assertTrue(vertex.getPropertiesWithGValues().isEmpty());
+            assertTrue(property.getPropertiesWithGValues().isEmpty());
+            assertSame(prior, merge.getOnCreateTraversal());
+            assertTrue(later.isRoot());
+            assertTrue(earlier.isRoot());
+            final var token = PartialAccess.beginTerminalPreparation(earlier);
+            assertTrue(token != null);
+            token.release();
+        } finally {
+            active.release();
+        }
+
+        vertex.addProperty(earlier, later);
+        assertSame(vertex, earlier.getParent());
+        assertSame(vertex, later.getParent());
+        assertSame(later, vertex.getPropertiesWithGValues().get(earlier).getFirst());
+        assertNull(PartialAccess.beginTerminalPreparation(earlier));
+        assertNull(PartialAccess.beginTerminalPreparation(later));
+    }
+
+    @Test
+    public void directWrappedIdSetterRefusesWhileBusyBeforeRegisteringAndRetainsExactOperandOnRetry() {
+        assertWrappedIdRefusalAndRetry("setterId", AddVertexStepPlaceholder::setElementId);
+    }
+
+    @Test
+    public void idPropertyRefusesWhileBusyBeforeOuterRegistrationAndRetainsExactOperandOnRetry() {
+        assertWrappedIdRefusalAndRetry("propertyId", (holder, value) -> holder.addProperty(T.id, value));
+    }
+
+    private static void assertWrappedIdRefusalAndRetry(final String name,
+            final BiConsumer<AddVertexStepPlaceholder<Object>, Object> writeId) {
+        final var host = new DefaultTraversal<>();
+        final var holder = new AddVertexStepPlaceholder<Object>(host, (String) null);
+        final var child = new DefaultTraversal<>();
+        final var wrapper = GValue.of(name, child);
+        final var prior = GValue.of("prior", "value");
+        holder.addProperty("p", prior);
+        final var parent = child.getParent();
+        final var manager = host.getGValueManager();
+        final var properties = Map.of("p", List.of(prior));
+
+        refuseWhileBusy(child, () -> writeId.accept(holder, wrapper));
+        assertNull(holder.getElementIdWithGValue());
+        assertEquals(Set.of(prior), manager.getGValues());
+        assertEquals(properties, holder.getPropertiesWithGValues());
+        assertSame(parent, child.getParent());
+
+        writeId.accept(holder, wrapper);
+        assertSame(wrapper, holder.getElementIdWithGValue());
+        assertSame(child, ((GValue<?>) holder.getElementIdWithGValue()).get());
+        assertSame(wrapper, manager.getGValues().stream().filter(v -> name.equals(v.getName())).findFirst().orElseThrow());
+        assertEquals(Set.of("prior", name), manager.getUnpinnedVariableNames());
+        assertEquals(properties, holder.getPropertiesWithGValues());
+        assertSame(parent, child.getParent());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+    }
+
+    @Test
+    public void rawIdPropertyRefusesWhileBusyThenIntegratesTheSameChildOnRetry() {
+        final var holder = new AddVertexStepPlaceholder<>(new DefaultTraversal<>(), (String) null);
+        final var child = new DefaultTraversal<>();
+        final var parent = child.getParent();
+
+        refuseWhileBusy(child, () -> holder.addProperty(T.id, child));
+        assertNull(holder.getElementIdWithGValue());
+        assertSame(parent, child.getParent());
+
+        holder.addProperty(T.id, child);
+        assertSame(child, holder.getElementIdWithGValue());
+        assertSame(holder, child.getParent());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+    }
+
+    @Test
+    public void ordinaryIdPropertyDispatchesToTheOverrideAndDuplicateIdKeepsTheFirstValue() {
+        final var writes = new AtomicInteger();
+        final var holder = new AddVertexStepPlaceholder<Object>(new DefaultTraversal<>(), (String) null) {
+            @Override
+            public void setElementId(final Object value) {
+                writes.incrementAndGet();
+                super.setElementId(value);
+            }
+        };
+        holder.addProperty(T.id, 7);
+        assertEquals(1, writes.get());
+        assertThrows(IllegalArgumentException.class, () -> holder.addProperty(T.id, 8));
+        assertEquals(2, writes.get());
+        assertEquals(7, holder.getElementIdWithGValue());
+    }
+
+    @Test
+    public void matchingIdUpdateRefusesBeforeEarlierLabelWriteAndRetainsExactOperandOnRetry() {
+        final var host = new DefaultTraversal<>();
+        final var prior = GValue.of("shared", "original");
+        final var holder = new AddVertexStepPlaceholder<>(host, prior);
+        holder.setElementId(prior);
+        holder.addProperty("p", prior);
+        final var child = new DefaultTraversal<>();
+        final var parent = child.getParent();
+        final var manager = host.getGValueManager();
+
+        refuseWhileBusy(child, () -> holder.updateVariable("shared", child));
+        assertSame(prior, holder.getLabelWithGValue());
+        assertSame(prior, holder.getElementIdWithGValue());
+        assertSame(prior, holder.getPropertiesWithGValues().get("p").getFirst());
+        assertSame(prior, manager.getGValues().iterator().next());
+        assertSame(parent, child.getParent());
+
+        holder.updateVariable("shared", child);
+        final var replacement = (GValue<?>) holder.getElementIdWithGValue();
+        assertEquals("shared", replacement.getName());
+        assertSame(child, replacement.get());
+        assertSame(child, ((GValue<?>) holder.getLabelWithGValue()).get());
+        assertSame(child, ((GValue<?>) holder.getPropertiesWithGValues().get("p").getFirst()).get());
+        assertSame(prior, manager.getGValues().iterator().next());
+        assertSame(parent, child.getParent());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+    }
+
+    @Test
+    public void nonmatchingIdUpdateDoesNotClaimOrRetireTheBusyOperand() {
+        final var host = new DefaultTraversal<>();
+        final var holder = new AddVertexStepPlaceholder<>(host, (String) null);
+        final var prior = GValue.of("id", 1);
+        holder.setElementId(prior);
+        final var child = new DefaultTraversal<>();
+        final var parent = child.getParent();
+        PartialAccess.enableAdoptablePreparation(child);
+        final var active = PartialAccess.beginTerminalPreparation(child);
+        try {
+            holder.updateVariable("different", child);
+            assertSame(prior, holder.getElementIdWithGValue());
+            assertSame(parent, child.getParent());
+        } finally {
+            active.release();
+        }
+        final var idle = PartialAccess.beginTerminalPreparation(child);
+        assertNotNull(idle);
+        idle.release();
+    }
+
+    @Test
+    public void wrappedPropertyRefusesBeforeKeyIntegrationOrRegistrationAndRetainsExactOperandOnRetry() {
+        final var host = new DefaultTraversal<>();
+        final var holder = new AddVertexStepPlaceholder<>(host, (String) null);
+        final var key = __.inject("key").asAdmin();
+        final var keyParent = key.getParent();
+        final var child = new DefaultTraversal<>();
+        final var childParent = child.getParent();
+        final var wrapper = GValue.of("property", child);
+        final var prior = GValue.of("prior", "value");
+        holder.addProperty("p", prior);
+        final var manager = host.getGValueManager();
+
+        refuseWhileBusy(child, () -> holder.addProperty(key, wrapper));
+        assertSame(keyParent, key.getParent());
+        assertSame(childParent, child.getParent());
+        assertEquals(Set.of(prior), manager.getGValues());
+        assertEquals(Map.of("p", List.of(prior)), holder.getPropertiesWithGValues());
+
+        holder.addProperty(key, wrapper);
+        assertSame(holder, key.getParent());
+        assertSame(childParent, child.getParent());
+        assertSame(prior, holder.getPropertiesWithGValues().get("p").getFirst());
+        assertSame(wrapper, holder.getPropertiesWithGValues().get(key).getFirst());
+        assertSame(wrapper, manager.getGValues().stream()
+                .filter(v -> "property".equals(v.getName())).findFirst().orElseThrow());
+        assertSame(child, holder.getProperties().get(key).getFirst());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+    }
+
+    @Test
+    public void concreteElementConversionRefusesBeforeReparentingLabelsAndEndpoints() {
+        final List<BiFunction<DefaultTraversal<?, ?>, Traversal.Admin<String, String>,
+                AbstractAddElementStepPlaceholder<?, ?, ?>>> holders = List.of(
+                        AddVertexStepPlaceholder::new, AddVertexStartStepPlaceholder::new,
+                        AddEdgeStepPlaceholder::new, AddEdgeStartStepPlaceholder::new);
+        for (final var create : holders) {
+            final var label = new DefaultTraversal<String, String>();
+            final var from = new DefaultTraversal<String, String>();
+            final var to = new DefaultTraversal<String, String>();
+            final var late = new DefaultTraversal<String, String>();
+            final var holder = create.apply(new DefaultTraversal<>(), label);
+            holder.addProperty("late", GValue.of(late));
+            final boolean edge = holder instanceof AbstractAddEdgeStepPlaceholder<?>;
+            if (holder instanceof AbstractAddEdgeStepPlaceholder<?> edgeHolder) {
+                edgeHolder.addFrom(from);
+                edgeHolder.addTo(to);
+            }
+
+            refuseWhileBusy(late, holder::asConcreteStep);
+            assertSame(holder, label.getParent());
+            assertTrue(late.isRoot());
+            if (edge) {
+                assertSame(holder, from.getParent());
+                assertSame(holder, to.getParent());
+            }
+
+            final var concrete = (TraversalParent) holder.asConcreteStep();
+            assertSame(concrete, label.getParent());
+            assertSame(concrete, late.getParent());
+            assertNull(PartialAccess.beginTerminalPreparation(late));
+            if (concrete instanceof AddEdgeStepContract<?> edgeStep) {
+                assertSame(from, edgeStep.getFrom());
+                assertSame(to, edgeStep.getTo());
+                assertSame(concrete, from.getParent());
+                assertSame(concrete, to.getParent());
+
+                final var wrapped = new GValueConstantTraversal<>(GValue.of("from", 17));
+                final var edgeHolder = (AbstractAddEdgeStepPlaceholder<?>) holder;
+                edgeHolder.addFrom(wrapped);
+                final Object exactFrom = wrapped.getConstantTraversal();
+                final var withWrappedFrom = (AddEdgeStepContract<?>) edgeHolder.asConcreteStep();
+                assertTrue(withWrappedFrom.getLocalChildren().stream().anyMatch(child -> child == exactFrom));
+                assertEquals(17, ((Vertex) withWrappedFrom.getFrom()).id());
+                assertSame(to, withWrappedFrom.getTo());
+            }
+        }
+    }
+
+    @Test
+    public void concretePropertyConversionRefusesBeforeReparentingThePrimaryKey() {
+        final var key = new DefaultTraversal<String, String>();
+        final var late = new DefaultTraversal<String, String>();
+        final var holder = new AddPropertyStepPlaceholder<Vertex>(new DefaultTraversal<>(), null, key, "value");
+        holder.addProperty("meta", GValue.of(late));
+
+        refuseWhileBusy(late, holder::asConcreteStep);
+        assertSame(holder, key.getParent());
+        assertTrue(late.isRoot());
+
+        final var step = holder.asConcreteStep();
+        assertSame(key, step.getKey());
+        assertSame(late, step.getProperties().get("meta").getFirst());
+        assertSame(step, key.getParent());
+        assertSame(step, late.getParent());
+    }
+
+    @Test
+    public void projectedReductionRefusesBeforeChangingHolderValuesOrStepLinks() {
+        for (int kind = 0; kind < 3; kind++) {
+            final var host = new DefaultTraversal<>();
+            final var earlier = new DefaultTraversal<String, String>();
+            final var late = new DefaultTraversal<String, String>();
+            final var old = GValue.of("parameter", "original");
+            final GValueHolder<?, ?> holder;
+            final Supplier<Object> holderValue;
+            if (kind == 2) {
+                final var property = new AddPropertyStepPlaceholder<Vertex>(host, null, earlier, "value");
+                property.addProperty("late", old);
+                holder = property;
+                holderValue = () -> property.getPropertiesWithGValues().get("late").getFirst();
+            } else {
+                final AbstractAddElementStepPlaceholder<?, ?, ?> element = kind == 0
+                        ? new AddVertexStepPlaceholder<>(host, earlier)
+                        : new AddVertexStartStepPlaceholder(host, earlier);
+                element.addProperty("late", old);
+                element.addProperty("late", "discarded by the variable update");
+                holder = element;
+                holderValue = () -> element.getPropertiesWithGValues().get("late").getFirst();
+            }
+            final var before = new DiscardStep<>(host);
+            final var after = new DiscardStep<>(host);
+            host.addStep(before).addStep(holder).addStep(after);
+            final String id = holder.getId();
+            host.getGValueManager().updateVariable("parameter", late);
+
+            refuseWhileBusy(late, holder::reduce);
+            assertSame(old, holderValue.get());
+            assertEquals(id, holder.getId());
+            assertSame(holder, host.getSteps().get(1));
+            assertSame(before, holder.getPreviousStep());
+            assertSame(after, holder.getNextStep());
+            assertSame(holder, before.getNextStep());
+            assertSame(holder, after.getPreviousStep());
+            assertSame(holder, earlier.getParent());
+            assertTrue(late.isRoot());
+
+            holder.reduce();
+            final Step<?, ?> concrete = host.getSteps().get(1);
+            assertNotSame(holder, concrete);
+            assertSame(concrete, before.getNextStep());
+            assertSame(concrete, after.getPreviousStep());
+            assertSame(concrete, earlier.getParent());
+            assertSame(concrete, late.getParent());
+            assertSame(late, ((GValue<?>) holderValue.get()).get());
+            if (concrete instanceof AddVertexStepContract<?> vertex) {
+                assertEquals(1, vertex.getProperties().get("late").size());
+                assertSame(late, vertex.getProperties().get("late").getFirst());
+            }
+            assertNull(PartialAccess.beginTerminalPreparation(late));
+        }
+    }
+
+    @Test
+    public void namedIdStagingLeavesHolderAndBindingIntactUntilExactStockReduction() {
+        final List<BiFunction<DefaultTraversal<?, ?>, Traversal.Admin<String, String>,
+                AbstractAddElementStepPlaceholder<?, ?, ?>>> holders = List.of(
+                        AddVertexStepPlaceholder::new, AddVertexStartStepPlaceholder::new,
+                        AddEdgeStepPlaceholder::new, AddEdgeStartStepPlaceholder::new);
+        for (final var create : holders) {
+            final var host = new DefaultTraversal<>();
+            final var label = new DefaultTraversal<String, String>();
+            final var holder = create.apply(host, label);
+            final var oldId = GValue.of("id", "original-id");
+            holder.setElementId(oldId);
+            final var before = new DiscardStep<>(host);
+            final var after = new DiscardStep<>(host);
+            host.addStep(before).addStep(holder).addStep(after);
+            final String stepId = holder.getId();
+            final var child = new DefaultTraversal<>();
+            final var parent = child.getParent();
+            PartialAccess.enableAdoptablePreparation(child);
+            final var manager = host.getGValueManager();
+
+            manager.updateVariable("id", child);
+            final var staged = manager.getGValues().iterator().next();
+            assertEquals("id", staged.getName());
+            assertSame(child, staged.get());
+            assertSame(oldId, holder.getElementIdWithGValue());
+            assertSame(parent, child.getParent());
+
+            final var active = PartialAccess.beginTerminalPreparation(child);
+            assertNotNull(active);
+            try {
+                final var failure = assertThrows(IllegalStateException.class, holder::reduce);
+                assertEquals("Cannot adopt a busy partial traversal", failure.getMessage());
+                assertSame(staged, manager.getGValues().iterator().next());
+                assertSame(oldId, holder.getElementIdWithGValue());
+                assertEquals(stepId, holder.getId());
+                assertSame(holder, host.getSteps().get(1));
+                assertSame(before, holder.getPreviousStep());
+                assertSame(after, holder.getNextStep());
+                assertSame(holder, before.getNextStep());
+                assertSame(holder, after.getPreviousStep());
+                assertSame(holder, label.getParent());
+                assertSame(parent, child.getParent());
+            } finally {
+                active.release();
+            }
+
+            holder.reduce();
+            final var concrete = (AddElementStepContract<?, ?>) host.getSteps().get(1);
+            assertNotSame(holder, concrete);
+            assertSame(concrete, before.getNextStep());
+            assertSame(concrete, after.getPreviousStep());
+            assertSame(before, concrete.getPreviousStep());
+            assertSame(after, concrete.getNextStep());
+            assertSame(staged, manager.getGValues().iterator().next());
+            assertSame(child, ((GValue<?>) holder.getElementIdWithGValue()).get());
+            assertSame(child, concrete.getElementId());
+            assertSame(concrete, child.getParent());
+            assertSame(concrete, label.getParent());
+            assertNull(PartialAccess.beginTerminalPreparation(child));
+        }
+    }
+
+    @Test
+    public void projectedEdgeReductionRefusesBeforeReplacingEndpointConstantsOrMutatingTheHolder() {
+        final List<BiFunction<DefaultTraversal<?, ?>, Traversal.Admin<String, String>,
+                AbstractAddEdgeStepPlaceholder<?>>> holders = List.of(
+                        AddEdgeStepPlaceholder::new, AddEdgeStartStepPlaceholder::new);
+        for (final var create : holders) {
+            final var host = new DefaultTraversal<>();
+            final var label = new DefaultTraversal<String, String>();
+            final var late = new DefaultTraversal<String, String>();
+            final var oldProperty = GValue.of("property", "original");
+            final var oldId = GValue.of("id", "original-id");
+            final var oldFrom = GValue.of("from", 17);
+            final var oldTo = GValue.of("to", 29);
+            final var from = new GValueConstantTraversal<>(oldFrom);
+            final var to = new GValueConstantTraversal<>(oldTo);
+            final var oldFromChild = from.getConstantTraversal();
+            final var oldToChild = to.getConstantTraversal();
+            final var oldFromParent = oldFromChild.getParent();
+            final var oldToParent = oldToChild.getParent();
+            final var holder = create.apply(host, label);
+            holder.addFrom(from);
+            holder.addTo(to);
+            holder.addProperty("late", oldProperty);
+            holder.setElementId(oldId);
+
+            final var before = new DiscardStep<>(host);
+            final var after = new DiscardStep<>(host);
+            host.addStep(before).addStep(holder).addStep(after);
+            final String stepId = holder.getId();
+            host.getGValueManager().updateVariable("from", 31);
+            host.getGValueManager().updateVariable("to", 43);
+            host.getGValueManager().updateVariable("property", late);
+            host.getGValueManager().updateVariable("id", "replacement-id");
+
+            refuseWhileBusy(late, holder::reduce);
+            assertSame(oldFrom, from.getGValue());
+            assertSame(oldTo, to.getGValue());
+            assertSame(oldFromChild, from.getConstantTraversal());
+            assertSame(oldToChild, to.getConstantTraversal());
+            assertSame(oldFromParent, oldFromChild.getParent());
+            assertSame(oldToParent, oldToChild.getParent());
+            assertSame(oldProperty, holder.getPropertiesWithGValues().get("late").getFirst());
+            assertSame(oldId, holder.getElementIdWithGValue());
+            assertEquals(stepId, holder.getId());
+            assertSame(holder, host.getSteps().get(1));
+            assertSame(before, holder.getPreviousStep());
+            assertSame(after, holder.getNextStep());
+            assertSame(holder, before.getNextStep());
+            assertSame(holder, after.getPreviousStep());
+            assertSame(holder, label.getParent());
+            assertTrue(late.isRoot());
+
+            holder.reduce();
+            final var concrete = (AddEdgeStepContract<?>) host.getSteps().get(1);
+            assertNotSame(holder, concrete);
+            assertEquals("replacement-id", concrete.getElementId());
+            assertSame(concrete, before.getNextStep());
+            assertSame(concrete, after.getPreviousStep());
+            assertSame(label, concrete.getLabel());
+            assertSame(late, concrete.getProperties().get("late").getFirst());
+            assertSame(concrete, label.getParent());
+            assertSame(concrete, late.getParent());
+            assertNotSame(oldFromChild, from.getConstantTraversal());
+            assertNotSame(oldToChild, to.getConstantTraversal());
+            assertEquals(Integer.valueOf(31), from.getGValue().get());
+            assertEquals(Integer.valueOf(43), to.getGValue().get());
+            assertEquals(31, ((Vertex) concrete.getFrom()).id());
+            assertEquals(43, ((Vertex) concrete.getTo()).id());
+            final List<? extends Traversal.Admin<?, ?>> children = concrete.getLocalChildren();
+            assertTrue(children.stream().anyMatch(child -> child == from.getConstantTraversal()));
+            assertTrue(children.stream().anyMatch(child -> child == to.getConstantTraversal()));
+            assertNull(PartialAccess.beginTerminalPreparation(late));
+        }
+    }
+
+    @Test
+    public void edgeSubclassReductionUpdatesVariablesBeforeCallingVirtualConversion() {
+        final List<Function<DefaultTraversal<?, ?>, AbstractAddEdgeStepPlaceholder<?>>> holders = List.of(
+                host -> new AddEdgeStepPlaceholder<>(host, "edge") {
+                    @Override
+                    public AddEdgeStep<Object> asConcreteStep() {
+                        assertEquals(GValue.of("from", 31), getFromWithGValue());
+                        return new AddEdgeStep<>(host, "subclass");
+                    }
+                },
+                host -> new AddEdgeStartStepPlaceholder(host, "edge") {
+                    @Override
+                    public AddEdgeStartStep asConcreteStep() {
+                        assertEquals(GValue.of("from", 31), getFromWithGValue());
+                        return new AddEdgeStartStep(host, "subclass");
+                    }
+                });
+        for (final var create : holders) {
+            final var host = new DefaultTraversal<>();
+            final var holder = create.apply(host);
+            holder.addFrom(new GValueConstantTraversal<>(GValue.of("from", 17)));
+            host.addStep(holder);
+            host.getGValueManager().updateVariable("from", 31);
+
+            holder.reduce();
+
+            assertEquals("subclass", ((AddEdgeStepContract<?>) host.getStartStep()).getLabel());
+        }
+    }
+
+    private static void refuseWhileBusy(final DefaultTraversal<?, ?> child, final Runnable operation) {
+        PartialAccess.enableAdoptablePreparation(child);
+        final var active = PartialAccess.beginTerminalPreparation(child);
+        try {
+            final var failure = assertThrows(IllegalStateException.class, operation::run);
+            assertEquals("Cannot adopt a busy partial traversal", failure.getMessage());
+        } finally {
+            active.release();
+        }
+    }
+
+    @Test
+    public void lateRefusalAndUnusedReservationLeaveTheExactBindingUnretired() {
+        final DefaultTraversal<String, String> child = new DefaultTraversal<>();
+        PartialAccess.enableAdoptablePreparation(child);
+        final var privateChild = partialRoot();
+
+        assertThrows(IllegalStateException.class, () -> ChildAdmission.reserve(child, child, privateChild));
+        try (final ChildAdmission unused = ChildAdmission.reserve(child, child)) {
+            assertThrows(IllegalStateException.class, child::reset);
+            assertThrows(IllegalStateException.class, () -> ChildAdmission.reserve(child));
+        }
+
+        final var before = PartialAccess.beginTerminalPreparation(child);
+        assertTrue(before != null);
+        before.release();
+        final var optional = new OptionalStep<>(new DefaultTraversal<>(), child);
+        assertSame(child, optional.getLocalChildren().getFirst());
+        assertTrue(child.isRoot());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+    }
+
+    @Test
+    public void equalButDistinctUnionOperandsRetireIndependentlyAndRunOnEveryRow() {
+        final var first = (DefaultTraversal<String, String>) __.<String>identity().asAdmin();
+        final var second = (DefaultTraversal<String, String>) __.<String>identity().asAdmin();
+        assertNotSame(first, second);
+        assertEquals(first, second);
+        PartialAccess.enableAdoptablePreparation(first);
+        PartialAccess.enableAdoptablePreparation(second);
+        final var host = __.inject("a", "b", "c").asAdmin();
+        final var union = new UnionStep<String, String>(host, first, second);
+        host.addStep(union);
+
+        assertSame(first, union.getGlobalChildren().get(0));
+        assertSame(second, union.getGlobalChildren().get(1));
+        assertNull(PartialAccess.beginTerminalPreparation(first));
+        assertNull(PartialAccess.beginTerminalPreparation(second));
+        assertEquals(List.of("a", "a", "b", "b", "c", "c"), host.toList());
+    }
+
+    @Test
+    public void directParentingRejectsPrivateAndInstalledRootsAndRetiresOnlyOnAChange() {
+        final var parent = new OptionalStep<>(new DefaultTraversal<>(), new DefaultTraversal<>());
+        final var child = new DefaultTraversal<>();
+        PartialAccess.enableAdoptablePreparation(child);
+        child.setParent(null);
+        final var before = PartialAccess.beginTerminalPreparation(child);
+        assertTrue(before != null);
+        before.release();
+
+        child.setParent(parent);
+        child.setParent(parent);
+        assertSame(parent, child.getParent());
+        child.setParent(null);
+        child.reset();
+        assertTrue(child.isRoot());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+
+        final var protectedRoot = partialRoot();
+        assertThrows(IllegalStateException.class, () -> protectedRoot.setParent(parent));
+        assertTrue(PartialAccess.installPartial(protectedRoot, () -> true, true));
+        assertThrows(IllegalStateException.class, () -> parent.integrateChild(protectedRoot));
+        assertTrue(protectedRoot.isRoot());
+    }
+
+    @Test
+    public void caughtAdoptionRefusalSurfacesFromPreparationAndReset() {
+        for (final boolean resetting : List.of(false, true)) {
+            final var child = partialRoot();
+            final var parent = new OptionalStep<>(new DefaultTraversal<>(), new DefaultTraversal<>());
+            final List<IllegalStateException> refusals = new ArrayList<>();
+            final Runnable attempt = () -> refusals.add(assertThrows(IllegalStateException.class,
+                    () -> parent.integrateChild(child)));
+            if (resetting) {
+                final InjectStep<String> start = spy(new InjectStep<>(child, "start"));
+                doAnswer(call -> {
+                    attempt.run();
+                    return call.callRealMethod();
+                }).when(start).reset();
+                child.addStep(start);
+            } else {
+                setPreparation(child, attempt);
+            }
+
+            final Runnable operation = resetting ? child::reset : child::applyStrategies;
+            assertSame(assertThrows(IllegalStateException.class, operation::run).getCause(), refusals.getFirst());
+            assertTrue(child.isRoot());
+            assertFalse(child.isLocked());
+            assertSame(refusals.getFirst(), assertThrows(IllegalStateException.class, child::reset).getCause());
+        }
+    }
+
+    @Test
+    public void integrationCallbackCannotBorrowRetirementAndItsFailureDoesNotUndoParenting() {
+        final var parent = new OptionalStep<>(new DefaultTraversal<>(), new DefaultTraversal<>());
+        final var failure = new IllegalArgumentException("merge callback");
+        final var child = new DefaultTraversal<String, String>() {
+            @Override
+            public void setSideEffects(final TraversalSideEffects sideEffects) {
+                assertThrows(IllegalStateException.class, () -> new OptionalStep<>(new DefaultTraversal<>(), this));
+                assertThrows(IllegalStateException.class, () -> this.setParent(null));
+                throw failure;
+            }
+        };
+        PartialAccess.enableAdoptablePreparation(child);
+
+        assertSame(failure, assertThrows(IllegalArgumentException.class, () -> parent.integrateChild(child)));
+        assertSame(parent, child.getParent());
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+        child.setParent(null);
+        for (int i = 0; i < 8; i++) {
+            child.reset();
+        }
+        assertNull(PartialAccess.beginTerminalPreparation(child));
+    }
+
+    @Test
+    public void resetAndDirectParentingRejectACapturedBindingAfterAdoption() throws Exception {
+        final Field bindingField = DefaultTraversal.class.getDeclaredField("partialPreparation");
+        bindingField.setAccessible(true);
+        for (final boolean resetting : List.of(false, true)) {
+            final var child = new DefaultTraversal<>();
+            PartialAccess.enableAdoptablePreparation(child);
+            final Object binding = bindingField.get(child);
+            final var parent = new OptionalStep<>(new DefaultTraversal<>(), new DefaultTraversal<>());
+            final Runnable operation = resetting ? child::reset : () -> child.setParent(parent);
+            final var stale = new CompletableFuture<IllegalStateException>();
+            synchronized (binding) {
+                final Thread reader = Thread.ofPlatform().daemon().start(() -> {
+                    try {
+                        stale.complete(assertThrows(IllegalStateException.class, operation::run));
+                    } catch (final Throwable error) {
+                        stale.completeExceptionally(error);
+                    }
+                });
+                // Each operation captures the exact binding before its first monitor entry.
+                final long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (reader.getState() != Thread.State.BLOCKED && !stale.isDone() && System.nanoTime() < deadline) {
+                    Thread.yield();
+                }
+                assertEquals(Thread.State.BLOCKED, reader.getState());
+                child.setParent(parent);
+            }
+            assertTrue(stale.get(5, TimeUnit.SECONDS).getMessage().contains("retired"));
+            assertSame(parent, child.getParent());
+            child.reset();
+        }
+    }
+
+    public static <S, E> DefaultTraversal<S, E> adoptableChildFixture() {
+        final DefaultTraversal<S, E> child = new DefaultTraversal<>();
+        PartialAccess.enableAdoptablePreparation(child);
+        return child;
+    }
+
+    @Test
+    public void lateConstructorRefusalPreservesEarlierChildBindingAndSteps() {
+        final var host = new DefaultTraversal<>();
+        final List<BiConsumer<DefaultTraversal<String, String>, DefaultTraversal<String, String>>> constructors =
+                List.of((first, last) -> new AndStep<>(host, first, last),
+                        (first, last) -> new CoalesceStep<>(host, first, last),
+                        (first, last) -> new ConcatStep<>(host, first, last),
+                        (first, last) -> new MatchStep<>(host, ConnectiveStep.Connective.AND, first, last));
+        for (final var construct : constructors) {
+            final var first = (DefaultTraversal<String, String>) __.<String>as("a").identity().as("b").asAdmin();
+            PartialAccess.enableAdoptablePreparation(first);
+            final var last = partialRoot();
+            final var start = first.getStartStep();
+            final var end = first.getEndStep();
+            final var sideEffects = first.getSideEffects();
+
+            assertThrows(IllegalStateException.class, () -> construct.accept(first, last));
+
+            assertTrue(first.isRoot());
+            assertSame(sideEffects, first.getSideEffects());
+            assertSame(start, first.getStartStep());
+            assertSame(end, first.getEndStep());
+            assertEquals(Set.of("a"), start.getLabels());
+            assertEquals(Set.of("b"), end.getLabels());
+            final var terminal = PartialAccess.beginTerminalPreparation(first);
+            assertTrue(terminal != null);
+            terminal.release();
+        }
+    }
+
+    @Test
+    public void whereConstructionAndMatchAppendRefuseBeforeRewritingChildOrReceiverLabels() {
+        final var host = new DefaultTraversal<>();
+        final var child = (DefaultTraversal<String, String>) __.<String>as("a").identity().as("b").asAdmin();
+        PartialAccess.enablePartialPreparation(child);
+        final var start = child.getStartStep();
+        final var end = child.getEndStep();
+        final var retained = __.as("oldStart").identity().as("oldEnd").asAdmin();
+        final var match = new MatchStep<>(host, ConnectiveStep.Connective.AND, retained);
+
+        assertThrows(IllegalStateException.class, () -> new WhereTraversalStep<>(host, child));
+        assertThrows(IllegalStateException.class, () -> match.addGlobalChild(child));
+
+        assertSame(start, child.getStartStep());
+        assertSame(end, child.getEndStep());
+        assertEquals(Set.of("a"), start.getLabels());
+        assertEquals(Set.of("b"), end.getLabels());
+        assertTrue(child.isRoot());
+        assertEquals(1, match.getGlobalChildren().size());
+        assertSame(retained, match.getGlobalChildren().getFirst());
+        assertEquals(Set.of("oldStart"), match.getMatchStartLabels());
+        assertEquals(Set.of("oldEnd"), match.getMatchEndLabels());
+    }
+
+    @Test
+    public void bypassAndDeferredEndpointsRetireOnRetentionAndKeepTheOldChildOnRefusal() {
+        final var bypass = new IdentityTraversal<String>();
+        final var oldBypass = DefaultTraversalTest.<String, String>adoptableChildFixture();
+        final var oldOut = adoptableChildFixture();
+        final var oldIn = adoptableChildFixture();
+        final var protectedRoot = partialRoot();
+        final var merge = new MergeEdgeStepPlaceholder<>(new DefaultTraversal<>(), false);
+
+        bypass.setBypassTraversal(oldBypass);
+        merge.addChildOption(Merge.outV, oldOut);
+        merge.addChildOption(Merge.inV, oldIn);
+        for (final var child : List.of(oldBypass, oldOut, oldIn)) {
+            assertTrue(child.isRoot());
+            assertNull(PartialAccess.beginTerminalPreparation(child));
+        }
+
+        assertThrows(IllegalStateException.class, () -> bypass.setBypassTraversal(protectedRoot));
+        assertThrows(IllegalStateException.class, () -> merge.addChildOption(Merge.outV, protectedRoot));
+        assertThrows(IllegalStateException.class, () -> merge.addChildOption(Merge.inV, protectedRoot));
+        assertSame(oldBypass, bypass.getBypassTraversal());
+        final var concrete = merge.asConcreteStep();
+        assertSame(oldOut, concrete.getOutVTraversal());
+        assertSame(oldIn, concrete.getInVTraversal());
+        assertTrue(protectedRoot.isRoot());
+    }
+
     private static DefaultTraversal<String, String> partialRoot() {
         final DefaultTraversal<String, String> root = new DefaultTraversal<>();
         PartialAccess.enablePartialPreparation(root);
@@ -364,6 +1249,28 @@ public class DefaultTraversalTest {
         protected Traverser.Admin<String> processNextStart() {
             return boundary.next();
         }
+    }
+
+    @Test
+    public void logicalRootUsesOrdinaryDispatchEvenWhenItHasAnOrderedBinding() {
+        final var computerStep = new TraversalVertexProgramStep(new DefaultTraversal<>(), __.identity().asAdmin());
+        // Model a GraphComputer child reaching its own strategy pass with a binding.
+        final var root = new DefaultTraversal<Object, Object>() {
+            void makeLogicalRoot() {
+                this.parent = computerStep;
+            }
+        };
+        final TraversalStrategy<?> provider = mock(TraversalStrategy.class);
+        final var strategies = mock(TraversalStrategies.class);
+        when(strategies.iterator()).thenAnswer(ignored -> List.of(provider).iterator());
+        root.setStrategies(strategies);
+        PartialAccess.enablePartialPreparation(root, provider, traversal -> {
+            throw new AssertionError("logical root must not gain ordered authority");
+        });
+        root.makeLogicalRoot();
+        assertFalse(root.isRoot());
+        root.applyStrategies();
+        verify(provider).apply(same(root));
     }
 
     private static void setPreparation(final DefaultTraversal<?, ?> root, final Runnable callback) {

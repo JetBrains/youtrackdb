@@ -23,6 +23,7 @@ import org.apache.commons.configuration2.Configuration;
 import org.apache.tinkerpop.gremlin.process.computer.util.VertexProgramHelper;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.GValueReductionStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.structure.Graph;
 
 import java.io.Serializable;
@@ -36,11 +37,25 @@ public final class PureTraversal<S, E> implements Serializable, Cloneable {
     private transient Traversal.Admin<S, E> cachedTraversal;
 
     public PureTraversal(final Traversal.Admin<S, E> pureTraversal) {
+        try (final ChildAdmission admission = ChildAdmission.reserve(pureTraversal)) {
+            retain(pureTraversal, admission);
+        }
+    }
+
+    /** Internal handoff from a built-in that reserved this original before editing it. */
+    public PureTraversal(final Traversal.Admin<S, E> pureTraversal, final ChildAdmission admission) {
+        retain(pureTraversal, admission);
+    }
+
+    private void retain(final Traversal.Admin<S, E> pureTraversal, final ChildAdmission admission) {
+        // Reduction edits the original. The copy made by get() is too late to guard it.
+        admission.checkOperand(pureTraversal);
         if (!pureTraversal.isLocked()) {
             TraversalHelper.applyTraversalRecursively(t -> {
                 GValueReductionStrategy.instance().apply(t);
             }, pureTraversal);
         }
+        admission.publish(pureTraversal);
         this.pureTraversal = pureTraversal;
     }
 

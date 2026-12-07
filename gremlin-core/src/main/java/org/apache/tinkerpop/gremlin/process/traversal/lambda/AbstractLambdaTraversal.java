@@ -30,6 +30,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.EmptyStep;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.B_O_TraverserGenerator;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.EmptyTraversalSideEffects;
 import org.apache.tinkerpop.gremlin.process.traversal.util.EmptyTraversalStrategies;
 import org.apache.tinkerpop.gremlin.structure.Graph;
@@ -49,7 +50,10 @@ public abstract class AbstractLambdaTraversal<S, E> implements Traversal.Admin<S
     protected Traversal.Admin<S, E> bypassTraversal = null;
 
     public void setBypassTraversal(final Traversal.Admin<S, E> bypassTraversal) {
-        this.bypassTraversal = bypassTraversal;
+        try (final ChildAdmission admission = ChildAdmission.reserve(bypassTraversal)) {
+            admission.publish(bypassTraversal);
+            this.bypassTraversal = bypassTraversal;
+        }
     }
 
     public Traversal.Admin<S, E> getBypassTraversal() {

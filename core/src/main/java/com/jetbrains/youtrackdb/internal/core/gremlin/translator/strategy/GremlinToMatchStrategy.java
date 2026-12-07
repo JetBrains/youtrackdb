@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
@@ -33,6 +34,8 @@ import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.EmptyStep;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.PartialAccess;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -386,8 +389,27 @@ public final class GremlinToMatchStrategy
     return new GremlinToMatchStrategy(PRODUCTION_TRANSLATOR, PRODUCTION_PLAN_BUILDER, enabled);
   }
 
+  /** Fixture arming. The provider callback is private to the concrete traversal binding. */
+  static final class InactivePartial {
+
+    static void bind(DefaultTraversal<?, ?> root, GremlinToMatchStrategy provider,
+        Consumer<Traversal.Admin<?, ?>> partial) {
+      PartialAccess.enablePartialPreparation(root, provider, traversal -> {
+        if (traversal != root) {
+          throw new IllegalStateException("Ordered provider invoked for a different root");
+        }
+        provider.apply(traversal, partial);
+      });
+    }
+  }
+
   @Override
   public void apply(Traversal.Admin<?, ?> traversal) {
+    apply(traversal, null);
+  }
+
+  private void apply(Traversal.Admin<?, ?> traversal,
+      @Nullable Consumer<Traversal.Admin<?, ?>> partial) {
     // Throw-safety net: the whole body runs on every Gremlin compilation and the strategy is
     // registered globally, so any recognizer/planner RuntimeException here must degrade to a
     // decline (leave the native step list untouched), never abort compilation. The catch is
@@ -419,6 +441,12 @@ public final class GremlinToMatchStrategy
       // decline.
       declineOnThrow(traversal, e);
       recordTranslationError(traversal);
+      return;
+    }
+    // Ordinary full declines never touch the private route. Keep installer failures outside
+    // the full translator's best-effort catch so concrete preparation can fail closed.
+    if (partial != null && !(traversal.getStartStep() instanceof YTDBMatchPlanStep<?, ?>)) {
+      partial.accept(traversal);
     }
   }
 

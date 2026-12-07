@@ -56,6 +56,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.strategy.verification.Comp
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.util.IndexedTraverserSet;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.util.TraverserSet;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.MutableMetrics;
 import org.apache.tinkerpop.gremlin.process.traversal.util.PureTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.util.ScriptTraversal;
@@ -473,22 +474,28 @@ public final class TraversalVertexProgram implements VertexProgram<TraverserSet<
             return this.traversal(new ScriptTraversal<>(traversalSource, scriptEngine, traversalScript, bindings));
         }
 
-        public Builder traversal(Traversal.Admin<?, ?> traversal) {
-            // this is necessary if the job was submitted via TraversalVertexProgram.build() instead of TraversalVertexProgramStep.
-            if (!(traversal.getParent() instanceof TraversalVertexProgramStep)) {
-                final MemoryTraversalSideEffects memoryTraversalSideEffects = new MemoryTraversalSideEffects(traversal.getSideEffects());
-                final Traversal.Admin<?, ?> parentTraversal = new DefaultTraversal<>();
-                traversal.getGraph().ifPresent(parentTraversal::setGraph);
-                final TraversalStrategies strategies = traversal.getStrategies().clone();
-                strategies.addStrategies(ComputerFinalizationStrategy.instance(), ComputerVerificationStrategy.instance(), new VertexProgramStrategy(Computer.compute()));
-                parentTraversal.setStrategies(strategies);
-                traversal.setStrategies(strategies);
-                parentTraversal.setSideEffects(memoryTraversalSideEffects);
-                parentTraversal.addStep(new TraversalVertexProgramStep(parentTraversal, traversal));
-                traversal = ((TraversalVertexProgramStep) parentTraversal.getStartStep()).getGlobalChildren().get(0);
-                traversal.setSideEffects(memoryTraversalSideEffects);
+        public Builder traversal(final Traversal.Admin<?, ?> traversal) {
+            try (final ChildAdmission admission = ChildAdmission.reserve(traversal)) {
+                if (traversal.getParent() instanceof TraversalVertexProgramStep) {
+                    new PureTraversal<>(traversal, admission).storeState(this.configuration, TRAVERSAL);
+                } else {
+                    // Direct builder use needs a computer parent and strategies on the original.
+                    final MemoryTraversalSideEffects sideEffects = new MemoryTraversalSideEffects(traversal.getSideEffects());
+                    final Traversal.Admin<?, ?> parentTraversal = new DefaultTraversal<>();
+                    traversal.getGraph().ifPresent(parentTraversal::setGraph);
+                    final TraversalStrategies strategies = traversal.getStrategies().clone();
+                    strategies.addStrategies(ComputerFinalizationStrategy.instance(), ComputerVerificationStrategy.instance(),
+                            new VertexProgramStrategy(Computer.compute()));
+                    parentTraversal.setStrategies(strategies);
+                    traversal.setStrategies(strategies);
+                    parentTraversal.setSideEffects(sideEffects);
+                    final TraversalVertexProgramStep step = new TraversalVertexProgramStep(parentTraversal, traversal, admission);
+                    parentTraversal.addStep(step);
+                    final Traversal.Admin<?, ?> execution = step.getGlobalChildren().get(0);
+                    execution.setSideEffects(sideEffects);
+                    PureTraversal.storeState(this.configuration, TRAVERSAL, execution);
+                }
             }
-            PureTraversal.storeState(this.configuration, TRAVERSAL, traversal);
             return this;
         }
     }

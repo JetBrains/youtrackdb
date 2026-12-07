@@ -42,15 +42,17 @@ public class AddVertexStartStepPlaceholder extends AbstractAddVertexStepPlacehol
 
     @Override
     public AddVertexStartStep asConcreteStep() {
-        AddVertexStartStep step;
-        if (label instanceof Traversal) {
-            step = new AddVertexStartStep(traversal, ((Traversal<?, String>) label).asAdmin());
-        } else if (label instanceof GValue) {
-            step = new AddVertexStartStep(traversal, ((GValue<String>) label).get());
-        } else {
-            step = new AddVertexStartStep(traversal, (String) label);
+        return convert(false,
+                (label, values, admission) -> new AddVertexStartStep(traversal, label, values, admission));
+    }
+
+    @Override
+    public void reduce() {
+        if (getClass() != AddVertexStartStepPlaceholder.class) {
+            super.reduce();
+            return;
         }
-        super.configureConcreteStep(step);
-        return step;
+        convert(true,
+                (label, values, admission) -> new AddVertexStartStep(traversal, label, values, admission));
     }
 }

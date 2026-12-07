@@ -70,6 +70,11 @@ final class MixedMatchInstallation {
         public DefaultTraversal.PartialPullStep<?> pullStep(DefaultTraversal<?, ?> root) {
           return ((MixedQueryOwnerStep<?>) root.getEndStep()).newPullStep();
         }
+
+        @Override
+        public void completePreparation(DefaultTraversal<?, ?> root) {
+          ((MixedQueryOwnerStep<?>) root.getEndStep()).completePreparation();
+        }
       };
 
   private MixedMatchInstallation() {

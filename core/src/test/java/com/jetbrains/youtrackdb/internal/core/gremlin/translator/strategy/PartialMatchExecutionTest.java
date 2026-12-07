@@ -3,14 +3,21 @@ package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.profiler.Ticker;
@@ -53,7 +60,6 @@ import java.util.stream.Stream;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategies;
-import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.Traverser;
 import org.apache.tinkerpop.gremlin.process.traversal.TraverserGenerator;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.DefaultGraphTraversal;
@@ -64,10 +70,11 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.branch.OptionalStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.CountGlobalStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.PropertiesStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.AbstractStep;
-import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.PartialAccess;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversalStrategies;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Element;
 import org.apache.tinkerpop.gremlin.structure.T;
@@ -143,6 +150,105 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       assertThat(assertThrows(IllegalStateException.class, query.asAdmin()::reset))
           .hasMessageContaining("fresh traversal");
     }
+  }
+
+  @Test
+  public void adoptedOptionalChildDrainsMatchRowsWithoutBindingClaimsOrSettingsProbes()
+      throws Exception {
+    var child = __.<Vertex, Vertex>out("mixedVisit").hasLabel("MixedTarget").asAdmin();
+    var enable = PartialAccess.class.getDeclaredMethod("enableAdoptablePreparation",
+        DefaultTraversal.class);
+    enable.setAccessible(true);
+    enable.invoke(null, child);
+    var binding = DefaultTraversal.class.getDeclaredField("partialPreparation");
+    binding.setAccessible(true);
+    // Spy only on the idle binding, not the traversal, session or configuration.
+    var childBinding = spy(binding.get(child));
+    binding.set(child, childBinding);
+    var entries = new ArrayList<String>();
+    var settings = new ArrayList<String>();
+    try (var terminal = mockStatic(PartialAccess.class, CALLS_REAL_METHODS);
+        var admission = mockStatic(ChildAdmission.class, invocation -> {
+          entries.add(invocation.getMethod().getName());
+          return invocation.callRealMethod();
+        });
+        var util = mockStatic(YTDBStrategyUtil.class, invocation -> {
+          var method = invocation.getMethod().getName();
+          if (Set.of("translationSettings", "isPolymorphic", "orderIncludesMissingKey",
+              "orderByNullsPlacements").contains(method)) {
+            settings.add(method);
+          }
+          return invocation.callRealMethod();
+        });
+        var gate = mockStatic(GremlinToMatchStrategy.class, CALLS_REAL_METHODS)) {
+      var control = PartialAccess.beginTerminalPreparation(child);
+      assertThat(control).isNotNull();
+      control.release();
+      terminal.verify(() -> PartialAccess.beginTerminalPreparation(same(child)));
+      assertThat(bindingCalls(childBinding)).contains("enter");
+
+      var prefix = prefix(1);
+      entries.clear();
+      var query = prefix.optional(child).<String>values("name");
+      var root = query.asAdmin();
+      var optional = optionalStep(root);
+      assertThat(optional.getLocalChildren().getFirst()).isSameAs(child);
+      assertThat(entries).contains("reserve");
+      assertThat(bindingCalls(childBinding)).contains("reserveChild", "retire");
+      assertThat(binding.get(child)).isNull();
+      terminal.clearInvocations();
+      assertThat(PartialAccess.beginTerminalPreparation(child)).isNull();
+      terminal.verify(() -> PartialAccess.beginTerminalPreparation(same(child)));
+
+      var execution = new TestSelection(root, OptionalStep.class, Route.DECLARED);
+      execution.bind();
+      var rootBinding = spy(binding.get(root));
+      binding.set(root, rootBinding);
+      root.applyStrategies();
+      assertThat(root.getStartStep()).isSameAs(execution.boundary);
+      execution.assertRetained(root, OptionalStep.class);
+      assertThat(execution.suppressed).anyMatch(suppressed -> suppressed == child);
+      assertThat(optional.getLocalChildren().getFirst()).isSameAs(child);
+      assertThat(child.getParent()).isSameAs(optional);
+      assertThat(settings).contains("translationSettings", "isPolymorphic",
+          "orderIncludesMissingKey", "orderByNullsPlacements");
+      gate.verify(() -> GremlinToMatchStrategy.resolveSessionIfEnabled(same(root)),
+          atLeastOnce());
+      assertThat(bindingCalls(rootBinding)).contains("enter");
+
+      trace(root, execution);
+      var session = YTDBStrategyUtil.resolveYtdbSession(root);
+      var transaction = session.getActiveTransaction();
+      assertThat(transaction).isNotNull();
+      entries.clear();
+      settings.clear();
+      terminal.clearInvocations();
+      gate.clearInvocations();
+      clearInvocations(rootBinding, childBinding);
+      // Scalar pulls use the installed owner and route each native child reset normally.
+      // Do not count mandatory transfer and transaction checks as preparation claims.
+      var rows = new ArrayList<String>();
+      while (query.hasNext()) {
+        rows.add(query.next());
+        assertThat(binding.get(child)).isNull();
+      }
+      assertThat(rows).containsExactly("visited", "visited");
+      execution.assertTrace(new Row(Vertex.class, targetId, 1), new Row(Vertex.class, targetId, 1));
+      assertThat(session.getActiveTransaction()).isSameAs(transaction);
+      assertThat(entries).isEmpty();
+      assertThat(settings).isEmpty();
+      terminal.verifyNoInteractions();
+      gate.verify(() -> GremlinToMatchStrategy.resolveSessionIfEnabled(any()), never());
+      assertThat(bindingCalls(rootBinding)).isEmpty();
+      assertThat(bindingCalls(childBinding)).isEmpty();
+    }
+  }
+
+  private static List<String> bindingCalls(Object binding) {
+    return mockingDetails(binding).getInvocations().stream()
+        .map(call -> call.getMethod().getName())
+        .filter(name -> Set.of("enter", "reserveChild", "retire").contains(name))
+        .toList();
   }
 
   @Test
@@ -450,9 +556,8 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
   public void generatedFillTransfersItsSetupToRealStrategyInstallAndClosesThePlan() {
     var query = prefix(1).<String>values("name").barrier();
     var root = query.asAdmin();
-    PartialAccess.enablePartialPreparation((DefaultTraversal<?, ?>) root);
     var execution = new TestSelection(root, PropertiesStep.class, Route.DECLARED);
-    replaceSelection(root, execution);
+    execution.bind();
     assertThat(root.isLocked()).isFalse();
     var output = new ArrayList<String>();
     assertThat(query.fill(output)).isSameAs(output);
@@ -573,6 +678,121 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
     return query;
   }
 
+  private enum PreparationProbe {
+    CHILD_CAUGHT, CHILD_THROWS, AFTER_CHILD_LOCKS
+  }
+
+  @Test
+  public void installedRootRefusesAllScalarReadsBeforePreparationAndReleasesTheExactPlan()
+      throws Exception {
+    var session = YTDBStrategyUtil.resolveYtdbSession(graph.traversal().V().asAdmin());
+    var original = session.getActiveTransaction();
+    assertThat(graph.tx().isOpen()).isTrue();
+    for (var schedule : PreparationProbe.values()) {
+      var transfers = new ArrayList<Object>();
+      var refusals = new ArrayList<IllegalStateException>();
+      var childFailure = new IllegalArgumentException("child lock");
+      var cleanupFailure = new IllegalArgumentException("plan close");
+      Consumer<DefaultGraphTraversal<Vertex, Vertex>> tryReads = root -> {
+        assertThat(root.isLocked()).isTrue();
+        assertThat(session.getActiveTransaction()).isSameAs(original);
+        var refusal = assertThrows(IllegalStateException.class,
+            () -> transfers.add(root.next()));
+        refusals.add(refusal);
+        assertThat(assertThrows(IllegalStateException.class,
+            () -> transfers.add(root.nextTraverser()))).isSameAs(refusal);
+        assertThat(assertThrows(IllegalStateException.class,
+            () -> transfers.add(root.hasNext()))).isSameAs(refusal);
+        assertThat(assertThrows(IllegalStateException.class, root::clone))
+            .hasMessage("Cannot copy a partial traversal during finalization");
+      };
+      var root = new DefaultGraphTraversal<Vertex, Vertex>(graph) {
+        @Override
+        public void lock() {
+          super.lock();
+          if (schedule == PreparationProbe.AFTER_CHILD_LOCKS) {
+            tryReads.accept(this);
+          }
+        }
+      };
+      var provider = GremlinToMatchStrategy.instance();
+      root.setStrategies(new DefaultTraversalStrategies().addStrategies(provider));
+      root.inject(mock(Vertex.class));
+      var child = new DefaultGraphTraversal<Vertex, Vertex>() {
+        @Override
+        public void lock() {
+          super.lock();
+          if (schedule != PreparationProbe.AFTER_CHILD_LOCKS) {
+            tryReads.accept(root);
+          }
+          if (schedule == PreparationProbe.CHILD_THROWS) {
+            throw childFailure;
+          }
+        }
+      };
+      child.identity();
+      var suffix = spy(new OptionalStep<>(root, child));
+      root.addStep(suffix);
+      var plan = mock(InternalExecutionPlan.class);
+      when(plan.getContext()).thenReturn(new BasicCommandContext(session));
+      var row = mock(Result.class);
+      when(row.getProperty("element")).thenReturn(targetId);
+      when(plan.start()).thenAnswer(ignored -> ExecutionStream.singleton(row));
+      var descriptor = new PrivateCandidatePreparation.Boundary("element",
+          BoundaryOutputType.ELEMENT, Vertex.class, ResultShaping.NONE);
+      var installed = new ArrayList<YTDBMatchPlanStep<?, ?>>();
+      GremlinToMatchStrategy.InactivePartial.bind(root, provider, actual -> {
+        assertThat(actual).isSameAs(root);
+        // Spy before the splice so the installer and the suffix link refer to the same exact step.
+        try (var factory = mockStatic(YTDBMatchPlanStep.class, call -> {
+          var result = call.callRealMethod();
+          return result instanceof YTDBMatchPlanStep<?, ?> boundary ? spy(boundary) : result;
+        }); var prepared = new PrivateCandidatePreparation.Prepared(actual,
+            PrivatePrefixDiscovery.Reason.SELECTED, 1, false, Map.of(), descriptor, plan, 0)) {
+          assertThat(MixedMatchInstallation.install(actual, prepared))
+              .isEqualTo(MixedMatchInstallation.Result.INSTALLED);
+        }
+        var boundary = (YTDBMatchPlanStep<?, ?>) actual.getStartStep();
+        assertThat(suffix.getPreviousStep()).isSameAs(boundary);
+        var startup = session.capturePartialQueryStartup();
+        assertThat(startup).isNotNull();
+        boundary.bindPartialStartup(startup);
+        boundary.registerPartialOwnership();
+        installed.add(boundary);
+      });
+      if (schedule == PreparationProbe.CHILD_THROWS) {
+        doThrow(cleanupFailure).when(plan).close();
+      }
+
+      var failure = assertThrows(RuntimeException.class, root::applyStrategies);
+      assertThat(installed).hasSize(1);
+      var boundary = installed.getFirst();
+      assertThat(refusals).hasSize(1);
+      assertThat(refusals.getFirst()).hasMessage("Mixed query preparation is not complete");
+      if (schedule == PreparationProbe.CHILD_THROWS) {
+        assertThat(failure).isSameAs(childFailure);
+        assertThat(failure.getSuppressed()).containsExactly(cleanupFailure);
+      } else {
+        assertThat(failure).isSameAs(refusals.getFirst());
+      }
+      assertThat(root.isLocked()).isFalse();
+      assertThat(assertThrows(IllegalStateException.class, root::next)).hasCause(failure);
+      assertThat(assertThrows(IllegalStateException.class, root::nextTraverser)).hasCause(failure);
+      assertThat(assertThrows(IllegalStateException.class, root::hasNext)).hasCause(failure);
+      assertThat(transfers).isEmpty();
+      verify(boundary, never()).next();
+      verify(boundary, never()).hasNext();
+      verify(suffix, never()).next();
+      verify(suffix, never()).hasNext();
+      verify(plan, never()).start();
+      verify(plan).close();
+      root.close();
+      root.close();
+      verify(plan).close();
+      assertThat(session.getActiveTransaction()).isSameAs(original);
+    }
+  }
+
   @Test
   public void explicitCloseBeforeFirstPullReleasesTheExactInstalledPlanOnce() throws Exception {
     var query = vertexQuery(1);
@@ -655,7 +875,6 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
     tx.commit();
 
     var nativeQuery = vertexQuery(1);
-    replaceSelection(nativeQuery.asAdmin(), new TestSelection(nativeQuery.asAdmin(), null, null));
     assertThat(nativeQuery.toList()).containsExactly("visited", "visited");
     assertThat(nativeQuery.asAdmin().getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
   }
@@ -745,11 +964,14 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       assertThat(query.next()).isEqualTo("target");
       assertThat(query.hasNext()).isTrue();
       var transferred = transferFirst ? root.nextTraverser() : null;
+      assertThat(execution.startWitness.closes).isZero();
       graph.tx().rollback();
 
       assertThat(execution.startWitness.starts).isOne();
       assertThat(execution.startWitness.closes).isOne();
-      assertThrows(IllegalStateException.class, root::nextTraverser);
+      assertThat(execution.startWitness.streamCloses).isOne();
+      assertThat(assertThrows(IllegalStateException.class, root::nextTraverser))
+          .hasMessageContaining("original transaction");
       assertThrows(IllegalStateException.class, query::next);
       if (transferred != null) {
         assertThat(transferred.get()).isEqualTo("target");
@@ -760,6 +982,54 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       graph.tx().rollback();
       assertThat(execution.startWitness.closes).isOne();
     }
+  }
+
+  @Test
+  public void rollbackDuringNativePullDefersReleaseAndPreventsTransfer() throws Exception {
+    var tx = graph.tx();
+    var query = prefix(1).<String>values("name");
+    var root = query.asAdmin();
+    // Construct the probe so its input iterator tracks its own links through the splice.
+    var suffix = mock(PropertiesStep.class, withSettings()
+        .useConstructor(root, org.apache.tinkerpop.gremlin.structure.PropertyType.VALUE,
+            new String[] {"name"})
+        .defaultAnswer(CALLS_REAL_METHODS));
+    root.removeStep(root.getSteps().size() - 1);
+    root.addStep(suffix);
+    var execution = installAtSelection(query, PropertiesStep.class, Route.DECLARED);
+    assertThat(root.getSteps()).anyMatch(step -> step == suffix);
+    var witness = execution.startWitness;
+    var nativeResults = new ArrayList<Object>();
+    doAnswer(call -> {
+      var result = (Traverser.Admin<?>) call.callRealMethod();
+      execution.assertTrace(new Row(Vertex.class, targetId, 1));
+      assertThat(tx.isOpen()).isTrue();
+      // The suffix produced a MATCH-backed value but has not returned it to the owner.
+      tx.rollback();
+      assertThat(tx.isOpen()).isFalse();
+      assertThat(witness.closes).isZero();
+      assertThat(witness.streamCloses).isZero();
+      nativeResults.add(result.get());
+      return result;
+    }).when(suffix).next();
+
+    assertThat(assertThrows(IllegalStateException.class, root::nextTraverser))
+        .hasMessageContaining("original transaction");
+    assertThat(nativeResults).containsExactly("target");
+    assertThat(witness.closes).isOne();
+    assertThat(witness.streamCloses).isOne();
+
+    assertThat(((DefaultTraversal<?, ?>) root).isClosed()).isFalse();
+    assertThat(assertThrows(IllegalStateException.class, root::nextTraverser))
+        .hasMessageContaining("original transaction");
+    assertThat(assertThrows(IllegalStateException.class, query::next))
+        .hasMessageContaining("original transaction");
+    execution.assertTrace(new Row(Vertex.class, targetId, 1));
+    assertThat(nativeResults).containsExactly("target");
+    verify(suffix).next();
+    query.close();
+    assertThat(witness.closes).isOne();
+    assertThat(witness.streamCloses).isOne();
   }
 
   @Test
@@ -1094,6 +1364,7 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
     var owner = new MixedQueryOwnerStep<>(root, boundary);
     // Pull the exact retained suffix through the component without routing root reads to it.
     owner.setPreviousStep(suffix);
+    owner.completePreparation();
     return new OwnedSuffix<>(owner, plan);
   }
 
@@ -1147,7 +1418,6 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
   public void ordinaryNativeRootStillAllowsTranslationOfItsMidTraversalSourceChild() {
     var child = __.V().out("mixedLink").values("name");
     var root = graph.traversal().V().map(child).asAdmin();
-    replaceSelection(root, new TestSelection(root, null, null));
     root.applyStrategies();
     assertThat(root.getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
     assertThat(MixedMatchInstallation.suppressesDescendant(child.asAdmin())).isFalse();
@@ -1156,11 +1426,75 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
 
   @Test
   public void normalStrategiesStillTranslateAFullRootWithoutAMixedMarker() {
-    var query = prefix(1);
-    query.asAdmin().applyStrategies();
-    var boundary = (YTDBMatchPlanStep<?, ?>) query.asAdmin().getStartStep();
-    assertThat(boundary.isMixedBoundary()).isFalse();
-    assertThat(query.toList()).extracting(Vertex::id).containsExactly(targetId, targetId);
+    for (boolean armed : List.of(false, true)) {
+      var query = prefix(1);
+      var root = (DefaultTraversal<?, ?>) query.asAdmin();
+      if (armed) {
+        GremlinToMatchStrategy.InactivePartial.bind(root, GremlinToMatchStrategy.instance(),
+            traversal -> {
+              throw new AssertionError("a full translation must win before partial preparation");
+            });
+      }
+      root.applyStrategies();
+      var boundary = (YTDBMatchPlanStep<?, ?>) root.getStartStep();
+      assertThat(boundary.isMixedBoundary()).isFalse();
+      assertThat(query.toList()).extracting(Vertex::id).containsExactly(targetId, targetId);
+    }
+  }
+
+  @Test
+  public void onlyTheBoundProviderSlotDoesPartialWorkAfterDirectAndWrongInstanceDeclines() {
+    var root = vertexQuery(1).asAdmin();
+    var other = vertexQuery(1).asAdmin();
+    var provider = new GremlinToMatchStrategy(t -> null);
+    var wrong = spy(new GremlinToMatchStrategy(t -> null));
+    assertThat(provider.equals(wrong)).isTrue();
+    assertThat(wrong).isNotSameAs(provider);
+    replaceProvider(root, provider);
+    replaceProvider(other, wrong);
+    var session = YTDBStrategyUtil.resolveYtdbSession(root);
+    var cache = GremlinPlanCache.instance(session);
+    long lookups = cache.getTranslationHits() + cache.getTranslationMisses();
+    var prepare = spy(new PrivateCandidatePreparation(new PrivatePrefixDiscovery()));
+    try (var extract = mockStatic(GremlinShapeExtractor.class, CALLS_REAL_METHODS)) {
+      Runnable noPartialWork = () -> {
+        verifyNoInteractions(prepare);
+        extract.verify(
+            () -> GremlinShapeExtractor.extractPartial(any(), any(), any(), any(), any()),
+            never());
+        assertThat(cache.getTranslationHits() + cache.getTranslationMisses()).isEqualTo(lookups);
+      };
+      GremlinToMatchStrategy.InactivePartial.bind((DefaultTraversal<?, ?>) other, provider,
+          traversal -> {
+            throw new AssertionError("wrong provider at the ordered slot");
+          });
+      GremlinToMatchStrategy.InactivePartial.bind((DefaultTraversal<?, ?>) root, provider,
+          traversal -> {
+            assertThat(traversal).isSameAs(root);
+            provider.apply(traversal);
+            provider.apply(other);
+            noPartialWork.run();
+            int cut = traversal.getSteps().indexOf(optionalStep(traversal));
+            try (var prepared = prepare.prepare(traversal,
+                new PrivateCandidatePreparation.Policy(Set.of(cut)))) {
+              assertThat(prepared.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.SELECTED);
+            }
+          });
+      provider.apply(root);
+      noPartialWork.run();
+      other.applyStrategies();
+      verify(wrong).apply(same(other));
+      noPartialWork.run();
+      root.applyStrategies();
+      verify(prepare).prepare(same(root), any());
+      extract.verify(() -> GremlinShapeExtractor.extractPartial(any(), any(), any(), any(), any()));
+      assertThat(cache.getTranslationHits() + cache.getTranslationMisses()).isEqualTo(lookups + 1);
+    }
+  }
+
+  private static OptionalStep<?> optionalStep(Traversal.Admin<?, ?> root) {
+    return (OptionalStep<?>) root.getSteps().stream()
+        .filter(OptionalStep.class::isInstance).findFirst().orElseThrow();
   }
 
   private GraphTraversal<Vertex, Vertex> prefix(int rank) {
@@ -1174,9 +1508,8 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
   private static TestSelection installAtSelection(GraphTraversal<?, ?> traversal,
       Class<?> suffixType, Route route) throws Exception {
     var root = traversal.asAdmin();
-    PartialAccess.enablePartialPreparation((DefaultTraversal<?, ?>) root);
     var execution = new TestSelection(root, suffixType, route);
-    replaceSelection(root, execution);
+    execution.bind();
     root.reset();
     assertThat(root.isLocked()).isFalse();
     assertThat(execution.boundary).isNull();
@@ -1195,11 +1528,15 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
     generator.set(root, new TraceGenerator(root.getTraverserGenerator(), execution));
   }
 
-  private static void replaceSelection(Traversal.Admin<?, ?> root, TestSelection replacement) {
+  private static void replaceProvider(Traversal.Admin<?, ?> root,
+      GremlinToMatchStrategy replacement) {
     var original = root.getStrategies().toList();
     var steps = new ArrayList<>(original);
-    int slot = steps.indexOf(GremlinToMatchStrategy.instance());
-    assertThat(slot).isNotNegative();
+    int slot = 0;
+    while (slot < steps.size() && steps.get(slot) != GremlinToMatchStrategy.instance()) {
+      slot++;
+    }
+    assertThat(slot).isLessThan(steps.size());
     steps.set(slot, replacement);
     var strategies = mock(TraversalStrategies.class, CALLS_REAL_METHODS);
     when(strategies.iterator()).thenAnswer(ignored -> steps.iterator());
@@ -1276,9 +1613,7 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
     }
   }
 
-  private static final class TestSelection
-      extends AbstractTraversalStrategy<TraversalStrategy.ProviderOptimizationStrategy>
-      implements TraversalStrategy.ProviderOptimizationStrategy {
+  private static final class TestSelection {
 
     private final Traversal.Admin<?, ?> root;
     private final Class<?> suffixType;
@@ -1296,15 +1631,24 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       this.route = route;
     }
 
-    @Override
-    public void apply(Traversal.Admin<?, ?> traversal) {
-      if (MixedMatchInstallation.suppressesDescendant(traversal)) {
-        suppressed.add(traversal);
-      } else if (traversal != root || route == null) {
-        GremlinToMatchStrategy.instance().apply(traversal);
-      } else {
-        install();
-      }
+    void bind() {
+      // Force the root's full walk to decline so these fixtures can exercise the requested cut.
+      var provider = spy(new GremlinToMatchStrategy(traversal -> null));
+      doAnswer(call -> {
+        Traversal.Admin<?, ?> traversal = call.getArgument(0);
+        if (MixedMatchInstallation.suppressesDescendant(traversal)) {
+          suppressed.add(traversal);
+        } else {
+          GremlinToMatchStrategy.instance().apply(traversal);
+        }
+        return null;
+      }).when(provider).apply(any());
+      replaceProvider(root, provider);
+      GremlinToMatchStrategy.InactivePartial.bind((DefaultTraversal<?, ?>) root, provider,
+          traversal -> {
+            assertThat(traversal).isSameAs(root);
+            install();
+          });
     }
 
     private void install() {
@@ -1387,22 +1731,22 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
     boolean previous = config.getValueAsBoolean(flag);
     try {
       config.setValue(flag, false);
-      PartialAccess.enablePartialPreparation((DefaultTraversal<?, ?>) root);
-      var selection = org.mockito.Mockito.spy(new TestSelection(root, OptionalStep.class, null));
-      doAnswer(call -> {
-        var prepare = new PrivateCandidatePreparation(new PrivatePrefixDiscovery());
-        try (
-            var refused = prepare.prepare(root, new PrivateCandidatePreparation.Policy(Set.of()))) {
-          assertThat(refused.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.DISABLED);
-          assertThat(MixedMatchInstallation.install(root, refused))
-              .isEqualTo(MixedMatchInstallation.Result.NOT_SELECTED);
-        }
-        return null;
-      }).when(selection).apply(root);
-      replaceSelection(root, selection);
+      var visits = new ArrayList<Traversal.Admin<?, ?>>();
+      GremlinToMatchStrategy.InactivePartial.bind((DefaultTraversal<?, ?>) root,
+          GremlinToMatchStrategy.instance(), traversal -> {
+            visits.add(traversal);
+            var prepare = new PrivateCandidatePreparation(new PrivatePrefixDiscovery());
+            try (
+                var refused =
+                    prepare.prepare(root, new PrivateCandidatePreparation.Policy(Set.of()))) {
+              assertThat(refused.reason()).isEqualTo(PrivatePrefixDiscovery.Reason.DISABLED);
+              assertThat(MixedMatchInstallation.install(root, refused))
+                  .isEqualTo(MixedMatchInstallation.Result.NOT_SELECTED);
+            }
+          });
 
       assertThat(query.toList()).containsExactly("visited", "visited");
-      verify(selection).apply(root);
+      assertThat(visits).containsExactly(root);
       assertThat(root.getEndStep()).isNotInstanceOf(MixedQueryOwnerStep.class);
     } finally {
       config.setValue(flag, previous);
@@ -1420,24 +1764,21 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
     var refusals = new ArrayList<PrivatePrefixDiscovery.Reason>();
     try {
       config.setValue(flag, true);
-      PartialAccess.enablePartialPreparation((DefaultTraversal<?, ?>) root);
-      var selection = org.mockito.Mockito.spy(new TestSelection(root, OptionalStep.class, null));
-      org.mockito.Mockito.doAnswer(call -> {
-        var cut = 0;
-        while (!(root.getSteps().get(cut) instanceof OptionalStep<?>)) {
-          cut++;
-        }
-        var prepare = new PrivateCandidatePreparation(new PrivatePrefixDiscovery());
-        try (var prepared =
-            prepare.prepare(root, new PrivateCandidatePreparation.Policy(Set.of(cut)))) {
-          refusals.add(prepared.reason());
-          assertThat(prepared.plan()).isNull();
-          assertThat(MixedMatchInstallation.install(root, prepared))
-              .isEqualTo(MixedMatchInstallation.Result.NOT_SELECTED);
-        }
-        return null;
-      }).when(selection).apply(root);
-      replaceSelection(root, selection);
+      GremlinToMatchStrategy.InactivePartial.bind((DefaultTraversal<?, ?>) root,
+          GremlinToMatchStrategy.instance(), traversal -> {
+            var cut = 0;
+            while (!(root.getSteps().get(cut) instanceof OptionalStep<?>)) {
+              cut++;
+            }
+            var prepare = new PrivateCandidatePreparation(new PrivatePrefixDiscovery());
+            try (var prepared =
+                prepare.prepare(root, new PrivateCandidatePreparation.Policy(Set.of(cut)))) {
+              refusals.add(prepared.reason());
+              assertThat(prepared.plan()).isNull();
+              assertThat(MixedMatchInstallation.install(root, prepared))
+                  .isEqualTo(MixedMatchInstallation.Result.NOT_SELECTED);
+            }
+          });
       root.reset();
       assertThat(refusals).isEmpty();
 

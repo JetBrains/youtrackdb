@@ -28,6 +28,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequire
 import org.apache.tinkerpop.gremlin.process.traversal.util.FastNoSuchElementException;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalUtil;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
 import org.apache.tinkerpop.gremlin.util.iterator.IteratorUtils;
 
@@ -68,9 +69,12 @@ public final class RepeatStep<S> extends ComputerAwareStep<S, S> implements Trav
     public void setRepeatTraversal(final Traversal.Admin<S, S> repeatTraversal) {
         if (null != this.repeatTraversal)
             throw new IllegalStateException("The repeat()-step already has its loop section declared: " + this);
-        this.repeatTraversal = repeatTraversal; // .clone();
-        this.repeatTraversal.addStep(new RepeatEndStep(this.repeatTraversal));
-        this.integrateChild(this.repeatTraversal);
+        try (final ChildAdmission admission = ChildAdmission.reserve(repeatTraversal)) {
+            admission.publish(repeatTraversal);
+            this.repeatTraversal = repeatTraversal;
+            repeatTraversal.addStep(new RepeatEndStep(repeatTraversal));
+            this.integrateChild(repeatTraversal, admission);
+        }
     }
 
 
@@ -85,8 +89,12 @@ public final class RepeatStep<S> extends ComputerAwareStep<S, S> implements Trav
     public void setUntilTraversal(final Traversal.Admin<S, ?> untilTraversal) {
         if (null != this.untilTraversal)
             throw new IllegalStateException("The repeat()-step already has its until()-modulator declared: " + this);
-        if (null == this.repeatTraversal) this.untilFirst = true;
-        this.untilTraversal = this.integrateChild(untilTraversal);
+        try (final ChildAdmission admission = ChildAdmission.reserve(untilTraversal)) {
+            if (this.repeatTraversal == null) {
+                this.untilFirst = true;
+            }
+            this.untilTraversal = this.integrateChild(untilTraversal, admission);
+        }
     }
 
     public Traversal.Admin<S, ?> getUntilTraversal() {
@@ -96,8 +104,12 @@ public final class RepeatStep<S> extends ComputerAwareStep<S, S> implements Trav
     public void setEmitTraversal(final Traversal.Admin<S, ?> emitTraversal) {
         if (null != this.emitTraversal)
             throw new IllegalStateException("The repeat()-step already has its emit()-modulator declared: " + this);
-        if (null == this.repeatTraversal) this.emitFirst = true;
-        this.emitTraversal = this.integrateChild(emitTraversal);
+        try (final ChildAdmission admission = ChildAdmission.reserve(emitTraversal)) {
+            if (this.repeatTraversal == null) {
+                this.emitFirst = true;
+            }
+            this.emitTraversal = this.integrateChild(emitTraversal, admission);
+        }
     }
 
     public Traversal.Admin<S, ?> getEmitTraversal() {

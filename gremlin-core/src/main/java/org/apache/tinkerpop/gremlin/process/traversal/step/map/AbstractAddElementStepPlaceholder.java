@@ -30,11 +30,13 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.util.Parameters;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.CallbackRegistry;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.Event;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.structure.Element;
 import org.apache.tinkerpop.gremlin.structure.T;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -43,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiConsumer;
 
 public abstract class AbstractAddElementStepPlaceholder<S, E extends Element, X extends Event> extends ScalarMapStep<S, E>
         implements AddElementStepContract<S, E>, GValueHolder<S, E>, Writing<X> {
@@ -68,11 +71,11 @@ public abstract class AbstractAddElementStepPlaceholder<S, E extends Element, X 
 
     protected AbstractAddElementStepPlaceholder(final Traversal.Admin traversal, final Traversal.Admin<S,String> labelTraversal) {
         super(traversal);
-        this.label = labelTraversal == null ? this.getDefaultLabel() : labelTraversal;
         if (labelTraversal instanceof GValueConstantTraversal) {
             traversal.getGValueManager().register(((GValueConstantTraversal<S, String>) labelTraversal).getGValue());
         }
         addTraversal(labelTraversal);
+        this.label = labelTraversal == null ? this.getDefaultLabel() : labelTraversal;
     }
 
     protected abstract String getDefaultLabel();
@@ -160,6 +163,50 @@ public abstract class AbstractAddElementStepPlaceholder<S, E extends Element, X 
         TraversalHelper.copyLabels(this, step, false);
     }
 
+    @FunctionalInterface
+    interface ConcreteFactory<C> {
+        C create(Object label, Object[] parameters, ChildAdmission admission);
+    }
+
+    final <C extends AddElementStepContract<S, E>> C convert(
+            final boolean reduce, final ConcreteFactory<C> factory) {
+        return convert(reduce, factory, (step, admission) -> {});
+    }
+
+    final <C extends AddElementStepContract<S, E>> C convert(
+            final boolean reduce, final ConcreteFactory<C> factory,
+            final BiConsumer<C, ChildAdmission> finish, final Object... extraOperands) {
+        final var projection = new Parameters.Conversion(
+                reduce ? traversal.getGValueManager().getGValues() : Set.of());
+        final Object concreteLabel = label instanceof Traversal<?, ?> t
+                ? t.asAdmin() : (String) projection.resolve(label);
+        final Object[] values = projection.properties(properties);
+        final Object[] parameters = elementId == null ? values : Arrays.copyOf(values, values.length + 2);
+        if (elementId != null) {
+            parameters[values.length] = T.id;
+            parameters[values.length + 1] = projection.resolve(elementId);
+        }
+        final Object[] configuration = withConfiguration.snapshotPairs();
+
+        final C step;
+        try (final ChildAdmission admission = Parameters.reserveConversion(
+                new Object[] { concreteLabel }, parameters, configuration, extraOperands)) {
+            if (reduce) {
+                updateProjectedVariables(projection, admission);
+            }
+            step = factory.create(concreteLabel, parameters, admission);
+            step.getParameters().setReserved(step, admission, configuration);
+            TraversalHelper.copyLabels(this, step, false);
+            finish.accept(step, admission);
+        }
+        if (reduce) {
+            // All operands are published. Replacement can now re-integrate the unbound children.
+            step.setId(getId());
+            TraversalHelper.replaceStep(this, step, traversal);
+        }
+        return step;
+    }
+
     @Override
     public boolean isParameterized() {
         if (label instanceof GValue && ((GValue<?>) label).isVariable() ||
@@ -192,8 +239,9 @@ public abstract class AbstractAddElementStepPlaceholder<S, E extends Element, X 
     public void setLabel(Object label) {
         if (this.label.equals(this.getDefaultLabel())) {
             if (label instanceof Traversal) {
-                this.label = ((Traversal<S, String>) label).asAdmin();
-                this.integrateChild((Traversal.Admin<?, ?>) this.label);
+                final Traversal.Admin<?, ?> child = ((Traversal<?, ?>) label).asAdmin();
+                this.integrateChild(child);
+                this.label = child;
             } else if (label instanceof GValue) {
                 this.label = label;
                 traversal.getGValueManager().register((GValue<?>) label);
@@ -211,32 +259,41 @@ public abstract class AbstractAddElementStepPlaceholder<S, E extends Element, X 
         if (key instanceof GValue) {
             throw new IllegalArgumentException("GValue cannot be used as a property key");
         }
-        if (key instanceof Traversal) {
-            this.integrateChild(((Traversal<?, ?>) key).asAdmin());
+        final Traversal.Admin<?, ?> keyChild = key instanceof Traversal<?, ?> t ? t.asAdmin() : null;
+        // Admit the exact value before integrating the key or registering a wrapper.
+        final Traversal.Admin<?, ?> valueChild = key == T.label ? null : traversalOperand(value);
+        try (final ChildAdmission admission = ChildAdmission.reserve(keyChild, valueChild)) {
+            if (keyChild != null) {
+                this.integrateChild(keyChild, admission);
+            }
+            if (value instanceof GValue) {
+                traversal.getGValueManager().register((GValue<?>) value);
+            }
+            if (key == T.label) {
+                setLabel(value);
+                return;
+            }
+            if (key == T.id) {
+                if (admission.hasReservations()) {
+                    checkElementIdUnset(value);
+                    setElementIdReserved(value, valueChild, admission);
+                } else {
+                    setElementId(value);
+                }
+                return;
+            }
+            if (!supportsMultiProperties() && properties.containsKey(key)) {
+                throw new IllegalArgumentException("Multi-properties are not supported by this step");
+            }
+            if (valueChild != null && value instanceof Traversal<?, ?>) {
+                this.integrateChild(valueChild, admission);
+            }
+            properties.computeIfAbsent(key, ignored -> new ArrayList<>()).add(value);
+            if (valueChild != null && value instanceof GValue<?>) {
+                // The list retains the wrapper. Concrete conversion integrates its payload.
+                admission.publish(valueChild);
+            }
         }
-        if (value instanceof GValue) {
-            traversal.getGValueManager().register((GValue<?>) value);
-        }
-        if (key == T.label) {
-            setLabel(value);
-            return;
-        }
-        if (key == T.id) {
-            setElementId(value);
-            return;
-        }
-        if (!supportsMultiProperties() && properties.containsKey(key)) {
-            throw new IllegalArgumentException("Multi-properties are not supported by this step");
-        }
-        if (value instanceof Traversal) {
-            this.integrateChild(((Traversal<?,?>) value).asAdmin());
-        }
-        List<Object> values = properties.get(key);
-        if (values == null) {
-            values = new ArrayList<>();
-            properties.put(key, values);
-        }
-        values.add(value);
     }
 
     protected abstract boolean supportsMultiProperties();
@@ -286,28 +343,76 @@ public abstract class AbstractAddElementStepPlaceholder<S, E extends Element, X 
 
     @Override
     public void setElementId(Object elementId) {
+        checkElementIdUnset(elementId);
+        final Traversal.Admin<?, ?> child = traversalOperand(elementId);
+        try (final ChildAdmission admission = ChildAdmission.reserve(child)) {
+            setElementIdReserved(elementId, child, admission);
+        }
+    }
+
+    private void checkElementIdUnset(final Object value) {
         if (this.elementId != null) {
             throw new IllegalArgumentException(String.format("Element T.id has already been set to [%s] and cannot be overridden with [%s]",
-                    this.elementId, elementId));
+                    this.elementId, value));
         }
-        if (elementId instanceof Traversal) {
-            this.elementId = ((Traversal<S, Object>) elementId).asAdmin();
-            this.integrateChild((Traversal.Admin<?, ?>) this.elementId);
-        } else if (elementId instanceof GValue) {
-            traversal.getGValueManager().register((GValue<?>) elementId);
-            this.elementId = elementId;
+    }
+
+    private static Traversal.Admin<?, ?> traversalOperand(final Object value) {
+        final Object operand = value instanceof GValue<?> gValue ? gValue.get() : value;
+        return operand instanceof Traversal<?, ?> t ? t.asAdmin() : null;
+    }
+
+    private void setElementIdReserved(final Object value, final Traversal.Admin<?, ?> child,
+                                      final ChildAdmission admission) {
+        if (value instanceof Traversal) {
+            this.integrateChild(child, admission);
+            this.elementId = child;
         } else {
-            this.elementId = elementId;
+            if (value instanceof GValue<?> gValue) {
+                traversal.getGValueManager().register(gValue);
+                // The wrapper retains the operand without integrating it as a local child.
+                admission.publish(child);
+            }
+            this.elementId = value;
         }
     }
 
     @Override
     public void updateVariable(String name, Object value) {
+        if (matchesIdVariable(name) && value instanceof Traversal<?, ?> operand) {
+            final Traversal.Admin<?, ?> child = operand.asAdmin();
+            try (final ChildAdmission admission = ChildAdmission.reserve(child)) {
+                writeVariable(name, value, admission, child);
+            }
+        } else {
+            writeVariable(name, value, null, null);
+        }
+    }
+
+    final void updateProjectedVariables(final Parameters.Conversion projection, final ChildAdmission admission) {
+        if (elementId instanceof GValue<?> id && projection.hasUpdate(id)
+                && projection.resolve(id) instanceof Traversal.Admin<?, ?> child) {
+            admission.checkOperand(child);
+        }
+        // The concrete step integrates the projected child using this same permit.
+        projection.applyUpdates((name, value) -> writeVariable(name, value, null, null));
+    }
+
+    private boolean matchesIdVariable(final String name) {
+        return elementId instanceof GValue<?> id && name.equals(id.getName());
+    }
+
+    private void writeVariable(final String name, final Object value,
+            final ChildAdmission admission, final Traversal.Admin<?, ?> child) {
         if (label instanceof GValue && name.equals(((GValue<?>) label).getName())) {
             label = GValue.of(name, value);
         }
-        if (elementId instanceof GValue && name.equals(((GValue<?>) elementId).getName())) {
-            elementId = GValue.of(name, value);
+        if (matchesIdVariable(name)) {
+            final GValue<?> replacement = GValue.of(name, value);
+            if (admission != null) {
+                admission.publish(child);
+            }
+            elementId = replacement;
         }
         for (final Map.Entry<Object, List<Object>> entry : properties.entrySet()) {
             for (final Object propertyVal : entry.getValue()) {

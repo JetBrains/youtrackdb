@@ -31,6 +31,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.Parameters;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.util.TraverserSet;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.PureTraversal;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Graph;
@@ -62,15 +63,23 @@ public final class ShortestPathVertexProgramStep extends VertexProgramStep imple
     }
 
     void setTargetVertexFilter(final Traversal filterTraversal) {
-        this.targetVertexFilter = new PureTraversal<>(this.integrateChild(filterTraversal.asAdmin()));
+        this.targetVertexFilter = this.integrateAndWrap(filterTraversal.asAdmin());
     }
 
     void setEdgeTraversal(final Traversal edgeTraversal) {
-        this.edgeTraversal = new PureTraversal<>(this.integrateChild(edgeTraversal.asAdmin()));
+        this.edgeTraversal = this.integrateAndWrap(edgeTraversal.asAdmin());
     }
 
     void setDistanceTraversal(final Traversal distanceTraversal) {
-        this.distanceTraversal = new PureTraversal<>(this.integrateChild(distanceTraversal.asAdmin()));
+        this.distanceTraversal = this.integrateAndWrap(distanceTraversal.asAdmin());
+    }
+
+    private <S, E> PureTraversal<S, E> integrateAndWrap(final Traversal.Admin<S, E> original) {
+        // Keep the original's permit through both parenting and wrapper retention.
+        try (final ChildAdmission admission = ChildAdmission.reserve(original)) {
+            this.integrateChild(original, admission);
+            return new PureTraversal<>(original, admission);
+        }
     }
 
     void setMaxDistance(final Number maxDistance) {
