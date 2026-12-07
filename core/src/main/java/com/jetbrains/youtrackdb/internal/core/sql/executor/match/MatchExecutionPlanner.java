@@ -22,7 +22,9 @@ import com.jetbrains.youtrackdb.internal.core.sql.executor.CostModel;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.DistinctExecutionStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.EmptyStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.ExecutionStepInternal;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.FetchFromRidsStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.FilterByClassStep;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.FilterStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.HardwiredCountOptimizations;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.IndexSearchDescriptor;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
@@ -634,17 +636,28 @@ public class MatchExecutionPlanner {
    */
   public InternalExecutionPlan createExecutionPlan(
       CommandContext context, boolean enableProfiling, boolean useCache) {
+    return createExecutionPlan(context, enableProfiling, useCache, false);
+  }
+
+  /** Request a fixed-end build. A FORWARD BUILD step in the plan confirms selection. */
+  InternalExecutionPlan createExecutionPlanWithForwardBuild(
+      CommandContext context, boolean enableProfiling) {
+    return createExecutionPlan(context, enableProfiling, false, true);
+  }
+
+  private InternalExecutionPlan createExecutionPlan(
+      CommandContext context, boolean enableProfiling, boolean useCache, boolean requestForward) {
     var scopeSession = context.getDatabaseSession();
     if (scopeSession == null) {
       // A context with no session reads no configuration, so there is no placement to scope.
-      return buildExecutionPlan(context, enableProfiling, useCache);
+      return buildExecutionPlan(context, enableProfiling, useCache, requestForward);
     }
     // Bracket the whole build in a null placement scope. The index-ordered traversal freezes a
     // placement into its step, and the plan published below carries that very pair as its stamp.
     var placements = scopeSession.getPlanNullPlacements();
     placements.open();
     try {
-      return buildExecutionPlan(context, enableProfiling, useCache);
+      return buildExecutionPlan(context, enableProfiling, useCache, requestForward);
     } finally {
       placements.close();
     }
@@ -652,7 +665,7 @@ public class MatchExecutionPlanner {
 
   /** Runs the MATCH planning phases inside an open null placement scope. */
   private InternalExecutionPlan buildExecutionPlan(
-      CommandContext context, boolean enableProfiling, boolean useCache) {
+      CommandContext context, boolean enableProfiling, boolean useCache, boolean requestForward) {
 
     var session = context.getDatabaseSession();
     // Capture before eligibility, alias inference, and any other metadata-derived inputs.
@@ -689,6 +702,7 @@ public class MatchExecutionPlanner {
     }
 
     var result = new SelectExecutionPlan(context);
+    var forwardBuild = requestForward ? planForwardBuild(context, enableProfiling) : null;
 
     // Shared count short-circuit (SELECT + MATCH): single-node count(*) with no edges/filters
     // becomes CountFromClassStep before the MATCH scan pipeline is built.
@@ -747,6 +761,9 @@ public class MatchExecutionPlanner {
     for (var entry : estimatedRootEntries.entrySet()) {
       if (entry.getValue() == 0L && !isOptional(entry.getKey())) {
         result.chain(new EmptyStep(context, enableProfiling));
+        if (forwardBuild != null) {
+          result.chain(forwardBuild);
+        }
         if (isBareCountStarWithoutGroupBy()) {
           appendCustomReturnProjection(result, context, enableProfiling);
         }
@@ -870,10 +887,14 @@ public class MatchExecutionPlanner {
     manageExistsPatterns(result, pattern, existsMatchExpressions, aliasClasses, aliasFilters,
         estimateFilters, aliasPinnedRids, context, multiplyOuterEstimates(outerEstimates),
         new DetachedSlice(requiredRows, true), enableProfiling);
-    manageNotPatterns(
-        result, pattern, notMatchExpressions, aliasClasses, aliasFilters,
-        estimateFilters, aliasPinnedRids, context, multiplyOuterEstimates(outerEstimates),
-        new DetachedSlice(requiredRows, false), enableProfiling);
+    if (forwardBuild != null) {
+      result.chain(forwardBuild);
+    } else {
+      manageNotPatterns(
+          result, pattern, notMatchExpressions, aliasClasses, aliasFilters,
+          estimateFilters, aliasPinnedRids, context, multiplyOuterEstimates(outerEstimates),
+          new DetachedSlice(requiredRows, false), enableProfiling);
+    }
 
     if (booleanCheck != null) {
       result.chain(buildBooleanCheck(booleanCheck, context,
@@ -1422,6 +1443,94 @@ public class MatchExecutionPlanner {
     }
   }
 
+  @Nullable private HashJoinMatchStep planForwardBuild(CommandContext context, boolean profiling) {
+    // A LIMIT can stop before opening its predecessor.
+    // Require a single NOT check to preserve the order of eager work.
+    if (notMatchExpressions.size() != 1 || !existsMatchExpressions.isEmpty()
+        || booleanCheck != null || limit != null) {
+      return null;
+    }
+    // A positive hop can write metadata under an alias the detached check would bind.
+    for (var node : pattern.aliasToNode.values()) {
+      for (var edge : node.out) {
+        var filter = edge.item.getFilter();
+        if (filter != null && (filter.getDepthAlias() != null || filter.getPathAlias() != null)) {
+          return null;
+        }
+      }
+    }
+    var expression = notMatchExpressions.getFirst();
+    var origin = expression.getOrigin();
+    var nodes = new ArrayList<SQLMatchFilter>();
+    nodes.add(origin);
+    for (var item : expression.getItems()) {
+      nodes.add(item.getFilter());
+    }
+    var fixed = nodes.getLast();
+    if (nodes.size() < 2 || fixed == null || fixed.getRid(context) == null
+        || !fixed.getRid(context).toString().matches("#-?\\d+:-?\\d+")) {
+      return null;
+    }
+
+    var aliases = new HashSet<String>();
+    for (var node : nodes) {
+      if (node == null || !aliases.add(node.getAlias()) || node.isOptional()
+          || node.getWhileCondition() != null || node.getMaxDepth() != null
+          || node.getDepthAlias() != null || node.getPathAlias() != null
+          || node.getCollectionName(context) != null
+          || !DetachedCheckReadSet.forwardFilter(node.getFilter())
+          || (node != fixed && node.getRid(context) != null)
+          || (node != origin && pattern.aliasToNode.containsKey(node.getAlias()))) {
+        return null;
+      }
+    }
+    if (!pattern.aliasToNode.containsKey(origin.getAlias()) || origin.getFilter() != null
+        || origin.getClassName(context) != null) {
+      return null;
+    }
+    for (var item : expression.getItems()) {
+      var method = item.getMethod();
+      if (item.getClass() != SQLMatchPathItem.class || method == null
+          || !Set.of("in", "out", "both").contains(
+              method.getMethodNameString().toLowerCase(Locale.ROOT))
+          || !method.getParams().stream()
+              .allMatch(param -> KnownEndpointExistsAccess.fixedExpression(param, context))) {
+        return null;
+      }
+    }
+
+    var source = new SelectExecutionPlan(context);
+    var rid = fixed.getRid(context).toRecordId((Result) null, context);
+    source.chain(new FetchFromRidsStep(List.of(rid), context, profiling));
+    var fixedClass = fixed.getClassName(context);
+    if (fixedClass != null) {
+      source.chain(new FilterByClassStep(new SQLIdentifier(fixedClass), context, profiling));
+    }
+    if (fixed.getFilter() != null) {
+      source.chain(new FilterStep(fixed.getFilter().copy(), context, 0, profiling));
+    }
+    var build = new SelectExecutionPlan(context);
+    var root = new PatternNode();
+    root.alias = fixed.getAlias();
+    build.chain(MatchFirstStep.fixedSource(context, root, source, profiling));
+    for (int i = expression.getItems().size() - 1; i >= 0; i--) {
+      var node = nodes.get(i);
+      var edge = new PatternEdge();
+      edge.item = expression.getItems().get(i);
+      edge.out = new PatternNode();
+      edge.out.alias = node.getAlias();
+      edge.in = new PatternNode();
+      edge.in.alias = nodes.get(i + 1).getAlias();
+      var reversed = new EdgeTraversal(edge, false);
+      reversed.setLeftClass(node == origin ? aliasClasses.get(node.getAlias())
+          : node.getClassName(context));
+      reversed.setLeftFilter(node.getFilter());
+      build.chain(new MatchStep(context, reversed, profiling, true));
+    }
+    return new HashJoinMatchStep(context, build, List.of(origin.getAlias()), JoinMode.ANTI_JOIN,
+        null, profiling, true);
+  }
+
   /** Uses the same eligibility, costs, build, and key as NOT, but keeps matching outer rows. */
   private void manageExistsPatterns(
       SelectExecutionPlan result,
@@ -1584,7 +1693,7 @@ public class MatchExecutionPlanner {
   /**
    * Checks whether a single WHERE clause references execution context variables.
    */
-  private static boolean filterDependsOnContext(@Nullable SQLWhereClause where) {
+  static boolean filterDependsOnContext(@Nullable SQLWhereClause where) {
     if (where == null) {
       return false;
     }
