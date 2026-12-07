@@ -129,6 +129,7 @@ public class FrontendTransactionImpl implements
   // Null means no outer begin has completed, even if the registry itself is empty.
   private @Nullable GlobalMetricsListeners.Snapshot globalListenerSnapshot;
   private TransactionMonitoringSettings monitoring = TransactionMonitoringSettings.EMPTY;
+  private boolean recordLevelSecurityConditionRan;
 
   // Monotonic mutation counter. Incremented on every addRecordOperation call (new record or
   // collapse-update of an existing op), so it advances even when the collapse path leaves
@@ -242,6 +243,7 @@ public class FrontendTransactionImpl implements
       if (listenerSnapshot == null) {
         listenerSnapshot = GlobalMetricsListeners.snapshot();
       }
+      recordLevelSecurityConditionRan = false;
       status = TXSTATUS.BEGUN;
 
       session.transactionMeters()
@@ -1719,6 +1721,10 @@ public class FrontendTransactionImpl implements
     return recordOperations.values();
   }
 
+  boolean hasTrackedIndexWrites(RID rid) {
+    return recordIndexOperations.containsKey(rid);
+  }
+
   @Override
   public RecordOperation getRecordEntry(RID rid) {
     assert rid instanceof RecordIdInternal;
@@ -1732,6 +1738,14 @@ public class FrontendTransactionImpl implements
     }
 
     return operation;
+  }
+
+  public void markRecordLevelSecurityCondition() {
+    recordLevelSecurityConditionRan = true;
+  }
+
+  public boolean hasRunRecordLevelSecurityCondition() {
+    return recordLevelSecurityConditionRan;
   }
 
   public int getTxStartCounter() {

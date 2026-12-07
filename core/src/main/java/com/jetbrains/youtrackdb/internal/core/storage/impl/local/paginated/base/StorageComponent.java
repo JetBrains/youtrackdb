@@ -43,6 +43,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.CacheEntryChanges;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -467,6 +468,10 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * logical horizon (the partial-flush "orphan" pages that survive a crash between an
    * allocator-only physical extend and the corresponding logical-counter advance).
    *
+   * <p>Components that allow an absent entry point check the physical extent first. A zero extent
+   * runs only the sibling hook. The corruption check reuses a positive extent. The logical
+   * count and page size determine the truncate target.
+   *
    * <p>The {@code max(pageSize, ...)} floor preserves the EP page itself on the fresh-component
    * branch ({@code logicalPages == 0}): a healthy CPMV2 or PCV2 computes a target of
    * {@code 1 * pageSize}, which keeps the EP / state page and is a no-op against current
@@ -492,8 +497,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * <p>Both shapes are handled identically here: skip-with-WARN, leaving the truncate for
    * operator review. Asymmetry note: BTree / SLBB EPs {@code init()} their counter to
    * {@code 1}, so {@code logicalPages == 0} is itself anomalous; CPMV2 / PCV2 EPs
-   * initialize their counters to {@code 0}. A collection file without pages needs no
-   * entry-point load or shrink. The second clause distinguishes an initialized empty
+   * initialize their counters to {@code 0}. An opted-in component with zero extent needs
+   * no entry-point read or shrink. The second clause distinguishes an initialized empty
    * collection file (one EP page) from a file with a zero counter and an orphan tail.
    *
    * <p>EP-read failures (e.g., a corrupted EP page surfaced by
@@ -554,7 +559,7 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     verifyAndTruncateOrphansSiblings(atomicOperation, readCache, writeCache);
   }
 
-  /** Whether an absent entry point is valid and sibling files need independent checks. */
+  /** Whether zero extent permits skipping the entry-point read while still checking siblings. */
   protected boolean allowsPagelessOrphanCheck() {
     return false;
   }
@@ -655,14 +660,12 @@ public abstract class StorageComponent extends SharedResourceAbstract {
   }
 
   /**
-   * Performs an optimistic cache lookup: returns a {@link PageView} for the given page
-   * without CAS-based pinning. The caller must read data from the PageView's buffer and
-   * validate cached-frame identity and the stamp afterward (via
+   * Returns an optimistic {@link PageView} without pinning a cache hit.
+   * On a miss during an attempt, a supporting cache can load an existing page.
+   * The load releases its temporary pin before returning the view.
+   * After reading the buffer, validate its cached-frame identity and stamp with
    * {@link OptimisticReadScope#validateOrThrow()} or
-   * {@link OptimisticReadScope#validateLastOrThrow()}).
-   *
-   * <p>Throws {@link OptimisticReadFailedException} on cache miss, stamp == 0 (exclusive
-   * lock held), or coordinate mismatch (frame reused for a different page).
+   * {@link OptimisticReadScope#validateLastOrThrow()}.
    *
    * @param atomicOperation the current atomic operation (provides the scope)
    * @param fileId          the file ID of the page
@@ -678,7 +681,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     assert pageIndex >= 0 && pageIndex <= Integer.MAX_VALUE
         : "pageIndex out of int range: " + pageIndex;
 
-    atomicOperation.getOptimisticReadScope().checkFailed();
+    final var scope = atomicOperation.getOptimisticReadScope();
+    scope.checkFailed();
 
     // If the current transaction has uncommitted WAL changes for this page,
     // the optimistic path would return stale committed data. Force fallback.
@@ -688,6 +692,10 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     }
 
     final var entry = readCache.getCacheEntryOptimistic(fileId, pageIndex);
+    // Outside an attempt the transaction load can grow the file.
+    if (entry == null && scope.isAttemptActive() && readCache.supportsOptimisticReads()) {
+      return loadMissingPageOptimistic(atomicOperation, scope, fileId, pageIndex);
+    }
     final var pointer = entry == null ? null : entry.getCachePointer();
     final PageFrame frame = pointer == null ? null : pointer.getPageFrame();
     if (frame == null) {
@@ -700,26 +708,54 @@ public abstract class StorageComponent extends SharedResourceAbstract {
       throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.STAMP);
     }
 
-    // Verify coordinates match to detect frame reuse (frame may have been
-    // recycled for a different page between the CHM lookup and stamp acquisition)
-    if (frame.getFileId() != fileId || frame.getPageIndex() != (int) pageIndex) {
-      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.COORDINATES);
-    }
-
-    final OptimisticReadScope scope = atomicOperation.getOptimisticReadScope();
+    checkPageCoordinates(frame, fileId, pageIndex);
     scope.record(frame, stamp, entry);
-
     return new PageView(frame.getBuffer(), frame, stamp, entry);
   }
 
+  private PageView loadMissingPageOptimistic(
+      AtomicOperation operation, OptimisticReadScope scope, long fileId, long pageIndex) {
+    final CacheEntry entry;
+    try {
+      entry = operation.loadPageForRead(fileId, pageIndex);
+    } catch (IOException e) {
+      scope.fail(OptimisticReadFailureCounters.Cause.LOAD);
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+    if (entry == null) {
+      // The transaction or cache already marked the attempt.
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+
+    try {
+      if (entry instanceof CacheEntryChanges) {
+        throw OptimisticReadFailureCounters
+            .failure(OptimisticReadFailureCounters.Cause.LOCAL_CHANGES);
+      }
+      // Reuse the identity and stamp that the scoped load recorded while pinned.
+      final int last = scope.count() - 1;
+      final var frame = scope.getFrame(last);
+      checkPageCoordinates(frame, fileId, pageIndex);
+      return new PageView(frame.getBuffer(), frame, scope.getStamp(last), entry);
+    } finally {
+      operation.releasePageFromRead(entry);
+    }
+  }
+
+  private static void checkPageCoordinates(PageFrame frame, long fileId, long pageIndex) {
+    // A frame can move after a lookup. A load can normalize the file ID.
+    if (frame.getFileId() != fileId || frame.getPageIndex() != (int) pageIndex) {
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.COORDINATES);
+    }
+  }
+
   /**
-   * Executes a read operation using the optimistic (no-CAS) path, falling back to the
-   * CAS-pinned path if validation fails.
+   * Tries an optimistic read before taking the component's shared lock.
    *
-   * <p>The optimistic lambda reads data without pinning pages. Writers and frame-pool reuse
-   * invalidate stamps. Final validation also checks cached-frame identity, because eviction
-   * alone need not invalidate stamps. If validation fails, the pinned lambda runs instead
-   * under the component's shared lock.
+   * <p>Optimistic lookups do not pin cache hits. Loads pin pages while recording their stamps.
+   * Writers and frame-pool reuse invalidate stamps. Final validation also checks cached-frame
+   * identity because eviction alone need not invalidate stamps. If validation rejects the read,
+   * the pinned lambda runs under the component's shared lock.
    *
    * <p>A shared-cache load failure that a locked hit cannot repeat is kept in the scope.
    * Loads then return no page and validation signals a failed attempt. Only the outermost

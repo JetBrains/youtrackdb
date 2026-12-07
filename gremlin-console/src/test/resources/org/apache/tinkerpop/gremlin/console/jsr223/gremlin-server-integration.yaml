@@ -16,7 +16,7 @@
 # under the License.
 
 host: localhost
-port: 45940
+port: 0
 evaluationTimeout: 30000
 channelizer: org.apache.tinkerpop.gremlin.server.channel.WebSocketChannelizer
 scriptEngines: {

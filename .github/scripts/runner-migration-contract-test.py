@@ -2,7 +2,11 @@
 """Check CI runner placement and test pipeline contracts."""
 
 import argparse
+from contextlib import contextmanager
 import copy
+import hashlib
+import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -54,7 +58,114 @@ SAVE_COUNTS_IF = (
     "needs.test-linux.outputs.unit-jdk-25 == 'true'"
 )
 MERGE_NEEDS = {"test-linux", "test-windows", "integration-arm-windows"}
-MERGE_IF = "success() && github.event_name != 'workflow_dispatch'"
+MERGE_IF = (
+    "success() && (github.event_name == 'schedule' || "
+    "(github.event_name == 'workflow_dispatch' && inputs.merge_to_main))"
+)
+EVENT_SHA = "${{ github.sha }}"
+NIGHTLY_CHECKOUTS = {
+    **dict.fromkeys(MERGE_NEEDS | {"check-changes", "deploy", "update-youtrack"}, EVENT_SHA),
+    "merge-to-main": "refs/heads/main",
+}
+REF_CHECK = "Require the develop branch"
+MERGE_STEP = "Verify history and fast-forward main"
+DEPLOY_CHECK = "Verify the tested commit is in develop"
+PUBLISH = "Maven deploy"
+ACTION_EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}", re.DOTALL)
+FETCH_DEVELOP = "git fetch --no-tags origin refs/heads/develop"
+MAIN_IN_DEVELOP = "! git merge-base --is-ancestor HEAD FETCH_HEAD"
+TESTED_IN_DEVELOP = '! git merge-base --is-ancestor "$TESTED_SHA" FETCH_HEAD'
+MAIN_CONTAINS_TESTED = 'git merge-base --is-ancestor "$TESTED_SHA" HEAD'
+MERGE_TESTED = 'git merge --ff-only "$TESTED_SHA"'
+PUSH_TESTED = 'git push origin "$TESTED_SHA:refs/heads/main"'
+NIGHTLY_TRIGGERS = {
+    "schedule": [{"cron": "0 1 * * *"}],
+    "workflow_dispatch": {
+        "inputs": {
+            "merge_to_main": {
+                "description": "Move main to the tested commit after all tests pass.",
+                "type": "boolean",
+                "default": False,
+            },
+        },
+    },
+}
+# PyYAML loads the unquoted workflow key "on" as True.
+NIGHTLY_KEYS = {"name", True, "concurrency", "permissions", "jobs"}
+# Review each job in full against the promotion rules before updating its digest.
+NIGHTLY_JOB_DIGESTS = {
+    "merge-to-main": "847e1ec969168744a2aed18b426deb5869c857c881f1afec348376a0d19f52f3",
+    "deploy": "24030911e8089e1ad4667703b8f14eec4803d0d073f9c9ab35d76dd35b46758a",
+}
+NIGHTLY_SOURCE_SHA256 = "a91effdf1f2388b362f7bdedacb90dda9579cf04bed7ea609002b284a42ad69f"
+NIGHTLY_SOURCE_CHANGED = "nightly workflow source changed: SHA-256"
+NIGHTLY_USES_MISMATCH = "nightly workflow source uses lines do not match parsed steps in order"
+# Printable ASCII without space after the first @ stays in the plain YAML scalar
+# or causes a YAML parse error.
+NIGHTLY_USES_LINE = re.compile(
+    rb"( +(?:- )?uses: ([A-Za-z0-9_-][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)+)@)"
+    rb"([!-~]+)(?: # v([0-9A-Za-z.-]+))?"
+)
+# The step pins give specific diagnostics for scripts and step order.
+PINNED_PROMOTION_STEPS = yaml.safe_load(r"""
+merge-to-main:
+  - name: Mint GitHub App token
+  - name: Checkout Source Code
+  - name: Configure Git
+    run: |
+      git config user.name "github-actions[bot]"
+      git config user.email "github-actions[bot]@users.noreply.github.com"
+  - name: Verify history and fast-forward main
+    shell: bash
+    env:
+      TESTED_SHA: ${{ github.sha }}
+    run: |
+      git fetch --no-tags origin refs/heads/develop
+
+      if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+        echo "::error::Current develop history does not contain main."
+        exit 1
+      fi
+      if ! git merge-base --is-ancestor "$TESTED_SHA" FETCH_HEAD; then
+        echo "::error::Current develop history does not contain the tested commit."
+        exit 1
+      fi
+      if git merge-base --is-ancestor "$TESTED_SHA" HEAD; then
+        echo "Main already contains the tested commit. No update needed."
+        exit 0
+      fi
+
+      git merge --ff-only "$TESTED_SHA"
+      git push origin "$TESTED_SHA:refs/heads/main"
+deploy:
+  - name: Checkout Source Code
+  - name: Set Short SHA and Timestamp
+    id: vars
+    run: |
+      echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+      echo "timestamp=$(date -u +'%Y%m%d.%H%M%S')" >> $GITHUB_OUTPUT
+  - name: Set up JDK 21 settings
+  - name: Verify the tested commit is in develop
+    shell: bash
+    env:
+      TESTED_SHA: ${{ github.sha }}
+    run: |
+      git fetch --no-tags origin refs/heads/develop
+      if ! git merge-base --is-ancestor "$TESTED_SHA" FETCH_HEAD; then
+        echo "::error::Current develop history does not contain the tested commit."
+        exit 1
+      fi
+  - name: Maven deploy
+    run: |
+      ./mvnw -s .github/workflows/settings.xml clean deploy -Dchangelist=-dev-SNAPSHOT -DskipTests -Dspotless.check.skip=true -B
+      ./mvnw -s .github/workflows/settings.xml clean deploy -Dchangelist=-dev-SNAPSHOT -Dsha1=-${{ steps.vars.outputs.timestamp }}-${{ steps.vars.outputs.sha_short }} -DskipTests=true -Dspotless.check.skip=true -B
+    env:
+      MAVEN_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+      MAVEN_PASSWORD: ${{ secrets.MAVEN_CENTRAL_TOKEN }}
+      MAVEN_MIRROR_USERNAME: ${{ secrets.MAVEN_MIRROR_USERNAME }}
+      MAVEN_MIRROR_PASSWORD: ${{ secrets.MAVEN_MIRROR_PASSWORD }}
+  - name: Annotate deployed versions
+""")
 CI_NEEDS = ["detect-changes", "integration-tests", "test-linux", "coverage-gate", "test-count-gate"]
 EXCLUDED_WORKFLOWS = {
     "jmh-alerter-tests.yml",
@@ -79,7 +190,7 @@ UPDATE_YOUTRACK_IF = (
     "success() && "
     "(github.event_name == 'push' || github.event_name == 'schedule') && "
     "needs.check-changes.outputs.last_success_sha != '' && "
-    "needs.check-changes.outputs.last_success_sha != needs.check-changes.outputs.current_sha"
+    "needs.check-changes.outputs.last_success_sha != github.sha"
 )
 
 
@@ -463,6 +574,271 @@ def check_job_timeout(job, cap, label):
     assert_true(max(limits) <= cap, f"job timeout exceeds {cap} minutes: {label}")
 
 
+def checkout_steps(job):
+    return [step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")]
+
+
+def check_nightly_promotion(jobs):
+    for name, job in jobs.items():
+        checkouts = checkout_steps(job)
+        refs = [step.get("with", {}).get("ref") for step in checkouts]
+        expected = [NIGHTLY_CHECKOUTS[name]] if name in NIGHTLY_CHECKOUTS else []
+        assert_true(refs == expected, f"nightly checkout reference changed: {name}")
+        assert_true(all("if" not in step for step in checkouts),
+                    f"nightly checkout must have no condition: {name}")
+
+    check_changes = jobs["check-changes"]
+    assert_true("if" not in check_changes, "nightly check-changes job must have no condition")
+    first = check_changes["steps"][0]
+    assert_true(first.get("name") == REF_CHECK and "if" not in first
+                and not first.get("continue-on-error"),
+                "nightly ref check must run first and fail the job on error")
+    for event in ("schedule", "workflow_dispatch"):
+        for ref in ("refs/heads/develop", "refs/heads/topic", "refs/heads/Develop",
+                    "refs/tags/develop"):
+            check_shell_exit(first["run"], {"GITHUB_REF": ref, "GITHUB_EVENT_NAME": event},
+                             0 if ref == "refs/heads/develop" else 1, "nightly ref check")
+
+    assert_true(check_changes.get("outputs", {}).get("last_success_sha")
+                == "${{ steps.check.outputs.last_success_sha }}",
+                "nightly last_success_sha job output must come from the check step")
+    update = named_step(jobs["update-youtrack"], "Mark fixed issues in YouTrack")
+    assert_true(update.get("env", {}).get("TO_SHA") == EVENT_SHA,
+                "nightly YouTrack TO_SHA must use the tested commit")
+    assert_true(update.get("env", {}).get("FROM_SHA")
+                == "${{ needs.check-changes.outputs.last_success_sha }}",
+                "nightly YouTrack FROM_SHA must use the last successful commit")
+
+    deploy = jobs["deploy"]
+    verification = named_step(deploy, DEPLOY_CHECK)
+    assert_true(deploy["steps"].index(verification) + 1
+                == deploy["steps"].index(named_step(deploy, PUBLISH)),
+                "nightly deploy must verify develop history immediately before publishing")
+    for name, step in (("merge", named_step(jobs["merge-to-main"], MERGE_STEP)),
+                       ("deploy", verification)):
+        assert_true("if" not in step and not step.get("continue-on-error")
+                    and step.get("shell") == "bash"
+                    and step.get("env", {}).get("TESTED_SHA") == EVENT_SHA,
+                    f"nightly {name} must run unconditionally in Bash with the tested SHA "
+                    "and fail on error")
+    check_nightly_git(named_step(jobs["merge-to-main"], MERGE_STEP)["run"], "merge")
+    check_nightly_git(verification["run"], "deploy")
+    check_nightly_deploy_commit(deploy)
+    check_nightly_step_pins(jobs)
+
+
+def normalize_run(run):
+    return "\n".join(line.rstrip() for line in run.split("\n")).strip("\n")
+
+
+def check_nightly_step_pins(jobs):
+    advice = ("Review the edit against the promotion rules and update the pinned text "
+              "in runner-migration-contract-test.py in the same change.")
+    for job, expected_steps in PINNED_PROMOTION_STEPS.items():
+        actual_steps = jobs[job]["steps"]
+        assert_true([step.get("name") for step in actual_steps]
+                    == [step["name"] for step in expected_steps],
+                    f"nightly {job} pinned step order changed. {advice}")
+        for actual, expected in zip(actual_steps, expected_steps):
+            if "run" in expected:
+                run = actual.get("run")
+                assert_true(isinstance(run, str)
+                            and dict(actual, run=normalize_run(run))
+                            == dict(expected, run=normalize_run(expected["run"])),
+                            f"nightly {job} pinned step changed: {expected['name']}. {advice}")
+
+
+def canonical_promotion_job(job):
+    canonical = copy.deepcopy(job)
+    for step in canonical["steps"]:
+        if isinstance(step.get("uses"), str):
+            step["uses"] = step["uses"].split("@", 1)[0]
+        if isinstance(step.get("run"), str):
+            step["run"] = normalize_run(step["run"])
+    return canonical
+
+
+def check_nightly_job_pins(jobs):
+    for name, expected in NIGHTLY_JOB_DIGESTS.items():
+        job = jobs[name]
+        serialized = json.dumps(canonical_promotion_job(job), sort_keys=True)
+        digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        # A version bump may change the ref but must not remove it.
+        assert_true(digest == expected and all(
+            "uses" not in step or step["uses"].partition("@")[2] for step in job["steps"]
+        ), f"nightly {name} pinned job changed: SHA-256 {digest}. "
+           "Review the edit against the promotion rules and update the digest constant "
+           "in runner-migration-contract-test.py in the same change.")
+
+
+def canonical_nightly_source(raw):
+    # Split only on LF so every byte outside version slots survives the join.
+    lines = raw.split(b"\n")
+    identities = []
+    for index, line in enumerate(lines):
+        match = NIGHTLY_USES_LINE.fullmatch(line)
+        if match:
+            lines[index] = match[1]
+            identities.append(match[2])
+    return b"\n".join(lines), identities
+
+
+def check_nightly_source_pin(raw, jobs):
+    canonical, identities = canonical_nightly_source(raw)
+    # A matching line inside a block scalar is not a step.
+    parsed_identities = []
+    for job in jobs.values():
+        for step in job.get("steps", []):
+            if "uses" in step:
+                action = step["uses"]
+                assert_true(isinstance(action, str), NIGHTLY_USES_MISMATCH)
+                parsed_identities.append(action.partition("@")[0].encode("utf-8"))
+    assert_true(identities == parsed_identities, NIGHTLY_USES_MISMATCH)
+
+    digest = hashlib.sha256(canonical).hexdigest()
+    assert_true(digest == NIGHTLY_SOURCE_SHA256,
+                f"{NIGHTLY_SOURCE_CHANGED} {digest}. "
+                f"Review the diff of {NIGHTLY} and then update NIGHTLY_SOURCE_SHA256 "
+                "in runner-migration-contract-test.py.")
+
+
+@contextmanager
+def nightly_git_fixture():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        local, remote = root / "local", root / "remote.git"
+        env = {"PATH": os.environ.get("PATH", os.defpath),
+               "HOME": directory, "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"}
+
+        def git(repo, *args):
+            result = subprocess.run(["git", "-C", str(repo), *args], env=env,
+                                    capture_output=True, text=True, check=True, timeout=15)
+            return result.stdout.strip()
+
+        def commit(parent, name):
+            git(local, "checkout", "-q", "--detach", parent)
+            git(local, "commit", "-q", "--allow-empty", "-m", name)
+            return git(local, "rev-parse", "HEAD")
+
+        git(root, "init", "-q", "--initial-branch=main", str(local))
+        git(root, "init", "-q", "--bare", "--initial-branch=main", str(remote))
+        git(local, "config", "user.name", "Contract Test")
+        git(local, "config", "user.email", "contract@example.invalid")
+        git(local, "remote", "add", "origin", str(remote))
+        git(local, "commit", "-q", "--allow-empty", "-m", "base")
+        base = git(local, "rev-parse", "HEAD")
+        tested = commit(base, "tested")
+        newer = commit(tested, "newer develop")
+        other = commit(base, "other history")
+        git(local, "merge", "-q", "--no-ff", "-m", "join histories", newer)
+        joined = git(local, "rev-parse", "HEAD")
+        env["TESTED_SHA"] = tested
+        yield git, local, remote, env, commit, (base, tested, newer, other, joined)
+
+
+def run_nightly_step(run, local, env):
+    return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run],
+                          cwd=local, env=env, capture_output=True, text=True, timeout=15)
+
+
+def check_nightly_git(run, job, *, show_cases=False):
+    with nightly_git_fixture() as (git, local, remote, env, commit, history):
+        base, tested, newer, other, joined = history
+
+        def exercise(case, main, develop, expected_main, *, reject=False,
+                     error="", live_main=None, unchanged_head=False, tag=None, release=None):
+            refs = [f"{live_main or main}:refs/heads/main", f"{develop or ''}:refs/heads/develop"]
+            if tag is not None:
+                refs.append(f"{tag}:refs/tags/develop")
+            if release is not None:
+                refs.append(f"{release}:refs/heads/release")
+            git(local, "push", "-q", "--force", "origin", *refs)
+            # Seed stale history with the opposite answer to the tested ancestry check.
+            stale = other if develop in (tested, newer, joined) else newer
+            git(local, "update-ref", "refs/remotes/origin/develop", stale)
+            (local / ".git/FETCH_HEAD").write_text(f"{stale}\t\tstale develop\n")
+            if job == "merge":
+                git(local, "checkout", "-q", "-B", "main", main)
+            else:
+                git(local, "checkout", "-q", "--detach", tested)
+            result = run_nightly_step(run, local, env)
+            prefix = f"nightly {job}, {case}"
+            assert_true(git(remote, "rev-parse", "refs/heads/main") == expected_main,
+                        f"{prefix}: unexpected remote main")
+            assert_true((result.returncode != 0 if reject else result.returncode == 0),
+                        f"{prefix}: expected {'failure' if reject else 'success'}, "
+                        f"got exit {result.returncode}\n{result.stdout}{result.stderr}")
+            assert_true(not error or error in result.stdout + result.stderr,
+                        f"{prefix}: missing refusal: {error}")
+            if job == "deploy" or not reject or unchanged_head:
+                expected_head = tested if job == "deploy" else main if reject else expected_main
+                assert_true(git(local, "rev-parse", "HEAD") == expected_head,
+                            f"{prefix}: unexpected local HEAD")
+            if show_cases:
+                print(f"{prefix}: passed (exit {result.returncode})")
+
+        if job == "merge":
+            exercise("main behind tested SHA", base, newer, tested)
+            exercise("main behind tested SHA at develop tip", base, tested, tested)
+            exercise("main equals tested SHA", tested, newer, tested)
+            exercise("main ahead of tested SHA", newer, newer, newer)
+            exercise("main outside develop", other, newer, other, reject=True,
+                     error="Current develop history does not contain main.")
+            exercise("tested SHA outside develop", base, other, base, reject=True)
+            exercise("main equals excluded tested SHA", tested, other, tested, reject=True)
+            diverged = commit(tested, "main diverged after tested commit")
+            exercise("main contains tested SHA but diverged from develop", diverged, newer,
+                     diverged, reject=True, error="Current develop history does not contain main.")
+            exercise("main and tested SHA diverged within develop", other, joined, other,
+                     reject=True, unchanged_head=True)
+            exercise("remote main advanced after checkout", base, newer, other,
+                     reject=True, live_main=other)
+        else:
+            exercise("tested SHA in develop", base, newer, base)
+            exercise("tested SHA outside develop", base, other, base, reject=True)
+        exercise("develop exists only as a tag", base, None, base, reject=True, tag=newer)
+        exercise("develop branch excludes tested SHA despite matching tag", base, other, base,
+                 reject=True, tag=newer)
+        exercise("develop branch missing with release and develop tag", base, None, base,
+                 reject=True, tag=newer, release=newer)
+
+
+def check_nightly_deploy_commit(deploy, *, show_cases=False):
+    steps = deploy["steps"]
+    checkout_index = steps.index(checkout_steps(deploy)[0])
+    publish_index = steps.index(named_step(deploy, PUBLISH))
+    with nightly_git_fixture() as (git, local, _remote, env, _commit, history):
+        base, tested, newer, *_ = history
+        git(local, "push", "-q", "origin",
+            f"{base}:refs/heads/main", f"{newer}:refs/heads/develop")
+        git(local, "checkout", "-q", "--detach", tested)
+        calls = local.parent / "maven-commits"
+        env.update(GITHUB_OUTPUT=str(local.parent / "github-output"), MAVEN_COMMITS=str(calls))
+        Path(env["GITHUB_OUTPUT"]).touch()
+        wrapper = local / "mvnw"
+        wrapper.write_text('#!/bin/sh\ngit rev-parse HEAD >> "$MAVEN_COMMITS"\n')
+        wrapper.chmod(0o755)
+
+        # Each step gets its own shell. Git and file changes survive between steps.
+        for step in steps[checkout_index + 1:publish_index + 1]:
+            if "run" not in step or "uses" in step:
+                continue
+            run = ACTION_EXPRESSION.sub(
+                lambda match: tested if match[1] == "github.sha" else "dummy", step["run"])
+            result = run_nightly_step(run, local, env)
+            assert_true(result.returncode == 0,
+                        f"nightly deploy replay: {step.get('name')} exited {result.returncode}\n"
+                        f"{result.stdout}{result.stderr}")
+        built = calls.read_text().splitlines() if calls.exists() else []
+        assert_true(built, "nightly deploy replay: Maven did not run")
+        for index, sha in enumerate(built, 1):
+            assert_true(sha == tested,
+                        f"nightly deploy replay: Maven call {index} "
+                        "did not build the tested commit")
+        if show_cases:
+            print(f"nightly deploy replay: all {len(built)} Maven calls built the tested commit")
+
+
 def check_normal(root=ROOT):
     workflows = root / WORKFLOW_DIR
     assert_true(not (workflows / "ci-failure-fix-agent.yml").exists(),
@@ -503,14 +879,19 @@ def check_normal(root=ROOT):
     pipeline = load_workflow(root, PIPELINE)
     check_unit_pipeline(pipeline)
     integration = load_workflow(root, NIGHTLY)
-    assert_true(integration[True] == {
-        "workflow_dispatch": None, "schedule": [{"cron": "0 1 * * *"}],
-    }, "nightly workflow must run only on schedule or manual start")
+    triggers = integration[True]
+    assert_true(set(triggers) == {"workflow_dispatch", "schedule"}
+                and triggers["schedule"] == [{"cron": "0 1 * * *"}],
+                "nightly workflow must run only on schedule or manual start")
+    inputs = (triggers["workflow_dispatch"] or {}).get("inputs", {})
+    option = inputs.get("merge_to_main", {})
+    assert_true(option.get("type") == "boolean" and option.get("default") is False,
+                "nightly merge option must be boolean and off by default")
     merge = integration["jobs"]["merge-to-main"]
     assert_true(set(merge.get("needs", [])) == MERGE_NEEDS,
                 "nightly merge must wait for all three test jobs")
-    assert_true(merge.get("if") == MERGE_IF,
-                "nightly merge requires success and excludes manual starts")
+    assert_true(" ".join(merge.get("if", "").split()) == MERGE_IF,
+                "nightly merge requires success and a schedule or an opted-in manual run")
     assert_true(integration["permissions"]["actions"] == "read",
                 "integration actions read permission missing")
     check_run = next(
@@ -533,6 +914,7 @@ def check_normal(root=ROOT):
                 "manual dispatch must force a run before last success lookup")
     assert_true(integration["jobs"]["deploy"]["if"] == DEPLOY_IF,
                 "deploy must run after successful tests on every trigger")
+    check_nightly_promotion(integration["jobs"])
     update_if = " ".join(integration["jobs"]["update-youtrack"]["if"].split())
     assert_true(update_if == UPDATE_YOUTRACK_IF,
                 "YouTrack updates require a successful push or schedule and a nonempty range")
@@ -569,6 +951,11 @@ def check_normal(root=ROOT):
     commands = "\n".join(str(step.get("run", "")) for step in test_steps)
     assert_true("runner-migration-contract-test.py --self-test" in commands,
                 "normal CI does not run contract tests and negative controls")
+
+    assert_true(triggers == NIGHTLY_TRIGGERS, "nightly trigger mapping changed")
+    assert_true(set(integration) == NIGHTLY_KEYS, "nightly top-level keys changed")
+    check_nightly_job_pins(integration["jobs"])
+    check_nightly_source_pin((root / WORKFLOW_DIR / NIGHTLY).read_bytes(), integration["jobs"])
 
 
 def git_output(root, *args):
@@ -874,9 +1261,11 @@ def check_negative_controls():
          "", "notification job must not inherit workflow token permissions"),
     ]
     mutations.extend([
-        ("nightly push trigger restored", NIGHTLY, "  workflow_dispatch:\n",
-         "  workflow_dispatch:\n  push:\n    branches: [develop]\n",
+        ("nightly push trigger restored", NIGHTLY, "  schedule:\n",
+         "  push:\n    branches: [develop]\n  schedule:\n",
          "nightly workflow must run only on schedule or manual start"),
+        ("nightly merge defaults to on", NIGHTLY, "        default: false\n",
+         "        default: true\n", "nightly merge option must be boolean and off by default"),
         ("schedule lookup replaced by dispatch", "maven-integration-tests-pipeline.yml",
          "--event schedule", "--event workflow_dispatch",
          "last success lookup must filter schedule on the server"),
@@ -896,19 +1285,22 @@ def check_negative_controls():
          "(github.event_name == 'push' || github.event_name == 'schedule') &&",
          "github.event_name == 'push' &&",
          "YouTrack updates require a successful push or schedule and a nonempty range"),
+        ("nightly YouTrack guard reads the old producer output", NIGHTLY,
+         "needs.check-changes.outputs.last_success_sha != github.sha",
+         "needs.check-changes.outputs.last_success_sha != needs.check-changes.outputs.current_sha",
+         "YouTrack updates require a successful push or schedule and a nonempty range"),
     ])
     merge_needs = "    needs: [ test-linux, test-windows, integration-arm-windows ]\n"
-    merge_guard = f"    if: {MERGE_IF}\n"
-    merge_anchor = "  merge-to-main:\n    name: Merge develop into main\n"
+    merge_anchor = "  merge-to-main:\n    name: Fast-forward main to the tested commit\n"
     for dependency in sorted(MERGE_NEEDS):
         reduced = merge_needs.replace(f"{dependency}, ", "").replace(f", {dependency}", "")
         mutations.append((f"nightly merge does not wait for {dependency}", NIGHTLY,
                           merge_anchor + merge_needs, merge_anchor + reduced,
                           "nightly merge must wait for all three test jobs"))
-    mutations.append(("nightly merge allows manual starts", NIGHTLY,
-                      merge_anchor + merge_needs + merge_guard,
-                      merge_anchor + merge_needs + "    if: success()\n",
-                      "nightly merge requires success and excludes manual starts"))
+    mutations.append(("nightly merge allows manual starts without opt-in", NIGHTLY,
+                      "github.event_name == 'workflow_dispatch' && inputs.merge_to_main",
+                      "github.event_name == 'workflow_dispatch'",
+                      "nightly merge requires success and a schedule or an opted-in manual run"))
     for description, name, old, new, reason in mutations:
         temporary, root = mutate_copy(
             lambda fixture, n=name, before=old, after=new: replace_once(
@@ -953,6 +1345,9 @@ def check_negative_controls():
     finally:
         temporary.cleanup()
 
+    check_nightly_negative_controls()
+    check_nightly_document_controls()
+    check_nightly_source_controls()
     check_unit_negative_controls()
     check_review_negative_controls()
 
@@ -998,6 +1393,464 @@ def check_negative_controls():
     committed_boundary_negative_control(
         ".github/workflows/testflows-orchestrator/scripts/setup.sh"
     )
+
+
+def check_nightly_negative_controls():
+    jobs = load_workflow(ROOT, NIGHTLY)["jobs"]
+    for name in sorted(NIGHTLY_CHECKOUTS.keys() | {"notify-fixed"}):
+        mutated = copy.deepcopy(jobs)
+        if name == "notify-fixed":
+            mutated[name]["steps"].insert(0, {"uses": "actions/checkout@v7"})
+        else:
+            checkout_steps(mutated[name])[0]["with"]["ref"] = {
+                "merge-to-main": "main",
+                "update-youtrack": "${{ needs.check-changes.outputs.current_sha }}",
+            }.get(name, "develop")
+        expect_failure(lambda: check_nightly_promotion(mutated), f"nightly checkout changed in {name}",
+                       f"nightly checkout reference changed: {name}")
+
+    for name in sorted(NIGHTLY_CHECKOUTS):
+        mutated = copy.deepcopy(jobs)
+        checkout_steps(mutated[name])[0]["if"] = False
+        expect_failure(lambda: check_nightly_promotion(mutated), f"disabled checkout in {name}",
+                       f"nightly checkout must have no condition: {name}")
+    for name, step, reason in (
+        ("check-changes", REF_CHECK, "nightly ref check must run first"),
+        ("merge-to-main", MERGE_STEP, "nightly merge must run unconditionally"),
+        ("deploy", DEPLOY_CHECK, "nightly deploy must run unconditionally"),
+    ):
+        mutated = copy.deepcopy(jobs)
+        named_step(mutated[name], step)["if"] = False
+        expect_failure(lambda: check_nightly_promotion(mutated), f"disabled step: {step}", reason)
+
+    mutated = copy.deepcopy(jobs)
+    mutated["check-changes"]["if"] = "github.ref == 'refs/heads/develop'"
+    expect_failure(lambda: check_nightly_promotion(mutated), "conditional check-changes job",
+                   "nightly check-changes job must have no condition")
+
+    mutated = copy.deepcopy(jobs)
+    update = named_step(mutated["update-youtrack"], "Mark fixed issues in YouTrack")
+    update["env"]["TO_SHA"] = "${{ needs.check-changes.outputs.current_sha }}"
+    expect_failure(lambda: check_nightly_promotion(mutated), "YouTrack TO_SHA uses producer output",
+                   "nightly YouTrack TO_SHA must use the tested commit")
+
+    mutated = copy.deepcopy(jobs)
+    named_step(mutated["update-youtrack"], "Mark fixed issues in YouTrack")["env"]["FROM_SHA"] = EVENT_SHA
+    expect_failure(lambda: check_nightly_promotion(mutated), "YouTrack FROM_SHA uses the tested commit",
+                   "nightly YouTrack FROM_SHA must use the last successful commit")
+
+    mutated = copy.deepcopy(jobs)
+    mutated["check-changes"]["outputs"]["last_success_sha"] = EVENT_SHA
+    expect_failure(lambda: check_nightly_promotion(mutated), "last_success_sha bypasses the check step",
+                   "nightly last_success_sha job output must come from the check step")
+
+    mutated = copy.deepcopy(jobs)
+    first_steps = mutated["check-changes"]["steps"]
+    first_steps[0], first_steps[1] = first_steps[1], first_steps[0]
+    expect_failure(lambda: check_nightly_promotion(mutated), "nightly checkout before ref check",
+                   "nightly ref check must run first and fail the job on error")
+
+    mutated = copy.deepcopy(jobs)
+    deploy_steps = mutated["deploy"]["steps"]
+    deploy_steps.append(deploy_steps.pop(deploy_steps.index(named_step(mutated["deploy"], DEPLOY_CHECK))))
+    expect_failure(lambda: check_nightly_promotion(mutated), "nightly history check after deploy",
+                   "nightly deploy must verify develop history immediately before publishing")
+
+    for job, step, description, old, new, reason in (
+        ("check-changes", REF_CHECK, "ref check runs only on manual starts", "if [",
+         'if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [', "nightly ref check: expected exit 1"),
+        ("check-changes", REF_CHECK, "ref check accepts case variants",
+         'if [ "$GITHUB_REF" != refs/heads/develop ]; then',
+         'if [ "${GITHUB_REF,,}" != refs/heads/develop ]; then', "refs/heads/Develop"),
+        ("check-changes", REF_CHECK, "ref check accepts a tag named develop",
+         '"$GITHUB_REF" != refs/heads/develop', '"${GITHUB_REF##*/}" != develop', "refs/tags/develop"),
+    ):
+        mutated = copy.deepcopy(jobs)
+        command = named_step(mutated[job], step)
+        assert_true(command["run"].count(old) == 1, f"invalid mutation target: {description}")
+        command["run"] = command["run"].replace(old, new, 1)
+        expect_failure(lambda: check_nightly_promotion(mutated), description, reason)
+    check_nightly_git_negative_controls(jobs)
+    check_nightly_deploy_negative_controls(jobs["deploy"])
+    check_nightly_step_pin_negative_controls(jobs)
+
+
+def check_nightly_step_pin_negative_controls(jobs):
+    for job, name, old, new in (
+        ("merge-to-main", "Configure Git", "git config user.name", "git config --local user.name"),
+        ("merge-to-main", MERGE_STEP, "git merge --ff-only", "git merge --no-edit --ff-only"),
+        ("deploy", "Set Short SHA and Timestamp", 'echo "sha_short=',
+         '# Record the inputs for the deployed version.\necho "sha_short='),
+        ("deploy", DEPLOY_CHECK, "exit 1", "exit 2"),
+        ("deploy", PUBLISH, " -B", " --batch-mode"),
+    ):
+        mutated = copy.deepcopy(jobs)
+        step = named_step(mutated[job], name)
+        assert_true(old in step["run"], f"invalid mutation target: {name}")
+        step["run"] = step["run"].replace(old, new, 1)
+        expect_failure(lambda: check_nightly_promotion(mutated), f"{name}: edited run",
+                       f"nightly {job} pinned step changed: {name}")
+
+    mutated = copy.deepcopy(jobs)
+    named_step(mutated["deploy"], DEPLOY_CHECK)["continue-on-error"] = True
+    expect_failure(lambda: check_nightly_promotion(mutated), "deploy history allows failure",
+                   "nightly deploy must run unconditionally in Bash with the tested SHA "
+                   "and fail on error")
+
+    mutated = copy.deepcopy(jobs)
+    named_step(mutated["merge-to-main"], "Configure Git")["env"] = {"EXTRA": "1"}
+    expect_failure(lambda: check_nightly_promotion(mutated), "Git configuration gains env",
+                   "nightly merge-to-main pinned step changed: Configure Git")
+
+    for job in ("merge-to-main", "deploy"):
+        mutated = copy.deepcopy(jobs)
+        mutated[job]["steps"].insert(2, {"name": "Extra step", "run": "true"})
+        expect_failure(lambda: check_nightly_promotion(mutated), f"{job}: inserted step",
+                       f"nightly {job} pinned step order changed")
+
+    mutated = copy.deepcopy(jobs)
+    mutated["deploy"]["steps"].pop()
+    expect_failure(lambda: check_nightly_promotion(mutated), "deploy: removed annotation",
+                   "nightly deploy pinned step order changed")
+
+    mutated = copy.deepcopy(jobs)
+    steps = mutated["merge-to-main"]["steps"]
+    steps[2], steps[3] = steps[3], steps[2]
+    expect_failure(lambda: check_nightly_promotion(mutated), "merge-to-main: reordered run steps",
+                   "nightly merge-to-main pinned step order changed")
+
+    mutated = copy.deepcopy(jobs)
+    step = named_step(mutated["deploy"], PUBLISH)
+    step["run"] = ('if [ "${RUNNER_OS:-}" = Linux ]; then\n'
+                   '  git checkout --detach FETCH_HEAD\nfi\n' + step["run"])
+    expect_failure(lambda: check_nightly_promotion(mutated), "deploy changes checkout on Linux",
+                   "nightly deploy pinned step changed: Maven deploy")
+
+
+def replace_unique_bytes(raw, old, new):
+    assert_true(raw.count(old) == 1, f"expected one source mutation target: {old!r}")
+    return raw.replace(old, new)
+
+
+def nightly_action_line(raw, identity):
+    matches = [match for line in raw.split(b"\n")
+               if (match := NIGHTLY_USES_LINE.fullmatch(line)) and match[2] == identity]
+    assert_true(len(matches) == 1, f"expected one source action line for {identity!r}")
+    return matches[0]
+
+
+def bump_nightly_action(match):
+    version = b"v99" if match[3] != b"v99" else b"v98"
+    return match[1] + version + match[0][match.end(3):]
+
+
+def check_nightly_raw_control(description, candidate, reason=None):
+    temporary, root = mutate_copy(
+        lambda fixture: (fixture / WORKFLOW_DIR / NIGHTLY).write_bytes(candidate)
+    )
+    with temporary:
+        if reason:
+            expect_failure(lambda: check_normal(root), description, reason)
+        else:
+            check_normal(root)
+            print(f"{description}: passed")
+
+
+def check_nightly_document_controls():
+    original = load_workflow(ROOT, NIGHTLY)
+    raw = (ROOT / WORKFLOW_DIR / NIGHTLY).read_bytes()
+
+    def check(description, edit, reason):
+        def mutate(root):
+            document = copy.deepcopy(original)
+            edit(document)
+            (root / WORKFLOW_DIR / NIGHTLY).write_text(yaml.safe_dump(document, sort_keys=False))
+
+        temporary, root = mutate_copy(mutate)
+        with temporary:
+            expect_failure(lambda: check_normal(root), description, reason)
+
+    def replace_action(document, job, name, run):
+        step = named_step(document["jobs"][job], name)
+        step.clear()
+        step.update(name=name, run=run)
+
+    for job, name, run, input_name, value in (
+        ("merge-to-main", "Mint GitHub App token", "true", "permission-contents", "read"),
+        ("deploy", "Set up JDK 21 settings",
+         'if [ "${RUNNER_OS:-}" = Linux ]; then\n  git checkout --detach origin/develop\nfi\n',
+         "java-version", "25"),
+    ):
+        reason = f"nightly {job} pinned job changed: SHA-256"
+        check(f"{job}: same-name run replaces {name}",
+              lambda document: replace_action(document, job, name, run), reason)
+        check(f"{job}: changed {name} input {input_name}",
+              lambda document: named_step(document["jobs"][job], name)["with"].update(
+                  {input_name: value}), reason)
+        check(f"{job}: job-level working directory",
+              lambda document: document["jobs"][job].update(
+                  defaults={"run": {"working-directory": ".github"}}), reason)
+        next_job = "deploy" if job == "merge-to-main" else "update-youtrack"
+        start = raw.index(f"\n  {job}:\n".encode("ascii"))
+        end = raw.index(f"\n  {next_job}:\n".encode("ascii"), start)
+        job_source = raw[start:end]
+        checkout = nightly_action_line(job_source, b"actions/checkout")
+        changed = replace_unique_bytes(job_source, checkout[0], bump_nightly_action(checkout))
+        check_nightly_raw_control(f"{job}: checkout version bumped",
+                                  replace_unique_bytes(raw, job_source, changed))
+
+    check("deploy: job-level TESTED_SHA",
+          lambda document: document["jobs"]["deploy"].update(env={"TESTED_SHA": "develop"}),
+          "nightly deploy pinned job changed: SHA-256")
+    check("nightly workflow-level working directory",
+          lambda document: document.update(defaults={"run": {"working-directory": ".github"}}),
+          "nightly top-level keys changed")
+    check("nightly workflow-level env",
+          lambda document: document.update(env={"TESTED_SHA": "develop"}),
+          "nightly top-level keys changed")
+    check("nightly added required dispatch input",
+          lambda document: document[True]["workflow_dispatch"]["inputs"].update(
+              extra={"type": "string", "required": True}), "nightly trigger mapping changed")
+    setup_header = b"      - name: Set up JDK 21 settings\n"
+    setup_line = raw.partition(setup_header)[2].partition(b"\n")[0]
+    setup = nightly_action_line(setup_line, b"actions/setup-java")
+    check_nightly_raw_control("deploy: setup-java version bumped", replace_unique_bytes(
+        raw, setup_header + setup[0], setup_header + bump_nightly_action(setup)))
+
+    run = (b'          echo "sha_short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT\n'
+           b'          echo "timestamp=$(date -u +\'%Y%m%d.%H%M%S\')" >> $GITHUB_OUTPUT\n')
+    padded = b"\n" + run.replace(b"\n", b"  \n") + b"\n"
+    check_nightly_raw_control("deploy: changed run whitespace",
+                              replace_unique_bytes(raw, run, padded), NIGHTLY_SOURCE_CHANGED)
+
+
+def check_nightly_source_controls():
+    raw = (ROOT / WORKFLOW_DIR / NIGHTLY).read_bytes()
+
+    def replace(old, new):
+        return replace_unique_bytes(raw, old, new)
+
+    def check(candidate):
+        check_nightly_source_pin(candidate, yaml.safe_load(candidate)["jobs"])
+
+    setup = (b"          java-version: '21'\n          distribution: 'temurin'\n"
+             b"          cache: 'maven'\n          overwrite-settings: false\n")
+    integrated = (
+        ("deploy: plain no", replace(setup, setup.replace(b"false", b"no"))),
+        ("dispatch: plain no", replace(b"default: false\n", b"default: no\n")),
+        ("top-level true key", replace(b"\non:\n", b"\ntrue: ignored\non:\n")),
+    )
+    for description, candidate in integrated:
+        check_nightly_raw_control(f"nightly integration: {description}",
+                                  candidate, NIGHTLY_SOURCE_CHANGED)
+
+    inputs = b"    inputs:\n"
+    windows_header = b"\n  test-windows:\n"
+    windows_start = raw.index(windows_header)
+    windows_end = raw.index(b"\n  integration-arm-windows:\n", windows_start)
+    windows = raw[windows_start:windows_end]
+    linux_start = raw.index(b"\n  test-linux:\n")
+    moved = raw[:linux_start] + windows + raw[linux_start:windows_start] + raw[windows_end:]
+    ref = b"          ref: ${{ github.sha }}\n"
+    refusal = b'branch."\n            exit 1'
+    output = b'echo "version=${VERSION_SHA}" >> "$GITHUB_OUTPUT"\n'
+    token = nightly_action_line(raw, b"actions/create-github-app-token")
+    action = token[0]
+    for description, candidate in (
+        *integrated,
+        ("shadowed inputs", replace(inputs, inputs + b"      extra:\n"
+                                    b"        type: string\n        required: true\n" + inputs)),
+        ("Windows duplicate ref", replace(windows, replace_unique_bytes(
+            windows, ref, b"          ref: refs/heads/main\n" + ref))),
+        ("refusal U+0085", replace(refusal, refusal.replace(b"\n", b"\xc2\x85"))),
+        ("deploy U+00A0", replace(output, output[:-1] + b"\xc2\xa0\n")),
+        ("trailing script space", replace(output, output[:-1] + b" \n")),
+        ("inter-job comment", replace(windows_header, b"\n  # Review note\n" + windows_header)),
+        ("unused anchor", replace(b"  contents: write\n", b"  contents: &unused write\n")),
+        ("quoted scalar", replace(b"  contents: write\n", b"  contents: 'write'\n")),
+        ("CRLF", replace(b"\non:\n", b"\non:\r\n")),
+        ("UTF-8 BOM", b"\xef\xbb\xbf" + raw),
+        ("removed final LF", raw.removesuffix(b"\n")),
+        ("moved job", moved),
+        ("renamed job", replace(windows_header, b"\n  windows-tests:\n")),
+        ("new job without checkout", raw + b"  extra:\n    runs-on: ubuntu-latest\n"
+         b"    steps:\n      - run: true\n"),
+        ("changed owner", replace(action, action.replace(b"actions/", b"another-owner/"))),
+        ("changed action path", replace(action, action.replace(b"@", b"/path@", 1))),
+    ):
+        expect_failure(lambda: check(candidate), f"nightly source: {description}",
+                       NIGHTLY_SOURCE_CHANGED)
+
+    for description, replacement in (
+        ("empty version", token[1]),
+        ("local action with version", action.replace(token[2], b"./x", 1)),
+        ("local action without version", b"        uses: ./x"),
+        ("non-version comment", action[:token.end(3)] + b" # review note"),
+        ("space after version", action + b" "),
+        ("space inside version", token[1] + b"v 3"),
+        ("U+00A0 inside version", token[1] + b"v\xc2\xa03"),
+        ("U+00A0 after version", token[1] + b"v3\xc2\xa0"),
+    ):
+        expect_failure(lambda: check(replace(action, replacement)),
+                       f"nightly source: {description}", NIGHTLY_USES_MISMATCH)
+    # Use the original parsed jobs to isolate the source check for invalid YAML.
+    jobs = yaml.safe_load(raw)["jobs"]
+    for description, version in (
+        ("tab inside version", b"v\t3"),
+        ("tab after version", b"v3\t"),
+        ("U+0085 inside version", b"v\xc2\x853"),
+    ):
+        candidate = replace(action, token[1] + version)
+        expect_failure(lambda: check_nightly_source_pin(candidate, jobs),
+                       f"nightly source: {description}", NIGHTLY_USES_MISMATCH)
+    expect_failure(lambda: check(replace(output, output + b"          uses: owner/name@v1\n")),
+                   "nightly source: uses line inside a script", NIGHTLY_USES_MISMATCH)
+
+    for version in (b"release/v7", b"v7+build.1"):
+        candidate = replace(action, token[1] + version + action[token.end(3):])
+        check(candidate)
+        check_nightly_raw_control(f"nightly integration: app token @{version.decode('ascii')}",
+                                  candidate)
+
+    report_action = nightly_action_line(raw, b"EnricoMi/publish-unit-test-result-action")
+    report_line = report_action[0]
+    comment = report_line[report_action.end(3):]
+    sha = b"0123456789abcdef0123456789abcdef01234567"
+    check(replace(report_line, report_action[1] + sha + comment))
+    print("nightly source: action SHA outside promotion bumped")
+    check(replace(report_line, report_action[1] + b"v3@next" + comment))
+    print("nightly source: version containing a second @")
+
+    all_bumped = b"\n".join(
+        bump_nightly_action(match) if (match := NIGHTLY_USES_LINE.fullmatch(line)) else line
+        for line in raw.split(b"\n")
+    )
+    check(all_bumped)
+    print("nightly source: all action versions bumped")
+    check(replace(action, bump_nightly_action(token)))
+    print("nightly source: one action version bumped")
+    bumped = raw
+    for path in (b"", b"/windows"):
+        pin = nightly_action_line(raw, b"EnricoMi/publish-unit-test-result-action" + path)
+        sha = (b"2" if pin[3] == b"1" * 40 else b"1") * 40
+        comment = b" # v" + (b"99.1" if pin[4] == b"99.0" else b"99.0")
+        bumped = replace_unique_bytes(bumped, pin[0], pin[1] + sha + comment)
+    check(bumped)
+    print("nightly source: both EnricoMi SHAs and version comments bumped")
+
+
+def check_nightly_deploy_negative_controls(deploy):
+    for name in ("Set Short SHA and Timestamp", PUBLISH):
+        for command in (
+            "git checkout --detach FETCH_HEAD",
+            "git -c advice.detachedHead=false switch --detach FETCH_HEAD",
+            "git update-ref HEAD FETCH_HEAD",
+        ):
+            mutated = copy.deepcopy(deploy)
+            step = named_step(mutated, name)
+            # Make the newer tip available even before the history check fetches it.
+            fetch = f"{FETCH_DEVELOP}\n" if name != PUBLISH else ""
+            step["run"] = f"{fetch}{command}\n" + step["run"]
+            expect_failure(lambda: check_nightly_deploy_commit(mutated), f"{name}: {command}",
+                           "Maven call 1 did not build the tested commit")
+    mutated = copy.deepcopy(deploy)
+    named_step(mutated, PUBLISH)["run"] = "true\n"
+    expect_failure(lambda: check_nightly_deploy_commit(mutated), "publish without Maven",
+                   "nightly deploy replay: Maven did not run")
+
+    mutated = copy.deepcopy(deploy)
+    publish = named_step(mutated, PUBLISH)
+    publish["run"] = publish["run"].replace("\n./mvnw", "\ngit reset --hard FETCH_HEAD\n./mvnw", 1)
+    expect_failure(lambda: check_nightly_deploy_commit(mutated), "second Maven call builds newer SHA",
+                   "Maven call 2 did not build the tested commit")
+
+
+def check_nightly_git_negative_controls(jobs):
+    merge = named_step(jobs["merge-to-main"], MERGE_STEP)["run"]
+    deploy = named_step(jobs["deploy"], DEPLOY_CHECK)["run"]
+
+    def guard(run, condition):
+        # These anchors construct faults. Only the real script's effects are checked.
+        match = re.search(r"^if " + re.escape(condition) + r"; then\n.*?^fi\n",
+                          run, re.MULTILINE | re.DOTALL)
+        assert_true(match is not None, f"invalid guard mutation target: {condition}")
+        return match.group()
+
+    main_guard = guard(merge, MAIN_IN_DEVELOP)
+    tested_merge_guard = guard(merge, TESTED_IN_DEVELOP)
+    tested_deploy_guard = guard(deploy, TESTED_IN_DEVELOP)
+    no_op_guard = guard(merge, MAIN_CONTAINS_TESTED)
+    push_tip = "git push origin FETCH_HEAD:refs/heads/main"
+    fallback_to_tag = (FETCH_DEVELOP + f"\nif {TESTED_IN_DEVELOP}; then\n"
+                       "  git fetch --no-tags origin refs/tags/develop || true\nfi")
+    fallback_to_release = FETCH_DEVELOP + " || git fetch --no-tags origin refs/heads/release"
+    for job, run, description, old, new, reason in (
+        ("merge", merge, "merge rejects tested SHA at develop tip", FETCH_DEVELOP,
+         FETCH_DEVELOP + '\nif [ "$(git rev-parse FETCH_HEAD)" = "$TESTED_SHA" ]; then exit 1; fi',
+         "main behind tested SHA at develop tip: unexpected remote main"),
+        ("merge", merge, "merge falls back to release", FETCH_DEVELOP, fallback_to_release,
+         "develop branch missing with release and develop tag: unexpected remote main"),
+        ("deploy", deploy, "deploy falls back to release", FETCH_DEVELOP, fallback_to_release,
+         "develop branch missing with release and develop tag: expected failure, got exit 0"),
+        ("merge", merge, "merge skips refresh", FETCH_DEVELOP, "true",
+         "main behind tested SHA: unexpected remote main"),
+        ("deploy", deploy, "deploy skips refresh", FETCH_DEVELOP, "true",
+         "tested SHA in develop: expected success"),
+        ("merge", merge, "merge removes main guard", main_guard, "",
+         "main outside develop: missing refusal"),
+        ("merge", merge, "merge removes tested SHA guard", tested_merge_guard, "",
+         "tested SHA outside develop: unexpected remote main"),
+        ("deploy", deploy, "deploy removes tested SHA guard", tested_deploy_guard, "",
+         "tested SHA outside develop: expected failure"),
+        ("merge", merge, "merge removes no-op guard", no_op_guard, "",
+         "main ahead of tested SHA: expected success"),
+        ("merge", merge, "merge guard does not exit", tested_merge_guard,
+         tested_merge_guard.replace("exit 1", "true"),
+         "tested SHA outside develop: unexpected remote main"),
+        ("deploy", deploy, "deploy guard does not exit", tested_deploy_guard,
+         tested_deploy_guard.replace("exit 1", "true"),
+         "tested SHA outside develop: expected failure"),
+        ("merge", merge, "no-op precedes history guards", merge,
+         merge.replace(no_op_guard, "").replace(main_guard, no_op_guard + main_guard),
+         "main equals excluded tested SHA: expected failure"),
+        ("merge", merge, "main guard follows the no-op", merge,
+         merge.replace(main_guard, "").replace(no_op_guard, no_op_guard + main_guard),
+         "main contains tested SHA but diverged from develop: expected failure"),
+        ("merge", merge, "merge fetches unqualified develop", FETCH_DEVELOP,
+         FETCH_DEVELOP.replace("refs/heads/develop", "develop"),
+         "develop exists only as a tag: unexpected remote main"),
+        ("deploy", deploy, "deploy fetches unqualified develop", FETCH_DEVELOP,
+         FETCH_DEVELOP.replace("refs/heads/develop", "develop"),
+         "develop exists only as a tag: expected failure"),
+        ("merge", merge, "merge falls back to develop tag on ancestry failure", FETCH_DEVELOP,
+         fallback_to_tag,
+         "develop branch excludes tested SHA despite matching tag: unexpected remote main"),
+        ("deploy", deploy, "deploy falls back to develop tag on ancestry failure", FETCH_DEVELOP,
+         fallback_to_tag,
+         "develop branch excludes tested SHA despite matching tag: expected failure"),
+        ("merge", merge, "merge uses origin/develop", MERGE_TESTED,
+         "git merge --ff-only origin/develop", "main behind tested SHA: unexpected local HEAD"),
+        ("merge", merge, "merge uses FETCH_HEAD", MERGE_TESTED,
+         "git merge --ff-only FETCH_HEAD", "main behind tested SHA: unexpected local HEAD"),
+        ("merge", merge, "merge pushes FETCH_HEAD", PUSH_TESTED, push_tip,
+         "main behind tested SHA: unexpected remote main"),
+        ("merge", merge, "merge pushes FETCH_HEAD before the tested SHA", PUSH_TESTED,
+         push_tip + "\n" + PUSH_TESTED, "main behind tested SHA: unexpected remote main"),
+        ("merge", merge, "merge rebinds the tested SHA", MERGE_TESTED,
+         "TESTED_SHA=$(git rev-parse FETCH_HEAD)\n" + MERGE_TESTED,
+         "main behind tested SHA: unexpected remote main"),
+        ("merge", merge, "merge allows a non-fast-forward local merge", MERGE_TESTED,
+         'git merge "$TESTED_SHA"',
+         "main and tested SHA diverged within develop: unexpected local HEAD"),
+        ("merge", merge, "merge forces the push", PUSH_TESTED,
+         PUSH_TESTED.replace("git push", "git push --force"),
+         "remote main advanced after checkout: unexpected remote main"),
+        ("deploy", deploy, "deploy exits before checking history", FETCH_DEVELOP,
+         FETCH_DEVELOP + "\nexit 0", "tested SHA outside develop: expected failure"),
+    ):
+        assert_true(run.count(old) == 1 and old != new, f"invalid mutation target: {description}")
+        expect_failure(lambda: check_nightly_git(run.replace(old, new, 1), job), description,
+                       f"nightly {job}, {reason}")
 
 
 def check_unit_negative_controls():

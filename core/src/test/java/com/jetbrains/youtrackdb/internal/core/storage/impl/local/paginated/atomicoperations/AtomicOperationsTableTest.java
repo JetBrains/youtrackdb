@@ -404,7 +404,7 @@ public class AtomicOperationsTableTest {
 
   // Verifies that concurrent startOperation calls under a lock (mimicking the
   // production segmentLock in AtomicOperationsManager) correctly register all
-  // operations and maintain the cached min invariant.
+  // operations and report consistent snapshot bounds.
   @Test
   public void testConcurrentStartOperations() throws InterruptedException {
     var table = new AtomicOperationsTable(1000, 0);
@@ -1007,26 +1007,23 @@ public class AtomicOperationsTableTest {
     assertEquals(-1, table.getSegmentEarliestNotPersistedOperation());
   }
 
-  // ==================== Cached Min Tests ====================
+  // ==================== Snapshot Lifecycle Tests ====================
 
-  /// Verifies the basic lifecycle of the cached min: start ops, take snapshot to
-  /// verify min/max, commit boundary ops, and verify min is updated via forward
-  /// scan.
+  /// Successive boundary commits leave the correct active identifiers and bounds.
   @Test
-  public void testCachedMinBasicLifecycle() {
+  public void testSnapshotBoundsTrackBoundaryCommits() {
     var table = new AtomicOperationsTable(100, 1);
 
     table.startOperation(1, 1);
     table.startOperation(5, 5);
     table.startOperation(10, 10);
 
-    // First snapshot establishes cached min=1
     var snap1 = table.snapshotAtomicOperationTableState(100);
     assertEquals(1, snap1.minActiveOperationTs());
     assertEquals(10, snap1.maxActiveOperationTs());
     assertEquals(3, snap1.inProgressTxs().size());
 
-    // Commit the min (ts=1) — forward scan should set cached min to 5
+    // Commit the oldest operation.
     table.commitOperation(1);
     var snap2 = table.snapshotAtomicOperationTableState(100);
     assertEquals(5, snap2.minActiveOperationTs());
@@ -1041,10 +1038,9 @@ public class AtomicOperationsTableTest {
     assertEquals(1, snap3.inProgressTxs().size());
   }
 
-  /// Starts 5 operations, commits the min, and verifies that the new min
-  /// is the next IN_PROGRESS entry (forward-scanned, not a full rescan).
+  /// Committing the oldest of five operations exposes the next active identifier as the minimum.
   @Test
-  public void testCachedMinForwardScanOnMinCommit() {
+  public void testSnapshotFindsNextActiveAfterOldestCommits() {
     var table = new AtomicOperationsTable(100, 1);
 
     table.startOperation(1, 1);
@@ -1053,10 +1049,10 @@ public class AtomicOperationsTableTest {
     table.startOperation(4, 4);
     table.startOperation(5, 5);
 
-    // Establish cached min
+    // Capture the initial state.
     table.snapshotAtomicOperationTableState(100);
 
-    // Commit the min (ts=1) — forward scan finds ts=2
+    // Commit the oldest operation.
     table.commitOperation(1);
     var snap = table.snapshotAtomicOperationTableState(100);
     assertEquals(2, snap.minActiveOperationTs());
@@ -1078,7 +1074,7 @@ public class AtomicOperationsTableTest {
     table.startOperation(5, 5);
     table.startOperation(10, 10);
 
-    // Establish cached min
+    // Capture the initial state.
     table.snapshotAtomicOperationTableState(100);
 
     // Commit ts=10
@@ -1098,17 +1094,16 @@ public class AtomicOperationsTableTest {
     assertEquals(3, snap2.inProgressTxs().size());
   }
 
-  /// Commits both the min and max boundaries and verifies correct state:
-  /// min is forward-scanned, only the middle operation remains.
+  /// Committing both boundaries leaves only the middle operation in the snapshot.
   @Test
-  public void testCachedMinBothBoundariesCommitted() {
+  public void testSnapshotKeepsMiddleOperationAfterBothBoundariesCommit() {
     var table = new AtomicOperationsTable(100, 1);
 
     table.startOperation(1, 1);
     table.startOperation(5, 5);
     table.startOperation(10, 10);
 
-    // Establish cached min
+    // Capture the initial state.
     table.snapshotAtomicOperationTableState(100);
 
     // Commit min first, then max
@@ -1122,20 +1117,19 @@ public class AtomicOperationsTableTest {
     assertTrue(snap.inProgressTxs().contains(5));
   }
 
-  /// Only one active operation: commit it and verify the cached min goes to
-  /// UNKNOWN. The next snapshot should return currentTimestamp + 1.
+  /// Committing the only active operation leaves both bounds at the cutoff plus one.
   @Test
-  public void testCachedMinSingleOpCommit() {
+  public void testSnapshotIsEmptyAfterSoleOperationCommits() {
     var table = new AtomicOperationsTable(100, 1);
 
     table.startOperation(5, 5);
 
-    // Establish cached min via snapshot
+    // Capture the initial state.
     var snap1 = table.snapshotAtomicOperationTableState(100);
     assertEquals(5, snap1.minActiveOperationTs());
     assertEquals(5, snap1.maxActiveOperationTs());
 
-    // Commit the only active op — cached min becomes UNKNOWN
+    // Commit the only active operation.
     table.commitOperation(5);
 
     var snap2 = table.snapshotAtomicOperationTableState(100);
@@ -1145,17 +1139,16 @@ public class AtomicOperationsTableTest {
     assertTrue(snap2.inProgressTxs().isEmpty());
   }
 
-  /// Commits a middle operation (not min, not max) and verifies that
-  /// the cached min remains unchanged.
+  /// Committing the middle operation does not change either snapshot bound.
   @Test
-  public void testCachedMinNonBoundaryCommit() {
+  public void testSnapshotBoundsStayAfterMiddleOperationCommits() {
     var table = new AtomicOperationsTable(100, 1);
 
     table.startOperation(1, 1);
     table.startOperation(5, 5);
     table.startOperation(10, 10);
 
-    // Establish cached min
+    // Capture the initial state.
     table.snapshotAtomicOperationTableState(100);
 
     // Commit the middle op (ts=5) — neither min nor max should change
@@ -1169,10 +1162,9 @@ public class AtomicOperationsTableTest {
     assertTrue(snap.inProgressTxs().contains(10));
   }
 
-  /// Verifies that the cached min survives compaction correctly: after
-  /// compaction prunes completed entries, snapshots still return accurate results.
+  /// Pruning completed entries keeps every active operation in the snapshot.
   @Test
-  public void testCachedMinAfterCompaction() {
+  public void testSnapshotKeepsActiveOperationsAfterCompaction() {
     var table = new AtomicOperationsTable(10, 1);
 
     // Create enough operations to build up the table
@@ -1184,7 +1176,7 @@ public class AtomicOperationsTableTest {
       }
     }
 
-    // Establish cached min — active ops are 11-15
+    // Capture the initial active operations.
     var snap1 = table.snapshotAtomicOperationTableState(100);
     assertEquals(11, snap1.minActiveOperationTs());
     assertEquals(15, snap1.maxActiveOperationTs());
@@ -1202,7 +1194,7 @@ public class AtomicOperationsTableTest {
   /// Verifies that snapshot min/max always match the actual min/max of the
   /// inProgressTxs set across a sequence of operations.
   @Test
-  public void testCachedMinConsistencyWithInProgressSet() {
+  public void testSnapshotBoundsMatchInProgressSetAfterTransitions() {
     var table = new AtomicOperationsTable(100, 1);
 
     table.startOperation(3, 3);
@@ -1226,10 +1218,9 @@ public class AtomicOperationsTableTest {
     assertSnapshotConsistency(table, 100);
   }
 
-  /// Verifies that with the cached min, the snapshot correctly builds the
-  /// inProgressTxs set — all active operations are included, no extras.
+  /// Repeated snapshots include all active operations and no finished ones.
   @Test
-  public void testSnapshotScanRangeNarrowing() {
+  public void testRepeatedSnapshotsKeepAllActiveOperations() {
     var table = new AtomicOperationsTable(100, 1);
 
     // Start operations spread across the table
@@ -1238,13 +1229,12 @@ public class AtomicOperationsTableTest {
     table.startOperation(50, 50);
     table.startOperation(90, 90);
 
-    // First snapshot: full scan establishes cached min
     var snap1 = table.snapshotAtomicOperationTableState(100);
     assertEquals(4, snap1.inProgressTxs().size());
     assertEquals(5, snap1.minActiveOperationTs());
     assertEquals(90, snap1.maxActiveOperationTs());
 
-    // Second snapshot: scan starts at cached min=5, should find all the same ops
+    // The second snapshot finds the same active operations.
     var snap2 = table.snapshotAtomicOperationTableState(100);
     assertEquals(4, snap2.inProgressTxs().size());
     assertTrue(snap2.inProgressTxs().contains(5));
@@ -1252,7 +1242,7 @@ public class AtomicOperationsTableTest {
     assertTrue(snap2.inProgressTxs().contains(50));
     assertTrue(snap2.inProgressTxs().contains(90));
 
-    // Commit min and max, verify narrowed scan still works
+    // Commit the lowest and highest identifiers.
     table.commitOperation(5);
     table.commitOperation(90);
     var snap3 = table.snapshotAtomicOperationTableState(100);
@@ -1261,16 +1251,15 @@ public class AtomicOperationsTableTest {
     assertEquals(50, snap3.maxActiveOperationTs());
   }
 
-  /// All operations complete, cached min goes UNKNOWN. The next snapshot after
-  /// new starts correctly re-establishes the cached min.
+  /// After all operations finish, a later capture sees new starts below an earlier cutoff.
   @Test
-  public void testCachedMinRecoveryAfterAllOpsComplete() {
+  public void testArbitraryCutoffDoesNotHideLaterStartsAfterIdle() {
     var table = new AtomicOperationsTable(100, 1);
 
     table.startOperation(1, 1);
     table.startOperation(5, 5);
 
-    // Establish cached min
+    // Capture the initial state.
     table.snapshotAtomicOperationTableState(100);
 
     // Complete all ops
@@ -1283,7 +1272,6 @@ public class AtomicOperationsTableTest {
     assertEquals(201, snap1.maxActiveOperationTs());
     assertTrue(snap1.inProgressTxs().isEmpty());
 
-    // Next snapshot after new starts re-establishes cached min
     table.startOperation(10, 10);
     table.startOperation(20, 20);
 
@@ -1293,20 +1281,19 @@ public class AtomicOperationsTableTest {
     assertEquals(2, snap2.inProgressTxs().size());
   }
 
-  /// Rolls back the min boundary and verifies that the cached min advances
-  /// to the next IN_PROGRESS entry (same as commit, but via rollback path).
+  /// Rolling back the oldest operation leaves the next active identifier as the minimum.
   @Test
-  public void testCachedMinRollbackOfMinBoundary() {
+  public void testSnapshotFindsNextActiveAfterOldestRollsBack() {
     var table = new AtomicOperationsTable(100, 1);
 
     table.startOperation(1, 1);
     table.startOperation(5, 5);
     table.startOperation(10, 10);
 
-    // Establish cached min
+    // Capture the initial state.
     table.snapshotAtomicOperationTableState(100);
 
-    // Rollback the min (ts=1) — forward scan should find ts=5
+    // Roll back the oldest operation.
     table.rollbackOperation(1);
     var snap = table.snapshotAtomicOperationTableState(100);
     assertEquals(5, snap.minActiveOperationTs());
@@ -1321,12 +1308,9 @@ public class AtomicOperationsTableTest {
     assertEquals(1, snap2.inProgressTxs().size());
   }
 
-  /// Creates a gap larger than MAX_FORWARD_SCAN (128) between the committed
-  /// min and the next IN_PROGRESS entry. Verifies that the forward scan cap
-  /// causes a fallback to UNKNOWN and the snapshot still produces correct
-  /// results via a broader scan.
+  /// A long run of finished entries does not hide the remaining active operations.
   @Test
-  public void testForwardScanCapFallbackToUnknown() {
+  public void testSnapshotFindsActiveOperationsAfterLongRunOfCommits() {
     var table = new AtomicOperationsTable(1000, 1);
 
     // Start 200 operations: ts 1..200
@@ -1334,7 +1318,7 @@ public class AtomicOperationsTableTest {
       table.startOperation(i, i);
     }
 
-    // Establish cached min=1
+    // Capture the initial state.
     var snap1 = table.snapshotAtomicOperationTableState(300);
     assertEquals(1, snap1.minActiveOperationTs());
     assertEquals(200, snap1.maxActiveOperationTs());
@@ -1345,37 +1329,26 @@ public class AtomicOperationsTableTest {
       table.commitOperation(i);
     }
 
-    // The forward scan on min=1's commit scans up to 128 entries and gives up
-    // (returns UNKNOWN). The next snapshot must still find the correct min.
     var snap2 = table.snapshotAtomicOperationTableState(300);
     assertEquals(151, snap2.minActiveOperationTs());
     assertEquals(200, snap2.maxActiveOperationTs());
     assertEquals(50, snap2.inProgressTxs().size());
   }
 
-  /// Regression test: after the forward scan cap sets cachedMin to UNKNOWN,
-  /// a new startOperation must NOT blindly set cachedMin to its own TS.
-  /// Doing so would hide older active operations behind the new min.
-  ///
-  /// Scenario: TS=1 and TS=200 are IN_PROGRESS. TS=1 commits, creating a
-  /// gap of 199 entries (> MAX_FORWARD_SCAN=128). The forward scan gives up,
-  /// setting cachedMin=UNKNOWN. TS=300 starts. A subsequent snapshot must
-  /// still find TS=200 as the actual min, not TS=300.
+  /// A new start does not hide an older active operation after a long run of commits.
   @Test
-  public void testStartAfterForwardScanCapDoesNotHideOlderActiveOp() {
+  public void testNewStartDoesNotHideOlderActiveOperationAcrossFinishedHistory() {
     var table = new AtomicOperationsTable(1000, 1);
 
     table.startOperation(1, 1);
     table.startOperation(200, 200);
 
-    // Establish cached min=1
+    // Capture the initial state.
     table.snapshotAtomicOperationTableState(400);
 
-    // Commit TS=1. The forward scan from 2 hits the cap at 128 entries
-    // without finding TS=200 → cachedMin set to UNKNOWN.
+    // Commit the oldest operation.
     table.commitOperation(1);
 
-    // New start: must NOT set cachedMin to 300 (hiding TS=200).
     table.startOperation(300, 300);
 
     // Snapshot must find TS=200 as the actual min, not TS=300.
@@ -1426,10 +1399,9 @@ public class AtomicOperationsTableTest {
     assertEquals(2, snap2.inProgressTxs().size());
   }
 
-  /// Verifies correctness when operations are started and committed before
-  /// any snapshot is ever taken (cached min remains at UNKNOWN throughout).
+  /// The first snapshot finds active operations after earlier ones have already committed.
   @Test
-  public void testSnapshotWithNoPriorSnapshotCachesUnknown() {
+  public void testFirstSnapshotFindsRemainingActiveOperations() {
     var table = new AtomicOperationsTable(100, 1);
 
     // Start and commit some operations without ever taking a snapshot
@@ -1439,7 +1411,6 @@ public class AtomicOperationsTableTest {
     table.commitOperation(1);
     table.commitOperation(10);
 
-    // First-ever snapshot: cached min is UNKNOWN, must do full scan
     var snap = table.snapshotAtomicOperationTableState(100);
     assertEquals(5, snap.minActiveOperationTs());
     assertEquals(5, snap.maxActiveOperationTs());
@@ -1447,7 +1418,7 @@ public class AtomicOperationsTableTest {
     assertTrue(snap.inProgressTxs().contains(5));
   }
 
-  // ==================== Cached Min Thread Safety Tests ====================
+  // ==================== Concurrent Snapshot Tests ====================
 
   /// Multiple threads start operations concurrently. After all starts, the
   /// snapshot max must equal the highest TS and min the lowest TS.
@@ -1491,8 +1462,7 @@ public class AtomicOperationsTableTest {
     assertNoErrors(errors);
 
     var totalOps = threadCount * opsPerThread;
-    // Take two snapshots: the first updates cached min authoritatively, the second
-    // uses the narrowed range. Both must be self-consistent and include all ops.
+    // Both snapshots must be self-consistent and include all operations.
     var snapshot1 = table.snapshotAtomicOperationTableState(totalOps + 100);
     verifySnapshotConsistency(snapshot1);
     var snapshot2 = table.snapshotAtomicOperationTableState(totalOps + 100);
@@ -1502,10 +1472,10 @@ public class AtomicOperationsTableTest {
     assertEquals(totalOps, snapshot2.maxActiveOperationTs());
   }
 
-  /// Thread A commits the min (triggering forward scan) while Thread B starts
-  /// new operations. Every snapshot taken is self-consistent.
+  /// While one thread commits the oldest operation and another starts new ones, each capture
+  /// must report consistent bounds.
   @Test
-  public void testConcurrentCommitMinWithStartsVerifyCacheConsistency()
+  public void testConcurrentCommitOfOldestWithStartsKeepsSnapshotsConsistent()
       throws InterruptedException {
     var table = new AtomicOperationsTable(10000, 1);
     var totalOps = 500;
@@ -1517,7 +1487,7 @@ public class AtomicOperationsTableTest {
       table.startOperation(ts, ts);
     }
 
-    // Establish cached min
+    // Capture the initial state.
     table.snapshotAtomicOperationTableState(totalOps + 100);
 
     var startLatch = new CountDownLatch(1);
@@ -1654,7 +1624,8 @@ public class AtomicOperationsTableTest {
   /// High contention: many threads rapidly start and immediately commit operations
   /// (frequent boundary changes). Verifies no incorrect snapshots.
   @Test
-  public void testConcurrentCacheInvalidationStorm() throws InterruptedException {
+  public void testConcurrentStartsAndImmediateCommitsKeepSnapshotsConsistent()
+      throws InterruptedException {
     var table = new AtomicOperationsTable(10000, 1);
     var threadCount = 8;
     var opsPerThread = 300;
@@ -1716,7 +1687,7 @@ public class AtomicOperationsTableTest {
   /// Mixed workload: threads start, commit, rollback, and take snapshots
   /// concurrently. After each snapshot, min/max match the actual set.
   @Test
-  public void testConcurrentMixedOperationsVerifyCacheConsistency()
+  public void testConcurrentMixedOperationsKeepSnapshotsConsistent()
       throws InterruptedException {
     var table = new AtomicOperationsTable(500, 1);
     var writerThreads = 6;
@@ -1786,10 +1757,9 @@ public class AtomicOperationsTableTest {
     assertNoErrors(errors);
   }
 
-  /// Many threads commit the current min concurrently (each triggering a forward
-  /// scan). Verifies min converges to the correct value.
+  /// Concurrent commits leave consistent bounds and no active operations after they finish.
   @Test
-  public void testRapidMinForwardScansUnderContention() throws InterruptedException {
+  public void testConcurrentCommitsLeaveNoActiveOperations() throws InterruptedException {
     var table = new AtomicOperationsTable(10000, 1);
     var totalOps = 1000;
 
@@ -1798,7 +1768,7 @@ public class AtomicOperationsTableTest {
       table.startOperation(i, i);
     }
 
-    // Establish cached min
+    // Capture the initial state.
     table.snapshotAtomicOperationTableState(totalOps + 100);
 
     var threadCount = 8;
@@ -1973,9 +1943,9 @@ public class AtomicOperationsTableTest {
     assertEquals(2, table.getSegmentEarliestOperationInProgress());
   }
 
-  /** A cached boundary in a removed range resolves upward to the next retained active entry. */
+  /** Removing the oldest range does not hide the active operation across the gap. */
   @Test
-  public void cachedBoundaryFallsForwardAcrossCompactedRangeGap() {
+  public void snapshotFindsActiveOperationAcrossCompactedRangeGap() {
     var table = new AtomicOperationsTable(100, 0, 2);
     table.startOperation(0, 1);
     table.startOperation(1L << 32, 2);

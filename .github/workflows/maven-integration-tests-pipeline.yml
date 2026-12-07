@@ -1,6 +1,11 @@
 name: Java CI/CD Integration Tests Pipeline
 on:
   workflow_dispatch:
+    inputs:
+      merge_to_main:
+        description: Move main to the tested commit after all tests pass.
+        type: boolean
+        default: false
   schedule:
     # Run at 2 AM CET (1 AM UTC)
     - cron: '0 1 * * *'
@@ -23,16 +28,20 @@ jobs:
     # Define outputs so the next job can read them
     outputs:
       should_run: ${{ steps.check.outputs.should_run }}
-      # Range boundaries for the YouTrack fixed-notifier: the SHA this run
-      # tested/deployed, and the SHA of the last successful push or scheduled run.
-      current_sha: ${{ steps.check.outputs.current_sha }}
+      # Start of the YouTrack notification range: the last successful push or scheduled run.
       last_success_sha: ${{ steps.check.outputs.last_success_sha }}
     steps:
+      - name: Require the develop branch
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/develop ]; then
+            echo "::error::The nightly workflow must start from the develop branch."
+            exit 1
+          fi
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'develop' }}
-          # We only need the tip (depth 1) to get the current SHA. Very fast.
+          ref: ${{ github.sha }}
           fetch-depth: 1
       - name: Check against last successful run
         id: check
@@ -65,9 +74,7 @@ jobs:
           echo "Current SHA: $CURRENT_SHA"
           echo "Last Success SHA: $LAST_SUCCESS_SHA"
 
-          # Expose both SHAs so the post-deploy update-youtrack job can
-          # diff the commit range since the last successful push or schedule.
-          echo "current_sha=$CURRENT_SHA" >> $GITHUB_OUTPUT
+          # Expose the range start. The post-deploy job uses the tested event SHA as the end.
           echo "last_success_sha=$LAST_SUCCESS_SHA" >> $GITHUB_OUTPUT
 
           # 4. Compare
@@ -113,7 +120,7 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'develop' }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Set up JDK ${{ matrix.java }}
@@ -264,7 +271,7 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'develop' }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Set up JDK ${{ matrix.java }}
@@ -370,7 +377,7 @@ jobs:
         uses: actions/checkout@v7
         timeout-minutes: 10
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'develop' }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Set up JDK ${{ matrix.java }}
@@ -454,10 +461,13 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # Fails without updating main if current develop history lacks the tested commit.
   merge-to-main:
-    name: Merge develop into main
+    name: Fast-forward main to the tested commit
     needs: [ test-linux, test-windows, integration-arm-windows ]
-    if: success() && github.event_name != 'workflow_dispatch'
+    if: >-
+      success() && (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.merge_to_main))
     runs-on: ubuntu-latest-8-cores-x64-public
     # Every GitHub operation here authenticates with the minted App token
     # (checkout + persisted push credential); no step uses GITHUB_TOKEN, so the
@@ -480,12 +490,9 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          ref: 'main'
+          ref: refs/heads/main
           fetch-depth: 0
-          # Short-lived GitHub App installation token replaces the previous PAT.
-          # persist-credentials defaults to true, so the later git push origin main
-          # reuses this credential; an App-authored push to protected main also
-          # fires downstream push-triggered workflows (a GITHUB_TOKEN push would not).
+          # Checkout saves the App token for the push. The App push can start other workflows.
           token: ${{ steps.app-token.outputs.token }}
 
       - name: Configure Git
@@ -493,30 +500,33 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Verify branches are aligned for fast-forward
+      - name: Verify history and fast-forward main
+        shell: bash
+        env:
+          TESTED_SHA: ${{ github.sha }}
         run: |
-          git fetch origin develop
+          git fetch --no-tags origin refs/heads/develop
 
-          # Check if main is an ancestor of develop (required for fast-forward)
-          if ! git merge-base --is-ancestor origin/main origin/develop; then
-            echo "ERROR: main branch contains commits not present in develop."
-            echo "Fast-forward merge is not possible. Branches have diverged."
-            echo ""
-            echo "Commits in main not in develop:"
-            git log origin/develop..origin/main --oneline
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "::error::Current develop history does not contain main."
             exit 1
           fi
+          if ! git merge-base --is-ancestor "$TESTED_SHA" FETCH_HEAD; then
+            echo "::error::Current develop history does not contain the tested commit."
+            exit 1
+          fi
+          if git merge-base --is-ancestor "$TESTED_SHA" HEAD; then
+            echo "Main already contains the tested commit. No update needed."
+            exit 0
+          fi
 
-          echo "Verification passed: main is an ancestor of develop, fast-forward is possible."
-
-      - name: Merge develop into main (fast-forward only)
-        run: |
-          git merge origin/develop --ff-only
-          git push origin main
+          git merge --ff-only "$TESTED_SHA"
+          git push origin "$TESTED_SHA:refs/heads/main"
 
   # ------------------------------------------------------------------
   # JOB: DEPLOY
   # Publishes artifacts to Maven Central after every test job passes.
+  # Fails without publishing if current develop history lacks the tested commit.
   # Runs on the nightly schedule and on manual starts. Uses JDK 21.
   # ------------------------------------------------------------------
   deploy:
@@ -532,10 +542,8 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          # Always publish develop. A workflow_dispatch run must not be able to
-          # publish an arbitrary branch or tag to Maven Central under the
-          # project's coordinates, so the ref is pinned regardless of trigger.
-          ref: 'develop'
+          ref: ${{ github.sha }}
+          fetch-depth: 0
 
       - name: Set Short SHA and Timestamp
         id: vars
@@ -550,6 +558,18 @@ jobs:
           distribution: 'temurin'
           cache: 'maven'
           overwrite-settings: false
+
+      - name: Verify the tested commit is in develop
+        shell: bash
+        env:
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          git fetch --no-tags origin refs/heads/develop
+          if ! git merge-base --is-ancestor "$TESTED_SHA" FETCH_HEAD; then
+            echo "::error::Current develop history does not contain the tested commit."
+            exit 1
+          fi
+
       - name: Maven deploy
         #1. Deploy to Maven Central as -dev-SNAPSHOT
         #2. Deploy to Maven Central with -TIMESTAMP-SHA-dev-SNAPSHOT suffix (sortable by date)
@@ -584,10 +604,9 @@ jobs:
   # Fixed state. Issues already in a resolved state are skipped, so a
   # Verified/Closed issue is never re-opened and re-runs are idempotent.
   #
-  # Scheduled runs update issues. Manual runs can test another branch while
-  # publishing develop, so they must not update issues.
+  # Scheduled runs update issues. Manual runs do not update issues.
   # Skipped entirely when no prior successful push or scheduled run exists,
-  # and when the current commit equals that last successful run's SHA.
+  # and when the tested event commit equals that last successful run's SHA.
   #
   # A failure here does NOT fire the build-failure siren and does NOT
   # dispatch the CI Fix Agent (a sync failure is operational — token /
@@ -603,7 +622,7 @@ jobs:
       success() &&
       (github.event_name == 'push' || github.event_name == 'schedule') &&
       needs.check-changes.outputs.last_success_sha != '' &&
-      needs.check-changes.outputs.last_success_sha != needs.check-changes.outputs.current_sha
+      needs.check-changes.outputs.last_success_sha != github.sha
     runs-on: ubuntu-latest-8-cores-x64-public
     # Least privilege: the only write target is YouTrack (via YOUTRACK_TOKEN).
     # checkout needs read access to clone the range; nothing here uses the
@@ -614,10 +633,9 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          # Pin to the exact commit this run deployed so the range end
-          # matches the published artifact, and fetch full history so the
-          # last-success SHA is reachable for the git-log diff.
-          ref: ${{ needs.check-changes.outputs.current_sha }}
+          # Use the same event commit as deploy and fetch full history
+          # so the last successful commit is reachable for the range diff.
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Mark fixed issues in YouTrack
@@ -627,7 +645,7 @@ jobs:
           # run: shell, so a value can never be expanded as shell syntax (the
           # GitHub-recommended pattern for untrusted-or-derived expansions).
           FROM_SHA: ${{ needs.check-changes.outputs.last_success_sha }}
-          TO_SHA: ${{ needs.check-changes.outputs.current_sha }}
+          TO_SHA: ${{ github.sha }}
           DEPLOYED_VERSION: ${{ needs.deploy.outputs.version }}
         run: |
           python3 .github/scripts/youtrack-fixed-notifier.py \
@@ -706,9 +724,6 @@ jobs:
     if: success() && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest-8-cores-x64-public
     steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v7
-
       - name: Get Previous Run Status
         id: previous_run
         env:

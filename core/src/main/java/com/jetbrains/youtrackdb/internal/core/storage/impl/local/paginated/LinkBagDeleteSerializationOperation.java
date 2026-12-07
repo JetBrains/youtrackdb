@@ -23,6 +23,7 @@ package com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.BTreeBasedLinkBag;
+import com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkBagPointer;
 
 public class LinkBagDeleteSerializationOperation implements RecordSerializationOperation {
 
@@ -30,6 +31,10 @@ public class LinkBagDeleteSerializationOperation implements RecordSerializationO
 
   public LinkBagDeleteSerializationOperation(BTreeBasedLinkBag ridBag) {
     this.ridBag = ridBag;
+  }
+
+  LinkBagPointer pointer() {
+    return ridBag.getCollectionPointer();
   }
 
   @Override

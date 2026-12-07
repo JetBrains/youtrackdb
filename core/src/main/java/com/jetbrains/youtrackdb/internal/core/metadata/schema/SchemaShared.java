@@ -457,6 +457,11 @@ public abstract class SchemaShared implements CloseableInStorage {
     }
   }
 
+  /** Checks the published snapshot without taking the schema lock. */
+  public boolean isCurrentSnapshot(ImmutableSchema expected) {
+    return snapshot == expected;
+  }
+
   public void forceSnapshot() {
     if (snapshot == null) {
       return;
