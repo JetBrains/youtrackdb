@@ -71,6 +71,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -441,6 +442,120 @@ public class RecordSerializerBinaryV1 implements EntitySerializer {
     }
 
     return result.toArray(new String[0]);
+  }
+
+  /** A field slice of a prepared root record. Reading it does not materialize a collection. */
+  public record FieldSlice(int type, int nameToken, int offset, int length) {
+
+    public boolean sameHeaderIdentity(FieldSlice after) {
+      // Positive tokens encode explicit name lengths. Negative tokens encode global property IDs.
+      return type == after.type && nameToken == after.nameToken;
+    }
+
+    @Nullable public ExternalBag externalBag(byte[] record) {
+      if ((type != PropertyTypeInternal.LINKBAG.getId()
+          && type != PropertyTypeInternal.LINKSET.getId())
+          || length == 0 || record[offset] != 0) {
+        return null;
+      }
+      var bytes = new BytesContainer(record).skip(offset + 1);
+      int size = VarIntSerializer.readAsInteger(bytes);
+      var pointer = new LinkBagPointer(VarIntSerializer.readAsLong(bytes),
+          VarIntSerializer.readAsLong(bytes));
+      return bytes.offset == offset + length && pointer.isValid()
+          ? new ExternalBag(pointer, size) : null;
+    }
+
+    public boolean sameValue(byte[] before, FieldSlice after, byte[] prepared) {
+      return sameHeaderIdentity(after) && Arrays.equals(before, offset, offset + length,
+          prepared, after.offset, after.offset + after.length);
+    }
+  }
+
+  public record ExternalBag(LinkBagPointer pointer, int size) {
+  }
+
+  @Nullable public static Map<String, FieldSlice> readFieldSlices(
+      ImmutableSchema schema, byte[] record) {
+    // Each header stores lengths, not offsets. Walk each record independently because a size
+    // varint can change the length of its field and move every following field.
+    var header = new BytesContainer(record).skip(1);
+    int headerLength = VarIntSerializer.readAsInteger(header);
+    int headerEnd = header.offset + headerLength;
+    int valueOffset = headerEnd;
+    // Keep the serialized header order for record comparison.
+    var fields = new LinkedHashMap<String, FieldSlice>();
+    while (header.offset < headerEnd) {
+      int nameLength = VarIntSerializer.readAsInteger(header);
+      final String name;
+      final int length;
+      final int type;
+      if (nameLength > 0) {
+        name = HelperClasses.stringFromBytes(record, header.offset, nameLength);
+        header.skip(nameLength);
+        length = VarIntSerializer.readAsInteger(header);
+        type = record[header.offset++];
+      } else {
+        var property = schema.getGlobalPropertyById(-nameLength - 1);
+        if (property == null) {
+          return null;
+        }
+        name = property.getName();
+        length = VarIntSerializer.readAsInteger(header);
+        type = PropertyTypeInternal.convertFromPublicType(property.getType()).getId();
+      }
+      if (header.offset > headerEnd || length < 0 || length > record.length - valueOffset
+          || fields.put(name, new FieldSlice(type, nameLength, valueOffset, length)) != null) {
+        return null;
+      }
+      valueOffset += length;
+    }
+    return valueOffset == record.length ? fields : null;
+  }
+
+  /** Rewrites external bag sizes without materializing values or queuing tree writes. */
+  public static byte[] rewriteBagSizes(byte[] record, Map<String, FieldSlice> fields,
+      Map<String, Integer> sizes) {
+    var input = new BytesContainer(record).skip(1);
+    VarIntSerializer.readAsInteger(input);
+    var header = new BytesContainer();
+    var values = new BytesContainer();
+    for (var field : fields.entrySet()) {
+      var slice = field.getValue();
+      int nameStart = input.offset;
+      int token = VarIntSerializer.readAsInteger(input);
+      if (token > 0) {
+        input.skip(token);
+      }
+      copyBytes(header, record, nameStart, input.offset - nameStart);
+      VarIntSerializer.readAsInteger(input);
+
+      int start = values.offset;
+      var size = sizes.get(field.getKey());
+      if (size == null) {
+        copyBytes(values, record, slice.offset(), slice.length());
+      } else {
+        var pointer = new BytesContainer(record).skip(slice.offset() + 1);
+        VarIntSerializer.readAsInteger(pointer);
+        HelperClasses.writeByte(values, record[slice.offset()]);
+        VarIntSerializer.write(values, size);
+        copyBytes(values, record, pointer.offset, slice.offset() + slice.length() - pointer.offset);
+      }
+      VarIntSerializer.write(header, values.offset - start);
+      if (token > 0) {
+        HelperClasses.writeByte(header, record[input.offset++]);
+      }
+    }
+    var output = new BytesContainer();
+    HelperClasses.writeByte(output, record[0]);
+    VarIntSerializer.write(output, header.offset);
+    merge(output, header, values);
+    return output.fitBytes();
+  }
+
+  private static void copyBytes(BytesContainer output, byte[] input, int offset, int length) {
+    int destination = output.alloc(length);
+    System.arraycopy(input, offset, output.bytes, destination, length);
   }
 
   private void serializeValues(

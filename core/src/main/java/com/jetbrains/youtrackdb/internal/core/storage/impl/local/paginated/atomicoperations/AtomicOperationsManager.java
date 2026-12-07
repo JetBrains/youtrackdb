@@ -166,13 +166,17 @@ public class AtomicOperationsManager {
   }
 
   public AtomicOperation startAtomicOperation() {
-    var snapshot = atomicOperationsTable.snapshotWithRegistrationCutoff(registrationCutoffSource);
     return new AtomicOperationBinaryTracking(storage, readCache, writeCache, writeAheadLog,
         storage.getId(),
-        snapshot, storage.getSharedSnapshotIndex(), storage.getVisibilityIndex(),
+        captureSnapshot(), storage.getSharedSnapshotIndex(), storage.getVisibilityIndex(),
         storage.getSnapshotIndexSize(),
         storage.getSharedEdgeSnapshotIndex(), storage.getEdgeVisibilityIndex(),
         storage.getEdgeSnapshotIndexSize(), null, commitProtocolCounters);
+  }
+
+  /** Captures a snapshot using a cutoff at which all allocated operations are registered. */
+  public AtomicOperationsTable.AtomicOperationsSnapshot captureSnapshot() {
+    return atomicOperationsTable.snapshotWithRegistrationCutoff(registrationCutoffSource);
   }
 
   public void startToApplyOperations(AtomicOperation atomicOperation) {
@@ -591,6 +595,12 @@ public class AtomicOperationsManager {
         // symmetric so a future intermediate mutator that flips rollback in
         // place cannot silently bypass the apply gate.
         if (currentError == null && !operation.isRollbackInProgress()) {
+          try {
+            operation.publishPureAdditions(storage);
+          } catch (RuntimeException | AssertionError failure) {
+            LogManager.instance().warn(this, "Pure addition publication failed after commit",
+                failure);
+          }
           var indexHolder = operation.getIndexCountDeltas();
           if (indexHolder != null && !indexHolder.isApplied()) {
             tryApply(() -> storage.applyIndexCountDeltas(operation),
