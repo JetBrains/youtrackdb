@@ -227,6 +227,46 @@ public class LockFreeReadCacheFileOpsTest {
   }
 
   @Test(timeout = 30_000)
+  public void interruptedCloseOverflowDoesNotRestoreInterruptAndStillReleasesEveryPage()
+      throws Exception {
+    onOtherThread(() -> {
+      var write = frameWriteCache();
+      var first = cachePage(write, 80, 1);
+      var second = cachePage(write, 80, 2);
+      var survivor = cachePage(write, 81, 1);
+      var interruption = new AtomicReference<InterruptedException>();
+      when(write.getStorageName()).thenReturn("file-ops");
+      doAnswer(call -> {
+        // One target still needs cleanup, regardless of which page the purge visited first.
+        Assert.assertEquals(2L * PAGE_SIZE, readCache.getUsedMemory());
+        Thread.currentThread().interrupt();
+        var cause = Assert.assertThrows(InterruptedException.class,
+            () -> new CountDownLatch(0).await());
+        interruption.set(cause);
+        throw cause;
+      }).when(write).checkCacheOverflow();
+      try {
+        Assert.assertFalse(Thread.currentThread().isInterrupted());
+        var failure = Assert.assertThrows(ThreadInterruptedException.class,
+            () -> readCache.closeFile(80, false, write));
+        Assert.assertFalse(Thread.currentThread().isInterrupted());
+        Assert.assertSame(interruption.get(), failure.getCause());
+        Assert.assertEquals("file-ops", failure.getDbName());
+        Assert.assertEquals("Check of write cache overflow was interrupted", failure.getMessage());
+      } finally {
+        Thread.interrupted();
+      }
+      verify(write, times(4)).checkCacheOverflow();
+      verifyNoCloseOrDelete(write);
+      verify(write, never()).close();
+      assertConsistent(1);
+      assertEvicted(first);
+      assertEvicted(second);
+      assertCached(survivor, write);
+    });
+  }
+
+  @Test(timeout = 30_000)
   public void closeAndDeleteReinsertPinnedPageAndReportRefusalWithoutDelegating() throws Exception {
     for (var operation : new FileOperation[] {FileOperation.CLOSE, FileOperation.DELETE}) {
       var write = frameWriteCache();
