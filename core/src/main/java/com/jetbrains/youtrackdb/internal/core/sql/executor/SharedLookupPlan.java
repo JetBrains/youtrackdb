@@ -7,11 +7,14 @@ import com.jetbrains.youtrackdb.internal.core.query.ExecutionStep;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLAndBlock;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLBaseExpression;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLBinaryCondition;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLBooleanExpression;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLIdentifier;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLimit;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLNamedParameter;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLOrBlock;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLPositionalParameter;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLSelectStatement;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLWhereClause;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
@@ -113,7 +116,7 @@ final class SharedLookupPlan extends SelectExecutionPlan {
     var filter = new SQLWhereClause(-1);
     filter.setBaseExpression(detachedFilter(key));
     var descriptor = new IndexSearchDescriptor(index, key, null, filter.getBaseExpression());
-    template.chain(new FetchFromIndexStep(descriptor, true, null, false));
+    template.chain(new FetchFromIndexStep.SharedEqualityStep(descriptor, bindingOperand(equality)));
     template.chain(new GetValueFromIndexEntryStep(null, new IntArrayList(ids), false));
     template.chain(new SharedFilterStep(filter));
     var detachedTarget = SQLSelectStatement.copyLookupIdentifier(target);
@@ -122,6 +125,24 @@ final class SharedLookupPlan extends SelectExecutionPlan {
       template.chain(new LimitExecutionStep(limit.copy(), null, false));
     }
     return ctx -> new SharedLookupPlan(template, detachedTarget, ctx);
+  }
+
+  private static Object bindingOperand(SQLBinaryCondition equality) {
+    var base = (SQLBaseExpression) equality.getRight().getMathExpression();
+    var literal = base.getStringLiteralValue();
+    if (literal != null) {
+      return literal;
+    }
+
+    // The parser's serialized operand exposes the exact name and slot without evaluating SQL.
+    // Read it only at publication and keep no result object or session in the template.
+    Result parameter = base.serialize(null).getProperty("inputParam");
+    if (SQLNamedParameter.class.getName().equals(parameter.getProperty("__class"))) {
+      var named = new SQLNamedParameter(-1);
+      named.deserialize(parameter);
+      return named;
+    }
+    return SQLPositionalParameter.forSlot(parameter.getProperty("paramNumber"));
   }
 
   private static boolean matchesFilter(SQLBooleanExpression expression,

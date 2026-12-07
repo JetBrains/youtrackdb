@@ -119,6 +119,7 @@ public class SharedLookupPublicationPositionsTest extends BaseMemoryInternalData
       assertNull(fixture.bind((SelectExecutionPlan) subclassWithFields(plan)));
       visit(fixture, root -> root, plan, "plan", counts, preserved);
       visit(fixture, root -> root, warm, "run", counts, preserved);
+      countSharedSourcePositions(warm, counts);
     }
     for (var position : preserved) {
       witnesses.computeIfAbsent(position.key, key -> new HashSet<>()).add(position.value);
@@ -131,8 +132,22 @@ public class SharedLookupPublicationPositionsTest extends BaseMemoryInternalData
       position.check(alternative);
     }
     session.rollback();
-    assertEquals("Classified and reject positions", List.of(3879, 1570),
+    assertEquals("Classified and reject positions", List.of(3887, 1570),
         List.of(Arrays.stream(counts).sum(), counts[Policy.REJECT.ordinal()]));
+  }
+
+  private static void countSharedSourcePositions(InternalExecutionPlan run, int[] counts)
+      throws ReflectiveOperationException {
+    var field = SharedLookupPlan.class.getDeclaredField("template");
+    field.setAccessible(true);
+    var scan = ((SelectExecutionPlan) field.get(run)).steps.getFirst();
+    assertEquals(FetchFromIndexStep.SharedEqualityStep.class, scan.getClass());
+    for (var derived : scan.getClass().getDeclaredFields()) {
+      var key = scan.getClass().getSimpleName() + "." + derived.getName();
+      var policy = policy(key, "run.template.steps[0]");
+      assertEquals(Policy.DERIVED, policy);
+      counts[policy.ordinal()]++;
+    }
   }
 
   private record Fixture(SelectExecutionPlan plan, SQLSelectStatement source,
@@ -323,7 +338,8 @@ public class SharedLookupPublicationPositionsTest extends BaseMemoryInternalData
           "IndexSearchDescriptor.index", "PropertyIndexDefinition.className",
           "PropertyIndexDefinition.keyType", "AbstractIndexDefinition.collate",
           "AbstractIndexDefinition.nullValuesIgnored" -> Policy.OUTSIDE;
-      case "SQLSuffixIdentifier.getPropertyFirstEligibility" -> Policy.DERIVED;
+      case "SQLSuffixIdentifier.getPropertyFirstEligibility",
+          "SharedEqualityStep.operand" -> Policy.DERIVED;
       case "SelectExecutionPlan.lastStep", "SelectExecutionPlan.genericStatement",
           "AbstractExecutionStep.alreadyClosed", "FetchFromIndexStep.beforeRangeLookup" ->
           Policy.NORMALIZE;

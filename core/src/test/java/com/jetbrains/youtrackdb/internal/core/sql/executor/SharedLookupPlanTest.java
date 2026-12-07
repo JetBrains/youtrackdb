@@ -8,15 +8,22 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockingDetails;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.BaseMemoryInternalDatabase;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.DBRecord;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RecordHookAbstract;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex;
 import com.jetbrains.youtrackdb.internal.core.index.AbstractIndexDefinition;
 import com.jetbrains.youtrackdb.internal.core.index.Index;
@@ -62,9 +69,13 @@ import com.jetbrains.youtrackdb.internal.core.sql.parser.YqlExecutionPlanCache;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -73,6 +84,8 @@ import org.junit.Before;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
 import org.mockito.AdditionalAnswers;
+import org.mockito.invocation.InvocationOnMock;
+import org.mockito.stubbing.Answer;
 
 @Category(SequentialTest.class)
 public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
@@ -115,17 +128,19 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
     for (var property : List.of("code", "label")) {
       var statement = parse("SELECT FROM LookupRow WHERE " + property + " = :code");
       var value = property.equals("code") ? "a" : "MIXED";
-      var cold = (SelectExecutionPlan) statement.createExecutionPlan(
-          context(session, value, 1), false);
+      var cold = publishObservedPlan(statement, context(session, value, 1));
       var scan = (FetchFromIndexStep) cold.steps.getFirst();
       var definition = scan.getDesc().getIndex().getDefinition();
       assertEquals(PropertyIndexDefinition.class, definition.getClass());
       assertEquals(property.equals("code") ? "default" : "ci", definition.getCollate().getName());
+      for (var binding : List.of(value, "mIsSiNg")) {
+        assertPreparation(statement, cold, "code", binding, true,
+            binding.equals(value) ? List.of("a") : List.of());
+      }
       cold.close();
 
-      var warm = statement.createExecutionPlan(context(session, value, 1), false);
-      assertEquals(SharedLookupPlan.class, warm.getClass());
-      try (var rows = new LocalResultSet(session, warm)) {
+      try (var rows = startObservedStringLookup(statement, cold, value)) {
+        assertEquals(SharedLookupPlan.class, rows.getInternalExecutionPlan().getClass());
         assertEquals(List.of("a"), read(rows));
       }
     }
@@ -137,7 +152,7 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
     session.begin();
     var statement = parse(LOOKUP);
     var cache = YqlExecutionPlanCache.instance(session);
-    var cold = statement.createExecutionPlan(context(session, "a", 1), false);
+    var cold = publishObservedPlan(statement, context(session, "a", 1));
     assertEquals(SelectExecutionPlan.class, cold.getClass());
     for (var code : List.of("a", "b", "missing")) {
       for (var limit : List.of(0, 1)) {
@@ -147,8 +162,14 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
         assertEquals(hits + 1, cache.getHits());
         var ordinary = cold.copy(context(session, code, limit));
         assertEquals(SelectExecutionPlan.class, ordinary.getClass());
+        var index = sourceIndex(cold);
+        resetIndexObservation(index);
         try (var actual = new LocalResultSet(session, shared);
             var expected = new LocalResultSet(session, ordinary)) {
+          verify(index, times(3)).getDefinition();
+          assertEquals("shared then ordinary index reads",
+              List.of(FetchFromIndexStep.SharedEqualityStep.class, FetchFromIndexStep.class),
+              indexReadCallers(index));
           assertEquals(observe(expected), observe(actual));
         }
       }
@@ -158,16 +179,354 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
   }
 
   @Test
+  public void oneCachedPlanChoosesPreparationForEachBindingAndEachStart() {
+    session.begin();
+    var statement = parse(LOOKUP);
+    var cold = publishObservedPlan(statement, context(session, "a", 1));
+    assertPreparation(statement, cold, "code", "a", true, List.of("a"));
+    assertPreparation(statement, cold, "code", List.of("a"), false, null);
+    assertPreparation(statement, cold, "code", null, false, null);
+    assertPreparation(statement, cold, "code", 1, false, null);
+    var binding = new CountingBinding("code", "b");
+    var shared = sharedHit(statement, withBindings(binding));
+    var index = sourceIndex(cold);
+    resetIndexObservation(index);
+    try (var rows = new LocalResultSet(session, shared)) {
+      verify(index).getDefinition();
+      assertEquals("scalar preparation", 1, binding.reads);
+      assertIndexReadCaller(index, FetchFromIndexStep.SharedEqualityStep.class);
+      assertEquals(List.of("b"), read(rows));
+    }
+
+    binding.put("code", List.of("a"));
+    binding.reads = 0;
+    var ordinaryBinding = new CountingBinding("code", List.of("a"));
+    try (var expected = new LocalResultSet(session, cold.copy(withBindings(ordinaryBinding)))) {
+      resetIndexObservation(index);
+      try (var restarted = new LocalResultSet(session, shared)) {
+        assertEquals("general preparation after restart", ordinaryBinding.reads + 1, binding.reads);
+        assertIndexReadCaller(index, FetchFromIndexStep.class);
+        assertEquals(observe(expected), observe(restarted));
+      }
+    }
+    cold.close();
+    session.rollback();
+  }
+
+  @Test
+  public void singletonListBindingUsesGeneralPreparation() {
+    assertGeneralPreparation(List.of("a"));
+  }
+
+  @Test
+  public void realNullBindingUsesGeneralPreparation() {
+    assertGeneralPreparation(null);
+  }
+
+  @Test
+  public void integerBindingUsesGeneralPreparation() {
+    assertGeneralPreparation(1);
+  }
+
+  private void assertGeneralPreparation(Object value) {
+    session.begin();
+    var statement = parse(LOOKUP);
+    var cold = publishObservedPlan(statement, context(session, "a", 1));
+    assertPreparation(statement, cold, "code", value, false, null);
+    cold.close();
+    session.rollback();
+  }
+
+  @Test
+  public void longBoundaryAndMultibyteKeysUseScalarPreparationWithFullBounds() {
+    session.begin();
+    var statement = parse("SELECT FROM LookupRow WHERE code == ? LIMIT 1");
+    var cold = publishObservedPlan(statement, withBindings(Map.of(0, "a")));
+    var index = ((FetchFromIndexStep) cold.getSteps().getFirst()).getDesc().getIndex();
+    int prefixLength = index.keyPrefixLength();
+    assertTrue(prefixLength > 1);
+    var prefix = "x".repeat(prefixLength);
+    var longKey = prefix + "-long";
+    var boundary = "y".repeat(prefixLength);
+    var multibyte = "é".repeat(prefixLength) + "-long";
+    insert(longKey, 3);
+    insert(boundary, 4);
+    insert(multibyte, 5);
+    session.commit();
+
+    session.begin();
+    for (var value : List.of(longKey, boundary, multibyte)) {
+      assertPreparation(statement, cold, 0, value, true, List.of(value));
+    }
+    assertPreparation(statement, cold, 0, prefix + "-miss", true, List.of());
+    cold.close();
+    session.rollback();
+  }
+
+  @Test
+  public void sourcePreprocessesPendingCreatesBeforeReadingTheLookupBinding() {
+    session.begin();
+    var statement = parse(LOOKUP);
+    var cold = publishObservedPlan(statement, context(session, "a", 1));
+    var index = sourceIndex(cold);
+    var events = new ArrayList<String>();
+    var hook = new RecordHookAbstract() {
+      @Override
+      public void onBeforeRecordCreate(DBRecord record) {
+        events.add("preprocess");
+      }
+    };
+    session.registerHook(hook);
+    try {
+      insert("pending", 3);
+      var binding = new HashMap<Object, Object>(Map.of("code", "pending", "n", 1)) {
+        @Override
+        public Object get(Object key) {
+          if ("code".equals(key)) {
+            events.add("read");
+          }
+          return super.get(key);
+        }
+      };
+      var shared = sharedHit(statement, withBindings(binding));
+      assertTrue(events.isEmpty());
+      resetIndexObservation(index);
+      try (var rows = new LocalResultSet(session, shared)) {
+        assertEquals(List.of("preprocess", "read"), events);
+        assertIndexReadCaller(index, FetchFromIndexStep.SharedEqualityStep.class);
+        assertEquals(List.of("pending"), read(rows));
+      }
+    } finally {
+      session.unregisterHook(hook);
+      cold.close();
+      session.rollback();
+    }
+  }
+
+  @Test
+  public void decodedLiteralUsesScalarPreparationOnACacheHit() {
+    session.begin();
+    var value = "a'b";
+    insert(value, 3);
+    var sql = "SELECT FROM LookupRow WHERE code = \"a'b\"";
+    var statement = parse(sql);
+    var ctx = withBindings(Map.of());
+    var cold = publishObservedPlan(statement, ctx);
+    var index = sourceIndex(cold);
+    var warm = sharedHit(statement, ctx);
+
+    // The delegating index isolates definition reads by the source from those inside the index.
+    resetIndexObservation(index);
+    try (var expected = new LocalResultSet(session, cold.copy(withBindings(Map.of())))) {
+      verify(index, times(2)).getDefinition();
+      assertIndexReadCaller(index, FetchFromIndexStep.class);
+      resetIndexObservation(index);
+      try (var actual = new LocalResultSet(session, warm)) {
+        verify(index, times(1)).getDefinition();
+        assertIndexReadCaller(index, FetchFromIndexStep.SharedEqualityStep.class);
+        assertEquals(List.of(value), observe(expected).stream().map(RowObservation::code).toList());
+        assertEquals(List.of(value), read(actual));
+      }
+    }
+
+    var failure = new IllegalStateException("range acquisition failed");
+    doThrow(failure).when(index).streamEntriesBetween(session, value, true, value, true, true);
+    assertRangeAcquisitionFails(failure, cold.copy(withBindings(Map.of())));
+    assertRangeAcquisitionFails(failure, sharedHit(statement, withBindings(Map.of())));
+    cold.close();
+    session.rollback();
+  }
+
+  private void assertRangeAcquisitionFails(IllegalStateException failure,
+      InternalExecutionPlan plan) {
+    assertSame(failure, assertThrows(IllegalStateException.class, () -> {
+      try (var rows = new LocalResultSet(session, plan)) {
+        // Close the cursor if acquisition unexpectedly succeeds.
+      }
+    }));
+  }
+
+  static SelectExecutionPlan publishObservedPlan(SQLSelectStatement statement,
+      BasicCommandContext ctx) {
+    // Check the real planner route before replacing its cache entry with an observed plan.
+    assertAutomaticPublication(statement, ctx);
+    var cold = unpublishedPlan(statement, ctx);
+    var scan = (FetchFromIndexStep) cold.steps.getFirst();
+    var desc = scan.getDesc();
+    var index = mock(Index.class, new IndexReadObserver(desc.getIndex()));
+    scan.desc = new IndexSearchDescriptor(index, desc.getKeyCondition(), null,
+        desc.getRemainingCondition());
+    var db = ctx.getDatabaseSession();
+    try {
+      var constructor = SQLSelectStatement.LookupPublishingPlanner.class
+          .getDeclaredConstructor(SQLSelectStatement.class);
+      constructor.setAccessible(true);
+      SelectExecutionPlanner publisher = constructor.newInstance(statement);
+      publisher.publishPlan(statement.getOriginalStatement(), cold, db,
+          YqlExecutionPlanCache.instance(db).getGeneration(), null);
+      return cold;
+    } catch (ReflectiveOperationException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  private static void assertAutomaticPublication(SQLSelectStatement statement,
+      BasicCommandContext ctx) {
+    var cache = YqlExecutionPlanCache.instance(ctx.getDatabaseSession());
+    var sql = statement.getOriginalStatement();
+    assertFalse("expected a cold cache for " + sql, cache.contains(sql));
+    var cold = statement.createExecutionPlan(ctx, false);
+    try {
+      assertEquals(SelectExecutionPlan.class, cold.getClass());
+      assertTrue("automatic publication for " + sql, cache.contains(sql));
+      var hits = cache.getHits();
+      var warm = statement.createExecutionPlan(ctx, false);
+      try {
+        assertEquals(SharedLookupPlan.class, warm.getClass());
+        assertEquals(hits + 1, cache.getHits());
+      } finally {
+        warm.close();
+      }
+    } finally {
+      cold.close();
+    }
+  }
+
+  static Index sourceIndex(InternalExecutionPlan cold) {
+    return ((FetchFromIndexStep) cold.getSteps().getFirst()).getDesc().getIndex();
+  }
+
+  private static IndexReadObserver indexReadObserver(Index index) {
+    return (IndexReadObserver) mockingDetails(index).getMockCreationSettings().getDefaultAnswer();
+  }
+
+  static void resetIndexObservation(Index index) {
+    clearInvocations(index);
+    indexReadObserver(index).callers.clear();
+  }
+
+  private static List<Class<?>> indexReadCallers(Index index) {
+    return List.copyOf(indexReadObserver(index).callers);
+  }
+
+  static void assertIndexReadCaller(Index index, Class<?> caller) {
+    assertEquals("index read caller", List.of(caller), indexReadCallers(index));
+  }
+
+  private static final class IndexReadObserver implements Answer<Object> {
+
+    private static final StackWalker WALKER =
+        StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+    // The mock may serve two session threads. Keep observations with the mock, not the test.
+    private final ConcurrentLinkedQueue<Class<?>> callers = new ConcurrentLinkedQueue<>();
+    private final Answer<Object> delegate;
+
+    IndexReadObserver(Index index) {
+      delegate = AdditionalAnswers.delegatesTo(index);
+    }
+
+    @Override
+    public Object answer(InvocationOnMock invocation) throws Throwable {
+      var name = invocation.getMethod().getName();
+      if (name.equals("streamEntriesBetween") || name.equals("getNullKeyRids")) {
+        // Find the source issuing the read, not an outer caller that chose the preparation route.
+        callers.add(WALKER.walk(frames -> frames.map(StackWalker.StackFrame::getDeclaringClass)
+            .filter(type -> type.getNestHost() == FetchFromIndexStep.class)
+            .findFirst().orElseThrow()));
+      }
+      return delegate.answer(invocation);
+    }
+  }
+
+  private void assertPreparation(SQLSelectStatement statement, InternalExecutionPlan cold,
+      Object slot, Object value, boolean scalar, List<String> expectedCodes) {
+    var actualBinding = new CountingBinding(slot, value);
+    var ordinaryBinding = new CountingBinding(slot, value);
+    var shared = sharedHit(statement, withBindings(actualBinding));
+    var index = sourceIndex(cold);
+    try (var expected = new LocalResultSet(session, cold.copy(withBindings(ordinaryBinding)))) {
+      resetIndexObservation(index);
+      try (var actual = new LocalResultSet(session, shared)) {
+        // Pulling rows can also evaluate the residual equality. Count only start-time reads.
+        assertEquals("preparation for " + value,
+            scalar ? 1 : ordinaryBinding.reads + 1, actualBinding.reads);
+        // The caller distinguishes general preparation even if it reuses the definition.
+        verify(index, times(scalar ? 1 : 3)).getDefinition();
+        assertIndexReadCaller(index,
+            scalar ? FetchFromIndexStep.SharedEqualityStep.class : FetchFromIndexStep.class);
+        if (scalar) {
+          verify(index).streamEntriesBetween(session, value, true, value, true, true);
+        }
+        var rows = observe(expected);
+        if (expectedCodes != null) {
+          assertEquals(expectedCodes, rows.stream().map(RowObservation::code).toList());
+        }
+        assertEquals(rows, observe(actual));
+      }
+    }
+  }
+
+  private LocalResultSet startObservedStringLookup(SQLSelectStatement statement,
+      InternalExecutionPlan cold, String key) {
+    var shared = sharedHit(statement, context(session, key, 1));
+    var index = sourceIndex(cold);
+    resetIndexObservation(index);
+    var rows = new LocalResultSet(session, shared);
+    try {
+      verify(index).getDefinition();
+      assertIndexReadCaller(index, FetchFromIndexStep.SharedEqualityStep.class);
+      return rows;
+    } catch (AssertionError failure) {
+      rows.close();
+      throw failure;
+    }
+  }
+
+  private InternalExecutionPlan sharedHit(SQLSelectStatement statement, BasicCommandContext ctx) {
+    var cache = YqlExecutionPlanCache.instance(session);
+    var hits = cache.getHits();
+    var plan = statement.createExecutionPlan(ctx, false);
+    assertEquals(SharedLookupPlan.class, plan.getClass());
+    assertEquals(hits + 1, cache.getHits());
+    return plan;
+  }
+
+  private BasicCommandContext withBindings(Map<Object, Object> parameters) {
+    var ctx = new BasicCommandContext();
+    ctx.setDatabaseSession(session);
+    ctx.setInputParameters(parameters);
+    return ctx;
+  }
+
+  private static final class CountingBinding extends HashMap<Object, Object> {
+
+    private final Object slot;
+    private int reads;
+
+    CountingBinding(Object slot, Object value) {
+      this.slot = slot;
+      put(slot, value);
+      put("n", 1);
+    }
+
+    @Override
+    public Object get(Object key) {
+      if (slot.equals(key)) {
+        reads++;
+      }
+      return super.get(key);
+    }
+  }
+
+  @Test
   public void inspectionAndCloseDoNotAffectAnotherRunOrSurvivingCursorAfterInvalidation()
       throws ReflectiveOperationException {
     session.begin();
     var statement = parse(LOOKUP);
     var cache = YqlExecutionPlanCache.instance(session);
-    var cold = statement.createExecutionPlan(context(session, "a", 1), false);
-    try (var a = new LocalResultSet(session,
-        statement.createExecutionPlan(context(session, "a", 1), false));
-        var b = new LocalResultSet(session,
-            statement.createExecutionPlan(context(session, "b", 1), false))) {
+    var cold = publishObservedPlan(statement, context(session, "a", 1));
+    try (var a = startObservedStringLookup(statement, cold, "a");
+        var b = startObservedStringLookup(statement, cold, "b")) {
       var first = a.getInternalExecutionPlan();
       var second = b.getInternalExecutionPlan();
       assertEquals(SharedLookupPlan.class, first.getClass());
@@ -377,11 +736,9 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
   public void closingSecondCursorBeforeReadingDoesNotAffectFirstOrNextRun() {
     session.begin();
     var statement = parse(LOOKUP);
-    var cold = statement.createExecutionPlan(context(session, "a", 1), false);
-    try (var a = new LocalResultSet(session,
-        statement.createExecutionPlan(context(session, "a", 1), false));
-        var b = new LocalResultSet(session,
-            statement.createExecutionPlan(context(session, "b", 1), false))) {
+    var cold = publishObservedPlan(statement, context(session, "a", 1));
+    try (var a = startObservedStringLookup(statement, cold, "a");
+        var b = startObservedStringLookup(statement, cold, "b")) {
       assertEquals(SharedLookupPlan.class, a.getInternalExecutionPlan().getClass());
       assertEquals(SharedLookupPlan.class, b.getInternalExecutionPlan().getClass());
       b.close();
@@ -423,7 +780,7 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
   public void pendingInsertKeyChangeAndDeleteMatchOrdinaryPlanCopies() {
     session.begin();
     var statement = parse(LOOKUP);
-    var cold = statement.createExecutionPlan(context(session, "a", 1), false);
+    var cold = publishObservedPlan(statement, context(session, "a", 1));
     try {
       var pending = insert("pending", 3);
       assertLookupMatchesCopy(statement, cold, "pending", List.of("pending"));
@@ -459,7 +816,7 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
     session.commit();
     session.begin();
     var statement = parse("SELECT FROM LookupChild WHERE code = :code");
-    var cold = statement.createExecutionPlan(context(session, "child", 1), false);
+    var cold = publishObservedPlan(statement, context(session, "child", 1));
     try {
       assertLookupMatchesCopy(statement, cold, "child", List.of("child"));
       assertLookupMatchesCopy(statement, cold, "sibling", List.of());
@@ -471,12 +828,11 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
 
   private void assertLookupMatchesCopy(SQLSelectStatement statement, InternalExecutionPlan cold,
       String key, List<String> expected) {
-    var run = statement.createExecutionPlan(context(session, key, 1), false);
-    assertEquals(SharedLookupPlan.class, run.getClass());
     var copy = cold.copy(context(session, key, 1));
     assertEquals(SelectExecutionPlan.class, copy.getClass());
-    try (var actual = new LocalResultSet(session, run);
+    try (var actual = startObservedStringLookup(statement, cold, key);
         var ordinary = new LocalResultSet(session, copy)) {
+      assertEquals(SharedLookupPlan.class, actual.getInternalExecutionPlan().getClass());
       var observed = observe(ordinary);
       assertEquals(expected, observed.stream().map(RowObservation::code).toList());
       assertEquals(observed, observe(actual));
@@ -531,8 +887,11 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
   public void twoSessionThreadsUseOneTemplateAndKeepTheirParametersPrivate() throws Exception {
     var statement = parse(LOOKUP);
     session.begin();
-    statement.createExecutionPlan(context(session, "a", 1), false).close();
+    var cold = publishObservedPlan(statement, context(session, "a", 1));
+    var index = sourceIndex(cold);
+    cold.close();
     session.rollback();
+    resetIndexObservation(index);
     var ready = new CountDownLatch(2);
     try (var workers = Executors.newFixedThreadPool(2)) {
       var first = workers.submit(() -> parallelRun(statement, ready, "a"));
@@ -540,6 +899,13 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
       assertSame(first.get(20, TimeUnit.SECONDS), second.get(20, TimeUnit.SECONDS));
       workers.shutdown();
       assertTrue("both workers terminated", workers.awaitTermination(5, TimeUnit.SECONDS));
+      // Each worker starts one scalar lookup (one read) and one ordinary copy (two reads).
+      verify(index, times(6)).getDefinition();
+      var callers = indexReadCallers(index);
+      assertEquals("index reads across both sessions", 4, callers.size());
+      assertEquals("scalar reads", 2,
+          Collections.frequency(callers, FetchFromIndexStep.SharedEqualityStep.class));
+      assertEquals("general reads", 2, Collections.frequency(callers, FetchFromIndexStep.class));
     } finally {
       session.activateOnCurrentThread();
     }
@@ -880,6 +1246,7 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
     fields(ExecutionStep.class);
     fields(AbstractExecutionStep.class, "ctx prev next profilingEnabled alreadyClosed");
     fields(FetchFromIndexStep.class, "desc orderAsc beforeRangeLookup nullsFirst");
+    fields(FetchFromIndexStep.SharedEqualityStep.class, "operand");
     fields(IndexSearchDescriptor.class,
         "index keyCondition additionalRangeCondition remainingCondition");
     fields(GetValueFromIndexEntryStep.class, "filterCollectionIds");

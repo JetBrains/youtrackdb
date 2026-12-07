@@ -1,9 +1,14 @@
 package com.jetbrains.youtrackdb.internal.core.sql.executor;
 
+import static com.jetbrains.youtrackdb.internal.core.sql.executor.SharedLookupPlanTest.assertIndexReadCaller;
+import static com.jetbrains.youtrackdb.internal.core.sql.executor.SharedLookupPlanTest.publishObservedPlan;
+import static com.jetbrains.youtrackdb.internal.core.sql.executor.SharedLookupPlanTest.resetIndexObservation;
+import static com.jetbrains.youtrackdb.internal.core.sql.executor.SharedLookupPlanTest.sourceIndex;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.verify;
 
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.internal.BaseMemoryInternalDatabase;
@@ -109,7 +114,7 @@ public class SharedLookupSecurityTest extends BaseMemoryInternalDatabase {
         publisher.begin();
         var statement = (SQLSelectStatement) SQLEngine.parse(SQL, publisher);
         // Plan without pulling rows. A publisher does not need permission to read this row.
-        var cold = statement.createExecutionPlan(context(publisher), false);
+        var cold = publishObservedPlan(statement, context(publisher));
         try (AutoCloseable close = cold::close) {
           assertEquals(SelectExecutionPlan.class, cold.getClass());
           assertTrue(cache.contains(SQL));
@@ -128,7 +133,12 @@ public class SharedLookupSecurityTest extends BaseMemoryInternalDatabase {
             var hits = cache.getHits();
             var shared = statement.createExecutionPlan(context(runner), false);
             assertEquals(hits + 1, cache.getHits());
-            assertEquals(ordinary, observe(runner, shared, SharedLookupPlan.class));
+            var index = sourceIndex(cold);
+            resetIndexObservation(index);
+            var actual = observe(runner, shared, SharedLookupPlan.class);
+            verify(index).getDefinition();
+            assertIndexReadCaller(index, FetchFromIndexStep.SharedEqualityStep.class);
+            assertEquals(ordinary, actual);
           } finally {
             runner.rollback();
             publisher.activateOnCurrentThread();

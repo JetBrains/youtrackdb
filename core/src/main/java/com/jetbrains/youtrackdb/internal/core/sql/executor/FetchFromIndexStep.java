@@ -37,6 +37,7 @@ import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLExpression;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLGeOperator;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLGtOperator;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLInCondition;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLInputParameter;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLeOperator;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLtOperator;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLValueExpression;
@@ -194,6 +195,95 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
           }
         };
     return new MultipleExecutionStream(res);
+  }
+
+  /** Source used only in the detached shared lookup chain. */
+  static final class SharedEqualityStep extends FetchFromIndexStep {
+
+    // Either a decoded literal or a detached parameter that uses the normal binding rule.
+    private final Object operand;
+
+    SharedEqualityStep(IndexSearchDescriptor descriptor, Object operand) {
+      super(descriptor, true, null, false);
+      this.operand = operand;
+    }
+
+    @Override
+    public ExecutionStream internalStart(CommandContext ctx) {
+      var session = ctx.getDatabaseSession();
+      var tx = session.getTransactionInternal();
+      tx.preProcessRecordsAndExecuteCallCallbacks();
+
+      var streams = prepare(ctx);
+      // Keep the ordinary source untouched. Use the same pull and close protocol here.
+      return new MultipleExecutionStream(new ExecutionStreamProducer() {
+        private final Iterator<Stream<RawPair<Object, RID>>> iter = streams.iterator();
+
+        @Override
+        public ExecutionStream next(CommandContext ctx) {
+          var stream = iter.next();
+          return ExecutionStream.resultIterator(stream.map(entry -> {
+            tx.preProcessRecordsAndExecuteCallCallbacks();
+            return readResult(ctx, entry);
+          }).iterator()).onClose(closeCtx -> stream.close());
+        }
+
+        @Override
+        public boolean hasNext(CommandContext ctx) {
+          tx.preProcessRecordsAndExecuteCallCallbacks();
+          return iter.hasNext();
+        }
+
+        @Override
+        public void close(CommandContext ctx) {
+          while (iter.hasNext()) {
+            iter.next().close();
+          }
+        }
+      });
+    }
+
+    private List<Stream<RawPair<Object, RID>>> prepare(CommandContext ctx) {
+      var index = desc.getIndex();
+      var definition = index.getDefinition();
+      if (definition == null) {
+        return List.of();
+      }
+      var value = operand instanceof SQLInputParameter parameter
+          ? parameter.getValue(ctx.getInputParameters()) : operand;
+      var callback = ((FetchFromIndexStep) this).beforeRangeLookup;
+      if (!(value instanceof String string)) {
+        // Do not reuse the value read for the choice. General preparation evaluates its bounds.
+        return FetchFromIndexStep.init(desc, true, true, ctx, callback);
+      }
+
+      var session = ctx.getDatabaseSession();
+      var transaction = session.getActiveTransaction();
+      Object converted;
+      try {
+        converted = convertToIndexDefinitionTypes(session, desc.getKeyCondition(), string,
+            definition.getTypes());
+      } catch (Exception e) {
+        // General preparation skips a scalar combination when its type conversion fails.
+        return List.of();
+      }
+
+      var key = toBetweenIndexKey(transaction, definition, converted);
+      // Let the index collate the full logical key and shorten its lower bound.
+      callback.run();
+      var stream = key == null
+          ? getStreamForNullKey(session, index, true)
+          : index.streamEntriesBetween(session, key, true, key, true, true);
+      if (stream == null) {
+        return List.of();
+      }
+      try {
+        return List.of(stream);
+      } catch (RuntimeException | Error e) {
+        closeSuppressing(stream, e);
+        throw e;
+      }
+    }
   }
 
   protected Result readResult(CommandContext ctx, RawPair<Object, RID> nextEntry) {

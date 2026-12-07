@@ -240,20 +240,26 @@ A cached plan for a detached known-endpoint check can choose a different branch 
 The wrapper chooses before either branch emits a row (`KnownEndpointExistsStep.internalStart()`).
 [Chapter 13](13-hash-joins.md#finding-sources-from-a-known-endpoint) explains its costs and bounded discovery.
 
-### Concurrent sharing and the copy-on-read contract
+### Concurrent sharing and plan copies
 
 A `SelectExecutionPlan` contains mutable state — the execution context, iterator
 positions, the prefetch lists — that changes as each call to `next()` drives the pipeline
 forward. Sharing a single live plan across threads would cause data races. The cache avoids
 this by never handing out the stored object directly.
 
-On the *write* path, `YqlExecutionPlanCache.putInternal()` copies the assembled plan
-with `InternalExecutionPlan.copy()`. It closes the copy before storing it as a template
-(`core/src/main/java/com/jetbrains/youtrackdb/internal/core/sql/parser/YqlExecutionPlanCache.java:124–132`).
+For plans that use copy-on-read, `YqlExecutionPlanCache.putInternal()` stores a closed
+copy of the assembled plan. On a cache hit, `getInternal()` copies that template with
+the caller's `CommandContext`. Concurrent sessions use separate plan copies.
 
-On the *read* path, `getInternal()` calls `result.plan().copy(ctx)` on the stored template
-(`YqlExecutionPlanCache.java:178–184`). The caller receives an independent copy with its
-own `CommandContext`. Concurrent sessions use separate plan copies.
+A simple `SELECT` can instead run on a shared chain that stores no session or run context.
+The shared path requires a class lookup without a projection. The filter must compare one
+string property to a parameter or string literal for equality. The property must have its
+own unique index. The query can include a LIMIT.
+
+On each start, the source prepares one key if the value is a non-null string. Other values use
+general range preparation. The source reads the index range unless both bounds are null.
+For two null bounds, it reads the entries for the null key. The row filter checks equality
+against the records returned by either read.
 
 The deep-copy on planner entry (Chapter 4's AST copy) and the copy-on-read here serve
 complementary purposes: the AST copy protects the statement cache from planner mutation.
@@ -319,10 +325,9 @@ The configuration knobs mentioned here are collected in Table 17.2 of Chapter 17
 
 ### A third cache — results, not plans
 
-Both caches so far are *compile-phase*: `YqlStatementCache` skips the parser,
-`YqlExecutionPlanCache` skips the eight planning phases. Neither touches execution. Once a
-caller holds a plan, running it — pulling rows through every step, scanning storage,
-filtering, projecting — happens in full, every time.
+`YqlStatementCache` skips the parser. `YqlExecutionPlanCache` skips the planning
+phases. Neither cache stores query results. A plan cache hit reuses the plan for the
+current execution.
 
 Consider a transaction that issues the same query twice:
 
