@@ -158,7 +158,7 @@ Successful checks do no counter work. Samples are weakly consistent while reader
 | `STAMP` | Zero acquisition stamp, or invalid stamp at scope validation or zero-copy result extraction |
 | `EPOCH` | Fallback apply active at capture, fallback entered before final validation, or nested attempt in a different epoch domain |
 | `COORDINATES` | Looked-up frame has unassigned coordinates or belongs to another page |
-| `LOOKUP_MISS` | Missing shared entry/frame, out-of-range pinned load, or pinned load returning no page |
+| `LOOKUP_MISS` | Entry has no usable frame, a miss cannot start a load, or a load returns no page |
 | `LOCAL_CHANGES` | Transaction-private changes prohibit reading shared contents |
 | `FRAME_IDENTITY` | Recorded entry is dead, has no pointer, or no longer owns the recorded frame |
 | `LOAD` | Repeatable pinned-load exception or otherwise uncounted nested computation failure |

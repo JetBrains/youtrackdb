@@ -39,6 +39,13 @@ public enum GlobalConfiguration {
       Boolean.class,
       false),
 
+  ENVIRONMENT_HOST_CONTROLS_PROCESS_EXIT(
+      "youtrackdb.environment.hostControlsProcessExit",
+      "Leaves signal handling and process exit to the host program."
+          + " The engine installs no signal handlers or shutdown hook.",
+      Boolean.class,
+      false),
+
   ENVIRONMENT_LOCK_MANAGER_CONCURRENCY_LEVEL(
       "youtrackdb.environment.lock.concurrency.level",
       "Concurrency level of lock manager",
@@ -253,6 +260,13 @@ public enum GlobalConfiguration {
       "Limit of size of atomic operations table after which compaction will be triggered on",
       Integer.class,
       10_000),
+
+  STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS(
+      "youtrackdb.storage.mergeConcurrentEdgeAdditions",
+      "Allows concurrent transactions to add edges to the same vertex at commit. "
+          + "Each storage reads this setting when it opens. The database does not store it.",
+      Boolean.class,
+      true),
 
   STORAGE_CALL_FSYNC(
       "youtrackdb.storage.callFsync",

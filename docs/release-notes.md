@@ -5,6 +5,38 @@ between your current version and your target version.
 
 ## Unreleased
 
+### Concurrent edge additions merge by default
+
+A transaction can fail if it tries to write a record based on an older version than
+the current one. This failure is a version conflict. Concurrent edge additions to the
+same existing vertex can now merge instead. See the
+[merge conditions](getting-started.md#9-transactions).
+
+The `youtrackdb.storage.mergeConcurrentEdgeAdditions` setting defaults to `true`.
+YouTrackDB reads it when it opens or creates the database storage. Opening another session on
+already open storage does not change the value. YouTrackDB does not save the value.
+`ALTER DATABASE` cannot change it.
+
+Set the option to `false` to keep version conflicts for concurrent edge additions:
+
+- For embedded use, create a `BaseConfiguration` from Apache Commons Configuration.
+  Call `configuration.setProperty("youtrackdb.storage.mergeConcurrentEdgeAdditions", false)`.
+  Pass it to `YourTracks.instance(path, configuration)` when you create the manager,
+  before it opens or creates the database. If a manager is already open for that path,
+  `YourTracks.instance` reuses it and ignores the new configuration.
+  Set the value before the manager creates any in-memory database. Closing the manager
+  deletes its in-memory databases.
+- For a server, set the key to `false` in the `properties` map in `youtrackdb-server.yaml`.
+- To set the default for the Java process, use
+  `-Dyoutrackdb.storage.mergeConcurrentEdgeAdditions=false` on the Java command line.
+  An explicit value in the embedded or server configuration takes precedence.
+
+With merging enabled, two transactions can read the same edge count and both add an edge.
+Code might rely on a version conflict to enforce a count limit or to assign the next position
+from the count. Set the option to `false` if the code relies on that conflict.
+A merge still respects schema size limits on each link bag. Each limit covers edges of one
+class in one direction.
+
 ### Storage defaults to 4 KB pages
 
 A process with no page-size setting uses 4-kilobyte (KB) pages.

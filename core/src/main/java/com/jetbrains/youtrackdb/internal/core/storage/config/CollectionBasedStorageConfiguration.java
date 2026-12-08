@@ -1065,10 +1065,13 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     totalSize += contextSize.length;
     entries.add(contextSize);
 
-    IntegerSerializer.serializeNative(configuration.getContextSize(), contextSize, 0);
-
+    int storedCount = 0;
     for (final var k : configuration.getContextKeys()) {
       final var cfg = GlobalConfiguration.findByKey(k);
+      if (cfg == GlobalConfiguration.STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS) {
+        continue;
+      }
+      storedCount++;
       final var key = serializeStringValue(k);
       totalSize += key.length;
       entries.add(key);
@@ -1090,6 +1093,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       }
     }
 
+    IntegerSerializer.serializeNative(storedCount, contextSize, 0);
     final var property = mergeBinaryEntries(totalSize, entries);
     storeProperty(
         atomicOperation, CONFIGURATION_PROPERTY, property, CONFIGURATION_PROPERTY_VERSION);
@@ -1115,6 +1119,9 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       pos += getSerializedStringSize(property, pos);
 
       final var cfg = GlobalConfiguration.findByKey(key);
+      if (cfg == GlobalConfiguration.STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS) {
+        continue;
+      }
       if (cfg != null) {
         if (value != null) {
           if (cfg.getType().isEnum()) {

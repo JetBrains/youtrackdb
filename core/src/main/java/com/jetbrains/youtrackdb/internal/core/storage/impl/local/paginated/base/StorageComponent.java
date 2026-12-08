@@ -43,6 +43,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.CacheEntryChanges;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Objects;
@@ -660,14 +661,12 @@ public abstract class StorageComponent extends SharedResourceAbstract {
   }
 
   /**
-   * Performs an optimistic cache lookup: returns a {@link PageView} for the given page
-   * without CAS-based pinning. The caller must read data from the PageView's buffer and
-   * validate cached-frame identity and the stamp afterward (via
+   * Returns an optimistic {@link PageView} without pinning a cache hit.
+   * On a miss during an attempt, a supporting cache can load an existing page.
+   * The load releases its temporary pin before returning the view.
+   * After reading the buffer, validate its cached-frame identity and stamp with
    * {@link OptimisticReadScope#validateOrThrow()} or
-   * {@link OptimisticReadScope#validateLastOrThrow()}).
-   *
-   * <p>Throws {@link OptimisticReadFailedException} on cache miss, stamp == 0 (exclusive
-   * lock held), or coordinate mismatch (frame reused for a different page).
+   * {@link OptimisticReadScope#validateLastOrThrow()}.
    *
    * @param atomicOperation the current atomic operation (provides the scope)
    * @param fileId          the file ID of the page
@@ -693,10 +692,26 @@ public abstract class StorageComponent extends SharedResourceAbstract {
           .failure(OptimisticReadFailureCounters.Cause.LOCAL_CHANGES);
     }
 
-    final var buffer = recordOptimisticPage(scope, fileId, pageIndex);
-    int recorded = scope.count() - 1;
-    final var frame = scope.getFrame(recorded);
-    return new PageView(buffer, frame, scope.getStamp(recorded), scope.getEntry(recorded));
+    final var entry = readCache.getCacheEntryOptimistic(fileId, pageIndex);
+    // Outside an attempt the transaction load can grow the file.
+    if (entry == null && scope.isAttemptActive() && readCache.supportsOptimisticReads()) {
+      return loadMissingPageOptimistic(atomicOperation, scope, fileId, pageIndex);
+    }
+    final var pointer = entry == null ? null : entry.getCachePointer();
+    final PageFrame frame = pointer == null ? null : pointer.getPageFrame();
+    if (frame == null) {
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.LOOKUP_MISS);
+    }
+
+    final long stamp = frame.tryOptimisticRead();
+    if (stamp == 0) {
+      // Exclusive lock is held — cannot read optimistically
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.STAMP);
+    }
+
+    checkPageCoordinates(frame, fileId, pageIndex);
+    scope.record(frame, stamp, entry);
+    return new PageView(frame.getBuffer(), frame, stamp, entry);
   }
 
   /** Records an unpinned page and returns its buffer. The caller checks local page changes. */
@@ -716,24 +731,54 @@ public abstract class StorageComponent extends SharedResourceAbstract {
       throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.STAMP);
     }
 
-    // Verify coordinates match to detect frame reuse (frame may have been
-    // recycled for a different page between the CHM lookup and stamp acquisition)
-    if (frame.getFileId() != fileId || frame.getPageIndex() != (int) pageIndex) {
-      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.COORDINATES);
-    }
-
+    checkPageCoordinates(frame, fileId, pageIndex);
     scope.record(frame, stamp, entry);
     return frame.getBuffer();
   }
 
+  private PageView loadMissingPageOptimistic(
+      AtomicOperation operation, OptimisticReadScope scope, long fileId, long pageIndex) {
+    final CacheEntry entry;
+    try {
+      entry = operation.loadPageForRead(fileId, pageIndex);
+    } catch (IOException e) {
+      scope.fail(OptimisticReadFailureCounters.Cause.LOAD);
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+    if (entry == null) {
+      // The transaction or cache already marked the attempt.
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+
+    try {
+      if (entry instanceof CacheEntryChanges) {
+        throw OptimisticReadFailureCounters
+            .failure(OptimisticReadFailureCounters.Cause.LOCAL_CHANGES);
+      }
+      // Reuse the identity and stamp that the scoped load recorded while pinned.
+      final int last = scope.count() - 1;
+      final var frame = scope.getFrame(last);
+      checkPageCoordinates(frame, fileId, pageIndex);
+      return new PageView(frame.getBuffer(), frame, scope.getStamp(last), entry);
+    } finally {
+      operation.releasePageFromRead(entry);
+    }
+  }
+
+  private static void checkPageCoordinates(PageFrame frame, long fileId, long pageIndex) {
+    // A frame can move after a lookup. A load can normalize the file ID.
+    if (frame.getFileId() != fileId || frame.getPageIndex() != (int) pageIndex) {
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.COORDINATES);
+    }
+  }
+
   /**
-   * Executes a read operation using the optimistic (no-CAS) path, falling back to the
-   * CAS-pinned path if validation fails.
+   * Tries an optimistic read before taking the component's shared lock.
    *
-   * <p>The optimistic lambda reads data without pinning pages. Writers and frame-pool reuse
-   * invalidate stamps. Final validation also checks cached-frame identity, because eviction
-   * alone need not invalidate stamps. If validation fails, the pinned lambda runs instead
-   * under the component's shared lock.
+   * <p>Optimistic lookups do not pin cache hits. Loads pin pages while recording their stamps.
+   * Writers and frame-pool reuse invalidate stamps. Final validation also checks cached-frame
+   * identity because eviction alone need not invalidate stamps. If validation rejects the read,
+   * the pinned lambda runs under the component's shared lock.
    *
    * <p>A shared-cache load failure that a locked hit cannot repeat is kept in the scope.
    * Loads then return no page and validation signals a failed attempt. Only the outermost

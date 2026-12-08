@@ -3160,6 +3160,8 @@ public class DiskStorage extends AbstractStorage {
       // carries the restore-in-progress lifecycle state. The call serves an in-place restore
       // into an already active storage, which only a test performs today.
       beginLineageReplacement();
+      // Keep the target's open-time setting. No proof survives a lineage replacement.
+      clearPureAdditionRanges();
       var result = preprocessingIncrementalRestore();
       for (var ibuFilePair : chain.units()) {
         var ibuPath = ibuFilePair.left();

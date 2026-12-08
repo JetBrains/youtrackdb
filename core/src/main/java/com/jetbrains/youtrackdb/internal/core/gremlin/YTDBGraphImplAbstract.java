@@ -279,6 +279,7 @@ public abstract class YTDBGraphImplAbstract implements YTDBGraphInternal {
     }
 
     var tx = tx();
+    tx.checkCommitOutcomeListenerAccess();
 
     // When the transaction is open, use the cached parse path (statement cache +
     // originalStatement set for execution plan cache). Without one, fall back to uncached parse.
@@ -453,6 +454,11 @@ public abstract class YTDBGraphImplAbstract implements YTDBGraphInternal {
 
     threadLocalState.sessionEmbedded = currentSession;
     return currentSession;
+  }
+
+  @Nullable DatabaseSessionEmbedded cachedSession(YTDBTransaction caller) {
+    var scope = currentScope();
+    return scope.transaction == caller ? scope.sessionEmbedded : null;
   }
 
   ThreadLocalState currentScope() {
