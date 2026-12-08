@@ -1,6 +1,7 @@
 package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndMatchRequest;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLPositionalParameter;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -63,6 +64,8 @@ class GremlinShapeEncoder {
 
   List<NativeHasOperands> nativeOperands;
   boolean orderedExpandAbsent;
+  // Set while emitting a requested shape, before harvesting its RID binding.
+  @Nullable FixedEndMatchRequest fixedEndRequest;
   int propertyMapBulkingCapacity;
 
   GremlinShapeExtractor.Extraction extraction() {

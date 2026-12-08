@@ -3,6 +3,7 @@ package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.lambda.RecordIdSortKeyTraversal;
 import com.jetbrains.youtrackdb.internal.core.sql.ResolvedOrderByNullsPlacement;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndMatchRequest;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -137,6 +138,10 @@ final class GremlinShapeExtractor {
     @Override
     public GremlinShapeKey key() {
       return key == null ? encoder.compactKey() : key;
+    }
+
+    @Nullable FixedEndMatchRequest fixedEndRequest() {
+      return encoder == null ? null : encoder.fixedEndRequest;
     }
 
     int runtimeRidSlot() {

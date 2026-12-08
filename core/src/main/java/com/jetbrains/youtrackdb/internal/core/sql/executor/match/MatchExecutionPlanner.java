@@ -339,6 +339,7 @@ public class MatchExecutionPlanner {
 
   /** Value-free direct sources are present only on the non-SQL input path. */
   private Map<String, RuntimeRidStart> runtimeRidStarts = Map.of();
+  @Nullable private FixedEndMatchRequest fixedEndRequest;
 
   /**
    * The subset of {@link #aliasPinnedRids} keys this planner promoted out of a static
@@ -618,6 +619,12 @@ public class MatchExecutionPlanner {
     this.returnPathElements = inputs.returnPathElements();
   }
 
+  /** Builds fresh planner inputs for a closed request without binding the parent. */
+  public MatchExecutionPlanner(@Nonnull FixedEndMatchRequest request) {
+    this(request.plannerInputs());
+    this.fixedEndRequest = request;
+  }
+
   /**
    * Builds the complete physical execution plan for this `MATCH` query.
    *
@@ -636,7 +643,8 @@ public class MatchExecutionPlanner {
    */
   public InternalExecutionPlan createExecutionPlan(
       CommandContext context, boolean enableProfiling, boolean useCache) {
-    return createExecutionPlan(context, enableProfiling, useCache, false);
+    return createExecutionPlan(context, enableProfiling, useCache && fixedEndRequest == null,
+        fixedEndRequest != null);
   }
 
   /** Request a fixed-end build. A FORWARD BUILD step in the plan confirms selection. */
@@ -703,6 +711,9 @@ public class MatchExecutionPlanner {
 
     var result = new SelectExecutionPlan(context);
     var forwardBuild = requestForward ? planForwardBuild(context, enableProfiling) : null;
+    if (fixedEndRequest != null && forwardBuild == null) {
+      throw new FixedEndPlanningException();
+    }
 
     // Shared count short-circuit (SELECT + MATCH): single-node count(*) with no edges/filters
     // becomes CountFromClassStep before the MATCH scan pipeline is built.
@@ -1443,6 +1454,23 @@ public class MatchExecutionPlanner {
     }
   }
 
+  private static boolean hasVertexClasses(CommandContext context, FixedEndMatchRequest request) {
+    // Use the planning session's schema so private builds see transaction-local classes.
+    // A non-vertex candidate cannot cross the Gremlin vertex boundary.
+    var schema = context.getDatabaseSession().getMetadata().getImmutableSchemaSnapshot();
+    var candidate = schema.getClass(request.candidateClass());
+    if (candidate == null || !candidate.isVertexType()) {
+      return false;
+    }
+    for (var hop : request.hops()) {
+      var reached = schema.getClass(hop.nodeClass());
+      if (reached == null || !reached.isVertexType()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   @Nullable private HashJoinMatchStep planForwardBuild(CommandContext context, boolean profiling) {
     // A LIMIT can stop before opening its predecessor.
     // Require a single NOT check to preserve the order of eager work.
@@ -1467,20 +1495,26 @@ public class MatchExecutionPlanner {
       nodes.add(item.getFilter());
     }
     var fixed = nodes.getLast();
-    if (nodes.size() < 2 || fixed == null || fixed.getRid(context) == null
-        || !fixed.getRid(context).toString().matches("#-?\\d+:-?\\d+")) {
+    if (nodes.size() < 2 || fixed == null) {
+      return null;
+    }
+    var literalRid = fixed.getRid(context);
+    if (fixedEndRequest == null
+        ? literalRid == null || !literalRid.toString().matches("#-?\\d+:-?\\d+")
+        : literalRid != null || !hasVertexClasses(context, fixedEndRequest)) {
       return null;
     }
 
     var aliases = new HashSet<String>();
     for (var node : nodes) {
-      if (node == null || !aliases.add(node.getAlias()) || node.isOptional()
+      var alias = node == null ? null : node.getAlias();
+      if (node == null || !aliases.add(alias) || node.isOptional()
           || node.getWhileCondition() != null || node.getMaxDepth() != null
           || node.getDepthAlias() != null || node.getPathAlias() != null
           || node.getCollectionName(context) != null
           || !DetachedCheckReadSet.forwardFilter(node.getFilter())
           || (node != fixed && node.getRid(context) != null)
-          || (node != origin && pattern.aliasToNode.containsKey(node.getAlias()))) {
+          || (node != origin && pattern.aliasToNode.containsKey(alias))) {
         return null;
       }
     }
@@ -1500,8 +1534,12 @@ public class MatchExecutionPlanner {
     }
 
     var source = new SelectExecutionPlan(context);
-    var rid = fixed.getRid(context).toRecordId((Result) null, context);
-    source.chain(new FetchFromRidsStep(List.of(rid), context, profiling));
+    if (fixedEndRequest == null) {
+      var rid = literalRid.toRecordId((Result) null, context);
+      source.chain(new FetchFromRidsStep(List.of(rid), context, profiling));
+    } else {
+      source.chain(new RuntimeFixedEndFetchStep(fixedEndRequest.slot(), context, profiling));
+    }
     var fixedClass = fixed.getClassName(context);
     if (fixedClass != null) {
       source.chain(new FilterByClassStep(new SQLIdentifier(fixedClass), context, profiling));
