@@ -8,26 +8,40 @@ import org.junit.Test;
 
 public class StorageFormatTest {
 
-  /** Exactly layouts 29 and 30 describe admitted images. */
+  /** Exactly layouts 29, 30 and 31 describe admitted images. */
   @Test
   public void supportedStoredLayoutsResolveExactly() {
     assertThat(StorageFormat.resolve(29)).isSameAs(StorageFormat.LAYOUT_29);
     assertThat(StorageFormat.resolve(29).layoutVersion()).isEqualTo(29);
     assertThat(StorageFormat.resolve(30)).isSameAs(StorageFormat.LAYOUT_30);
     assertThat(StorageFormat.resolve(30).layoutVersion()).isEqualTo(30);
+    assertThat(StorageFormat.resolve(31)).isSameAs(StorageFormat.LAYOUT_31);
+    assertThat(StorageFormat.resolve(31).layoutVersion()).isEqualTo(31);
     assertThat(StorageFormat.resolve(29)).isNotSameAs(StorageFormat.resolve(30));
   }
 
-  /** Both supported descriptors have independent persisted discriminators. */
+  /** All admitted layouts have distinct persisted values. */
   @Test
-  public void supportedSetContainsOnlyLayouts29And30() {
+  public void supportedSetContainsOnlyLayouts29Through31() {
     assertThat(StorageFormat.values())
-        .containsExactlyInAnyOrder(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30);
+        .containsExactlyInAnyOrder(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30,
+            StorageFormat.LAYOUT_31);
     assertThat(StorageFormat.values()).extracting(StorageFormat::layoutVersion)
-        .containsExactlyInAnyOrder(29, 30);
+        .containsExactlyInAnyOrder(29, 30, 31);
   }
 
-  /** Ordinary creation uses layout 29 even though this build also supports layout 30. */
+  /** Backup admission accepts 29 and 30 and refuses the on-disk-only layout 31. */
+  @Test
+  public void backupAdmissionRefusesLayout31() {
+    assertThat(StorageFormat.resolveBackupLayout(29)).isSameAs(StorageFormat.LAYOUT_29);
+    assertThat(StorageFormat.resolveBackupLayout(30)).isSameAs(StorageFormat.LAYOUT_30);
+    assertThatThrownBy(() -> StorageFormat.resolveBackupLayout(31))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessage("Unsupported storage layout version: 31."
+            + " This build supports storage layout versions 29 and 30 only.");
+  }
+
+  /** Ordinary creation uses layout 29 even though this build also opens layouts 30 and 31. */
   @Test
   public void productionDefaultUsesLayout29() {
     assertThat(StorageFormat.productionDefault()).isSameAs(StorageFormat.resolve(29));
@@ -43,7 +57,6 @@ public class StorageFormatTest {
       assertUnsupported(version);
     }
     assertUnsupported(Integer.MIN_VALUE);
-    assertUnsupported(31);
     assertUnsupported(32);
     assertUnsupported(Integer.MAX_VALUE);
   }
@@ -52,9 +65,9 @@ public class StorageFormatTest {
     var guidance = version >= 25 && version <= 28
         ? ". Export the database with the older YouTrackDB version."
             + " Import that export with the new YouTrackDB version."
-        : version > 30
+        : version > 31
             ? ". A newer YouTrackDB version created this database. Open it with that version."
-            : ". This build supports storage layout versions 29 and 30 only.";
+            : ". This build supports storage layout versions 29, 30 and 31 only.";
     assertThatThrownBy(() -> StorageFormat.resolve(version))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessage("Unsupported storage layout version: " + version + guidance);
@@ -75,7 +88,7 @@ public class StorageFormatTest {
   /** Newer layouts explain their origin, including the largest stored integer. */
   @Test
   public void newerLayoutsNameTheCreatingVersion() {
-    for (var version : new int[] {31, 99, Integer.MAX_VALUE}) {
+    for (var version : new int[] {32, 99, Integer.MAX_VALUE}) {
       assertThatThrownBy(() -> StorageFormat.resolve(version))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Unsupported storage layout version: " + version
@@ -103,7 +116,7 @@ public class StorageFormatTest {
       assertThatThrownBy(() -> StorageFormat.resolve(version))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessage("Unsupported storage layout version: " + version
-              + ". This build supports storage layout versions 29 and 30 only.");
+              + ". This build supports storage layout versions 29, 30 and 31 only.");
     }
   }
 }

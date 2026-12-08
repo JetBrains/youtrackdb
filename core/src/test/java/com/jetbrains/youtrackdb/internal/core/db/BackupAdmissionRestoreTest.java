@@ -763,7 +763,7 @@ public class BackupAdmissionRestoreTest {
   private static void assertLayout31Refusal(UnsupportedBackupException refusal) {
     assertTrue(refusal.getMessage(), refusal.getMessage().contains(
         "Unsupported storage layout version: 31."
-            + " A newer YouTrackDB version created this database. Open it with that version."));
+            + " This build supports storage layout versions 29 and 30 only."));
   }
 
   /** Old-layout units give export/import guidance, keep their bytes and create no target. */

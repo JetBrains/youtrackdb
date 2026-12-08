@@ -1,13 +1,16 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated;
 
+import javax.annotation.Nullable;
+
 /**
  * The on-disk storage layout understood by this build.
  *
  * <p>A storage layout version identifies the organization of database files. This type owns
  * layout admission and its operator guidance. It exposes no user-selectable storage option.
+ * Layouts 30 and 31 are test-only. In this version, layout 31 behaves like layout 30.
  */
 public enum StorageFormat {
-  LAYOUT_29(29), LAYOUT_30(30);
+  LAYOUT_29(29), LAYOUT_30(30), LAYOUT_31(31);
 
   private final int layoutVersion;
 
@@ -18,6 +21,11 @@ public enum StorageFormat {
   /** Returns the persisted storage-layout value for this descriptor. */
   public int layoutVersion() {
     return layoutVersion;
+  }
+
+  /** Returns whether the layout addresses component page files by owner identity. */
+  public static boolean usesIdentityOwnedPageFiles(@Nullable StorageFormat format) {
+    return format == LAYOUT_30 || format == LAYOUT_31;
   }
 
   /** Returns the layout for ordinary new databases. */
@@ -46,7 +54,8 @@ public enum StorageFormat {
     return switch (layoutVersion) {
       case 29 -> LAYOUT_29;
       case 30 -> LAYOUT_30;
-      default -> throw unsupportedLayout(layoutVersion);
+      case 31 -> LAYOUT_31;
+      default -> throw unsupportedLayout(layoutVersion, "29, 30 and 31");
     };
   }
 
@@ -59,17 +68,18 @@ public enum StorageFormat {
     return switch (layoutVersion) {
       case 29 -> LAYOUT_29;
       case 30 -> LAYOUT_30;
-      default -> throw unsupportedLayout(layoutVersion);
+      default -> throw unsupportedLayout(layoutVersion, "29 and 30");
     };
   }
 
-  private static IllegalArgumentException unsupportedLayout(int layoutVersion) {
+  private static IllegalArgumentException unsupportedLayout(int layoutVersion,
+      String supportedLayouts) {
     var guidance = switch (layoutVersion) {
       case 25, 26, 27, 28 -> ". Export the database with the older YouTrackDB version."
           + " Import that export with the new YouTrackDB version.";
-      default -> layoutVersion > 30
+      default -> layoutVersion > LAYOUT_31.layoutVersion()
           ? ". A newer YouTrackDB version created this database. Open it with that version."
-          : ". This build supports storage layout versions 29 and 30 only.";
+          : ". This build supports storage layout versions " + supportedLayouts + " only.";
     };
     return new IllegalArgumentException("Unsupported storage layout version: " + layoutVersion
         + guidance);

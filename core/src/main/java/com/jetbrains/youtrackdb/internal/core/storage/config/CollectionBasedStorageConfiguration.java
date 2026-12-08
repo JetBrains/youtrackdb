@@ -198,7 +198,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
 
   /** Presence uses the admitted layout and validates the fixed data identity before opening. */
   public static boolean exists(AbstractStorage storage, AtomicOperation operation) {
-    if (storage.getStorageFormat() != StorageFormat.LAYOUT_30) {
+    if (!StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       return exists(storage.getWriteCache());
     }
     var identity = new PageFileIdentity(PageFileRole.CONFIG_DATA,
@@ -208,7 +208,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   }
 
   public CollectionBasedStorageConfiguration(final AbstractStorage storage) {
-    if (storage.getStorageFormat() == StorageFormat.LAYOUT_30) {
+    if (StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       collection = new PaginatedCollectionV2(COMPONENT_NAME, DATA_FILE_EXTENSION,
           MAP_FILE_EXTENSION, FREE_MAP_FILE_EXTENSION, DIRTY_PAGE_FILE_EXTENSION, storage,
           new PageFileIdentity(PageFileRole.CONFIG_DATA,
@@ -342,7 +342,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       // error against a layout these binaries cannot know.
       checkStorageLayoutVersionConsistency();
 
-      if (storage.getStorageFormat() == StorageFormat.LAYOUT_30) {
+      if (StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
         for (var kind : PageFileKind.values()) {
           readComponentIdCounter(kind, atomicOperation);
         }
@@ -1576,8 +1576,9 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   }
 
   private String componentIdCounterKey(PageFileKind kind) {
-    if (storage.getStorageFormat() != StorageFormat.LAYOUT_30) {
-      throw new StorageException(storage.getName(), "Component counters require storage layout 30");
+    if (!StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
+      throw new StorageException(storage.getName(),
+          "Component counters require storage layout 30 or 31");
     }
     return switch (kind) {
       case COLLECTION -> "collectionComponentIdCounter";
@@ -1679,7 +1680,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       StorageCollectionConfiguration config, CollectionNameCheck checked) {
     lock.writeLock().lock();
     try {
-      final var indexed = storage.getStorageFormat() == StorageFormat.LAYOUT_30;
+      final var indexed = StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat());
       if (indexed && (checked == null || checked.operation != atomicOperation
           || checked.owner != config.id()
           || !checked.destination.equals(CollectionNameKey.normalize(config.name())))) {
@@ -1799,12 +1800,12 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   }
 
   /**
-   * Finds a stored owner without the cache. Layout 30 requires storage state protection and reads
-   * current metadata plus this operation's changes. Layout 29 retains snapshot visibility.
+   * Finds a stored owner without the cache. Layouts 30 and 31 require storage state protection
+   * and read current metadata plus this operation's changes. Layout 29 uses snapshot visibility.
    */
   @Nullable public StoragePaginatedCollectionConfiguration readCollectionByName(
       String normalizedName, AtomicOperation atomicOperation) {
-    if (storage.getStorageFormat() != StorageFormat.LAYOUT_30) {
+    if (!StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       return readCollections(atomicOperation).stream()
           .filter(owner -> owner.name().toLowerCase(Locale.ROOT).equals(normalizedName))
           .findFirst().orElse(null);
@@ -1952,7 +1953,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
               });
     }
 
-    if (validateNames && storage.getStorageFormat() == StorageFormat.LAYOUT_30) {
+    if (validateNames && StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       validateCollectionNames(collections, references, atomicOperation);
     }
     cache.put(COLLECTIONS, collections);
@@ -2012,7 +2013,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   public void dropCollection(final AtomicOperation atomicOperation, final int collectionId) {
     lock.writeLock().lock();
     try {
-      if (storage.getStorageFormat() == StorageFormat.LAYOUT_30) {
+      if (StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
         var reference = btree.get(COLLECTIONS_PREFIX_PROPERTY + collectionId, atomicOperation);
         if (reference != null) {
           var previous = readCurrentCollection(collectionId, reference, atomicOperation);
@@ -2585,7 +2586,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     // open, or a genesis-bootstrap allocation on this virgin configuration) finds a durable
     // value; a missing floor on a v24 database reads as corruption.
     updateIntProperty(atomicOperation, INDEX_ENGINE_FILE_BASE_ID_FLOOR_PROPERTY, 0);
-    if (storage.getStorageFormat() == StorageFormat.LAYOUT_30) {
+    if (StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       updateIntProperty(atomicOperation, componentIdCounterKey(PageFileKind.COLLECTION), 0);
       updateIntProperty(atomicOperation, componentIdCounterKey(PageFileKind.CONFIGURATION),
           PageFileIdentity.CONFIGURATION_COMPONENT_ID);

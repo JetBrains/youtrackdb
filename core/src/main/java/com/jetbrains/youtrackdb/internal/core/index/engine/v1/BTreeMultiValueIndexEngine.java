@@ -63,7 +63,7 @@ public final class BTreeMultiValueIndexEngine
 
   /**
    * The engine's stable, never-reused file base id. All storage-component names derive from it
-   * through role identities on layout 30 and {@code ie_<fileBaseId>} stems on layout 29.
+   * through role identities on layouts 30 and 31 and {@code ie_<fileBaseId>} stems on layout 29.
    * The logical index name ({@link #name}) never touches a file.
    * A drop-and-recreate of a same-named index gets fresh
    * files, and a rename never moves any.
@@ -109,7 +109,8 @@ public final class BTreeMultiValueIndexEngine
     } else if (version == IMPLICIT_VERSION || version == LAZY_PAGES_VERSION) {
       final var formatPolicy = version == LAZY_PAGES_VERSION
           ? BTree.FormatPolicy.LAZY_PAGES : BTree.FormatPolicy.EAGER_PAGES;
-      final boolean roleAware = storage.getStorageFormat() == StorageFormat.LAYOUT_30;
+      final boolean roleAware =
+          StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat());
       svTree = roleAware
           ? new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
               storage.getComponentsFactory().binarySerializerFactory,

@@ -2433,7 +2433,7 @@ public class DiskStorageChangedPageCheckpointTest {
       var targetCache = (WOWCache) target.getWriteCache();
       var otherCache = (WOWCache) other.getWriteCache();
       var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 10_000);
-      String name = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(identity)
+      String name = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(identity)
           : "drop.bin";
       long targetId = targetCache.addFile(name, targetCache.externalFileId(identity.internalId()));
       long otherId = otherCache.addFile(name, otherCache.externalFileId(identity.internalId()));
@@ -2466,7 +2466,7 @@ public class DiskStorageChangedPageCheckpointTest {
       var storage = createSelectedStorage("refused-drop-" + format.layoutVersion(), format);
       var cache = (WOWCache) storage.getWriteCache();
       var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 10_000);
-      var name = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(identity)
+      var name = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(identity)
           : "drop.bin";
       long id = cache.addFile(name, cache.externalFileId(identity.internalId()), true);
       var path = cache.getRootDirectory().resolve(cache.nativeFileNameById(id));

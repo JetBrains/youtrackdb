@@ -1233,7 +1233,7 @@ public class RestoreLifecycleTest {
    */
   @Test
   public void restoreUsesSourceLayoutDespiteOpposingBirthSelection() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       var target = this.target + format.layoutVersion();
       var backup = Files.createDirectory(root.resolve("source" + format.layoutVersion()));
       try (var manager = openManager()) {
@@ -1346,7 +1346,7 @@ public class RestoreLifecycleTest {
    */
   @Test
   public void activationCrashAndRetryUseTheirOwnAdmittedSourceData() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       var target = this.target + format.layoutVersion();
       var backup = Files.createDirectory(root.resolve("crash" + format.layoutVersion()));
       var retryBackup = Files.createDirectory(root.resolve("retry" + format.layoutVersion()));
@@ -1400,7 +1400,7 @@ public class RestoreLifecycleTest {
   @Test
   public void oldRestoredConfigurationPreventsActivation()
       throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       var target = this.target + format.layoutVersion();
       var backup = Files.createDirectory(root.resolve("conflict" + format.layoutVersion()));
       try (var manager = openManager()) {
@@ -1433,7 +1433,7 @@ public class RestoreLifecycleTest {
    */
   @Test
   public void inPlaceOldLayoutRefusalLeavesTheActiveTargetUnchanged() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       var backup = Files.createDirectory(root.resolve("inplace" + format.layoutVersion()));
       try (var manager = openManager()) {
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
@@ -1499,7 +1499,7 @@ public class RestoreLifecycleTest {
   @Test
   public void conflictingRestoredConfigurationPreventsActivationInBothDirections()
       throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       var target = this.target + format.layoutVersion();
       var backup = Files.createDirectory(root.resolve("conflict" + format.layoutVersion()));
       try (var manager = openManager()) {
@@ -1532,7 +1532,7 @@ public class RestoreLifecycleTest {
    */
   @Test
   public void inPlaceCrossLayoutRefusalLeavesTheActiveTargetUnchanged() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       var backup = Files.createDirectory(root.resolve("inplace" + format.layoutVersion()));
       try (var manager = openManager()) {
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
@@ -1631,7 +1631,7 @@ public class RestoreLifecycleTest {
 
   private void assertOrdinaryArchiveRejectsMismatchedRegistration(boolean wrongName)
       throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       try (var manager = openManager();
           var selection = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
         createSourceDatabase(manager);

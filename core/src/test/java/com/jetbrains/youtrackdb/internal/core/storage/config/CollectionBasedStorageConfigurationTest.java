@@ -248,12 +248,12 @@ public class CollectionBasedStorageConfigurationTest {
         continue;
       }
       var identity = new PageFileIdentity(role, PageFileIdentity.CONFIGURATION_COMPONENT_ID);
-      var name = format == StorageFormat.LAYOUT_30
+      var name = format != StorageFormat.LAYOUT_29
           ? PageFileNames.layout28(identity) : "config" + role.layout27Extension();
       long id = cache.fileIdByName(name);
       assertTrue(name, id > 0);
       assertTrue(name, ids.add(id));
-      if (format == StorageFormat.LAYOUT_30) {
+      if (format != StorageFormat.LAYOUT_29) {
         assertEquals(name, identity.internalId(), cache.internalFileId(id));
         assertFalse(cache.exists("config" + role.layout27Extension()));
       }

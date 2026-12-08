@@ -116,9 +116,9 @@ public class WOWCacheNonDurableFileTrackingTest {
       var shadow = directory.resolve("non_durable_files_shadow.cm");
       var first = new PageFileIdentity(PageFileRole.RECORD_DATA, 12000);
       var second = new PageFileIdentity(PageFileRole.RECORD_DATA, 12001);
-      String firstName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(first)
+      String firstName = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(first)
           : "first.pcl";
-      String secondName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(second)
+      String secondName = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(second)
           : "second.pcl";
       byte[] older;
       byte[] newer;
@@ -176,9 +176,9 @@ public class WOWCacheNonDurableFileTrackingTest {
       var shadow = directory.resolve("non_durable_files_shadow.cm");
       var first = new PageFileIdentity(PageFileRole.RECORD_DATA, 12000);
       var second = new PageFileIdentity(PageFileRole.RECORD_DATA, 12001);
-      var firstName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(first)
+      var firstName = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(first)
           : "first.pcl";
-      var secondName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(second)
+      var secondName = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(second)
           : "second.pcl";
       try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
         try (var selection =
