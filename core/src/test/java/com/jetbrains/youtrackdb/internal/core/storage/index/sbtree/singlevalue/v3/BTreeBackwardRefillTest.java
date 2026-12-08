@@ -111,6 +111,14 @@ public class BTreeBackwardRefillTest {
   }
 
   @Test
+  public void coldBackwardContinuationReplaysWithoutLoadingDuringTheOptimisticAttempt()
+      throws Exception {
+    populate(240, 40);
+    ColdRefillTestSupport.assertColdContinuation(storage, this::newTree, NAME, false, 240, BATCH,
+        i -> key(i, 40));
+  }
+
+  @Test
   public void seekTableMatchesFixtureRowsAndLockedContinuationsInEveryBatch() throws Exception {
     int rows = 240;
     int padding = 40;
