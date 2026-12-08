@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.sql.executor.match;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -13,6 +14,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.Runtim
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.metadata.security.Role;
 import com.jetbrains.youtrackdb.internal.core.metadata.security.Rule;
+import java.util.List;
 import java.util.Map;
 import org.junit.Test;
 
@@ -49,11 +51,83 @@ public class RuntimeRidStartStepSecurityTest extends DbTestBase {
   }
 
   private RecordId createRecord(String name) {
+    return createRecord("SecuredStart", name);
+  }
+
+  private RecordId createRecord(String label, String name) {
     session.begin();
-    var record = session.newEntity("SecuredStart");
+    var record = session.newEntity(label);
     record.setProperty("name", name);
     session.commit();
     return new RecordId(record.getIdentity());
+  }
+
+  @Test
+  public void adminListTemplateMatchesLiteralVisibilityAndCollectionErrorForReader() {
+    for (String denial : List.of("Class", "Record", "Collection")) {
+      var label = "List" + denial + "Denial";
+      session.createClass(label);
+      var denied = createRecord(label, "denied");
+      var allowed = createRecord(label, "allowed");
+      var binding = List.of(denied, allowed);
+      session.begin();
+      var security = session.getSharedContext().getSecurity();
+      var reader = security.getRole(session, "reader");
+      if (denial.equals("Record")) {
+        var policy = security.createSecurityPolicy(session, "runtimeListReadPolicy");
+        policy.setActive(true);
+        policy.setReadRule("name = 'allowed'");
+        security.saveSecurityPolicy(session, policy);
+        security.setSecurityPolicy(session, reader, "database.class." + label, policy);
+      } else {
+        var resource = denial.equals("Class")
+            ? Rule.ResourceGeneric.CLASS : Rule.ResourceGeneric.COLLECTION;
+        var name = denial.equals("Class")
+            ? label : session.getCollectionNameById(denied.getCollectionId());
+        reader.grant(session, resource, name, Role.PERMISSION_NONE);
+        reader.revoke(session, resource, name, Role.PERMISSION_READ);
+        reader.save(session);
+      }
+      session.commit();
+
+      var suffix = " RETURN s.@rid AS rid ORDER BY s.name ASC LIMIT 2";
+      var template = RuntimeRidStartPlannerTest.listPlan(
+          session, "MATCH {as:s}" + suffix, label, binding.size());
+      assertTrue(template.canBeCached());
+      var proven = RuntimeRidStartTestFactory.bindList(session, label, binding.toArray());
+      session.begin();
+      assertEquals(List.of(allowed, denied),
+          RuntimeRidStartPlannerTest.runListPlan(template, session, proven));
+      session.rollback();
+      try (var readerSession = openDatabase("reader", READER_PASSWORD)) {
+        readerSession.begin();
+        var literal = RuntimeRidStartPlannerTest.literalListQuery(label, binding, suffix);
+        if (denial.equals("Collection")) {
+          var expected =
+              assertThrows(SecurityException.class, () -> queryRids(readerSession, literal));
+          // The SQL query rolls back on a permission error. Start a new read for the copy.
+          readerSession.begin();
+          var actual = assertThrows(SecurityException.class,
+              () -> RuntimeRidStartPlannerTest.runListPlan(template, readerSession, proven));
+          assertEquals(expected.getMessage(), actual.getMessage());
+        } else {
+          var expected = queryRids(readerSession, literal);
+          assertEquals(denial.equals("Record") ? List.of(allowed) : List.of(), expected);
+          assertEquals(expected,
+              RuntimeRidStartPlannerTest.runListPlan(template, readerSession, proven));
+        }
+        readerSession.rollback();
+      } finally {
+        session.activateOnCurrentThread();
+        template.close();
+      }
+    }
+  }
+
+  private static List<RID> queryRids(DatabaseSessionEmbedded reader, String query) {
+    try (var rows = reader.query(query)) {
+      return rows.stream().map(row -> row.<RID>getProperty("rid")).toList();
+    }
   }
 
   /** Class denial is not-found for a reader while an admin still sees the same RID. */

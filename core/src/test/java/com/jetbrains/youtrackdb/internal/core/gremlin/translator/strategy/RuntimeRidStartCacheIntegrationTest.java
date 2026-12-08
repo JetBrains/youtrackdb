@@ -13,6 +13,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MultiPlanMatchStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.CacheScope;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.IndexOrderedEdgeStep;
@@ -473,7 +474,7 @@ public class RuntimeRidStartCacheIntegrationTest extends GraphBaseTest {
         assertThat(result.inputs().runtimeRidStarts()).hasSize(1);
         var fingerprint = GremlinPlanFingerprint.fingerprint(result.inputs(), result.shaping());
         var fresh = GremlinToMatchStrategy.buildPlanEntry(admin, result,
-            new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true));
+            new CacheScope(cache.getGeneration(), true, admin));
         assertThat(fresh.sharedPlanTemplate).isTrue();
         resume.countDown();
         worker.join(30000);
@@ -521,13 +522,13 @@ public class RuntimeRidStartCacheIntegrationTest extends GraphBaseTest {
         var child = GremlinToMatchTranslator.translate(raw, null, null, null,
             RuntimeRidStartEligibility.evaluate(raw, true));
         admin.activateOnCurrentThread();
-        var scope = new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true);
+        var scope = new CacheScope(cache.getGeneration(), true, admin);
         var holder = GremlinToMatchStrategy.buildPlanEntry(admin, child, scope);
         var publisher = org.mockito.Mockito.spy(holder.value);
         org.mockito.Mockito.doAnswer(call -> org.mockito.Mockito.spy(call.callRealMethod()))
             .when(publisher).copy(org.mockito.ArgumentMatchers.any());
         var fingerprint = GremlinPlanFingerprint.fingerprint(child.inputs(), child.shaping());
-        cache.putInternal(fingerprint, publisher, admin, scope.generation);
+        cache.putInternal(fingerprint, publisher, admin, scope);
         var template = cache.peekStored(fingerprint);
         org.mockito.Mockito.clearInvocations(template);
         var retained = new AtomicReference<GremlinPlanCache.Entry<InternalExecutionPlan>>();
@@ -1715,7 +1716,8 @@ public class RuntimeRidStartCacheIntegrationTest extends GraphBaseTest {
       var decision = RuntimeRidStartEligibility.evaluate(raw, true);
       var result = GremlinToMatchTranslator.translate(raw, null, null, null, decision);
       var fp = GremlinPlanFingerprint.fingerprint(result.inputs(), result.shaping());
-      cache.putInternal(fp, publishing, session, cache.getInvalidationCounter());
+      cache.putInternal(fp, publishing, session,
+          new CacheScope(cache.getInvalidationCounter(), true, session));
       var template = cache.peekStored(fp);
       org.mockito.Mockito.clearInvocations(template);
       var survivor = source.V(a.id()).out("ownershipLink").asAdmin();
@@ -1772,14 +1774,14 @@ public class RuntimeRidStartCacheIntegrationTest extends GraphBaseTest {
     var child = GremlinToMatchTranslator.translate(graph.traversal().V()
         .hasLabel("UnionOwnershipPerson").out("unionOwnershipLink").asAdmin());
     assertThat(child).isNotNull();
-    var scope = new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true);
+    var scope = new CacheScope(cache.getGeneration(), true, session);
     var initial = GremlinToMatchStrategy.buildPlanEntry(session, child, scope);
     assertThat(initial.sharedPlanTemplate).isTrue();
     var publisher = org.mockito.Mockito.spy(initial.value);
     org.mockito.Mockito.doAnswer(invocation -> org.mockito.Mockito.spy(invocation.callRealMethod()))
         .when(publisher).copy(org.mockito.ArgumentMatchers.any());
     var fingerprint = GremlinPlanFingerprint.fingerprint(child.inputs(), child.shaping());
-    cache.putInternal(fingerprint, publisher, session, scope.generation);
+    cache.putInternal(fingerprint, publisher, session, scope);
     var template = cache.peekStored(fingerprint);
     org.mockito.Mockito.clearInvocations(template);
     var multi = GremlinToMatchTranslator.TranslationResult.multiPlan(

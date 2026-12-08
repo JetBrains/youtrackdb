@@ -82,7 +82,7 @@ final class StartStepRecogniser implements StepRecogniser {
    * translator's reserved namespace; the {@code v0} suffix names this pattern's only vertex node.
    * Later tracks add more aliases under the same prefix.
    */
-  private static final String BOUNDARY_ALIAS = "$g2m_v0";
+  static final String BOUNDARY_ALIAS = "$g2m_v0";
 
   private StartStepRecogniser() {
     // Singleton — instantiate via INSTANCE.
@@ -176,6 +176,9 @@ final class StartStepRecogniser implements StepRecogniser {
     var runtimeStart = encoder.runtimeRidStart();
     if (runtimeStart != null && runtimeStart.startStep() == graphStep
         && runtimeStart.idContainer() == null) {
+      if (runtimeStart.list() != null) {
+        encoder.runtimeListOwner = graphStep;
+      }
       encoder.appendRuntimeRidStart();
     }
     return true;
@@ -258,7 +261,7 @@ final class StartStepRecogniser implements StepRecogniser {
    * have not yet been persisted), which would translate {@code g.V("")} into a degenerate lookup whose
    * result diverges from the native Gremlin path's empty result.
    */
-  @Nullable private static RecordIdInternal toRecordId(@Nullable Object id) {
+  @Nullable static RecordIdInternal toRecordId(@Nullable Object id) {
     return switch (id) {
       case Identifiable identifiable -> {
         var identity = identifiable.getIdentity();

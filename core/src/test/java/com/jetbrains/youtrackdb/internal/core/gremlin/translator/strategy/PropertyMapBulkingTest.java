@@ -7,6 +7,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.CacheScope;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.MatchBooleanCheck;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -728,7 +729,7 @@ public class PropertyMapBulkingTest extends GraphBaseTest {
       var cache = GremlinPlanCache.instance(graphSession());
       cache.invalidate();
       GremlinPlanCache.putTranslation(extraction.key(), poisoned, graphSession(),
-          cache.getGeneration());
+          new CacheScope(cache.getGeneration(), true, graphSession()));
       assertThat(GremlinPlanCache.getTranslation(extraction.key(), graphSession()))
           .isSameAs(poisoned);
       var walks = new AtomicInteger();

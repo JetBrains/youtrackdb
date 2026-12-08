@@ -144,6 +144,10 @@ final class GremlinShapeExtractor {
       return encoder == null ? -1 : encoder.runtimeRidSlot();
     }
 
+    @Nullable GraphStep<?, ?> runtimeListOwner() {
+      return encoder == null ? null : encoder.runtimeListOwner;
+    }
+
     Object lookupKey() {
       return encoder == null ? key : encoder.lookupKey();
     }

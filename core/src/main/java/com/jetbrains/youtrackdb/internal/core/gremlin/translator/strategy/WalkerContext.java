@@ -861,7 +861,7 @@ final class WalkerContext implements RecognitionContext {
       throw new IllegalStateException("Runtime RID start must bind exactly once");
     }
     runtimeStartSlot = nextParamSlot;
-    bindParam(runtimeRidStart.rid());
+    bindParam(runtimeRidStart.binding());
     runtimeStartAlias = alias;
   }
 
