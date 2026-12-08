@@ -469,6 +469,7 @@ public final class GremlinToMatchStrategy
       GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
       return;
     }
+    boolean possibleChildrenExclusion = false;
     for (Step<?, ?> step : traversal.getSteps()) {
       if (!RootStepAdmission.admits(step)) {
         // Validate explicit instructions without resolving execution settings or inspecting values.
@@ -478,19 +479,25 @@ public final class GremlinToMatchStrategy
         YTDBStrategyUtil.explicitNullPlacements(options);
         YTDBStrategyUtil.explicitPolymorphic(options);
         GremlinStepWalker.rejectReservedPrefixLabels(traversal.getSteps());
-        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
-        return;
+        possibleChildrenExclusion = ChildrenExclusion.couldMatch(traversal);
+        if (!possibleChildrenExclusion) {
+          GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+          return;
+        }
+        break;
       }
     }
     // Capture before any setting or metadata read can shape this call's keys or plans.
     var cache = GremlinPlanCache.instance(session);
-    cache.prepare(session);
+    if (!possibleChildrenExclusion) {
+      cache.prepare(session);
+    }
     var generation = cache.getInvalidationCounter();
     var runtimeStartEnabled = cache.isRuntimeRidStartEnabled();
     // ID-free buffered starts need no eligibility scan unless emission declines (for hasId).
-    var evaluateRuntimeStart = !populateTranslationCache || !cache.isEnabled()
-        || session.getTxSchemaState() != null
-        || ((GraphStep<?, ?>) traversal.getStartStep()).getIds().length > 0;
+    var evaluateRuntimeStart = !possibleChildrenExclusion && (!populateTranslationCache
+        || !cache.isEnabled() || session.getTxSchemaState() != null
+        || ((GraphStep<?, ?>) traversal.getStartStep()).getIds().length > 0);
     var runtimeStart = runtimeStartEnabled && evaluateRuntimeStart
         ? RuntimeRidStartEligibility.evaluate(traversal, true) : null;
     var eligible = session.getTxSchemaState() == null && cache.isEnabled();
@@ -502,16 +509,34 @@ public final class GremlinToMatchStrategy
     var settings = YTDBStrategyUtil.translationSettings(
         environment.references().options, environment.references().standard, session);
     if (settings == null) {
+      if (possibleChildrenExclusion) {
+        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+      }
       return;
     }
     var orderIncludesMissingKey = settings.orderIncludesMissingKey();
     var orderByNullsPlacements = settings.nullPlacements();
     var polymorphic = settings.polymorphic();
+    var exclusion = possibleChildrenExclusion
+        ? ChildrenExclusion.recognize(traversal, environment, settings) : null;
+    if (possibleChildrenExclusion) {
+      if (exclusion == null) {
+        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+        return;
+      }
+      // A declined motif must not invalidate either cache. Keep the captured generation
+      // if preparation advances it, so a plan cannot be published under newer settings.
+      cache.prepare(session);
+    }
     var lease = populateTranslationCache && eligible ? GremlinShapeBuffer.acquire() : null;
     try {
       GremlinShapeExtractor.Extraction extraction = null;
       GremlinShapeEncoder emitted = null;
-      if (lease == null) {
+      if (exclusion != null) {
+        emitted = lease == null ? new GremlinShapeEncoder(session.getSchema())
+            : new GremlinShapeEncoder(session.getSchema(), lease, null);
+        emitted.appendChildrenExclusion(exclusion, orderIncludesMissingKey);
+      } else if (lease == null) {
         extraction = GremlinStepWalker.extractShape(traversal, session, orderIncludesMissingKey,
             orderByNullsPlacements, polymorphic, environment, runtimeStart);
       } else {
@@ -588,8 +613,10 @@ public final class GremlinToMatchStrategy
         }
       }
       extraction = extraction == null ? emitted.extraction() : extraction;
-      var translation =
-          translator.translate(traversal, orderIncludesMissingKey, orderByNullsPlacements,
+      var translation = exclusion != null
+          ? GremlinToMatchTranslator.TranslationResult.fixedEnd(
+              exclusion.request(), exclusion.parent())
+          : translator.translate(traversal, orderIncludesMissingKey, orderByNullsPlacements,
               polymorphic, environment, runtimeStart);
       if (translation == null) {
         if (populateTranslationCache && eligible && extraction.complete() && request == null) {

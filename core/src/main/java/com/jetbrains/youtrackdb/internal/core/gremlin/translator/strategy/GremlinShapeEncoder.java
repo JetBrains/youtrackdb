@@ -215,6 +215,25 @@ class GremlinShapeEncoder {
     return runtimeRidStart;
   }
 
+  void appendChildrenExclusion(ChildrenExclusion exclusion, boolean keepMissing) {
+    fixedEndRequest = exclusion.request();
+    appendToken("children-exclusion/v1");
+    appendToken("oim", keepMissing ? "1" : "0");
+    appendToken("sort", exclusion.sortProperty());
+    appendToken("candidate", fixedEndRequest.candidateClass());
+    for (var hop : fixedEndRequest.hops()) {
+      appendToken("direction", hop.direction().name());
+      appendToken("edge", hop.edgeLabel());
+      appendToken("reached", hop.nodeClass());
+    }
+    deferHarvest(() -> {
+      runtimeRidSlot = fixedEndRequest.slot();
+      bindParam(exclusion.parent());
+    });
+    orderedExpandAbsent = true;
+    nativeOperands = List.of();
+  }
+
   void appendRuntimeRidStart() {
     appendToken("rrs");
     if (runtimeRidStart.idContainer() == null) {

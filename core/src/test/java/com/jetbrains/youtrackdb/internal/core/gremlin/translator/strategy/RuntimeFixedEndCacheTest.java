@@ -13,6 +13,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraph;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphInternal;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.AbstractMatchPlanStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOutputType;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
@@ -148,6 +149,15 @@ public class RuntimeFixedEndCacheTest extends GraphBaseTest {
           var run = boundary(graph, hit.planTemplate(), id, true);
           try {
             var expected = literal(db, id);
+            if (id.equals(edge)) {
+              assertThat(field(AbstractMatchPlanStep.class, "inputParameters").get(run))
+                  .isEqualTo(Map.of(SLOT, id));
+              assertThatThrownBy(run::next).isExactlyInstanceOf(IllegalStateException.class)
+                  .hasMessage("Entity is not a vertex");
+              assertThat(resident.value.getContext().getInputParameters()).isNullOrEmpty();
+              assertThat(keys(resident.value)).isNull();
+              continue;
+            }
             var rows = new ArrayList<String>();
             rows.add(run.next().get().id().toString());
             assertThat(run.getPlan()).isNotSameAs(resident.value);
@@ -1007,7 +1017,17 @@ public class RuntimeFixedEndCacheTest extends GraphBaseTest {
           assertThat(expectedKeys).containsExactly(newTarget.id().toString());
         }
         strategy.apply(query.asAdmin());
-        assertSplicedRows(query, template, expectedRows, expectedKeys, requested.slot(), id);
+        if (id.equals(edge)) {
+          assertThat(query.asAdmin().getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
+          var boundary = (YTDBMatchPlanStep<?, ?>) query.asAdmin().getStartStep();
+          assertThat(boundary.getPlan()).isSameAs(template);
+          assertThat(field(AbstractMatchPlanStep.class, "inputParameters").get(boundary))
+              .isEqualTo(Map.of(requested.slot(), id));
+          assertThatThrownBy(query::next).isExactlyInstanceOf(IllegalStateException.class)
+              .hasMessage("Entity is not a vertex");
+        } else {
+          assertSplicedRows(query, template, expectedRows, expectedKeys, requested.slot(), id);
+        }
       }
       assertThat(walks.get()).isOne();
     } finally {
