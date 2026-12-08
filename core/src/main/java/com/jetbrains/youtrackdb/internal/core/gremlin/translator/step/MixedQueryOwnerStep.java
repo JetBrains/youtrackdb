@@ -76,13 +76,6 @@ public final class MixedQueryOwnerStep<E> extends AbstractStep<E, E> implements 
     }
 
     @Override
-    protected IllegalStateException preparationRefusal() {
-      synchronized (MixedQueryOwnerStep.this) {
-        return preparationRefusal;
-      }
-    }
-
-    @Override
     public Traverser.Admin<E> next() {
       return processNextStart();
     }

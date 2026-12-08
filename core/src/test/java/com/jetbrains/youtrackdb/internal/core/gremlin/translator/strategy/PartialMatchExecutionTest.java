@@ -76,6 +76,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.PartialAccess;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversalStrategies;
+import org.apache.tinkerpop.gremlin.process.traversal.util.FastNoSuchElementException;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Element;
 import org.apache.tinkerpop.gremlin.structure.T;
@@ -474,6 +475,8 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
     assertThat(transferred.bulk()).isEqualTo(1L);
     assertThat(query.hasNext()).isFalse();
     assertThat(transferred.bulk()).isEqualTo(1L);
+    assertThat(query.hasNext()).isFalse();
+    assertThrows(NoSuchElementException.class, query::next);
   }
 
   @Test
@@ -680,19 +683,52 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
   }
 
   private enum PreparationProbe {
-    CHILD_CAUGHT, CHILD_THROWS, AFTER_CHILD_LOCKS
+    SCALAR_CAUGHT, SCALAR_ESCAPE, TAIL_ESCAPE, SCALAR_COMPETING, AFTER_CHILD_LOCKS, OPERAND_CAUGHT, OPERAND_UNCAUGHT, OPERAND_LATER_ESCAPE, OPERAND_COMPETING, ERROR_WITHOUT_REFUSAL, EXHAUSTION, FAST_EXHAUSTION
   }
 
   @Test
   public void installedRootRefusesAllScalarReadsBeforePreparationAndReleasesTheExactPlan()
       throws Exception {
+    checkFailedPreparation(PreparationProbe.SCALAR_CAUGHT, PreparationProbe.SCALAR_ESCAPE,
+        PreparationProbe.TAIL_ESCAPE, PreparationProbe.SCALAR_COMPETING,
+        PreparationProbe.AFTER_CHILD_LOCKS);
+  }
+
+  @Test
+  public void installedOperandRefusalLatchesAcrossChildLockAndRetainsCleanupDiagnostics()
+      throws Exception {
+    checkFailedPreparation(PreparationProbe.OPERAND_CAUGHT, PreparationProbe.OPERAND_UNCAUGHT,
+        PreparationProbe.OPERAND_LATER_ESCAPE, PreparationProbe.OPERAND_COMPETING);
+  }
+
+  @Test
+  public void refusalFreeChildLockErrorEscapesFillUnchanged() throws Exception {
+    checkFailedPreparation(PreparationProbe.ERROR_WITHOUT_REFUSAL);
+  }
+
+  @Test
+  public void childLockExhaustionFailsFillAndClosedRootReadsWithTheExactCause() throws Exception {
+    checkFailedPreparation(PreparationProbe.EXHAUSTION, PreparationProbe.FAST_EXHAUSTION);
+  }
+
+  private void checkFailedPreparation(PreparationProbe... schedules) throws Exception {
     var session = YTDBStrategyUtil.resolveYtdbSession(graph.traversal().V().asAdmin());
     var original = session.getActiveTransaction();
     assertThat(graph.tx().isOpen()).isTrue();
-    for (var schedule : PreparationProbe.values()) {
+    for (var schedule : schedules) {
       var transfers = new ArrayList<Object>();
       var refusals = new ArrayList<IllegalStateException>();
-      var childFailure = new IllegalArgumentException("child lock");
+      var tailRefusals = new ArrayList<IllegalStateException>();
+      var tails = new ArrayList<Step<?, Vertex>>();
+      Throwable childFailure = switch (schedule) {
+        case SCALAR_COMPETING, ERROR_WITHOUT_REFUSAL -> new AssertionError("child lock");
+        case OPERAND_COMPETING -> new RuntimeException("child lock", null, false, true) {
+        };
+        case EXHAUSTION -> new NoSuchElementException("child lock");
+        case FAST_EXHAUSTION -> FastNoSuchElementException.instance();
+        default -> null;
+      };
+      var childMessage = childFailure == null ? null : childFailure.getMessage();
       var cleanupFailure = new IllegalArgumentException("plan close");
       Consumer<DefaultGraphTraversal<Vertex, Vertex>> tryReads = root -> {
         assertThat(root.isLocked()).isTrue();
@@ -704,16 +740,36 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
             () -> transfers.add(root.nextTraverser()))).isSameAs(refusal);
         assertThat(assertThrows(IllegalStateException.class,
             () -> transfers.add(root.hasNext()))).isSameAs(refusal);
+        assertThat(assertThrows(IllegalStateException.class,
+            () -> transfers.add(tails.getFirst().hasNext()))).isSameAs(refusal);
         assertThat(assertThrows(IllegalStateException.class, root::clone))
             .hasMessage("Cannot copy a partial traversal during finalization");
       };
       var root = new DefaultGraphTraversal<Vertex, Vertex>(graph) {
         @Override
         public void lock() {
+          // The finalizer has attached the owner. Capture it before the child locks.
+          assertThat(getEndStep()).isInstanceOf(MixedQueryOwnerStep.class);
+          tails.add(getEndStep());
           super.lock();
           if (schedule == PreparationProbe.AFTER_CHILD_LOCKS) {
             tryReads.accept(this);
           }
+        }
+
+        @Override
+        public void close() throws Exception {
+          if (!isClosed()) {
+            // fill closes after abort. Probe the installed tail before the root closes.
+            var tail = tails.getFirst();
+            assertThat(getEndStep()).isSameAs(tail);
+            var refusal = assertThrows(IllegalStateException.class,
+                () -> transfers.add(tail.hasNext()));
+            assertThat(assertThrows(IllegalStateException.class,
+                () -> transfers.add(tail.next()))).isSameAs(refusal);
+            tailRefusals.add(refusal);
+          }
+          super.close();
         }
       };
       var provider = GremlinToMatchStrategy.instance();
@@ -723,11 +779,43 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
         @Override
         public void lock() {
           super.lock();
-          if (schedule != PreparationProbe.AFTER_CHILD_LOCKS) {
-            tryReads.accept(root);
+          assertThat(root.isLocked()).isTrue();
+          assertThat(session.getActiveTransaction()).isSameAs(original);
+          switch (schedule) {
+            case OPERAND_CAUGHT, OPERAND_UNCAUGHT, OPERAND_LATER_ESCAPE, OPERAND_COMPETING -> {
+              var refusal =
+                  assertThrows(IllegalStateException.class, () -> ChildAdmission.reserve(root));
+              refusals.add(refusal);
+              assertThat(root.isRoot()).isTrue();
+              if (schedule == PreparationProbe.OPERAND_UNCAUGHT) {
+                throw refusal;
+              }
+              if (schedule == PreparationProbe.OPERAND_LATER_ESCAPE) {
+                var later =
+                    assertThrows(IllegalStateException.class, () -> ChildAdmission.reserve(root));
+                assertThat(later).isNotSameAs(refusal);
+                refusals.add(later);
+                throw later;
+              }
+            }
+            case SCALAR_CAUGHT, SCALAR_COMPETING -> tryReads.accept(root);
+            case SCALAR_ESCAPE, TAIL_ESCAPE -> {
+              Runnable read = schedule == PreparationProbe.SCALAR_ESCAPE
+                  ? () -> transfers.add(root.next())
+                  : () -> transfers.add(tails.getFirst().next());
+              var refusal = assertThrows(IllegalStateException.class, read::run);
+              refusals.add(refusal);
+              throw refusal;
+            }
+            default -> {
+              // No early read or reservation on the refusal-free lock schedules.
+            }
           }
-          if (schedule == PreparationProbe.CHILD_THROWS) {
-            throw childFailure;
+          if (childFailure instanceof Error error) {
+            throw error;
+          }
+          if (childFailure != null) {
+            throw (RuntimeException) childFailure;
           }
         }
       };
@@ -761,33 +849,53 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
         boundary.registerPartialOwnership();
         installed.add(boundary);
       });
-      if (schedule == PreparationProbe.CHILD_THROWS) {
-        doThrow(cleanupFailure).when(plan).close();
-      }
+      doThrow(cleanupFailure).when(plan).close();
 
-      var failure = assertThrows(RuntimeException.class, root::applyStrategies);
+      var output = new ArrayList<Vertex>();
+      var failure = assertThrows(Throwable.class, () -> root.fill(output));
       assertThat(installed).hasSize(1);
-      var boundary = installed.getFirst();
-      assertThat(refusals).hasSize(1);
-      assertThat(refusals.getFirst()).hasMessage(
-          "A read was attempted before the mixed query was ready."
-              + " This traversal cannot finish preparation. Use a fresh traversal.");
-      if (schedule == PreparationProbe.CHILD_THROWS) {
-        assertPreparationFailure(failure, refusals.getFirst(), childFailure, cleanupFailure);
-        assertPreparationFailure(assertThrows(IllegalStateException.class, root::next),
-            refusals.getFirst(), childFailure, cleanupFailure);
-        assertPreparationFailure(assertThrows(IllegalStateException.class, root::nextTraverser),
-            refusals.getFirst(), childFailure, cleanupFailure);
-        assertPreparationFailure(assertThrows(IllegalStateException.class, root::hasNext),
-            refusals.getFirst(), childFailure, cleanupFailure);
-      } else {
-        assertThat(failure).isSameAs(refusals.getFirst());
-        assertThat(assertThrows(IllegalStateException.class, root::next)).hasCause(failure);
-        assertThat(assertThrows(IllegalStateException.class, root::nextTraverser))
-            .hasCause(failure);
-        assertThat(assertThrows(IllegalStateException.class, root::hasNext)).hasCause(failure);
+      if (!root.isClosed()) {
+        throw new AssertionError("fill did not close the root for " + schedule, failure);
       }
       assertThat(root.isLocked()).isFalse();
+      assertThat(tailRefusals).hasSize(1);
+      var tailRefusal = tailRefusals.getFirst();
+      var readyMessage = "A read was attempted before the mixed query was ready."
+          + " This traversal cannot finish preparation. Use a fresh traversal.";
+      assertThat(tailRefusal).hasMessage(readyMessage);
+      if (schedule.name().startsWith("OPERAND_")) {
+        assertThat(refusals).isNotEmpty().allSatisfy(refusal -> assertThat(refusal)
+            .hasMessage("Cannot adopt an installed partial traversal. Use a fresh traversal."));
+      } else if (!refusals.isEmpty()) {
+        assertThat(refusals).containsExactly(tailRefusal);
+      }
+      var escaping = childFailure == null ? refusals.getLast() : childFailure;
+      if (childFailure instanceof NoSuchElementException) {
+        assertThat(failure).isInstanceOf(IllegalStateException.class)
+            .hasMessageContaining("Use a fresh traversal");
+        assertThat(failure.getCause()).isSameAs(escaping);
+      } else {
+        assertThat(failure).isSameAs(escaping);
+        assertThat(failure.getMessage()).isEqualTo(
+            childFailure == null ? escaping.getMessage() : childMessage);
+      }
+      if (schedule == PreparationProbe.OPERAND_COMPETING) {
+        assertThat(failure.getSuppressed()).isEmpty();
+      } else {
+        assertThat(failure.getSuppressed()).containsExactly(cleanupFailure);
+      }
+      if (tailRefusal != failure) {
+        assertThat(tailRefusal).hasNoCause();
+        assertThat(tailRefusal.getSuppressed()).isEmpty();
+      }
+      for (Runnable read : List.<Runnable>of(root::nextTraverser, root::hasNext, root::next)) {
+        var repeated = assertThrows(IllegalStateException.class, read::run);
+        assertThat(repeated).hasMessageContaining("Use a fresh traversal");
+        assertThat(repeated.getCause()).isSameAs(escaping);
+      }
+
+      var boundary = installed.getFirst();
+      assertThat(output).isEmpty();
       assertThat(transfers).isEmpty();
       verify(boundary, never()).next();
       verify(boundary, never()).hasNext();
@@ -800,20 +908,6 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       verify(plan).close();
       assertThat(session.getActiveTransaction()).isSameAs(original);
     }
-  }
-
-  private static void assertPreparationFailure(Throwable report, IllegalStateException refusal,
-      Throwable childFailure, Throwable cleanupFailure) {
-    assertThat(report).isInstanceOf(IllegalStateException.class)
-        .hasMessageContaining("Use a fresh traversal");
-    if (report != refusal) {
-      assertThat(report).hasCause(refusal);
-    }
-    var secondary = new ArrayList<>(List.of(refusal.getSuppressed()));
-    if (report != refusal) {
-      secondary.addAll(List.of(report.getSuppressed()));
-    }
-    assertThat(secondary).contains(childFailure, cleanupFailure);
   }
 
   @Test
@@ -1771,7 +1865,14 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
   }
 
   @Test
-  public void globallyDisabledPrivatePreparationLeavesTheNativeRootWithoutAnOwner() {
+  public void globallyDisabledPrivatePreparationLeavesTheNativeRootWithoutAnOwner()
+      throws Exception {
+    var ordinary = new DefaultGraphTraversal<String, String>();
+    ordinary.inject("not read");
+    ordinary.close();
+    assertThat(ordinary.hasNext()).isFalse();
+    assertThrows(NoSuchElementException.class, ordinary::next);
+
     var query = vertexQuery(1);
     var root = query.asAdmin();
     var config = YTDBStrategyUtil.resolveYtdbSession(root).getConfiguration();
@@ -1796,6 +1897,8 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       assertThat(query.toList()).containsExactly("visited", "visited");
       assertThat(visits).containsExactly(root);
       assertThat(root.getEndStep()).isNotInstanceOf(MixedQueryOwnerStep.class);
+      assertThat(query.hasNext()).isFalse();
+      assertThrows(NoSuchElementException.class, query::next);
     } finally {
       config.setValue(flag, previous);
     }

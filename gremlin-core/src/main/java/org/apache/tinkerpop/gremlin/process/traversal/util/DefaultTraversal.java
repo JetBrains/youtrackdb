@@ -106,11 +106,6 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
         }
 
         public abstract E nextScalar();
-
-        /** Read the provider's latched refusal without completing preparation or pulling. */
-        protected IllegalStateException preparationRefusal() {
-            return null;
-        }
     }
 
     private static final class PartialPreparation {
@@ -158,7 +153,13 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
         synchronized void reserveChild() {
             checkNotRetired();
             if (installed) {
-                throw new IllegalStateException("Cannot adopt an installed partial traversal");
+                final var refusal = new IllegalStateException(
+                        "Cannot adopt an installed partial traversal. Use a fresh traversal.");
+                // A child lock can catch this refusal and return normally.
+                if (watchChildRefusal && !finalized && failure == null) {
+                    failure = refusal;
+                }
+                throw refusal;
             }
             if (owner != null) {
                 final var refusal = new IllegalStateException(watchChildRefusal
@@ -572,18 +573,23 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
                     }
                     // A lock failure can occur after locking the root but before locking its children.
                     // Keep this root on the failed preparation path, never the execution path.
-                    partial.failure = failure;
                     this.locked = false;
-                    final IllegalStateException reported = failure instanceof NoSuchElementException
-                            ? new IllegalStateException("Partial traversal preparation failed", failure) : null;
+                    // Remember the original failure. Only the first report needs the exhaustion
+                    // conversion so that a batch terminal does not mistake it for completion.
+                    partial.failure = failure;
+                    final var reported = failure instanceof NoSuchElementException
+                            ? new IllegalStateException("Partial traversal preparation failed. Use a fresh traversal.", failure)
+                            : failure;
                     try {
                         partial.finalizer.abort(partial.boundary);
                     } catch (final RuntimeException | Error disposal) {
                         if (disposal != failure) {
-                            (reported == null ? failure : reported).addSuppressed(disposal);
+                            reported.addSuppressed(disposal);
                         }
                     }
-                    if (reported != null) throw reported;
+                    if (reported != failure) {
+                        throw (IllegalStateException) reported;
+                    }
                     throw failure;
                 }
             } finally {
@@ -637,21 +643,11 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
             }
         }
 
-        // lock the traversal and its children for execution, finalizing the copy of any data from parent to child
-        // as needed
-        try {
-            this.lock();
-        } catch (final RuntimeException | Error failure) {
-            if (partial != null && partial.finalizer != null && this.finalEndStep instanceof PartialPullStep<?> pull) {
-                final IllegalStateException refusal = pull.preparationRefusal();
-                if (refusal != null && refusal != failure) {
-                    // Keep the exact owner's earlier refusal primary. The enclosing failure path
-                    // stores it and adds any plan release failure to the same diagnostic.
-                    refusal.addSuppressed(failure);
-                    throw refusal;
-                }
-            }
-            throw failure;
+        // Let a thrown lock failure escape. Consult the refusal latch only on normal return.
+        this.lock();
+        if (partial != null && partial.finalizer != null
+                && partial.failure instanceof IllegalStateException refusal) {
+            throw refusal;
         }
     }
 
@@ -701,10 +697,20 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
         }
     }
 
+    private void checkClosedPreparation() {
+        // A batch terminal can close the mixed traversal after preparation fails.
+        final PartialPreparation partial = this.partialPreparation;
+        if (partial != null && partial.finalizer != null) {
+            partial.checkHealthy();
+        }
+    }
+
     @Override
     public boolean hasNext() {
-        // if the traversal is closed then resources are released and there is nothing else to iterate
-        if (this.isClosed()) return false;
+        if (this.isClosed()) {
+            this.checkClosedPreparation();
+            return false;
+        }
 
         if (!this.locked) this.applyStrategies();
         final boolean more = this.lastTraverser.bulk() > 0L || this.finalEndStep.hasNext();
@@ -714,9 +720,10 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
 
     @Override
     public E next() {
-        // if the traversal is closed then resources are released and there is nothing else to iterate
-        if (this.isClosed())
+        if (this.isClosed()) {
+            this.checkClosedPreparation();
             throw this.parent instanceof EmptyStep ? new NoSuchElementException() : FastNoSuchElementException.instance();
+        }
 
         try {
             if (!this.locked) this.applyStrategies();
