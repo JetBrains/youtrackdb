@@ -363,8 +363,8 @@ The workloads measure first-result latency for a multi-value key, latency for th
 51 unique entries, and long-scan throughput. The descending right-end scan is a replay control.
 Each measurement iteration prints one line with the writer rate, reader count, and summed
 reader-only refill counts by outcome. Readers use the start and stop flags at invocation entry
-to bound their counts. The counts can include one call per reader that JMH made just before
-that reader entered its scored loop.
+to bound their counts. Per iteration, each reader can count refills from one call before
+its scored loop and miss refills from its last scored call.
 A reader that observes the start flag releases the writer once per iteration.
 The writer rate covers the time from when the writer begins work after release to the last
 writer commit counted before the stop signal.
