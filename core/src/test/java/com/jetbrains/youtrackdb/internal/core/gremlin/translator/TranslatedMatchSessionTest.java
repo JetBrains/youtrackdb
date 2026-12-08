@@ -295,7 +295,14 @@ public class TranslatedMatchSessionTest extends GraphBaseTest {
         assertThat(step.getPlan().prettyPrint(0, 2)).contains("HASH ANTI_JOIN");
         assertThat(traversal.next().<String>value("name")).isIn("B", "C");
         var openPlan = step.getPlan();
-        traversal.reset();
+        var resetSettings = graphSession().getConfiguration();
+        var partialFlag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+        var previousPartial = resetSettings.setValue(partialFlag, false);
+        try {
+          traversal.reset();
+        } finally {
+          resetSettings.setValue(partialFlag, previousPartial);
+        }
         assertThat(traversal.toList().stream().map(v -> v.value("name")).toList())
             .containsExactlyInAnyOrder("B", "C");
         assertThat(step.getPlan()).isSameAs(openPlan);
@@ -346,7 +353,14 @@ public class TranslatedMatchSessionTest extends GraphBaseTest {
       var oldPlan = step.getPlan();
       var oldQueries = graphSession().getActiveQueries();
       var oldHandle = oldQueries.values().iterator().next();
-      traversal.reset();
+      var resetSettings = graphSession().getConfiguration();
+      var partialFlag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+      var previousPartial = resetSettings.setValue(partialFlag, false);
+      try {
+        traversal.reset();
+      } finally {
+        resetSettings.setValue(partialFlag, previousPartial);
+      }
       graph.tx().commit();
       assertThat(oldQueries).isEmpty();
       assertPlansClosed(List.of(oldPlan), true);

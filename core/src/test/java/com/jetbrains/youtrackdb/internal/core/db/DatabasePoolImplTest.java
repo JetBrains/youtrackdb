@@ -2,6 +2,8 @@ package com.jetbrains.youtrackdb.internal.core.db;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -13,19 +15,37 @@ import com.jetbrains.youtrackdb.api.YouTrackDB.PredefinedLocalRole;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
+import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedException;
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.exception.AcquireTimeoutException;
 import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphImplAbstract;
 import com.jetbrains.youtrackdb.internal.core.query.RegisteredQuery;
+import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
 import com.jetbrains.youtrackdb.internal.core.tx.Transaction;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import jdk.jfr.Recording;
+import jdk.jfr.consumer.RecordedMethod;
+import jdk.jfr.consumer.RecordingFile;
 import org.apache.commons.configuration2.BaseConfiguration;
+import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
+import org.junit.rules.TemporaryFolder;
 import org.mockito.Mockito;
 
 /**
@@ -35,6 +55,9 @@ import org.mockito.Mockito;
 public class DatabasePoolImplTest {
 
   private static final String PASSWORD = "adminpwd";
+
+  @Rule
+  public final TemporaryFolder diskDirectories = new TemporaryFolder();
 
   private YouTrackDBImpl createYouTrackDB() {
     var config = new BaseConfiguration();
@@ -67,6 +90,491 @@ public class DatabasePoolImplTest {
     return new DatabasePoolImpl(
         youTrackDb.internal, dbName, "admin", PASSWORD,
         (YouTrackDBConfigImpl) poolConfig);
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void generatedColdRootAndReadyRootInspectWithoutCreatingGraphOrDatabaseState()
+      throws Exception {
+    var full = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED;
+    var partial = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    String name = "resetReadiness";
+    var a = diskDirectories.newFolder("manager-a").toPath();
+    var b = diskDirectories.newFolder("manager-b").toPath();
+    createDiskResetDatabase(b, name);
+    try (var managerA = resetManager(a, null, false);
+        var managerB = resetManager(b, 0, true)) {
+      createDatabase(managerA, name);
+      // A normal session exists in A with the same name and conflicting settings. B
+      // must use its own startup history and its own configuration after a normal open.
+      try (var sessionA = managerA.open(name, "admin", PASSWORD);
+          var poolB = new SessionPoolImpl(managerB, name, "admin", PASSWORD)) {
+        var settingsA = sessionA.getStorage().getContextConfiguration();
+        assertTrue(settingsA.getValueAsBoolean(full));
+        assertFalse(settingsA.getValueAsBoolean(partial));
+        var graphB = poolB.asGraph();
+        var manager = (YouTrackDBInternalEmbedded) managerB.internal;
+        var source = graphB.traversal();
+        var coldRoot = onFreshThread(() -> {
+          var root = traceResetState("cold-construction", false, () -> source.V().asAdmin());
+          traceResetState("cold-reset", false, () -> {
+            root.reset();
+            return null;
+          });
+          assertNull(manager.getStorage(name));
+
+          // Same worker, source, graph and pool. A transaction really initializes
+          // disk storage, acquires a pool session and allocates the thread's first scope.
+          traceResetState("open-positive-control", true, () -> {
+            graphB.tx().open();
+            try {
+              assertTrue(graphB.tx().isOpen());
+            } finally {
+              graphB.tx().rollback();
+            }
+            return null;
+          });
+          var settingsB = manager.getStorage(name).getContextConfiguration();
+          assertTrue(settingsB.getValueAsBoolean(full));
+          assertTrue(settingsB.getValueAsBoolean(partial));
+          return root;
+        });
+
+        onFreshThread(() -> traceResetState("ready-refusal", false, () -> {
+          assertResetRefused(coldRoot, "both translation switches");
+          return null;
+        }));
+        manager.getStorage(name).getContextConfiguration().setValue(partial, false);
+        // A fresh worker must also avoid scope creation in the ready (allowed) case.
+        onFreshThread(() -> {
+          var root = traceResetState("ready-construction", false, () -> source.V().asAdmin());
+          traceResetState("ready-allowed-reset", false, () -> {
+            root.reset();
+            return null;
+          });
+          return null;
+        });
+      }
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void generatedColdRootReadsPersistedOffAfterOpeningItsOwnManager() throws Exception {
+    String name = "persistedResetSettings";
+    var otherPath = diskDirectories.newFolder("persisted-other").toPath();
+    var diskPath = diskDirectories.newFolder("persisted-disk").toPath();
+    var partial = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    assertTrue(partial.getValueAsBoolean());
+    createDiskResetDatabase(diskPath, name);
+    try (var creator = resetManager(diskPath, 0, true);
+        var session = creator.open(name, "admin", PASSWORD)) {
+      session.getStorage().getContextConfiguration().setValue(partial, false);
+    }
+
+    try (var other = resetManager(otherPath, 0, true);
+        var db = resetManager(diskPath, 0, null);
+        var pool = new SessionPoolImpl(db, name, "admin", PASSWORD)) {
+      createDatabase(other, name);
+      try (var otherSession = other.open(name, "admin", PASSWORD);
+          var query = pool.asGraph().traversal().V()) {
+        var otherSettings = otherSession.getStorage().getContextConfiguration();
+        assertTrue(otherSettings.getValueAsBoolean(partial));
+        var manager = (YouTrackDBInternalEmbedded) db.internal;
+        var root = query.asAdmin();
+        root.reset();
+        assertNull(manager.getStorage(name));
+        try (var session = db.open(name, "admin", PASSWORD)) {
+          assertSame(session.getStorage(), manager.getStorage(name));
+          var settings = session.getStorage().getContextConfiguration();
+          assertFalse(settings.getValueAsBoolean(partial));
+          root.reset();
+          assertEquals(Boolean.FALSE, settings.setValue(partial, null));
+          assertResetRefused(root, "both translation switches");
+          assertTrue(otherSettings.getValueAsBoolean(partial));
+        }
+      }
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void replacementAndEvictionCannotMakeAnOpenedDatabaseColdAgain() throws Exception {
+    String name = "resetEviction";
+    var directory = diskDirectories.newFolder("eviction").toPath();
+    createDiskResetDatabase(directory, name);
+    try (var db = resetManager(directory, 0, false);
+        var oldPool = new SessionPoolImpl(db, name, "admin", PASSWORD)) {
+      var root = oldPool.asGraph().traversal().V().asAdmin();
+      root.reset();
+      var manager = (YouTrackDBInternalEmbedded) db.internal;
+      var partial = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+      // Establish actual readiness without lending through the zero-minimum pool. This
+      // leaves no borrowed resource for pool close to wait for during the sampling schedule.
+      try (var session = db.open(name, "admin", PASSWORD)) {
+        assertSame(session.getStorage(), manager.getStorage(name));
+        session.getStorage().getContextConfiguration().setValue(partial, false);
+      }
+      root.reset();
+
+      var settings = manager.getStorage(name).getContextConfiguration();
+      var full = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED;
+      var sampling = new CountDownLatch(1);
+      var resume = new CountDownLatch(1);
+      var raw = settings.setValue(full, new Object() {
+        @Override
+        public String toString() {
+          sampling.countDown();
+          try {
+            assertTrue("resume flag sample", resume.await(10, TimeUnit.SECONDS));
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(e);
+          }
+          return "false";
+        }
+      });
+      var reset = new FutureTask<>(() -> {
+        assertResetRefused(root, "live translation settings are unavailable");
+        return null;
+      });
+      Thread.ofPlatform().daemon().start(reset);
+      try {
+        assertTrue("entered live setting conversion", sampling.await(10, TimeUnit.SECONDS));
+        assertResetRefused(root, "already in progress");
+        oldPool.close();
+      } finally {
+        resume.countDown();
+        try {
+          reset.get(10, TimeUnit.SECONDS);
+        } finally {
+          settings.setValue(full, raw);
+        }
+      }
+      assertResetRefused(root, "live translation settings are unavailable");
+      try (var replacement = new SessionPoolImpl(db, name, "admin", PASSWORD)) {
+        var freshRoot = replacement.asGraph().traversal().V().asAdmin();
+        var start = Mockito.spy(freshRoot.getStartStep());
+        freshRoot.removeStep(0);
+        freshRoot.addStep(0, start);
+        freshRoot.reset();
+        Mockito.verify(start).reset();
+        Mockito.clearInvocations(start);
+
+        var evicted = manager.getStorage(name);
+        evictDuringReset(manager, name, evicted, freshRoot);
+        assertNull(manager.getStorage(name));
+        assertFalse(replacement.isClosed());
+        assertResetRefused(freshRoot, "live translation settings are unavailable");
+        Mockito.verify(start, Mockito.never()).reset();
+        try (var session = replacement.acquire()) {
+          assertNotSame(evicted, session.getStorage());
+          assertSame(session.getStorage(), manager.getStorage(name));
+          session.getStorage().getContextConfiguration().setValue(partial, false);
+        }
+        freshRoot.reset();
+        Mockito.verify(start).reset();
+        assertResetRefused(root, "live translation settings are unavailable");
+      }
+    }
+  }
+
+  private static void evictDuringReset(YouTrackDBInternalEmbedded manager, String name,
+      AbstractStorage storage,
+      Traversal.Admin<?, ?> root) throws Exception {
+    var settings = storage.getContextConfiguration();
+    var full = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED;
+    var sampling = new CountDownLatch(1);
+    var resume = new CountDownLatch(1);
+    var remarked = new CountDownLatch(1);
+    var blockingOff = new Object() {
+      @Override
+      public String toString() {
+        sampling.countDown();
+        try {
+          assertTrue("shutdown remark did not release sample", resume.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new AssertionError(e);
+        }
+        assertEquals("sample released without the exact shutdown hook", 0, remarked.getCount());
+        return "false";
+      }
+    };
+    var oldFull = settings.setValue(full, blockingOff);
+    var reset = new FutureTask<>(() -> {
+      assertResetRefused(root, "live translation settings are unavailable");
+      return null;
+    });
+    var evict = new FutureTask<>(() -> {
+      manager.forceDatabaseClose(name);
+      return null;
+    });
+    Thread.ofPlatform().daemon().start(reset);
+    try {
+      assertTrue("reset did not reach full conversion", sampling.await(10, TimeUnit.SECONDS));
+      // Reset already holds the probe. Keep shutdown serialization from calling it too.
+      assertSame(blockingOff, settings.setValue(full, false));
+      storage.setAfterShutdownRemarkActionForTesting(() -> {
+        assertNull(manager.getStorage(name));
+        remarked.countDown();
+        resume.countDown();
+      });
+      Thread.ofPlatform().daemon().start(evict);
+      evict.get(10, TimeUnit.SECONDS);
+      assertEquals("did not reach shutdown remark", 0, remarked.getCount());
+      reset.get(10, TimeUnit.SECONDS);
+      System.out.println("Reset eviction: sampled live storage, deregistered at shutdown remark,"
+          + " then rejected the pending reset");
+    } finally {
+      settings.setValue(full, oldFull);
+      resume.countDown();
+      reset.get(10, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void storageOnlyOpenRefusesUntilSessionLoadAndDefaultPoolResetReadsReadySettings()
+      throws Exception {
+    String name = "resetStorageOnly";
+    var directory = diskDirectories.newFolder("storage-only").toPath();
+    createDiskResetDatabase(directory, name);
+    try (var db = resetManager(directory, 0, true);
+        var pool = new SessionPoolImpl(db, name, "admin", PASSWORD)) {
+      var manager = (YouTrackDBInternalEmbedded) db.internal;
+      var root = pool.asGraph().traversal().V().asAdmin();
+      root.reset();
+      manager.loadAllDatabases();
+      var storage = manager.getStorage(name);
+      assertTrue(storage.isReadyForResetSettings());
+      assertResetRefused(root, "live translation settings are unavailable");
+      var defaultMin = GlobalConfiguration.DB_POOL_MIN.getValueAsInteger();
+      assertTrue(defaultMin > 0);
+      var poolSettings = new BaseConfiguration();
+      poolSettings.setProperty(GlobalConfiguration.DB_POOL_MIN.getKey(), defaultMin);
+      var config = (YouTrackDBConfigImpl) YouTrackDBConfig.builder()
+          .fromApacheConfiguration(poolSettings).build();
+      try (var defaultPool = new SessionPoolImpl(db, name, "admin", PASSWORD, config)) {
+        assertSame(storage, manager.getStorage(name));
+        assertResetRefused(root, "both translation switches");
+        var defaultRoot = defaultPool.asGraph().traversal().V().asAdmin();
+        assertResetRefused(defaultRoot, "both translation switches");
+        storage.getContextConfiguration().setValue(
+            GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED, false);
+        root.reset();
+        defaultRoot.reset();
+      }
+      db.drop(name);
+      assertResetRefused(root, "live translation settings are unavailable");
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void freshRestoreRequiresNormalSessionLoadBeforeSamplingSettings() throws Exception {
+    String name = "resetRestored";
+    var sourcePath = diskDirectories.newFolder("restore-source").toPath();
+    var destination = diskDirectories.newFolder("restore-destination").toPath();
+    var backup = diskDirectories.newFolder("restore-backup").toPath();
+    createDiskResetDatabase(sourcePath, name);
+    try (var source = resetManager(sourcePath, 0, true);
+        var session = source.open(name, "admin", PASSWORD)) {
+      session.createVertexClass("RestoredMarker");
+      session.fullBackup(backup);
+    }
+
+    try (var db = resetManager(destination, 0, true);
+        var pool = new SessionPoolImpl(db, name, "admin", PASSWORD);
+        var query = pool.asGraph().traversal().V()) {
+      var manager = (YouTrackDBInternalEmbedded) db.internal;
+      var root = query.asAdmin();
+      assertNull(manager.getStorage(name));
+      assertResetRefused(root, "live translation settings are unavailable");
+      manager.restore(name, backup.toString(), YouTrackDBConfig.defaultConfig());
+      var restored = manager.getStorage(name);
+      assertTrue("restore registered storage", restored != null);
+      assertResetRefused(root, "live translation settings are unavailable");
+      try (var session = db.open(name, "admin", PASSWORD)) {
+        assertSame(restored, session.getStorage());
+        assertTrue(session.getMetadata().getSchema().existsClass("RestoredMarker"));
+        assertResetRefused(root, "both translation switches");
+      }
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void customPathRegistrationRevokesStartupColdBeforeNormalSessionLoad() throws Exception {
+    String name = "resetCustom";
+    var defaultPath = diskDirectories.newFolder("custom-manager").toPath();
+    var otherPath = diskDirectories.newFolder("custom-source").toPath();
+    createDiskResetDatabase(defaultPath, name);
+    createDiskResetDatabase(otherPath, name);
+    try (var source = resetManager(otherPath, 0, true);
+        var session = source.open(name, "admin", PASSWORD)) {
+      session.createVertexClass("CustomMarker");
+    }
+
+    try (var db = resetManager(defaultPath, 0, true);
+        var pool = new SessionPoolImpl(db, name, "admin", PASSWORD);
+        var query = pool.asGraph().traversal().V()) {
+      var manager = (YouTrackDBInternalEmbedded) db.internal;
+      var root = query.asAdmin();
+      root.reset();
+      assertNull(manager.getStorage(name));
+      var customPath = otherPath.resolve(name);
+      manager.initCustomStorage(name, customPath.toString());
+      var custom = (DiskStorage) manager.getStorage(name);
+      assertEquals(customPath, custom.getStoragePath());
+      assertFalse(custom.isReadyForResetSettings());
+      assertResetRefused(root, "live translation settings are unavailable");
+      try (var session = db.open(name, "admin", PASSWORD)) {
+        assertSame(custom, session.getStorage());
+        assertTrue(session.getMetadata().getSchema().existsClass("CustomMarker"));
+        assertResetRefused(root, "both translation switches");
+      }
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void failedBackendOpenConsumesColdHistoryUntilANormalOpenSucceeds() throws Exception {
+    String name = "resetFailedOpen";
+    var directory = diskDirectories.newFolder("failed-open").toPath();
+    createDiskResetDatabase(directory, name);
+    try (var db = resetManager(directory, 0, false);
+        var pool = new SessionPoolImpl(db, name, "admin", PASSWORD)) {
+      var root = pool.asGraph().traversal().V().asAdmin();
+      root.reset();
+
+      // Invalid per-open disk configuration fails inside real storage initialization,
+      // without editing disk files, replacing storage or changing the global setting.
+      var limit = GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT;
+      var invalid = new BaseConfiguration();
+      invalid.setProperty(limit.getKey(), 0);
+      var badConfig = YouTrackDBConfig.builder().fromApacheConfiguration(invalid).build();
+      var failure = assertThrows(DatabaseException.class,
+          () -> db.open(name, "admin", PASSWORD, badConfig));
+      assertTrue(failure.toString(),
+          failure.getCause() instanceof IllegalArgumentException cause
+              && cause.getMessage().contains(limit.getKey()));
+      var manager = (YouTrackDBInternalEmbedded) db.internal;
+      assertNull(manager.getStorage(name));
+      assertResetRefused(root, "live translation settings are unavailable");
+
+      try (var session = db.open(name, "admin", PASSWORD)) {
+        assertSame(session.getStorage(), manager.getStorage(name));
+        assertResetRefused(root, "both translation switches");
+        session.getStorage().getContextConfiguration().setValue(
+            GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED, false);
+        root.reset();
+      }
+    }
+  }
+
+  private static void createDiskResetDatabase(Path directory, String name) {
+    try (var db = resetManager(directory, 0, true)) {
+      db.createIfNotExists(name, DatabaseType.DISK,
+          new LocalUserCredential("admin", PASSWORD, PredefinedLocalRole.ADMIN));
+    }
+    assertTrue("expected a real disk image after closing its creator",
+        DiskStorage.exists(directory.resolve(name)));
+  }
+
+  private static YouTrackDBImpl resetManager(Path directory, Integer minimum, Boolean partial) {
+    var config = new BaseConfiguration();
+    config.setProperty(GlobalConfiguration.CREATE_DEFAULT_USERS.getKey(), false);
+    if (minimum != null) {
+      config.setProperty(GlobalConfiguration.DB_POOL_MIN.getKey(), minimum);
+    }
+    config.setProperty(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED.getKey(),
+        true);
+    if (partial != null) {
+      config.setProperty(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED.getKey(),
+          partial);
+    }
+    return (YouTrackDBImpl) YourTracks.instance(directory.toString(), config);
+  }
+
+  private static void assertResetRefused(Traversal.Admin<?, ?> root, String message) {
+    var refusal = assertThrows(IllegalStateException.class, root::reset);
+    assertTrue(refusal.getMessage(), refusal.getMessage().contains(message));
+  }
+
+  private static <T> T onFreshThread(Callable<T> work) throws Exception {
+    var task = new FutureTask<>(work);
+    Thread.ofPlatform().daemon().start(task);
+    return task.get(30, TimeUnit.SECONDS);
+  }
+
+  private record ResetEntry(String owner, String method, String descriptor) {
+
+    private ResetEntry(Class<?> owner, String method, String descriptor) {
+      this(owner.getName(), method, descriptor);
+    }
+
+    private ResetEntry(RecordedMethod method) {
+      this(method.getType().getName(), method.getName(), method.getDescriptor());
+    }
+
+    private String filter() {
+      return owner + "::" + method;
+    }
+  }
+
+  private static final List<ResetEntry> RESET_ENTRIES = List.of(
+      new ResetEntry(YTDBGraphImplAbstract.class.getName() + "$ThreadLocalState", "<init>",
+          "(Lcom/jetbrains/youtrackdb/internal/core/gremlin/YTDBTransaction;)V"),
+      new ResetEntry(DiskStorage.class, "initWalAndDiskCacheOnOpen",
+          "(Lcom/jetbrains/youtrackdb/internal/core/config/ContextConfiguration;)V"),
+      new ResetEntry(DatabasePoolImpl.class, "acquire",
+          "()Lcom/jetbrains/youtrackdb/internal/core/db/DatabaseSessionEmbedded;"),
+      new ResetEntry(FrontendTransactionImpl.class, "beginInternal", "()I"));
+
+  private static <T> T traceResetState(String phase, boolean positive, Callable<T> work)
+      throws Exception {
+    // Keep the functional test available on JDK 21. Only the opt-in JDK 25 run
+    // with positive controls supplies entry-count evidence.
+    var directory = System.getProperty("youtrackdb.test.resetTraceDir");
+    if (directory == null) {
+      return work.call();
+    }
+    var thread = Thread.currentThread().threadId();
+    var file = Files.createTempFile(Path.of(directory), phase + "-", ".jfr");
+    T result;
+    try (var recording = new Recording()) {
+      recording.enable("jdk.MethodTrace").withStackTrace().withThreshold(Duration.ZERO)
+          .with("filter",
+              String.join(";", RESET_ENTRIES.stream().map(ResetEntry::filter).toList()));
+      recording.start();
+      try {
+        result = work.call();
+      } finally {
+        recording.stop();
+        recording.dump(file);
+      }
+    }
+    var counts = new int[RESET_ENTRIES.size()];
+    for (var event : RecordingFile.readAllEvents(file)) {
+      if (event.getEventType().getName().equals("jdk.MethodTrace")) {
+        // Other parallel tests are not the fresh worker under observation.
+        if (event.getThread().getJavaThreadId() != thread) {
+          continue;
+        }
+        var entry = new ResetEntry(event.getValue("method"));
+        int index = RESET_ENTRIES.indexOf(entry);
+        assertTrue(entry.toString(), index >= 0);
+        counts[index]++;
+      }
+    }
+    System.out.printf("Reset entries %s (scope, storage initialization, pool acquire, tx begin)"
+        + ": %s trace=%s%n", phase, Arrays.toString(counts), file.getFileName());
+    for (int index = 0; index < counts.length; index++) {
+      assertTrue(phase + " " + RESET_ENTRIES.get(index) + ": " + counts[index],
+          positive ? counts[index] > 0 : counts[index] == 0);
+    }
+    return result;
   }
 
   // Verifies that acquire() on a closed pool throws DatabaseException, not NPE.

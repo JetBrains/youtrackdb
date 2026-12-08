@@ -1098,17 +1098,17 @@ public enum GlobalConfiguration {
       "Enables the Gremlin-to-MATCH translator strategy. When true, a Gremlin traversal"
           + " whose every step is in the recognized set is rewritten to a MATCH execution"
           + " plan so the existing cost-based planner can pick join order and use index"
-          + " statistics; any unrecognized step declines the whole traversal to native"
-          + " TinkerPop execution unchanged (all-or-nothing). Set to false to bypass"
-          + " translation entirely (runtime kill-switch). True by default.",
+          + " statistics. If full translation declines, eligible embedded vertex traversals"
+          + " can use partial translation. Set to false to bypass both modes. True by default.",
       Boolean.class,
       true),
 
   QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED(
       "youtrackdb.query.gremlin.toMatchTranslator.partial.enabled",
-      "Allows partial Gremlin-to-MATCH plans in private preparation. The translator must also be"
-          + " enabled. Changes apply to new preparations, including when a deferred preparation"
-          + " runs. They do not affect plans already prepared. True by default.",
+      "Allows an eligible embedded vertex traversal to run a MATCH prefix and a native suffix"
+          + " after full translation declines. Requires the translator to be enabled."
+          + " Preparation reads the effective setting when it runs. It does not change an"
+          + " installed plan. True by default.",
       Boolean.class,
       true),
 
@@ -1768,8 +1768,9 @@ public enum GlobalConfiguration {
 
   @SuppressWarnings("TypeParameterUnusedInFormals")
   public <T> T getValue() {
+    var current = value;
     //noinspection unchecked
-    return (T) (value != null && value != nullValue ? value : defValue);
+    return (T) (current != null && current != nullValue ? current : defValue);
   }
 
   /**

@@ -109,8 +109,7 @@ public abstract class YTDBGraphImplAbstract implements YTDBGraphInternal {
   private final Features features;
   private final Configuration configuration;
 
-  private final ThreadLocal<ThreadLocalState> threadLocalState = ThreadLocal.withInitial(
-      () -> new ThreadLocalState(new YTDBTransaction(this)));
+  private final ThreadLocal<ThreadLocalState> threadLocalState = new ThreadLocal<>();
 
   public YTDBGraphImplAbstract(final Configuration configuration) {
     this.configuration = configuration;
@@ -262,7 +261,7 @@ public abstract class YTDBGraphImplAbstract implements YTDBGraphInternal {
 
   @Override
   public YTDBTransaction tx() {
-    return this.threadLocalState.get().transaction;
+    return currentScope().transaction;
   }
 
   @Override
@@ -408,7 +407,7 @@ public abstract class YTDBGraphImplAbstract implements YTDBGraphInternal {
 
   @Override
   public void close() {
-    var threadLocalState = this.threadLocalState.get();
+    var threadLocalState = currentScope();
 
     var tx = threadLocalState.transaction;
     if (tx.isOpen()) {
@@ -437,7 +436,7 @@ public abstract class YTDBGraphImplAbstract implements YTDBGraphInternal {
 
   @SuppressWarnings("resource")
   public DatabaseSessionEmbedded getUnderlyingDatabaseSession() {
-    var threadLocalState = this.threadLocalState.get();
+    var threadLocalState = currentScope();
     var currentSession = threadLocalState.sessionEmbedded;
 
     if (currentSession != null) {
@@ -456,7 +455,23 @@ public abstract class YTDBGraphImplAbstract implements YTDBGraphInternal {
   }
 
   ThreadLocalState currentScope() {
-    return threadLocalState.get();
+    var scope = threadLocalState.get();
+    if (scope == null) {
+      scope = new ThreadLocalState(new YTDBTransaction(this));
+      threadLocalState.set(scope);
+    }
+    return scope;
+  }
+
+  protected com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage
+      borrowedStorageForReset() {
+    var scope = threadLocalState.get();
+    if (scope == null) {
+      // ThreadLocal.get stores its null initial value. Leave no entry on a fresh thread.
+      threadLocalState.remove();
+      return null;
+    }
+    return scope.sessionEmbedded == null ? null : scope.sessionEmbedded.getStorage();
   }
 
   void closeCachedSession(ThreadLocalState scope, DatabaseSessionEmbedded session) {
@@ -507,7 +522,7 @@ public abstract class YTDBGraphImplAbstract implements YTDBGraphInternal {
     // Save the entire thread-local state and replace it with a fresh one.
     // The outer state is fully isolated — the lambda gets its own transaction,
     // session, and listener set.
-    var savedState = threadLocalState.get();
+    var savedState = currentScope();
     var innerState = new ThreadLocalState(new YTDBTransaction(this));
     threadLocalState.set(innerState);
     try {

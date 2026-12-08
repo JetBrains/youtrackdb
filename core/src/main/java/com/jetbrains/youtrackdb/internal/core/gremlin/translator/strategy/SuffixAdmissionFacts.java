@@ -115,6 +115,42 @@ final class SuffixAdmissionFacts {
     }
   }
 
+  /**
+   * Encode extra proof inputs alongside the existing class, child, label and recogniser tokens.
+   * Do not run the proof here. A valid cache hit already carries the resulting disposition.
+   */
+  static void contributeShape(Step<?, ?> step, GremlinShapeEncoder encoder) {
+    if (step instanceof Scoping scoping) {
+      encoder.appendStringSeq("scope", new java.util.TreeSet<>(scoping.getScopeKeys()));
+      encoder.appendToken("scopeReader", Boolean.toString(provedReader(step)));
+    } else if (step instanceof PathFilterStep<?>) {
+      // Mutable scope bounds are not covered by the ordinary extraction.
+      encoder.markIncomplete();
+    }
+    if (step instanceof PathProcessor path) {
+      encoder.appendToken("prunes", Boolean.toString(path.getKeepLabels() != null));
+    }
+    if (step instanceof GraphStep<?, ?> graph) {
+      encoder.appendToken("source", graph.isStartStep() + ":"
+          + (graph.getPreviousStep().getClass() == EmptyStep.class) + ":"
+          + graph.hasBuiltInIteratorSupplier() + ":" + (graph.getIds().length > 0));
+    }
+    if (step instanceof org.apache.tinkerpop.gremlin.process.traversal.step.HasContainerHolder<?,
+        ?> holder) {
+      encoder.appendToken("ids", Boolean.toString(holder.getHasContainers().stream().anyMatch(
+          has -> org.apache.tinkerpop.gremlin.structure.T.id.getAccessor().equals(has.getKey()))));
+    }
+    if (step instanceof NoOpBarrierStep<?> barrier) {
+      encoder.appendToken("bulk", Boolean.toString(barrier.hasBuiltInBuffer()));
+    }
+    if (!(step instanceof TraversalParent) && SuffixAdmission.KINDS.containsKey(step.getClass())) {
+      var requirements = step.getRequirements();
+      encoder.appendToken("requirements", requirements.contains(TraverserRequirement.PATH) + ":"
+          + requirements.contains(TraverserRequirement.LABELED_PATH) + ":"
+          + requirements.contains(TraverserRequirement.SACK));
+    }
+  }
+
   SuffixAdmissionFacts(Traversal.Admin<?, ?> traversal) {
     var steps = traversal.getSteps();
     int size = steps.size();
@@ -271,6 +307,7 @@ final class SuffixAdmissionFacts {
 
   private PrefixValue scanStep(Step<?, ?> step, Unit unit, boolean root, boolean insideOptional,
       PrefixValue input, PrefixNames names) {
+    GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.ADMIT);
     visits++;
     var labels = GremlinStepLabels.userLabels(step);
     for (String label : labels) {

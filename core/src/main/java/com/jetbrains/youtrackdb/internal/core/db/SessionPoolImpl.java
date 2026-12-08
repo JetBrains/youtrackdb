@@ -90,7 +90,6 @@ public class SessionPoolImpl implements
     internal = youTrackDb.openPool(database, user, password, configuration);
   }
 
-
   public SessionPoolImpl(YouTrackDBImpl environment, DatabasePoolInternal internal) {
     this.youTrackDb = environment;
     this.internal = internal;
@@ -134,11 +133,16 @@ public class SessionPoolImpl implements
     return new YTDBGraphEmbedded(this, configuration);
   }
 
-  /**
-   * Check if database pool is closed
-   *
-   * @return true if database pool is closed
-   */
+  /** Check live reset settings without borrowing a session. */
+  public boolean permitsVertexReset(
+      java.util.function.Supplier<
+          com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage> borrowedStorage) {
+    if (internal instanceof DatabasePoolImpl pool) {
+      return pool.permitsVertexReset(youTrackDb.internal, borrowedStorage);
+    }
+    throw DatabasePoolImpl.unavailableResetSettings();
+  }
+
   @Override
   public boolean isClosed() {
     return internal.isClosed();

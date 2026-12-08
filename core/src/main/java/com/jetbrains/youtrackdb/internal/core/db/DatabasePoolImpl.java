@@ -23,11 +23,13 @@ import static com.jetbrains.youtrackdb.api.config.GlobalConfiguration.DB_POOL_AC
 import static com.jetbrains.youtrackdb.api.config.GlobalConfiguration.DB_POOL_MAX;
 import static com.jetbrains.youtrackdb.api.config.GlobalConfiguration.DB_POOL_MIN;
 
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.concur.resource.ResourcePool;
 import com.jetbrains.youtrackdb.internal.common.concur.resource.ResourcePoolListener;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.core.exception.AcquireTimeoutException;
 import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -199,5 +201,51 @@ public class DatabasePoolImpl implements DatabasePoolInternal {
   @Override
   public boolean isClosed() {
     return pool.get() == null;
+  }
+
+  boolean permitsVertexReset(YouTrackDBInternal manager,
+      java.util.function.Supplier<AbstractStorage> borrowedStorage) {
+    var currentPool = pool.get();
+    if (currentPool == null || factory != manager
+        || !(manager instanceof YouTrackDBInternalEmbedded embedded)) {
+      throw unavailableResetSettings();
+    }
+    long revision = embedded.resetLifecycleRevision();
+    if (revision < 0) {
+      throw unavailableResetSettings();
+    }
+    var borrowed = borrowedStorage.get();
+    var storage = embedded.getStorage(databaseName);
+    if (storage == null) {
+      if (borrowed == null && embedded.isNeverOpenedForReset(databaseName)
+          && pool.get() == currentPool && embedded.resetLifecycleRevision() == revision) {
+        return true;
+      }
+      throw unavailableResetSettings();
+    }
+    var ready = embedded.readyContextForReset(databaseName, storage);
+    if (ready == null || (borrowed != null && borrowed != storage)) {
+      throw unavailableResetSettings();
+    }
+    // Do not hold the manager monitor while reading the live storage configuration.
+    var context = storage.getContextConfiguration();
+    if (context == null) {
+      throw unavailableResetSettings();
+    }
+    boolean allowed = !context.getValueAsBoolean(
+        GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED)
+        || !context.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED);
+    if (context != storage.getContextConfiguration()
+        || ready != embedded.readyContextForReset(databaseName, storage)
+        || pool.get() != currentPool || borrowedStorage.get() != borrowed
+        || embedded.resetLifecycleRevision() != revision) {
+      throw unavailableResetSettings();
+    }
+    return allowed;
+  }
+
+  static IllegalStateException unavailableResetSettings() {
+    return new IllegalStateException(
+        "Cannot reset traversal: live translation settings are unavailable. Use a fresh traversal.");
   }
 }

@@ -93,6 +93,7 @@ final class MixedMatchInstallation {
    * releases the plan unless the new boundary takes ownership through a successful splice.
    */
   static Result install(Traversal.Admin<?, ?> root, PrivateCandidatePreparation.Prepared prepared) {
+    GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.INSTALL);
     try {
       if (!(root instanceof DefaultTraversal<?, ?> traversal)) {
         throw new IllegalStateException("Mixed MATCH installation requires a default traversal");

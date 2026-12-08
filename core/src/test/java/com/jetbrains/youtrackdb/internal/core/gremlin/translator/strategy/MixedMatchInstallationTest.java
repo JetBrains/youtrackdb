@@ -614,6 +614,9 @@ public class MixedMatchInstallationTest {
     assertThat(root.isLocked()).isFalse();
     assertThat(assertThrows(IllegalStateException.class, root::next).getCause())
         .isSameAs(failure);
+    assertThat(assertThrows(IllegalStateException.class, root::reset).getCause())
+        .isSameAs(failure);
+    verify(root.source, never()).reset();
     assertDisposedWithoutOpening(plan);
     assertNoNativePull(root);
   }

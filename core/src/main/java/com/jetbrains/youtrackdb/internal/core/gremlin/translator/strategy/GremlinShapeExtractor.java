@@ -53,15 +53,17 @@ final class GremlinShapeExtractor {
   private final GremlinShapeEncoder encoder;
 
   private final boolean strictNativeInputs;
+  private final boolean orderedRoute;
 
   private GremlinShapeExtractor(
       Map<Class<?>, StepRecogniser> recognisers,
       Set<Class<?>> transparentSteps,
-      GremlinShapeEncoder encoder, boolean strictNativeInputs) {
+      GremlinShapeEncoder encoder, boolean strictNativeInputs, boolean orderedRoute) {
     this.recognisers = recognisers;
     this.transparentSteps = transparentSteps;
     this.encoder = encoder;
     this.strictNativeInputs = strictNativeInputs;
+    this.orderedRoute = orderedRoute;
     this.rootEnds = strictNativeInputs ? new java.util.ArrayList<>() : List.of();
     nativeOperands = encoder.buffer == null ? new java.util.ArrayList<>() : List.of();
   }
@@ -104,7 +106,16 @@ final class GremlinShapeExtractor {
       @Nullable Boolean polymorphic, TranslationEnvironment environment,
       GremlinShapeEncoder encoder) {
     return emitInternal(recognisers, transparentSteps, traversal, orderIncludesMissingKey,
-        orderByNullsPlacements, polymorphic, environment, encoder, null);
+        orderByNullsPlacements, polymorphic, environment, encoder, null, false);
+  }
+
+  static GremlinShapeEncoder emitOrdered(Traversal.Admin<?, ?> traversal,
+      GremlinStepWalker.WalkInputs inputs, TranslationEnvironment environment,
+      GremlinShapeEncoder encoder) {
+    return emitInternal(GremlinStepWalker.PRODUCTION_RECOGNISERS,
+        GremlinStepWalker.TRANSPARENT_STEPS,
+        traversal, inputs.includesMissing(), inputs.nulls(), inputs.polymorphic(), environment,
+        encoder, inputs, true);
   }
 
   /**
@@ -114,21 +125,26 @@ final class GremlinShapeExtractor {
   static Extraction extractPartial(Map<Class<?>, StepRecogniser> recognisers,
       Set<Class<?>> transparentSteps, Traversal.Admin<?, ?> traversal,
       DatabaseSessionEmbedded session, @Nonnull GremlinStepWalker.WalkInputs inputs) {
+
     java.util.Objects.requireNonNull(inputs, "inputs");
     return emitInternal(recognisers, transparentSteps, traversal, inputs.includesMissing(),
         inputs.nulls(), inputs.polymorphic(),
         new TranslationEnvironment(session, inputs.edgeVerification(), inputs.productiveKeys()),
-        new GremlinShapeEncoder(inputs.schema()), inputs).extraction();
+        new GremlinShapeEncoder(inputs.schema()), inputs, false).extraction();
   }
 
   private static GremlinShapeEncoder emitInternal(Map<Class<?>, StepRecogniser> recognisers,
       Set<Class<?>> transparentSteps, Traversal.Admin<?, ?> traversal, Boolean includesMissing,
       ResolvedOrderByNullsPlacement orderByNullsPlacements, Boolean polymorphic,
       TranslationEnvironment environment, GremlinShapeEncoder encoder,
-      @Nullable GremlinStepWalker.WalkInputs inputs) {
-    var extractor =
-        new GremlinShapeExtractor(recognisers, transparentSteps, encoder, inputs != null);
+      @Nullable GremlinStepWalker.WalkInputs inputs, boolean orderedRoute) {
+    GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.EXTRACT);
+    var extractor = new GremlinShapeExtractor(recognisers, transparentSteps, encoder,
+        inputs != null, orderedRoute);
     extractor.appendStrategyFlags(environment, includesMissing, polymorphic);
+    if (orderedRoute) {
+      encoder.appendToken("orderedRoot", Boolean.toString(inputs.permitsGrouping()));
+    }
     extractor.visit(traversal, null);
     int bulkingCapacity = inputs == null
         ? PropertyMapBulkingAdmission.capacity(traversal, environment)
@@ -505,6 +521,9 @@ final class GremlinShapeExtractor {
       if (encoder.buffer != null && step.getLabels().size() > GremlinShapeBuffer.EVENT_LIMIT) {
         throw GremlinShapeBuffer.UNSUPPORTED;
       }
+      if (orderedRoute) {
+        SuffixAdmissionFacts.contributeShape(step, encoder);
+      }
       if (isTransparent(step)) {
         folded = false;
         // Positive-capacity barriers stay out of the counted step list, but must still
@@ -542,7 +561,7 @@ final class GremlinShapeExtractor {
       var labels = GremlinStepLabels.userLabels(step);
       encoder.appendStringSeq("L", labels);
       var recogniser = recognisers.get(step.getClass());
-      if (encoder.buffer != null && recogniser == null) {
+      if (encoder.buffer != null && recogniser == null && !orderedRoute) {
         throw GremlinShapeBuffer.UNSUPPORTED;
       }
       if (recogniser != null ? !recogniser.contributeShape(step, encoder)
@@ -644,6 +663,12 @@ final class GremlinShapeExtractor {
    * Unknown lambdas mark the extraction incomplete.
    */
   private boolean encodeLambda(Traversal.Admin<?, ?> traversal) {
+    if (orderedRoute
+        && traversal instanceof org.apache.tinkerpop.gremlin.process.traversal.lambda.AbstractLambdaTraversal<
+            ?, ?> lambda
+        && lambda.getBypassTraversal() != null) {
+      encoder.markIncomplete();
+    }
     if (encoder.buffer != null && traversal.getSteps().isEmpty()
         && traversal.getClass() != ValueTraversal.class
         && traversal.getClass() != TokenTraversal.class

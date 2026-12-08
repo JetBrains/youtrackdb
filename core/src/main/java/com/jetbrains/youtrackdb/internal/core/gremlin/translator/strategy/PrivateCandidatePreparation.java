@@ -158,6 +158,55 @@ final class PrivateCandidatePreparation {
     if (!partialEnabled && applicable != null) {
       return refusal(PrivatePrefixDiscovery.Reason.PARTIAL_DISABLED, false);
     }
+    return prepareAdmitted(traversal, policy, applicable, safety, session, partialEnabled);
+  }
+
+  @Nullable Prepared prepareOrdered(Traversal.Admin<?, ?> traversal,
+      DatabaseSessionEmbedded session, long generation, GremlinStepWalker.WalkInputs inputs,
+      GremlinShapeExtractor.Extraction extraction, boolean eligible,
+      @Nullable GremlinPlanCache.Entry<GremlinTranslationTemplate> resident,
+      @Nullable java.util.TreeSet<Integer> completions, boolean reuseOnly) {
+    var startup = session.capturePartialQueryStartup();
+    try (var scope = PrivatePreparationSchemaScope.open(session)) {
+      if (PrivatePreparationSchemaScope.schemaFor(session) != inputs.schema()) {
+        // Do not retain a cut proved across two schema views.
+        return null;
+      }
+      var prepared = reuseOnly
+          ? reuse(traversal, session, extraction,
+              (GremlinTranslationTemplate.Candidate) resident.value, inputs, null)
+          : prepareOrderedCold(traversal, session, generation, inputs, extraction,
+              eligible, resident, completions);
+      if (prepared != null) {
+        scope.onReleaseFailure(prepared::close);
+        if (reuseOnly && GremlinPlanCache.instance(session).getGeneration() != generation) {
+          prepared.close();
+          return null;
+        }
+        if (prepared.plan() != null) {
+          prepared.startup = startup;
+        }
+      }
+      return prepared;
+    }
+  }
+
+  private Prepared prepareOrderedCold(Traversal.Admin<?, ?> traversal,
+      DatabaseSessionEmbedded session, long generation, GremlinStepWalker.WalkInputs inputs,
+      GremlinShapeExtractor.Extraction extraction, boolean eligible,
+      @Nullable GremlinPlanCache.Entry<GremlinTranslationTemplate> rejected,
+      @Nullable java.util.TreeSet<Integer> completions) {
+    var admission = new SuffixAdmissionFacts(traversal);
+    var outcome = discovery.discover(traversal, cut -> true, session,
+        inputs, false,
+        null, admission, true, completions);
+    return finish(traversal, session, generation, inputs, extraction, eligible, rejected,
+        admission, outcome, eligible ? extraction.key() : null, true);
+  }
+
+  private Prepared prepareAdmitted(Traversal.Admin<?, ?> traversal, Policy policy,
+      @Nullable Declaration applicable, QuerySafetyAdmission.Result safety,
+      DatabaseSessionEmbedded session, boolean partialEnabled) {
     // Capture before planning or cache reuse. Neither a resident nor installation selects
     // the transaction that will execute this invocation.
     var startup = partialEnabled ? session.capturePartialQueryStartup() : null;
@@ -190,8 +239,9 @@ final class PrivateCandidatePreparation {
     if (inputs.polymorphic() == null || inputs.nulls() == null) {
       return refusal(PrivatePrefixDiscovery.Reason.COMPLETE_NATIVE, false);
     }
-    var extraction = GremlinShapeExtractor.extractPartial(GremlinStepWalker.PRODUCTION_RECOGNISERS,
-        GremlinStepWalker.TRANSPARENT_STEPS, traversal, session, inputs);
+    var extraction = GremlinShapeExtractor.extractPartial(
+        GremlinStepWalker.PRODUCTION_RECOGNISERS, GremlinStepWalker.TRANSPARENT_STEPS,
+        traversal, session, inputs);
     if (declaration != null) {
       if (PartialSourceState.repeat(traversal)) {
         return refusal(PrivatePrefixDiscovery.Reason.REPEAT, false);
@@ -209,23 +259,21 @@ final class PrivateCandidatePreparation {
     }
     var admission = new SuffixAdmissionFacts(traversal);
     var key = new CandidateKey("private-candidate-v2:" + admission.signature(), policy,
-        safety.oneBulk(),
-        PartialSourceState.configured(traversal), inputs.commandTimeout(), extraction.key());
-    // Parent and repeat markers are not in the key. Skip reuse and publication for them,
-    // but let cold discovery apply its checks in recognition order.
-    boolean eligible =
-        declaration == null && traversal.isRoot() && !PartialSourceState.repeat(traversal)
-            && session.getTxSchemaState() == null && cache.isEnabled() && extraction.complete();
+        safety.oneBulk(), PartialSourceState.configured(traversal),
+        inputs.commandTimeout(), extraction.key());
+    boolean eligible = declaration == null && traversal.isRoot()
+        && !PartialSourceState.repeat(traversal) && session.getTxSchemaState() == null
+        && cache.isEnabled() && extraction.complete();
     GremlinPlanCache.Entry<GremlinTranslationTemplate> rejected = null;
     if (eligible) {
       GremlinStepWalker.rejectReservedPrefixLabels(traversal.getSteps());
-      var resident = cache.getTranslationEntry(key, session);
+      var resident = cache.getTranslationEntry(key, session, generation);
       if (resident != null && cache.getGeneration() == generation
           && resident.value instanceof GremlinTranslationTemplate.Candidate candidate) {
         if (!partialEnabled && candidate.translation() != null && candidate.extent() > 0
             && candidate.extent() < traversal.getSteps().size()) {
           // Keep the signed resident for a later enabled invocation, without binding or copying it.
-          return refusal(PrivatePrefixDiscovery.Reason.PARTIAL_DISABLED, true, admission.visits());
+          return refusal(PrivatePrefixDiscovery.Reason.PARTIAL_DISABLED, true, visits(admission));
         }
         // Published planless residents already declined full preparation with partial enabled.
         // They stay native in either mode. Their reasons need not identify where full declined.
@@ -239,12 +287,23 @@ final class PrivateCandidatePreparation {
         rejected = resident;
       }
     }
-    var outcome = discovery.discover(traversal, policy.cuts()::contains, session, inputs, true,
-        declaration == null ? null : declaration.cut(), admission, partialEnabled);
+    var outcome = discovery.discover(traversal, policy.cuts()::contains, session, inputs,
+        true, declaration == null ? null : declaration.cut(), admission, partialEnabled);
+    return finish(traversal, session, generation, inputs, extraction, eligible, rejected,
+        admission, outcome, key, partialEnabled);
+  }
+
+  private Prepared finish(Traversal.Admin<?, ?> traversal, DatabaseSessionEmbedded session,
+      long generation, GremlinStepWalker.WalkInputs inputs,
+      GremlinShapeExtractor.Extraction extraction, boolean eligible,
+      @Nullable GremlinPlanCache.Entry<GremlinTranslationTemplate> rejected,
+      SuffixAdmissionFacts admission, PrivatePrefixDiscovery.Outcome outcome,
+      @Nullable Object key, boolean partialEnabled) {
     if (outcome.plan() == null) {
       // A full-only refusal does not establish that an enabled invocation would stay native.
       if (eligible && partialEnabled
-          && outcome.reason() != PrivatePrefixDiscovery.Reason.PLAN_BUILD_FAILURE) {
+          && outcome.reason() != PrivatePrefixDiscovery.Reason.PLAN_BUILD_FAILURE
+          && outcome.reason() != PrivatePrefixDiscovery.Reason.FULL_SUPPORTED) {
         GremlinPlanCache.putTranslation(key,
             new GremlinTranslationTemplate.Candidate(-1, outcome.reason(), null),
             session, generation, rejected);
@@ -265,7 +324,7 @@ final class PrivateCandidatePreparation {
             && OrderedFilterBinding.fromExtraction(translation.shaping(), prefix) != null;
         if (eligible && agrees && translation.cacheEligible() && outcome.plan().canBeCached()) {
           // Never publish the private prepared plan or its bound planning context.
-          var template = outcome.plan().copy(new BasicCommandContext(session));
+          var template = copy(outcome.plan(), new BasicCommandContext(session));
           template.close();
           if (template.canBeCached()) {
             var translate = new GremlinTranslationTemplate.Translate(template,
@@ -278,6 +337,7 @@ final class PrivateCandidatePreparation {
           }
         }
         // A publication loser uses its own complete outcome. It never mixes winner fields.
+        GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.BIND);
         var context = new BasicCommandContext(session);
         context.setInputParameters(translation.inputParameters());
         invocation =
@@ -285,7 +345,7 @@ final class PrivateCandidatePreparation {
                 translation.inputParameters(), new Boundary(translation.boundaryAlias(),
                     translation.outputType(), translation.returnClass(),
                     OrderedFilterBinding.fresh(translation.shaping())),
-                outcome.plan().copy(context),
+                copy(outcome.plan(), context),
                 admission.visits());
       }
       // Original cleanup and every initialized copy precede cold publication.
@@ -304,25 +364,28 @@ final class PrivateCandidatePreparation {
   @Nullable private static Prepared reuse(Traversal.Admin<?, ?> traversal,
       DatabaseSessionEmbedded session, GremlinShapeExtractor.Extraction extraction,
       GremlinTranslationTemplate.Candidate candidate, GremlinStepWalker.WalkInputs inputs,
-      SuffixAdmissionFacts admission) {
+      @Nullable SuffixAdmissionFacts admission) {
     var translate = candidate.translation();
     if (translate == null) {
-      return refusal(candidate.reason(), true, admission.visits());
+      return refusal(candidate.reason(), true, visits(admission));
     }
     int extent = candidate.extent();
     if (extent <= 0 || extent > traversal.getSteps().size()) {
       return null;
     }
-    var rules = new PartialCutRules(traversal.getSteps());
-    if (rules.splitsFold(extent) || rules.splitsOrder(extent) || rules.hasIdentifiers(extent)
-        || rules.multiPlan(extent)) {
-      return null;
+    if (admission != null) {
+      var rules = new PartialCutRules(traversal.getSteps());
+      if (rules.splitsFold(extent) || rules.splitsOrder(extent) || rules.hasIdentifiers(extent)
+          || rules.multiPlan(extent)) {
+        return null;
+      }
+      if (extent < traversal.getSteps().size()
+          && (admission.reason(extent) != null
+              || SuffixAdmission.output(translate.outputType(), translate.shaping()) != null)) {
+        return null;
+      }
     }
-    if (extent < traversal.getSteps().size()
-        && (admission.reason(extent) != null
-            || SuffixAdmission.output(translate.outputType(), translate.shaping()) != null)) {
-      return null;
-    }
+    GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.BIND);
     var prefix = prefix(traversal, extraction, extent, inputs);
     if (prefix.bindings().size() != translate.bindingCount()
         || !GremlinToMatchStrategy.matchingLayout(prefix.hasContributions(),
@@ -340,12 +403,23 @@ final class PrivateCandidatePreparation {
     return new Prepared(traversal, candidate.reason(), extent, true, prefix.bindings(),
         new Boundary(translate.boundaryAlias(), translate.outputType(), translate.returnClass(),
             shaping),
-        translate.planTemplate().copy(context), admission.visits());
+        copy(translate.planTemplate(), context), visits(admission));
+  }
+
+  private static int visits(@Nullable SuffixAdmissionFacts admission) {
+    return admission == null ? 0 : admission.visits();
+  }
+
+  private static InternalExecutionPlan copy(InternalExecutionPlan plan,
+      BasicCommandContext context) {
+    GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.COPY);
+    return plan.copy(context);
   }
 
   private static GremlinShapeExtractor.Extraction prefix(Traversal.Admin<?, ?> traversal,
       GremlinShapeExtractor.Extraction extraction, int extent,
       GremlinStepWalker.WalkInputs inputs) {
+    GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.RESCAN);
     var steps = traversal.getSteps().subList(0, extent);
     // These checks only read root status and step structure. No suffix clone is needed.
     var orderedExpand = new GremlinShapeExtractor.OrderedExpandEvidence();

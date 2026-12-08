@@ -10,8 +10,8 @@ import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 
 /**
- * Private preparation only. No production strategy calls this entry. Admission is an argument,
- * never an option or traversal marker. A selected plan is private and belongs to the caller.
+ * Discovers a candidate without installing it. Admission is an argument, never an option or
+ * traversal marker. A selected plan is private and belongs to the caller.
  */
 final class PrivatePrefixDiscovery {
 
@@ -85,6 +85,14 @@ final class PrivatePrefixDiscovery {
   Outcome discover(Traversal.Admin<?, ?> traversal, @Nullable IntPredicate admittedCut,
       DatabaseSessionEmbedded session, GremlinStepWalker.WalkInputs inputs, boolean prepareFull,
       @Nullable Integer declaredCut, SuffixAdmissionFacts admission, boolean partialEnabled) {
+    return discover(traversal, admittedCut, session, inputs, prepareFull, declaredCut, admission,
+        partialEnabled, null);
+  }
+
+  Outcome discover(Traversal.Admin<?, ?> traversal, @Nullable IntPredicate admittedCut,
+      DatabaseSessionEmbedded session, GremlinStepWalker.WalkInputs inputs, boolean prepareFull,
+      @Nullable Integer declaredCut, SuffixAdmissionFacts admission, boolean partialEnabled,
+      @Nullable TreeSet<Integer> declinedCompletions) {
     if (PrivatePreparationSchemaScope.schemaFor(session) != inputs.schema()
         || !PrivatePreparationSchemaScope.isActive(session)) {
       throw new IllegalStateException("Captured inputs require their private schema scope");
@@ -93,9 +101,12 @@ final class PrivatePrefixDiscovery {
     if (inputs.polymorphic() == null || inputs.nulls() == null || !traversal.isRoot()) {
       return refused(Reason.COMPLETE_NATIVE);
     }
-    var completions = partialEnabled ? new TreeSet<Integer>() : null;
-    // Keep the refused step visible. Truncating here would incorrectly settle a deferred hop.
-    var full = recognition.walk(traversal, inputs, completions == null ? null : completions::add);
+    var completions = declinedCompletions != null ? declinedCompletions
+        : partialEnabled ? new TreeSet<Integer>() : null;
+    // Keep the refused step visible when collecting early-decline completions.
+    var full = declinedCompletions == null
+        ? recognition.walk(traversal, inputs, completions == null ? null : completions::add)
+        : null;
     if (PartialSourceState.repeat(traversal)) {
       return refused(Reason.REPEAT);
     }
@@ -159,6 +170,7 @@ final class PrivatePrefixDiscovery {
         }
         continue;
       }
+      GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.RESCAN);
       var prefix = traversal.clone();
       while (prefix.getSteps().size() > cut) {
         prefix.removeStep(prefix.getSteps().size() - 1);

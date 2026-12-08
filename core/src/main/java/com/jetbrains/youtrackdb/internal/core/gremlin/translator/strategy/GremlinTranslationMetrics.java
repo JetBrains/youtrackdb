@@ -31,6 +31,36 @@ public final class GremlinTranslationMetrics {
   /** Cap on distinct step-shape keys retained for frequency reporting. */
   static final int MAX_TRACKED_SHAPES = 256;
 
+  // Scoped test observation of structural work. No production counter, traversal or value is kept.
+  enum Work {
+    EXTRACT, LOOKUP, ADMIT, RECOGNISE, DISPATCH, RESCAN, HARVEST, COPY, BIND, BUILD, INSTALL
+  }
+
+  private static final java.util.concurrent.atomic.AtomicInteger WORK_OBSERVERS =
+      new java.util.concurrent.atomic.AtomicInteger();
+  private static final ThreadLocal<java.util.function.Consumer<Work>> WORK = new ThreadLocal<>();
+
+  static AutoCloseable observeWork(java.util.function.Consumer<Work> observer) {
+    if (WORK.get() != null) {
+      throw new IllegalStateException("A work observer is already active on this thread");
+    }
+    WORK.set(observer);
+    WORK_OBSERVERS.incrementAndGet();
+    return () -> {
+      WORK.remove();
+      WORK_OBSERVERS.decrementAndGet();
+    };
+  }
+
+  static void work(Work work) {
+    if (WORK_OBSERVERS.get() != 0) {
+      var observer = WORK.get();
+      if (observer != null) {
+        observer.accept(work);
+      }
+    }
+  }
+
   private final LongAdder successes = new LongAdder();
   private final LongAdder declines = new LongAdder();
   private final LongAdder errors = new LongAdder();

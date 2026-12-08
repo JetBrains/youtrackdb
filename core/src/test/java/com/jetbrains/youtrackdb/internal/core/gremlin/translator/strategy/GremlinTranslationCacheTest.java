@@ -155,6 +155,107 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     GlobalConfiguration.QUERY_ORDER_BY_NULLS_PLACEMENT_DESC.setValue(previousDescending);
   }
 
+  @Test
+  public void generatedFullHitsWithPartialOnAndOffRebindWithoutRecognising() throws Exception {
+    var a = graph.addVertex(T.label, "CacheSource", "rank", 1);
+    var b = graph.addVertex(T.label, "CacheSource", "rank", 2);
+    a.addEdge("cacheLink", graph.addVertex(T.label, "CacheTarget", "name", "first"));
+    b.addEdge("cacheLink", graph.addVertex(T.label, "CacheTarget", "name", "second"));
+    graph.tx().commit();
+    var cache = GremlinPlanCache.instance(graphSession());
+    var settings = graphSession().getConfiguration();
+    var flag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var raw = settings.setValue(flag, true);
+    try {
+      assertThat(generatedFullQuery(1).toList()).containsExactly("first");
+      for (boolean enabled : List.of(true, false)) {
+        settings.setValue(flag, enabled);
+        long hits = cache.getTranslationHits();
+        var query = generatedFullQuery(2);
+        var work = new ArrayList<GremlinTranslationMetrics.Work>();
+        var route = "warm-full-partial-" + enabled;
+        try (var observation = GremlinTranslationMetrics.observeWork(work::add)) {
+          PartialMatchExecutionTest.tracePreparation(route, query.asAdmin()::applyStrategies);
+        }
+        assertThat(work).containsExactly(GremlinTranslationMetrics.Work.EXTRACT,
+            GremlinTranslationMetrics.Work.LOOKUP, GremlinTranslationMetrics.Work.BIND,
+            GremlinTranslationMetrics.Work.HARVEST, GremlinTranslationMetrics.Work.INSTALL);
+        assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+        assertThat(query.asAdmin().getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
+        // The boundary opens its live copy, not the shared template exposed before the pull.
+        assertThat(PartialMatchExecutionTest.tracePlanStarts(route + "-pull", 1, false,
+            query::toList))
+            .containsExactly("second");
+      }
+    } finally {
+      settings.setValue(flag, raw);
+    }
+  }
+
+  private GraphTraversal<Vertex, String> generatedFullQuery(int rank) {
+    return graph.traversal().V().hasLabel("CacheSource").has("rank", rank)
+        .out("cacheLink").values("name");
+  }
+
+  @Test
+  public void generatedLongLateDeclineCachesNativeIndependentlyOfPartialSwitch() throws Exception {
+    graph.addVertex(T.label, "CacheSource", "name", "start");
+    graph.tx().commit();
+    var cache = GremlinPlanCache.instance(graphSession());
+    var settings = graphSession().getConfiguration();
+    var flag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var raw = settings.setValue(flag, false);
+    try {
+      for (int attempt = 0; attempt < 3; attempt++) {
+        settings.setValue(flag, attempt == 1);
+        long hits = cache.getTranslationHits();
+        long misses = cache.getTranslationMisses();
+        var query = graph.traversal().V().hasLabel("CacheSource");
+        for (int hop = 0; hop < 12; hop++) {
+          query.out("cacheLink");
+        }
+        var root = query.select("missing").asAdmin();
+        var work = new ArrayList<GremlinTranslationMetrics.Work>();
+        try (var observation = GremlinTranslationMetrics.observeWork(work::add)) {
+          root.applyStrategies();
+        }
+        assertThat(TranslatorEquivalenceSupport.countBoundarySteps(root)).isZero();
+        if (attempt == 0) {
+          assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+          assertThat(work).contains(GremlinTranslationMetrics.Work.RECOGNISE)
+              .doesNotContain(GremlinTranslationMetrics.Work.BUILD,
+                  GremlinTranslationMetrics.Work.INSTALL, GremlinTranslationMetrics.Work.ADMIT);
+          assertThat(java.util.Collections.frequency(work, GremlinTranslationMetrics.Work.DISPATCH))
+              .isGreaterThanOrEqualTo(14);
+          assertThat(java.util.Collections.frequency(work, GremlinTranslationMetrics.Work.EXTRACT))
+              .isOne();
+        } else {
+          assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+          assertThat(work).containsExactly(GremlinTranslationMetrics.Work.EXTRACT,
+              GremlinTranslationMetrics.Work.LOOKUP);
+        }
+      }
+    } finally {
+      settings.setValue(flag, raw);
+    }
+  }
+
+  @Test
+  public void abortedBufferedExtractionCountsBeforeTheCompleteFallbackStarts() throws Exception {
+    var a = graph.addVertex(T.label, "CacheSource", "rank", 1);
+    a.addEdge("cacheLink", graph.addVertex(T.label, "CacheTarget", "name", "target"));
+    graph.tx().commit();
+    var query = graph.traversal().V().hasLabel("CacheSource").order().by("rank")
+        .out("cacheLink").limit(1);
+    var work = new ArrayList<GremlinTranslationMetrics.Work>();
+    try (var observation = GremlinTranslationMetrics.observeWork(work::add)) {
+      query.asAdmin().applyStrategies();
+    }
+    assertThat(work.subList(0, 3)).containsExactly(GremlinTranslationMetrics.Work.EXTRACT,
+        GremlinTranslationMetrics.Work.EXTRACT, GremlinTranslationMetrics.Work.LOOKUP);
+    assertThat(query.toList()).extracting(Vertex::label).containsExactly("CacheTarget");
+  }
+
   /** A barrier(0) never reuses the positive-capacity barrier plan, in children or at top level. */
   @Test
   public void zeroCapacityBarrier_afterCachedPositiveBarrier_declinesInBothPositions() {
@@ -1190,7 +1291,14 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
         .containsExactly("B1", "B2");
     assertThat(first.toList().stream().map(String::valueOf).toList())
         .containsExactly("A1", "A2");
-    first.reset();
+    var resetSettings = graphSession().getConfiguration();
+    var partialFlag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var previousPartial = resetSettings.setValue(partialFlag, false);
+    try {
+      first.reset();
+    } finally {
+      resetSettings.setValue(partialFlag, previousPartial);
+    }
     assertThat(first.toList().stream().map(String::valueOf).toList())
         .containsExactly("A1", "A2");
   }
@@ -1204,7 +1312,14 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     assertThat(red.toList().stream().map(String::valueOf).toList())
         .containsExactly("A1", "A2");
     red.close();
-    red.reset();
+    var resetSettings = graphSession().getConfiguration();
+    var partialFlag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var previousPartial = resetSettings.setValue(partialFlag, false);
+    try {
+      red.reset();
+    } finally {
+      resetSettings.setValue(partialFlag, previousPartial);
+    }
     assertThat(red.toList().stream().map(String::valueOf).toList())
         .containsExactly("A1", "A2");
   }

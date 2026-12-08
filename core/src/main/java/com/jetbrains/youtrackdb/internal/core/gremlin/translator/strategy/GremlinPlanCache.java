@@ -284,6 +284,7 @@ public final class GremlinPlanCache
     if (shapeKey == null || translationCache == null) {
       return null;
     }
+    GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.LOOKUP);
     var entry = translationCache.getIfPresent(shapeKey);
     if (valid(entry, captured)) {
       translationHits.increment();

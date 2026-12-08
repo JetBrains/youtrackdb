@@ -101,6 +101,12 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
       Collections.newSetFromMap(new ConcurrentHashMap<>());
 
   private final Map<String, AbstractStorage> storages = new ConcurrentHashMap<>();
+  // A startup record is consumed before any backend open or mutation of its disk target.
+  private final Set<String> coldStorageNames = ConcurrentHashMap.newKeySet();
+  private final java.util.concurrent.atomic.AtomicLong resetLifecycleRevision =
+      new java.util.concurrent.atomic.AtomicLong();
+  private final java.util.concurrent.atomic.AtomicInteger activeDrops =
+      new java.util.concurrent.atomic.AtomicInteger();
   private final Map<String, SharedContext> sharedContexts = new ConcurrentHashMap<>();
   private final Set<DatabasePoolInternal> pools = Collections.newSetFromMap(
       new ConcurrentHashMap<>());
@@ -146,6 +152,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
       throw new IllegalArgumentException("Database disk usage cache duration must be positive");
     }
     var existingDiskDatabases = discoverDatabaseNames(basePath);
+    discoverColdStorageNames();
 
     youTrack.onEmbeddedFactoryInit(this);
     memory = youTrack.getEngine("memory");
@@ -669,6 +676,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   }
 
   private AbstractStorage getOrInitStorage(String name) {
+    noteStorageMutationForReset(name);
     var storage = storages.get(name);
     if (storage == null) {
       if (basePath == null) {
@@ -708,6 +716,49 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
 
   public synchronized AbstractStorage getStorage(String name) {
     return storages.get(name);
+  }
+
+  private void discoverColdStorageNames() {
+    var directories = basePath.toFile().listFiles(directory -> Files.isDirectory(directory.toPath(),
+        java.nio.file.LinkOption.NOFOLLOW_LINKS));
+    if (directories == null) {
+      return;
+    }
+    for (var directory : directories) {
+      // Use the disk engine's existence check, including its physical configuration file names.
+      // Aliases and directories whose contents cannot be checked are not verified startup entries.
+      try {
+        if (DiskStorage.exists(directory.toPath())) {
+          coldStorageNames.add(directory.getName());
+        }
+      } catch (StorageException ignored) {
+        // Leave the name unverified. A normal open can report the underlying storage problem.
+      }
+    }
+  }
+
+  private void noteStorageMutationForReset(String name) {
+    resetLifecycleRevision.incrementAndGet();
+    coldStorageNames.removeIf(candidate -> candidate.equalsIgnoreCase(name));
+  }
+
+  long resetLifecycleRevision() {
+    // Refuse same-thread lifecycle callbacks instead of treating monitor reentry as readiness.
+    return !open || Thread.holdsLock(this) || activeDrops.get() != 0
+        ? -1 : resetLifecycleRevision.get();
+  }
+
+  synchronized boolean isNeverOpenedForReset(String name) {
+    return open && !storages.containsKey(name) && coldStorageNames.contains(name);
+  }
+
+  synchronized SharedContext readyContextForReset(String name, AbstractStorage storage) {
+    if (!open || storages.get(name) != storage || !storage.isReadyForResetSettings()) {
+      return null;
+    }
+    var context = sharedContexts.get(storage.getName());
+    return context != null && context.getStorage() == storage && context.isLoaded() ? context
+        : null;
   }
 
   private String buildName(String name) {
@@ -952,6 +1003,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
         requireInterruptedRestoreTarget(name, targetPath);
         // The registration of an earlier failed restore attempt of this process leaves now. The
         // registration would otherwise pin an open storage over the deleted files.
+        noteStorageMutationForReset(name);
         discardRestoreTargetRegistration(name, targetPath);
         try {
           DiskStorage.deleteInterruptedRestoreTarget(targetPath);
@@ -1099,6 +1151,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
             "Cannot restore database '" + name + "' because it already exists");
       }
       checkReservedDatabaseNamePrefixes(name);
+      noteStorageMutationForReset(name);
 
       var solvedConfig = solveConfig(config);
       var storage =
@@ -1227,6 +1280,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
       if (!exists(name)) {
         try {
           checkReservedDatabaseNamePrefixes(name);
+          noteStorageMutationForReset(name);
 
           config = solveConfig(config);
           AbstractStorage storage;
@@ -1424,6 +1478,16 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
 
   @Override
   public void drop(String name, String user, String password) {
+    activeDrops.incrementAndGet();
+    try {
+      dropWithLifecycleListeners(name, user);
+    } finally {
+      resetLifecycleRevision.incrementAndGet();
+      activeDrops.decrementAndGet();
+    }
+  }
+
+  private void dropWithLifecycleListeners(String name, String user) {
     synchronized (this) {
       checkOpen();
     }
@@ -1760,6 +1824,9 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   public synchronized void initCustomStorage(String name, String path) {
     DatabaseSessionEmbedded embedded = null;
     synchronized (this) {
+      // The custom path can alias a startup entry under another name.
+      resetLifecycleRevision.incrementAndGet();
+      coldStorageNames.clear();
       var exists = DiskStorage.exists(Paths.get(path));
       var storage =
           (AbstractStorage) disk.createStorage(
@@ -1810,6 +1877,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
 
   @Override
   public synchronized void forceDatabaseClose(String iDatabaseName) {
+    noteStorageMutationForReset(iDatabaseName);
     var storage = storages.remove(iDatabaseName);
     if (storage != null) {
       var ctx = sharedContexts.remove(iDatabaseName);

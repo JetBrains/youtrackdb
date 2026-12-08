@@ -564,6 +564,14 @@ final class GremlinStepWalker {
         environment);
   }
 
+  @Nullable GremlinToMatchTranslator.TranslationResult walkOrdered(
+      Traversal.Admin<?, ?> traversal, WalkInputs inputs, TranslationEnvironment environment,
+      @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart,
+      java.util.function.IntConsumer completion) {
+    return walkObserved(traversal, NO_CHILD_SCOPE, inputs.includesMissing(), inputs.nulls(),
+        inputs.polymorphic(), true, runtimeStart, completion, inputs, environment);
+  }
+
   /** Observes only this invocation's root dispatch, after all unit admission and latch updates. */
   @Nullable GremlinToMatchTranslator.TranslationResult walkObserved(
       Traversal.Admin<?, ?> traversal, java.util.function.IntConsumer completion) {
@@ -632,6 +640,7 @@ final class GremlinStepWalker {
       @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart,
       @Nullable java.util.function.IntConsumer completion,
       @Nullable WalkInputs inputs, @Nullable TranslationEnvironment environment) {
+    GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.RECOGNISE);
     // Empty-traversal gate, before any per-step work. A step-less traversal has nothing to translate
     // and could never pin a boundary, so decline it here rather than let it fall through to the
     // terminator invariant below — an empty traversal is a normal shape, not a recogniser bug.
@@ -900,6 +909,7 @@ final class GremlinStepWalker {
       int edgesBefore = ctx instanceof WalkerContext walker
           && (walker.hasExistsMatchExpressions() || walker.booleanCheck() != null)
               ? walker.patternBuilder.edgeCount() : -1;
+      GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.DISPATCH);
       Outcome outcome = recogniser.recognize(cursor, ctx);
       if (edgesBefore >= 0 && ctx instanceof WalkerContext walker
           && walker.patternBuilder.edgeCount() > edgesBefore) {

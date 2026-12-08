@@ -2,6 +2,7 @@ package com.jetbrains.youtrackdb.internal.core.gremlin;
 
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.SessionPool;
+import com.jetbrains.youtrackdb.internal.core.db.SessionPoolImpl;
 import org.apache.commons.configuration2.Configuration;
 import org.apache.tinkerpop.gremlin.structure.Graph;
 import org.apache.tinkerpop.gremlin.structure.util.GraphFactoryClass;
@@ -31,6 +32,17 @@ public class YTDBGraphEmbedded extends YTDBGraphImplAbstract {
   @Override
   public boolean isOpen() {
     return !sessionPool.isClosed();
+  }
+
+  public void checkVertexResetSettings() {
+    if (!(sessionPool instanceof SessionPoolImpl pool)) {
+      throw new IllegalStateException(
+          "Cannot reset traversal: live translation settings are unavailable. Use a fresh traversal.");
+    }
+    if (!pool.permitsVertexReset(this::borrowedStorageForReset)) {
+      throw new IllegalStateException(
+          "Cannot reset traversal while both translation switches are on. Use a fresh traversal.");
+    }
   }
 
   @Override

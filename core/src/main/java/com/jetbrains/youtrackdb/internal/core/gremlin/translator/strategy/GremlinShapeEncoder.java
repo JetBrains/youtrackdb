@@ -99,6 +99,7 @@ class GremlinShapeEncoder {
   void harvest() {
     requireLease();
     if (!harvested) {
+      GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.HARVEST);
       harvested = true;
       if (buffer == null) {
         harvest.forEach(Runnable::run);

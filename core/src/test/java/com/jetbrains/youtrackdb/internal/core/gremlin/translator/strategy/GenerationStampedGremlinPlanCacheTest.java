@@ -4,23 +4,32 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.common.cache.Cache;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
+import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MixedQueryOwnerStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.HasStep;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 
 /** Deterministic two-map generation races and explicit ownership tests. */
 public class GenerationStampedGremlinPlanCacheTest extends GraphBaseTest {
@@ -443,6 +452,160 @@ public class GenerationStampedGremlinPlanCacheTest extends GraphBaseTest {
       return copy;
     });
     return plan;
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void orderedPartialGenerationIsPinnedBeforeLookup() throws Exception {
+    var db = seedOrderedOptional();
+    var cache = GremlinPlanCache.instance(db);
+    try (var warmup = generatedOptional(1); var stale = generatedOptional(2)) {
+      assertOrderedPartialRows(warmup, "visited");
+      var residents = translationResidents(cache);
+      assertThat(residents).hasSize(1);
+      long generation = cache.getGeneration();
+      long hits = cache.getTranslationHits();
+      long misses = cache.getTranslationMisses();
+      try (var work = GremlinTranslationMetrics.observeWork(stage -> {
+        if (stage == GremlinTranslationMetrics.Work.LOOKUP) {
+          assertThat(cache.getGeneration()).isEqualTo(generation);
+          cache.invalidate();
+        }
+      })) {
+        stale.asAdmin().applyStrategies();
+      }
+      assertThat(cache.getGeneration()).isGreaterThan(generation);
+      assertThat(cache.getTranslationHits()).isEqualTo(hits);
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+      assertThat(residents).isEmpty();
+      assertOrderedPartialRows(stale, "decoy");
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void orderedWarmPartialClosesRejectedCopyAndRebuildsWithFreshBindings() throws Exception {
+    var db = seedOrderedOptional();
+    var cache = GremlinPlanCache.instance(db);
+    try (var warmup = generatedOptional(1); var stale = generatedOptional(2)) {
+      assertOrderedPartialRows(warmup, "visited");
+      var residents = translationResidents(cache);
+      assertThat(residents).hasSize(1);
+      var entry = residents.entrySet().iterator().next();
+      var candidate = (GremlinTranslationTemplate.Candidate) entry.getValue().value;
+      var translation = candidate.translation();
+      var template = spy(translation.planTemplate());
+      var rejected = new AtomicReference<InternalExecutionPlan>();
+      doAnswer(call -> {
+        cache.invalidate();
+        var copy = spy((InternalExecutionPlan) call.callRealMethod());
+        rejected.set(copy);
+        return copy;
+      }).when(template).copy(any());
+      // Keep the real plan and shaping. Observe the copy made from the warm holder.
+      cache.putTranslationInternal(entry.getKey(),
+          new GremlinTranslationTemplate.Candidate(candidate.extent(), candidate.reason(),
+              new GremlinTranslationTemplate.Translate(template, translation.boundaryAlias(),
+                  translation.outputType(), translation.returnClass(), translation.shaping(),
+                  translation.bindingCount(), translation.hasContributions(),
+                  translation.decision())),
+          db, cache.getGeneration());
+      long hits = cache.getTranslationHits();
+      stale.asAdmin().applyStrategies();
+      assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+      assertThat(residents).isEmpty();
+      assertThat(rejected.get()).isNotNull();
+      verify(rejected.get()).close();
+      verify(rejected.get(), never()).start();
+      assertThat(((YTDBMatchPlanStep<?, ?>) stale.asAdmin().getStartStep()).getPlan())
+          .isNotSameAs(rejected.get());
+      assertOrderedPartialRows(stale, "decoy");
+      verify(rejected.get()).close();
+      verify(template, never()).close();
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void orderedColdPublicationLoserExecutesWithoutReplacingNewerResident() throws Exception {
+    var db = seedOrderedOptional();
+    var cache = GremlinPlanCache.instance(db);
+    var residents = translationResidents(cache);
+    var winner = new AtomicReference<GremlinPlanCache.Entry<GremlinTranslationTemplate>>();
+    try (var stale = generatedOptional(1); var current = generatedOptional(2);
+        var next = generatedOptional(1)) {
+      long generation = cache.getGeneration();
+      cache.afterTranslationPublication = () -> {
+        cache.afterTranslationPublication = null;
+        assertThat(residents).hasSize(1);
+        assertThat(residents.values().iterator().next().generation).isEqualTo(generation);
+        cache.invalidate();
+        current.asAdmin().applyStrategies();
+        assertThat(residents).hasSize(1);
+        winner.set(residents.values().iterator().next());
+        assertThat(winner.get().generation).isGreaterThan(generation);
+      };
+      stale.asAdmin().applyStrategies();
+      assertThat(winner.get()).isNotNull();
+      assertThat(residents.values()).containsExactly(winner.get());
+      assertOrderedPartialRows(stale, "visited");
+      assertOrderedPartialRows(current, "decoy");
+      long hits = cache.getTranslationHits();
+      assertOrderedPartialRows(next, "visited");
+      assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+      assertThat(residents.values()).containsExactly(winner.get());
+    } finally {
+      cache.afterTranslationPublication = null;
+    }
+  }
+
+  private DatabaseSessionEmbedded seedOrderedOptional() {
+    var db = graphSession();
+    db.createVertexClass("GenerationStart");
+    db.createVertexClass("GenerationTarget");
+    db.createEdgeClass("generationLink");
+    db.createEdgeClass("generationVisit");
+    var first = graph.addVertex(T.label, "GenerationStart", "rank", 1);
+    var second = graph.addVertex(T.label, "GenerationStart", "rank", 2);
+    var target = graph.addVertex(T.label, "GenerationTarget", "name", "target");
+    var visit = graph.addVertex(T.label, "GenerationTarget", "name", "visited");
+    var decoy = graph.addVertex(T.label, "GenerationTarget", "name", "decoy");
+    first.addEdge("generationLink", target);
+    second.addEdge("generationLink", decoy);
+    target.addEdge("generationVisit", visit);
+    graph.tx().commit();
+    var session = graphSession();
+    assertThat(session.getTxSchemaState()).isNull();
+    assertThat(session.getConfiguration().getValueAsBoolean(
+        GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED)).isTrue();
+    assertThat(session.getConfiguration().getValueAsBoolean(
+        GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED)).isTrue();
+    return session;
+  }
+
+  private GraphTraversal<?, String> generatedOptional(int rank) {
+    return graph.traversal().V().hasLabel("GenerationStart").has("rank", rank)
+        .out("generationLink").optional(__.out("generationVisit").hasLabel("GenerationTarget"))
+        .values("name");
+  }
+
+  private static void assertOrderedPartialRows(GraphTraversal<?, String> query, String name) {
+    if (!query.asAdmin().isLocked()) {
+      query.asAdmin().applyStrategies();
+    }
+    assertThat(query.asAdmin().getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
+    assertThat(query.asAdmin().getEndStep()).isInstanceOf(MixedQueryOwnerStep.class);
+    assertThat(query.toList()).containsExactly(name);
+  }
+
+  // Observe the actual key and identity holder without exposing the map in production.
+  @SuppressWarnings("unchecked")
+  private static Map<Object, GremlinPlanCache.Entry<GremlinTranslationTemplate>>
+      translationResidents(GremlinPlanCache cache) throws ReflectiveOperationException {
+    var field = GremlinPlanCache.class.getDeclaredField("translationCache");
+    field.setAccessible(true);
+    return ((Cache<Object, GremlinPlanCache.Entry<GremlinTranslationTemplate>>) field.get(cache))
+        .asMap();
   }
 
   private DatabaseSessionEmbedded enabledSession() {

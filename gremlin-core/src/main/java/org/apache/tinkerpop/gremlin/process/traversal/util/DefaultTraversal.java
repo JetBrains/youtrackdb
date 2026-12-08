@@ -112,6 +112,7 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
         private final boolean adoptable;
         private final TraversalStrategy<?> provider;
         private final Consumer<Traversal.Admin<?, ?>> orderedApply;
+        private final Runnable checkResetSettings;
         private volatile Thread owner;
         private boolean watchChildRefusal;
         private boolean retired;
@@ -127,14 +128,16 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
         private volatile Throwable failure;
 
         PartialPreparation(final boolean adoptable) {
-            this(adoptable, null, null);
+            this(adoptable, null, null, null);
         }
 
         private PartialPreparation(final boolean adoptable, final TraversalStrategy<?> provider,
-                                   final Consumer<Traversal.Admin<?, ?>> orderedApply) {
+                                   final Consumer<Traversal.Admin<?, ?>> orderedApply,
+                                   final Runnable checkResetSettings) {
             this.adoptable = adoptable;
             this.provider = provider;
             this.orderedApply = orderedApply;
+            this.checkResetSettings = checkResetSettings;
         }
 
         void enter() {
@@ -392,10 +395,18 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
         public static void enablePartialPreparation(final DefaultTraversal<?, ?> root,
                                                     final TraversalStrategy<?> provider,
                                                     final Consumer<Traversal.Admin<?, ?>> orderedApply) {
-            bind(root, new PartialPreparation(false, provider, orderedApply));
+            bind(root, new PartialPreparation(false, provider, orderedApply, null));
         }
 
-        // Inactive adoption fixture seam. No source or provider enables an adoptable binding.
+        /** Bind generated provenance with a live reset check, without running that check. */
+        public static void bindGeneratedRoot(final DefaultTraversal<?, ?> root,
+                                             final TraversalStrategy<?> provider,
+                                             final Consumer<Traversal.Admin<?, ?>> orderedApply,
+                                             final Runnable checkResetSettings) {
+            bind(root, new PartialPreparation(true, provider, orderedApply, checkResetSettings));
+        }
+
+        // Adoption fixture seam without a provider or live reset settings.
         static void enableAdoptablePreparation(final DefaultTraversal<?, ?> root) {
             bind(root, new PartialPreparation(true));
         }
@@ -758,6 +769,10 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
                             "A partially translated traversal cannot be reset. Rerun it on a fresh traversal from the source.");
                 }
                 partial.resetting = true;
+                if (partial.checkResetSettings != null) {
+                    partial.checkResetSettings.run();
+                    partial.checkHealthy();
+                }
                 this.resetSteps();
                 partial.finish();
             } finally {

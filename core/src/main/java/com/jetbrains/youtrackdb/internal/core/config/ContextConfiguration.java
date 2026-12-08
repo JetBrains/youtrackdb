@@ -89,11 +89,8 @@ public class ContextConfiguration implements Serializable {
   }
 
   public Object getValue(final GlobalConfiguration iConfig) {
-    if (config.containsKey(iConfig.getKey())) {
-      return config.get(iConfig.getKey());
-    }
-
-    return iConfig.getValue();
+    var override = config.get(iConfig.getKey());
+    return override != null ? override : iConfig.getValue();
   }
 
   /**

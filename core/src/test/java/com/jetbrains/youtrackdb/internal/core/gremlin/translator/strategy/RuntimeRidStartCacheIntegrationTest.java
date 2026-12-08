@@ -1901,6 +1901,10 @@ public class RuntimeRidStartCacheIntegrationTest extends GraphBaseTest {
     var cache = GremlinPlanCache.instance(db(graph));
     var inputs = new AtomicReference<
         com.jetbrains.youtrackdb.internal.core.sql.executor.match.MatchPlanInputs>();
+    var resetSettings = db(graph).getConfiguration();
+    var partialFlag =
+        com.jetbrains.youtrackdb.api.config.GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var previousPartial = resetSettings.setValue(partialFlag, false);
     cache.beforeUncachedPlanning = (input, context) -> inputs.set(input);
     try {
       var query = graph.traversal().V(a.id()).out("lifecycleLink").asAdmin();
@@ -1938,6 +1942,7 @@ public class RuntimeRidStartCacheIntegrationTest extends GraphBaseTest {
           .getContext()).hasLocalVariableKeys()).isFalse();
     } finally {
       cache.beforeUncachedPlanning = null;
+      resetSettings.setValue(partialFlag, previousPartial);
     }
   }
 
