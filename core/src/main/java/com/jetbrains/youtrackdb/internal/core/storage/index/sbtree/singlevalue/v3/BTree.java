@@ -108,8 +108,9 @@ import javax.annotation.Nullable;
 public final class BTree<K> extends StorageComponent implements CellBTreeSingleValue<K> {
 
   private static final int REFILL_PAGE_LIMIT = 8;
-  private static final int SPLITERATOR_CACHE_SIZE =
+  static final int SPLITERATOR_CACHE_SIZE =
       GlobalConfiguration.INDEX_CURSOR_PREFETCH_SIZE.getValueAsInteger();
+  private static final int HISTOGRAM_REFILL_ENTRY_LIMIT = 1_000;
   // Cached per-instance in create()/load() instead of reading from
   // GlobalConfiguration on every put(). Cannot be a static final because
   // the value depends on DISK_CACHE_PAGE_SIZE which is set by
@@ -2525,16 +2526,27 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         atomicOperation);
   }
 
-  /** Creates a locked cursor for a statistics build. */
   @Override
   public Stream<RawPair<K, RID>> iterateEntriesMajorLocked(
       K key, boolean inclusive, boolean ascSortOrder, AtomicOperation op) {
     if (!ascSortOrder) {
       return StreamSupport.stream(iterateEntriesMajorDesc(key, inclusive, op, true), false);
     }
+    return iterateEntriesMajorAscLocked(key, inclusive, op, SPLITERATOR_CACHE_SIZE);
+  }
+
+  @Override
+  public Stream<RawPair<K, RID>> iterateEntriesMajorLockedForHistogram(
+      K key, boolean inclusive, AtomicOperation op) {
+    return iterateEntriesMajorAscLocked(key, inclusive, op, HISTOGRAM_REFILL_ENTRY_LIMIT);
+  }
+
+  private Stream<RawPair<K, RID>> iterateEntriesMajorAscLocked(
+      K key, boolean inclusive, AtomicOperation op, int refillEntryLimit) {
     key = keySerializer.preprocess(serializerFactory, key, (Object[]) keyTypes);
     return StreamSupport.stream(new SpliteratorForward<>(this,
-        enhanceCompositeKeyMajorAsc(key, inclusive), null, inclusive, false, op, true), false);
+        enhanceCompositeKeyMajorAsc(key, inclusive), null, inclusive, false, op, true,
+        refillEntryLimit), false);
   }
 
   /**
@@ -3795,6 +3807,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
       throws IOException {
     CursorContinuation next = null;
     var cache = iter.getDataCache();
+    int refillEntryLimit = iter.getRefillEntryLimit();
     do {
       try (var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
         var bucket = new CellBTreeSingleValueBucketV3<K>(cacheEntry);
@@ -3805,7 +3818,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         int bucketSize = bucket.size();
         int startIndex = itemIndex;
         boolean reachedBound = false;
-        for (; itemIndex < bucketSize && cache.size() < SPLITERATOR_CACHE_SIZE; itemIndex++) {
+        for (; itemIndex < bucketSize && cache.size() < refillEntryLimit; itemIndex++) {
           @SuppressWarnings("ObjectAllocationInLoop")
           var entry = bucket.getEntry(itemIndex, keySerializer, serializerFactory);
           if (pastForwardBound(iter, entry.key)) {
@@ -3822,7 +3835,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
           next = new CursorContinuation(pageIndex, itemIndex,
               bucket.getRawKey(itemIndex - 1, keySerializer, serializerFactory));
         }
-        if (reachedBound || cache.size() >= SPLITERATOR_CACHE_SIZE) {
+        if (reachedBound || cache.size() >= refillEntryLimit) {
           break;
         }
         pageIndex = (int) bucket.getRightSibling();

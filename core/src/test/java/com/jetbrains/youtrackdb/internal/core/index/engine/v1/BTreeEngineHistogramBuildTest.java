@@ -66,7 +66,7 @@ public class BTreeEngineHistogramBuildTest {
     var mainClosed = mock(Runnable.class);
     var key = new CompositeKey("a", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(key);
-    when(f.sbTree.iterateEntriesMajorLocked(key, true, true, f.op)).thenAnswer(
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(key, true, f.op)).thenAnswer(
         inv -> Stream.of(new RawPair<>(key, new RecordId(2, 1))).onClose(mainClosed));
     var prepared = prepareByScanning(f.manager, f.op);
 
@@ -75,7 +75,7 @@ public class BTreeEngineHistogramBuildTest {
     var order = inOrder(f.manager, mainClosed, f.sbTree);
     order.verify(f.sbTree).getVisible(eq(CompositeKey.asCompositeKey(null)), any(), eq(f.op));
     order.verify(f.sbTree).firstKey(f.op);
-    order.verify(f.sbTree).iterateEntriesMajorLocked(key, true, true, f.op);
+    order.verify(f.sbTree).iterateEntriesMajorLockedForHistogram(key, true, f.op);
     order.verify(f.manager).getKeyFieldCount();
     order.verify(f.manager).prepareHistogram(any(), anyLong(), anyLong(), anyInt());
     order.verify(mainClosed).run();
@@ -96,10 +96,10 @@ public class BTreeEngineHistogramBuildTest {
     var key = new CompositeKey("a", rid, 0L);
     var nullKey = new CompositeKey(rid, 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(key);
-    when(f.svTree.iterateEntriesMajorLocked(key, true, true, f.op)).thenAnswer(
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(key, true, f.op)).thenAnswer(
         inv -> Stream.of(new RawPair<>(key, rid)).onClose(mainClosed));
     when(f.nullTree.firstKey(f.op)).thenReturn(nullKey);
-    when(f.nullTree.iterateEntriesMajorLocked(nullKey, true, true, f.op)).thenAnswer(
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(nullKey, true, f.op)).thenAnswer(
         inv -> Stream.of(new RawPair<>(nullKey, rid)).onClose(nullClosed));
     var prepared = prepareByScanning(f.manager, f.op);
 
@@ -107,12 +107,12 @@ public class BTreeEngineHistogramBuildTest {
 
     var order = inOrder(f.manager, mainClosed, nullClosed, f.svTree, f.nullTree);
     order.verify(f.svTree).firstKey(f.op);
-    order.verify(f.svTree).iterateEntriesMajorLocked(key, true, true, f.op);
+    order.verify(f.svTree).iterateEntriesMajorLockedForHistogram(key, true, f.op);
     order.verify(f.manager).getKeyFieldCount();
     order.verify(f.manager).prepareHistogram(any(), anyLong(), anyLong(), anyInt());
     order.verify(mainClosed).run();
     order.verify(f.nullTree).firstKey(f.op);
-    order.verify(f.nullTree).iterateEntriesMajorLocked(nullKey, true, true, f.op);
+    order.verify(f.nullTree).iterateEntriesMajorLockedForHistogram(nullKey, true, f.op);
     order.verify(nullClosed).run();
     order.verify(f.svTree).acquireAtomicExclusiveLock(f.op);
     order.verify(f.nullTree).acquireAtomicExclusiveLock(f.op);
@@ -190,7 +190,7 @@ public class BTreeEngineHistogramBuildTest {
     var rid = new RecordId(1, 1);
     var nullKey = new CompositeKey(rid, 0L);
     when(f.nullTree.firstKey(f.op)).thenReturn(nullKey);
-    when(f.nullTree.iterateEntriesMajorLocked(nullKey, true, true, f.op))
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(nullKey, true, f.op))
         .thenAnswer(inv -> Stream.of(new RawPair<>(nullKey, rid)));
 
     f.engine.buildInitialHistogram(f.op);
@@ -303,7 +303,7 @@ public class BTreeEngineHistogramBuildTest {
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(nullRid);
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(null, 0L), nullRid),
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
@@ -352,7 +352,7 @@ public class BTreeEngineHistogramBuildTest {
         .thenAnswer(inv -> Stream.empty());
     var firstKey = new CompositeKey("a", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
             new RawPair<>(new CompositeKey("b", 0L), new RecordId(2, 2))));
@@ -382,7 +382,7 @@ public class BTreeEngineHistogramBuildTest {
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(new RecordId(1, 1));
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(null, 0L), new RecordId(1, 1)),
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
@@ -430,7 +430,7 @@ public class BTreeEngineHistogramBuildTest {
     f.engine.addToApproximateNullCount(5);
     var firstKey = new CompositeKey("a", new RecordId(2, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", new RecordId(2, 1), 0L), new RecordId(2, 1)),
             new RawPair<>(new CompositeKey("b", new RecordId(2, 2), 0L), new RecordId(2, 2)),
@@ -438,7 +438,7 @@ public class BTreeEngineHistogramBuildTest {
     // Null tree has 2 visible entries (recalibrated from approx 5)
     var nullFirstKey = new CompositeKey(new RecordId(3, 1), 0L);
     when(f.nullTree.firstKey(f.op)).thenReturn(nullFirstKey);
-    when(f.nullTree.iterateEntriesMajorLocked(eq(nullFirstKey), eq(true), eq(true), any()))
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(eq(nullFirstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(new RecordId(3, 1), 0L), new RecordId(3, 1)),
             new RawPair<>(new CompositeKey(new RecordId(3, 2), 0L), new RecordId(3, 2))));
@@ -484,10 +484,10 @@ public class BTreeEngineHistogramBuildTest {
     var nullRid = new RecordId(1, 1);
     // countNulls calls get(null) which uses getVisible() (direct leaf-page lookup).
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(nullRid);
-    // firstKey returns null-key entry; iterateEntriesMajor returns only the null
+    // firstKey finds the null entry. iterateEntriesMajorLockedForHistogram returns only it.
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(null, 0L), nullRid)));
     when(f.manager.getKeyFieldCount()).thenReturn(1);
@@ -533,12 +533,12 @@ public class BTreeEngineHistogramBuildTest {
     // visibility filtering (all entries are phantoms or tombstones)
     var firstKey = new CompositeKey("a", new RecordId(1, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.empty());
     // Null tree has 3 visible entries
     var nullFirstKey = new CompositeKey(new RecordId(4, 1), 0L);
     when(f.nullTree.firstKey(f.op)).thenReturn(nullFirstKey);
-    when(f.nullTree.iterateEntriesMajorLocked(eq(nullFirstKey), eq(true), eq(true), any()))
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(eq(nullFirstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(new RecordId(4, 1), 0L), new RecordId(4, 1)),
             new RawPair<>(new CompositeKey(new RecordId(4, 2), 0L), new RecordId(4, 2)),
@@ -596,7 +596,7 @@ public class BTreeEngineHistogramBuildTest {
         .thenAnswer(inv -> Stream.empty());
     var firstKey = new CompositeKey("a", "x", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", "x", 0L), new RecordId(1, 1)),
             new RawPair<>(new CompositeKey("b", "y", 0L), new RecordId(1, 2))));
@@ -631,7 +631,7 @@ public class BTreeEngineHistogramBuildTest {
         .thenAnswer(inv -> Stream.empty());
     var firstKey = new CompositeKey("a", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
             new RawPair<>(new CompositeKey("b", 0L),
@@ -686,7 +686,7 @@ public class BTreeEngineHistogramBuildTest {
         .thenAnswer(inv -> Stream.empty());
     var firstKey = new CompositeKey("a", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
             new RawPair<>(new CompositeKey("b", 0L),
@@ -781,7 +781,7 @@ public class BTreeEngineHistogramBuildTest {
         .thenAnswer(inv -> Stream.empty());
     var firstKey = new CompositeKey("a", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", 0L),
                 new TombstoneRID(new RecordId(2, 1))),
@@ -837,7 +837,7 @@ public class BTreeEngineHistogramBuildTest {
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(nullRid);
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(null, 0L), nullRid),
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
@@ -895,7 +895,7 @@ public class BTreeEngineHistogramBuildTest {
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(nullRid);
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> {
           var entries = new java.util.ArrayList<RawPair<Object, RID>>();
           entries.add(new RawPair<>(new CompositeKey(null, 0L), nullRid));
@@ -958,7 +958,7 @@ public class BTreeEngineHistogramBuildTest {
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(nullRid);
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(null, 0L), nullRid),
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1))));
@@ -1044,14 +1044,14 @@ public class BTreeEngineHistogramBuildTest {
     f.engine.addToApproximateNullCount(2);
     var firstKey = new CompositeKey("a", new RecordId(2, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", new RecordId(2, 1), 0L), new RecordId(2, 1)),
             new RawPair<>(new CompositeKey("b", new RecordId(2, 2), 0L), new RecordId(2, 2))));
     // Null tree has 1 visible entry
     var nullFirstKey = new CompositeKey(new RecordId(3, 1), 0L);
     when(f.nullTree.firstKey(f.op)).thenReturn(nullFirstKey);
-    when(f.nullTree.iterateEntriesMajorLocked(eq(nullFirstKey), eq(true), eq(true), any()))
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(eq(nullFirstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(new RecordId(3, 1), 0L), new RecordId(3, 1))));
     when(f.manager.getKeyFieldCount()).thenReturn(1);
@@ -1093,7 +1093,7 @@ public class BTreeEngineHistogramBuildTest {
     f.engine.addToApproximateEntriesCount(2);
     var firstKey = new CompositeKey("x", new RecordId(1, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("x", new RecordId(1, 1), 0L), new RecordId(1, 1)),
             new RawPair<>(new CompositeKey("y", new RecordId(1, 2), 0L), new RecordId(1, 2))));
@@ -1122,7 +1122,7 @@ public class BTreeEngineHistogramBuildTest {
     f.engine.addToApproximateEntriesCount(3);
     var firstKey = new CompositeKey("a", new RecordId(2, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", new RecordId(2, 1), 0L),
                 new RecordId(2, 1)),
@@ -1197,7 +1197,7 @@ public class BTreeEngineHistogramBuildTest {
     // Null tree has exactly 1 visible entry.
     var nullFirstKey = new CompositeKey(new RecordId(3, 1), 0L);
     when(f.nullTree.firstKey(f.op)).thenReturn(nullFirstKey);
-    when(f.nullTree.iterateEntriesMajorLocked(eq(nullFirstKey), eq(true), eq(true), any()))
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(eq(nullFirstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(new RecordId(3, 1), 0L), new RecordId(3, 1))));
     when(f.manager.getKeyFieldCount()).thenReturn(1);
@@ -1251,7 +1251,7 @@ public class BTreeEngineHistogramBuildTest {
     // fires after both scans complete and the in-mem counters are read.
     var firstKey = new CompositeKey("a", new RecordId(2, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajorLocked(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", new RecordId(2, 1), 0L),
                 new RecordId(2, 1))));

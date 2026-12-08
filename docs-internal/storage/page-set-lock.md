@@ -143,8 +143,9 @@ the cursor checks whether the refill can try an optimistic read. The cursor goes
 to a locked refill if any of these conditions hold:
 
 - The scan policy requires the shared tree lock. The storage configuration tree sets
-  `lockedRefills`. Histogram scans use `iterateEntriesMajorLocked` or a guarded cursor
-  that runs a check under the shared tree lock before each batch.
+  `lockedRefills`. Histogram builds and rebuilds use `iterateEntriesMajorLockedForHistogram`.
+  It reads up to 1,000 physical entries per locked refill. Ordinary cursors use the configured
+  limit, which defaults to 10.
 - The atomic operation is inactive or the cache does not support optimistic reads.
 - An optimistic attempt is already active in the operation.
 - The tree has no known data file identifier, or the current operation records an add or delete

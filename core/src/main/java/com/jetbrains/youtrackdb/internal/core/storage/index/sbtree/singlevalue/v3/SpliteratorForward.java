@@ -26,6 +26,7 @@ sealed class SpliteratorForward<K> extends BTree.RefillCursor<K>
 
   private final AtomicOperation atomicOperation;
   private final boolean lockedScan;
+  private final int refillEntryLimit;
   private Iterator<RawPair<K, RID>> cacheIterator = Collections.emptyIterator();
 
   SpliteratorForward(
@@ -39,8 +40,16 @@ sealed class SpliteratorForward<K> extends BTree.RefillCursor<K>
 
   SpliteratorForward(BTree<K> tree, K fromKey, K toKey, boolean fromKeyInclusive,
       boolean toKeyInclusive, AtomicOperation atomicOperation, boolean lockedScan) {
+    this(tree, fromKey, toKey, fromKeyInclusive, toKeyInclusive, atomicOperation, lockedScan,
+        BTree.SPLITERATOR_CACHE_SIZE);
+  }
+
+  SpliteratorForward(BTree<K> tree, K fromKey, K toKey, boolean fromKeyInclusive,
+      boolean toKeyInclusive, AtomicOperation atomicOperation, boolean lockedScan,
+      int refillEntryLimit) {
     btree = tree;
     this.lockedScan = lockedScan;
+    this.refillEntryLimit = refillEntryLimit;
     this.fromKey = fromKey;
     this.toKey = toKey;
 
@@ -72,6 +81,10 @@ sealed class SpliteratorForward<K> extends BTree.RefillCursor<K>
     cacheIterator = null;
 
     return false;
+  }
+
+  int getRefillEntryLimit() {
+    return refillEntryLimit;
   }
 
   void fetchNextCachePortion(BTree<K> tree, AtomicOperation op) {

@@ -684,7 +684,7 @@ public final class BTreeSingleValueIndexEngine
     if (firstKey == null) {
       return Stream.empty();
     }
-    return sbTree.iterateEntriesMajorLocked(firstKey, true, true, atomicOperation)
+    return sbTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation)
         .filter(pair -> !(pair.second() instanceof TombstoneRID))
         .map(pair -> extractKey(pair.first()))
         .filter(Objects::nonNull);

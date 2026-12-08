@@ -130,11 +130,9 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
         3L,
         f.engine.getNullCount(f.op));
 
-    // Single-tree persisted-side verify with times(1) precision. The
-    // sbTree receives exactly one setApproximateEntriesCount(op, 0L) write.
-    // A regression that issued a second matching call (for example, by
-    // adding a per-axis write) would slip past plain verify (at-least-once);
-    // times(1) catches it.
+    // Plain verify already requires exactly one matching write to sbTree.
+    // The explicit times(1) states that count in the test.
+    // verifyNoMoreInteractions rejects any other calls to sbTree.
     verify(f.sbTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     // Negative pin on the sibling delta-path mutator. The SV engine has no
     // sibling tree, so this assertion is the only catch-mechanism for a
@@ -148,10 +146,10 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     // is skipped) and the post-doClearTree firstKey() read inside the
     // postcondition assert. verifyNoMoreInteractions below locks the full
     // interaction set on the sbTree mock.
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
-    verify(f.sbTree).size(any());
+    var treeOrder = inOrder(f.sbTree);
+    treeOrder.verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
+    treeOrder.verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -228,15 +226,15 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     assertEquals(-10L, delta.getInMemAdjustTotal());
     assertEquals(-3L, delta.getInMemAdjustNull());
 
-    // Interaction lockdown symmetric with the holder-shape test. Plain
-    // verify is at-least-once and would let a stray duplicate write slip;
-    // times(1) and verifyNoMoreInteractions catch that.
+    // Plain verify already requires exactly one matching call.
+    // The explicit times(1) states that count in the test.
+    // verifyNoMoreInteractions rejects any other calls to sbTree.
     verify(f.sbTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
-    verify(f.sbTree).size(any());
+    var treeOrder = inOrder(f.sbTree);
+    treeOrder.verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
+    treeOrder.verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -284,10 +282,10 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     // set symmetric with the holder-shape test.
     verify(f.sbTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
-    verify(f.sbTree).size(any());
+    var treeOrder = inOrder(f.sbTree);
+    treeOrder.verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
+    treeOrder.verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -320,10 +318,10 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     assertEquals(0L, f.engine.getNullCount(f.op));
     verify(f.sbTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
-    verify(f.sbTree).size(any());
+    var treeOrder = inOrder(f.sbTree);
+    treeOrder.verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
+    treeOrder.verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -355,10 +353,10 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     assertEquals(7L, f.engine.getNullCount(f.op));
     verify(f.sbTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
-    verify(f.sbTree).size(any());
+    var treeOrder = inOrder(f.sbTree);
+    treeOrder.verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
+    treeOrder.verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 

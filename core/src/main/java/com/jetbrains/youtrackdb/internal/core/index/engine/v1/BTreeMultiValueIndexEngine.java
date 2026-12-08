@@ -681,7 +681,7 @@ public final class BTreeMultiValueIndexEngine
     if (firstKey == null) {
       return Stream.empty();
     }
-    return svTree.iterateEntriesMajorLocked(firstKey, true, true, atomicOperation)
+    return svTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation)
         .filter(pair -> !(pair.second() instanceof TombstoneRID))
         .map(pair -> extractKey(pair.first()))
         .filter(Objects::nonNull);
@@ -719,7 +719,7 @@ public final class BTreeMultiValueIndexEngine
     } else {
       try (var nullStream = nullIndexesSnapshot.visibilityFilterValues(
           atomicOperation,
-          nullTree.iterateEntriesMajorLocked(nullFirstKey, true, true, atomicOperation))) {
+          nullTree.iterateEntriesMajorLockedForHistogram(nullFirstKey, true, atomicOperation))) {
         exactNullCount = nullStream.count();
       }
     }

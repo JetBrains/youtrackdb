@@ -91,6 +91,10 @@ public interface CellBTreeSingleValue<K> {
   Stream<RawPair<K, RID>> iterateEntriesMajorLocked(K key, boolean inclusive, boolean ascSortOrder,
       @Nonnull AtomicOperation atomicOperation);
 
+  /** Creates an ascending cursor with the histogram batch limit and locked refills. */
+  Stream<RawPair<K, RID>> iterateEntriesMajorLockedForHistogram(K key, boolean inclusive,
+      @Nonnull AtomicOperation atomicOperation);
+
   @Nullable K firstKey(@Nonnull AtomicOperation atomicOperation);
 
   @Nullable K lastKey(@Nonnull AtomicOperation atomicOperation);

@@ -20,13 +20,18 @@ import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.concur.resource.SharedResourceAbstract;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.id.TombstoneRID;
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
+import com.jetbrains.youtrackdb.internal.core.index.IndexEngineTestSupport;
 import com.jetbrains.youtrackdb.internal.core.index.IndexesSnapshot;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeMultiValueIndexEngine;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeSingleValueIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.impl.index.IndexMultiValuKeySerializer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters;
@@ -45,6 +50,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.After;
 import org.junit.Before;
@@ -58,6 +64,7 @@ public class BTreeHistogramReadTest {
   public final TemporaryFolder directory = new TemporaryFolder();
 
   private static final String DATABASE = "histogramRetirement";
+  private static final String INDEX = "HistogramBatch.key";
   private YouTrackDB database;
   private BTree<CompositeKey> tree;
   private AtomicOperationsManager operations;
@@ -82,6 +89,141 @@ public class BTreeHistogramReadTest {
     if (database != null) {
       database.close();
     }
+  }
+
+  @Test
+  public void singleValueHistogramScanReads1000EntriesInOneDataRefill() throws Exception {
+    assertSingleValueHistogramRefills(1_000, 2);
+  }
+
+  @Test
+  public void singleValueHistogramScanReads1000EntriesPerLockedRefill() throws Exception {
+    assertSingleValueHistogramRefills(1_001, 3);
+  }
+
+  private void assertSingleValueHistogramRefills(int rows, int refills) throws Exception {
+    try (var session = ((YouTrackDBImpl) database).open(DATABASE, "admin", "admin")) {
+      createBatchIndex(session, "UNIQUE", false, rows);
+      var engine = (BTreeSingleValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
+      operations.executeInsideAtomicOperation(op -> assertHistogramBatch("single-value histogram",
+          engine.rawKeyStreamForHistogram(op), rows, refills));
+    }
+  }
+
+  @Test
+  public void multiValueHistogramScanReads1000EntriesInOneDataRefill() throws Exception {
+    assertMultiValueHistogramRefills(1_000, 2);
+  }
+
+  @Test
+  public void multiValueHistogramScanReads1000EntriesPerLockedRefill() throws Exception {
+    assertMultiValueHistogramRefills(1_001, 3);
+  }
+
+  private void assertMultiValueHistogramRefills(int rows, int refills) throws Exception {
+    try (var session = ((YouTrackDBImpl) database).open(DATABASE, "admin", "admin")) {
+      createBatchIndex(session, "NOTUNIQUE", false, rows);
+      var engine = (BTreeMultiValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
+      operations.executeInsideAtomicOperation(op -> assertHistogramBatch("multi-value histogram",
+          engine.rawKeyStreamForHistogram(op), rows, refills));
+    }
+  }
+
+  @Test
+  public void multiValueInitialNullCountReads1000EntriesInOneDataRefill() throws Exception {
+    assertMultiValueInitialNullCountRefills(1_000, 2);
+  }
+
+  @Test
+  public void multiValueInitialNullCountReads1000EntriesPerLockedRefill() throws Exception {
+    assertMultiValueInitialNullCountRefills(1_001, 3);
+  }
+
+  private void assertMultiValueInitialNullCountRefills(int rows, int refills) throws Exception {
+    try (var session = ((YouTrackDBImpl) database).open(DATABASE, "admin", "admin")) {
+      createBatchIndex(session, "NOTUNIQUE", true, rows);
+      var engine = (BTreeMultiValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
+      operations.executeInsideAtomicOperation(op -> {
+        assertThat(engine.getNullCount(op)).isEqualTo(rows);
+        // The main tree is empty, so only the null tree contributes refill outcomes.
+        assertLockedRefills("multi-value null count", rows, refills,
+            () -> engine.buildInitialHistogram(op));
+      });
+    }
+  }
+
+  @Test
+  public void ordinaryForwardScansKeepConfiguredBatchWithAndWithoutForcedLocking()
+      throws Exception {
+    int batch = GlobalConfiguration.INDEX_CURSOR_PREFETCH_SIZE.getValueAsInteger();
+    var rows = 2 * batch + 1;
+    operations.executeInsideAtomicOperation(op -> {
+      for (int i = 0; i < rows; i++) {
+        tree.put(op, new CompositeKey(i, 0L), new RecordId(10, i));
+      }
+    });
+    operations.executeInsideAtomicOperation(op -> {
+      var first = new CompositeKey(0, 0L);
+      long before = totalRefills();
+      try (var scan = tree.iterateEntriesMajor(first, true, true, op)) {
+        assertThat(scan.count()).isEqualTo(rows);
+      }
+      // Three nonempty batches and one empty refill at the end of each scan.
+      assertThat(totalRefills() - before).as("ordinary forward refills").isEqualTo(4);
+      before = RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY);
+      try (var scan = tree.iterateEntriesMajorLocked(first, true, true, op)) {
+        assertThat(scan.count()).isEqualTo(rows);
+      }
+      assertThat(RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY) - before)
+          .as("ordinary locked forward refills").isEqualTo(4);
+    });
+  }
+
+  private static long totalRefills() {
+    long total = 0;
+    for (var outcome : Outcome.values()) {
+      total += RefillOutcomeCounters.count(outcome);
+    }
+    return total;
+  }
+
+  private static void createBatchIndex(DatabaseSessionEmbedded session, String type,
+      boolean nullKeys, int rows) {
+    var schemaClass = session.getMetadata().getSchema().createClass("HistogramBatch");
+    schemaClass.createProperty("key", PropertyType.INTEGER);
+    schemaClass.createIndex(INDEX, type, null, Map.of("ignoreNullValues", false),
+        new String[] {"key"});
+
+    session.begin();
+    for (int i = 0; i < rows; i++) {
+      var row = session.newEntity("HistogramBatch");
+      if (!nullKeys) {
+        row.setProperty("key", i);
+      }
+    }
+    session.commit();
+  }
+
+  private static void assertHistogramBatch(String source, Stream<Object> keys, int rows,
+      int refills) throws IOException {
+    try (keys) {
+      assertLockedRefills(source, rows, refills, () -> assertThat(keys.count()).isEqualTo(rows));
+    }
+  }
+
+  private static void assertLockedRefills(String source, int rows, int refills,
+      HistogramScan scan) throws IOException {
+    long before = RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY);
+    scan.run();
+    // The expected count includes one empty refill after the last data refill.
+    assertThat(RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY) - before)
+        .as("%s locked refills for %s rows", source, rows).isEqualTo(refills);
+  }
+
+  @FunctionalInterface
+  private interface HistogramScan {
+
+    void run() throws IOException;
   }
 
   @Test
