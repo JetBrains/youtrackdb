@@ -1,8 +1,48 @@
-# Manual write benchmark
+# Manual benchmarks
 
-This module runs only by hand. Normal builds compile it but never execute it or publish it.
-It uses one embedded instance and fresh disk databases in a system temporary directory.
-Trial teardown drops the databases and removes that directory.
+This module runs Java Microbenchmark Harness (JMH) benchmarks by hand.
+Normal builds compile it but never execute it or publish it.
+Each trial uses an embedded instance and fresh disk data in a system temporary directory.
+Trial teardown closes the instance and removes that directory.
+
+## Collection scan
+
+Use `CollectionScan` to compare warm-cache scan throughput on two revisions.
+Use the revision just before the scan change under test as the base.
+The base must already contain `CollectionScan`.
+
+Build each revision and set `JAR` and `JAVA_OPTS` as shown in [Run](#run).
+Use the same idle machine, JDK, flags and settings for both runs.
+Choose a temporary filesystem backed by disk. The example uses `/var/tmp`.
+
+```bash
+java "${JAVA_OPTS[@]}" -Djava.io.tmpdir=/var/tmp -jar "$JAR" CollectionScan \
+  -t 1 -f 3 -wi 5 -w 5s -i 10 -r 5s -foe true -p recordCount=524288 -p recordBytes=128
+```
+
+The parameters set the record count and payload bytes per record. Their defaults are shown above.
+Setup loads deterministic data, checks that the collection fits in the 512 MiB disk cache,
+and warms the cache with both traversals. One reader scans without concurrent writes.
+Each operation in the scores represents one complete forward traversal of the same collection:
+
+- `browseRecords` reads record contents through the storage browse iterator.
+- `scanPositions` reads only positions, which identify records in the collection.
+  The position map links record positions to their locations on disk.
+  Each call requests up to `Integer.MAX_VALUE` entries.
+  The storage returns at most one bucket (a group of entries) from the position map.
+
+Each fork (a separate Java process) prints one `SCAN` line.
+It shows the data page count (`dataPages`) and the position map page count (`mapPages`).
+It also shows the page size in bytes (`pageBytes`), the read cache size in bytes (`readCacheBytes`),
+and the position limit per call (`limit`).
+Compare the `SCAN` lines from both runs. Apply the 5 percent rule only if all lines match.
+
+Compare each throughput score with its base score. A decrease of at most 5 percent passes.
+A larger decrease fails if the error ranges do not overlap. If they overlap, the result is
+inconclusive. Repeat with more runs.
+
+## Write workload
+
 Developer-machine results are working checks, not performance measurements.
 
 The comparison uses two versions: the commit before the WAL rewrite on this branch, called the base,
