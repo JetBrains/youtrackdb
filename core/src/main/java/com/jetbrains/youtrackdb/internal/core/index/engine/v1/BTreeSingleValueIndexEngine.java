@@ -301,7 +301,7 @@ public final class BTreeSingleValueIndexEngine
       // On the commit path, AbstractStorage.lockIndexes already holds the same lock.
       doClearTree(atomicOperation);
       // Check that the removal passes emptied the tree before reading the counter snapshot.
-      // This assertion identifies any entries the cursor missed during page rebalancing.
+      // The assertion fails if firstKey still finds a key after doClearTree returns.
       assert sbTree.firstKey(atomicOperation) == null
           : "doClearTree() left entries in engine=" + name + " id=" + id
               + " treeSize=" + sbTree.size(atomicOperation);
