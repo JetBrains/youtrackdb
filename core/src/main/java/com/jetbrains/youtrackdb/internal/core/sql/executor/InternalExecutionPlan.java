@@ -5,6 +5,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLSelectStatement;
 import javax.annotation.Nullable;
 
 /**
@@ -19,7 +20,8 @@ import javax.annotation.Nullable;
  * <pre>
  *  1. Plan is created by a planner (e.g. SelectExecutionPlanner)
  *  2. Optionally cached in YqlExecutionPlanCache
- *  3. Copied via copy() before each execution (to avoid shared mutable state)
+ *  3. On a hit, the cache copies an ordinary plan template via copy(). For a shared lookup hit,
+ *     a binder gives the caller a plan with its own CommandContext and the shared lookup chain.
  *  4. start() is called to begin pull-based execution
  *  5. close() is called when the consumer is done (releases resources)
  * </pre>
@@ -97,6 +99,11 @@ public interface InternalExecutionPlan extends ExecutionPlan {
    */
   @Nullable default String getGenericStatement() {
     return null;
+  }
+
+  /** Supplies the SELECT that provides the generic SQL text for this execution. */
+  default void setGenericStatementFrom(SQLSelectStatement statement) {
+    setGenericStatement(statement.toGenericStatement());
   }
 
   /** Stores the generic (parameterized) SQL statement. */

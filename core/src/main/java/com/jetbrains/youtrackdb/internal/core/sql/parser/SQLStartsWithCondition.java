@@ -33,10 +33,8 @@ import javax.annotation.Nullable;
  * requires throwing on a non-String operand — a behavior the range form cannot express.
  *
  * <p>The node round-trips through {@link #copy}, {@link #toGenericStatement}, and {@link
- * #splitForAggregation} and is compared by value in {@link #equals} / {@link #hashCode}. The SQL
- * engine deep-copies plans on {@code clone()} / cache-get and reconstructs conditions field-by-field
- * in {@code splitForAggregation}, so every reconstruction site must carry both operands and the
- * strict flag or a copied plan silently loses the predicate (or its strictness).
+ * #splitForAggregation} and is compared by value in {@link #equals} / {@link #hashCode}.
+ * Both {@code copy()} and {@code splitForAggregation()} preserve the operands and the strict flag.
  */
 public class SQLStartsWithCondition extends SQLBooleanExpression {
 
