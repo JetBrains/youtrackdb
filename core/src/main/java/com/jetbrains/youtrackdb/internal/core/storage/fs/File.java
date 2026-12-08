@@ -9,14 +9,7 @@ import java.util.List;
 
 public interface File extends ClosableItem {
 
-  int HEADER_SIZE = 1024;
-
   long allocateSpace(int size) throws IOException;
-
-  /** Raises the reserved byte extent to a maximum without serializing concurrent growers. */
-  default void reserveSpaceThrough(long size) {
-    throw new UnsupportedOperationException("Atomic reservation growth is not supported");
-  }
 
   void shrink(long size) throws IOException;
 

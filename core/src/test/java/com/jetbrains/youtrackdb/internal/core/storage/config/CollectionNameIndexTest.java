@@ -40,6 +40,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
@@ -84,7 +85,7 @@ public class CollectionNameIndexTest {
   @Test
   public void completeCreateAndRenameHaveBoundedOwnershipReads() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         var config = spy(db.config());
         setField(db.storage(), "configuration", config);
         var tree = spy(db.tree());
@@ -143,7 +144,7 @@ public class CollectionNameIndexTest {
   @Test
   public void boundedRangeExcludesOtherHashesInsidePrefetchCache() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         var hash = "zzzzzzzzzzzzzzzzzzzy";
         db.config().nameHashForTest = name -> name.startsWith("collision") ? hash
             : name.startsWith("other") ? "zzzzzzzzzzzzzzzzzzzz" : CollectionNameKey.hash(name);
@@ -199,7 +200,7 @@ public class CollectionNameIndexTest {
   @Test
   public void collidingCreatesRenameDropAndRollbackKeepExactOwners() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         collisions(db);
         var a = db.session.addCollection("collisiona");
         var b = db.session.addCollection("collisionb");
@@ -236,7 +237,7 @@ public class CollectionNameIndexTest {
   @Test(timeout = 60000)
   public void directConfigurationRejectsBeforeCacheMutationWithoutLockReentry() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         var a = db.session.addCollection("first");
         var b = db.session.addCollection("second");
         var cached = db.config().getCollections().get(b);
@@ -258,7 +259,7 @@ public class CollectionNameIndexTest {
   @Test
   public void staleRuntimeNameCannotStealAnotherOwnersName() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         var a = db.session.addCollection("original");
         var runtime = db.storage().getCollectionInstances().stream()
             .filter(c -> c.getId() == a).findFirst().orElseThrow();
@@ -308,7 +309,7 @@ public class CollectionNameIndexTest {
   @Test
   public void nonNameUpdateMovesKeyWhenRuntimeNameDiffersFromStoredName() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         var id = db.session.addCollection("storedname");
         var runtime = db.storage().getCollectionInstances().stream()
             .filter(c -> c.getId() == id).findFirst().orElseThrow();
@@ -328,7 +329,7 @@ public class CollectionNameIndexTest {
   @Test(timeout = 60000)
   public void nonNameUpdateRollbackRestoresStoredNameAndExactKey() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         var id = db.session.addCollection("storedname");
         var runtime = db.storage().getCollectionInstances().stream()
             .filter(c -> c.getId() == id).findFirst().orElseThrow();
@@ -374,7 +375,7 @@ public class CollectionNameIndexTest {
   public void failedSchemaCreateAndSlotReuseUndoKeepNameIndexAgreement() throws Exception {
     for (var type : DatabaseType.values()) {
       for (var reuse : new boolean[] {false, true}) {
-        try (var db = database(type, StorageFormat.LAYOUT_28)) {
+        try (var db = database(type, StorageFormat.LAYOUT_30)) {
           int originalId;
           if (reuse) {
             db.session.executeInTx(
@@ -448,7 +449,7 @@ public class CollectionNameIndexTest {
   public void sameOperationCreatesAndDropRecreateAgreeBeforeCommitAndAfterRollback()
       throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         collisions(db);
         assertInterrupted(() -> db.operation(op -> {
           var a = 30000;
@@ -473,7 +474,7 @@ public class CollectionNameIndexTest {
   @Test
   public void olderOperationReadsCurrentOwnerAndOwnChanges() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         collisions(db);
         var id = db.session.addCollection("collisiona");
         var old = db.storage().getAtomicOperationsManager().startAtomicOperation();
@@ -503,7 +504,7 @@ public class CollectionNameIndexTest {
     for (var type : DatabaseType.values()) {
       for (var fail : new boolean[] {false, true}) {
         var root = folder.newFolder().toPath();
-        try (var db = new Fixture(root, type, StorageFormat.LAYOUT_28, true)) {
+        try (var db = new Fixture(root, type, StorageFormat.LAYOUT_30, true)) {
           db.session
               .executeInTx(tx -> db.session.getMetadata().getSchema().createClass("Owner", 1));
           var id = db.session.getMetadata().getSchema().getClass("Owner").getCollectionIds()[0];
@@ -532,7 +533,7 @@ public class CollectionNameIndexTest {
           db.agreement();
         }
         if (type == DatabaseType.DISK) {
-          try (var reopened = new Fixture(root, type, StorageFormat.LAYOUT_28, false)) {
+          try (var reopened = new Fixture(root, type, StorageFormat.LAYOUT_30, false)) {
             reopened.agreement();
             reopened.operation(op -> assertEquals(fail,
                 reopened.config().readCollectionByName("currentowner", op) != null));
@@ -542,11 +543,11 @@ public class CollectionNameIndexTest {
     }
   }
 
-  /** Layout 27 keeps its collection lifecycle and stores no name keys. */
+  /** Layout 29 keeps its collection lifecycle and stores no name keys. */
   @Test
   public void legacyLifecycleDoesNotWriteNameKeys() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_27)) {
+      try (var db = database(type, StorageFormat.LAYOUT_29)) {
         var id = db.session.addCollection("legacyname");
         db.storage().setCollectionAttribute(id, StorageCollection.ATTRIBUTES.NAME, "legacyrenamed");
         db.operation(op -> assertNotNull(db.config().readCollectionByName("legacyrenamed", op)));
@@ -570,7 +571,7 @@ public class CollectionNameIndexTest {
   @Test
   public void mismatchedCheckArgumentsRequireFreshOwnershipChecks() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         var a = db.session.addCollection("owner");
         var b = db.session.addCollection("otherowner");
         var retained = new java.util.concurrent.atomic.AtomicReference<
@@ -606,7 +607,7 @@ public class CollectionNameIndexTest {
     try {
       setting.setValue(66);
       for (var type : DatabaseType.values()) {
-        try (var db = database(type, StorageFormat.LAYOUT_28)) {
+        try (var db = database(type, StorageFormat.LAYOUT_30)) {
           var name = "\u0130".repeat(2000);
           var id = db.session.addCollection(name);
           db.operation(op -> assertEquals(id, db.config().readCollectionByName(name, op).id()));
@@ -622,7 +623,7 @@ public class CollectionNameIndexTest {
   @Test(timeout = 60000)
   public void loadAndEnumerationUseIteratorReferences() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         collisions(db);
         var id = db.session.addCollection("collisiona");
         db.session.addCollection("collisionb");
@@ -724,7 +725,7 @@ public class CollectionNameIndexTest {
 
   private void assertRejectedNameIndex(NameIndexRejection scenario) throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         var id = db.session.addCollection("victim");
         db.operation(op -> {
           var key = CollectionNameKey.key(CollectionNameKey.hash("victim"), id);
@@ -747,7 +748,7 @@ public class CollectionNameIndexTest {
   public void generatorSkipsRuntimeBeforeStoredOwnersAndKeepsLegacyBehavior() throws Exception {
     for (var type : DatabaseType.values()) {
       for (var format : StorageFormat.values()) {
-        if (format != StorageFormat.LAYOUT_27 && format != StorageFormat.LAYOUT_28) {
+        if (format != StorageFormat.LAYOUT_29 && format != StorageFormat.LAYOUT_30) {
           continue;
         }
         try (var db = database(type, format)) {
@@ -775,14 +776,14 @@ public class CollectionNameIndexTest {
             lock.writeLock().lock();
             try {
               counter.setInt(schema, 10000);
-              assertEquals(format == StorageFormat.LAYOUT_28 ? "c_10004" : "c_10003",
+              assertEquals(format == StorageFormat.LAYOUT_30 ? "c_10004" : "c_10003",
                   generate.invoke(schema, db.session));
-              assertEquals(format == StorageFormat.LAYOUT_28 ? 2 : 0,
+              assertEquals(format == StorageFormat.LAYOUT_30 ? 2 : 0,
                   calls(config, "readCollectionByName"));
             } finally {
               lock.writeLock().unlock();
             }
-            if (format == StorageFormat.LAYOUT_28) {
+            if (format == StorageFormat.LAYOUT_30) {
               db.operation(op -> {
                 config.updateCollection(op, entry(30000, "ownpending"));
                 assertTrue(db.storage().isCollectionNameStored("ownpending", op));
@@ -819,13 +820,22 @@ public class CollectionNameIndexTest {
   @Test(timeout = 60000)
   public void storedLookupPreservesCallerProtectionAndCleansStandaloneReads() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         db.session.addCollection("lookupowner");
+        var testThread = Thread.currentThread();
+        var testThreadReadLocks = new AtomicInteger();
         // Delegate instead of copying this lock. Its inner locks must share owner fields.
         var originalState = field(db.storage(), "stateLock");
+        var delegate = org.mockito.AdditionalAnswers.delegatesTo(originalState);
         var state = org.mockito.Mockito.mock(
             com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock.class,
-            org.mockito.AdditionalAnswers.delegatesTo(originalState));
+            call -> {
+              if (Thread.currentThread() == testThread
+                  && call.getMethod().getName().equals("readLock")) {
+                testThreadReadLocks.incrementAndGet();
+              }
+              return delegate.answer(call);
+            });
         setField(db.storage(), "stateLock", state);
         var config = spy(db.config());
         setField(db.storage(), "configuration", config);
@@ -854,7 +864,7 @@ public class CollectionNameIndexTest {
                 held.lock();
               }
               try {
-                clearInvocations(state);
+                testThreadReadLocks.set(0);
                 fail.set(failure);
                 if (failure) {
                   assertThrows(IllegalStateException.class,
@@ -863,7 +873,7 @@ public class CollectionNameIndexTest {
                   assertTrue(db.storage().isCollectionNameStored("lookupowner", null));
                 }
                 assertFalse(operationActive(observed.get()));
-                assertEquals(mode.equals("unprotected") ? 2 : 0, calls(state, "readLock"));
+                assertEquals(mode.equals("unprotected") ? 2 : 0, testThreadReadLocks.get());
                 assertEquals(mode.equals("read"), state.isReadLockedByCurrentThread());
                 assertEquals(mode.equals("write"), state.isWriteLockedByCurrentThread());
               } finally {
@@ -900,7 +910,7 @@ public class CollectionNameIndexTest {
   @Test(timeout = 60000)
   public void generatorForwardsActiveTransactionOperation() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         var config = spy(db.config());
         setField(db.storage(), "configuration", config);
         var schema = db.session.getSharedContext().getSchema();
@@ -935,16 +945,16 @@ public class CollectionNameIndexTest {
     }
   }
 
-  /** Layout 27 retains colliding names through disk reopen and both backup restore passes. */
+  /** Layout 29 retains colliding names through disk reopen and both backup restore passes. */
   @Test(timeout = 60000)
   public void legacyReopenAndBackupRestoreKeepCollidingHashGroups() throws Exception {
-    assertReopenAndBackupRestoreKeepCollidingHashGroups(StorageFormat.LAYOUT_27);
+    assertReopenAndBackupRestoreKeepCollidingHashGroups(StorageFormat.LAYOUT_29);
   }
 
-  /** Layout 28 validates the collision group after disk reopen and both backup restore passes. */
+  /** Layout 30 validates the collision group after disk reopen and both backup restore passes. */
   @Test(timeout = 60000)
   public void reopenAndBackupRestoreKeepCollidingHashGroups() throws Exception {
-    assertReopenAndBackupRestoreKeepCollidingHashGroups(StorageFormat.LAYOUT_28);
+    assertReopenAndBackupRestoreKeepCollidingHashGroups(StorageFormat.LAYOUT_30);
   }
 
   private void assertReopenAndBackupRestoreKeepCollidingHashGroups(StorageFormat format)
@@ -961,85 +971,22 @@ public class CollectionNameIndexTest {
         db.session.addCollection("persistedb");
       }
       try (var db = new Fixture(location, DatabaseType.DISK, format, false)) {
-        if (format == StorageFormat.LAYOUT_28) {
+        if (format == StorageFormat.LAYOUT_30) {
           db.agreement();
         }
         var backup = folder.newFolder().toPath();
-        if (format == StorageFormat.LAYOUT_28) {
-          // A fresh target and independent record bytes make a no-op restore observable.
-          int a = db.storage().getCollectionIdByName("persisteda");
-          int b = db.storage().getCollectionIdByName("persistedb");
-          byte[][] expected = new byte[2][];
-          db.operation(op -> {
-            expected[0] = db.storedBytes(a, op);
-            expected[1] = db.storedBytes(b, op);
-          });
-          var cache = db.storage().getWriteCache();
-          var names = new HashMap<>((Map<?, ?>) field(cache, "nameIdMap"));
-          var ids = new HashMap<>((Map<?, ?>) field(cache, "idNameMap"));
-          try {
-            ((Map<?, ?>) field(cache, "nameIdMap")).clear();
-            ((Map<?, ?>) field(cache, "idNameMap")).clear();
-            assertTrue(CollectionBasedStorageConfiguration.exists(cache));
-            db.storage().backup(backup);
-          } finally {
-            restoreMirrors(cache, names, ids);
-          }
-          try (var target = new Fixture(folder.newFolder().toPath(), DatabaseType.DISK,
-              format, true)) {
-            assertEquals(-1, target.storage().getCollectionIdByName("persisteda"));
-            var targetCache = target.storage().getWriteCache();
-            var extra =
-                new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity(
-                    com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole.RECORD_DATA,
-                    9200);
-            var extraName =
-                com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames
-                    .layout28(extra);
-            long extraId = targetCache.externalFileId(extra.internalId());
-            assertTrue(targetCache.resolveRecoveryFile(extraName, extraId,
-                com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission.RESTORE));
-            var extraPath =
-                ((com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage) target.storage())
-                    .getStoragePath().resolve(targetCache.nativeFileNameById(extraId));
-            assertTrue(Files.exists(extraPath));
-            ((Map<?, ?>) field(targetCache, "nameIdMap")).clear();
-            ((Map<?, ?>) field(targetCache, "idNameMap")).clear();
-            target.storage().restoreFromBackup(backup, null);
-            assertFalse(Files.exists(extraPath));
-            assertFalse(targetCache.exists(extraId));
-            assertEquals(a, target.storage().getCollectionIdByName("persisteda"));
-            assertEquals(b, target.storage().getCollectionIdByName("persistedb"));
-            target.operation(op -> {
-              assertArrayEquals(expected[0], target.storedBytes(a, op));
-              assertArrayEquals(expected[1], target.storedBytes(b, op));
-            });
-            target.agreement();
-          }
-          db.storage().backup(backup);
-          db.storage().restoreFromBackup(backup, null);
-          db.agreement();
-          return;
-        }
         db.storage().backup(backup);
         db.storage().restoreFromBackup(backup, null);
-        if (format == StorageFormat.LAYOUT_28) {
+        if (format == StorageFormat.LAYOUT_30) {
           db.agreement();
         }
         db.storage().backup(backup);
         db.storage().restoreFromBackup(backup, null);
-        if (format == StorageFormat.LAYOUT_28) {
+        if (format == StorageFormat.LAYOUT_30) {
           db.agreement();
         }
       }
     }
-  }
-
-  @SuppressWarnings({"rawtypes", "unchecked"})
-  private static void restoreMirrors(Object cache, Map<?, ?> names, Map<?, ?> ids)
-      throws Exception {
-    ((Map) field(cache, "nameIdMap")).putAll(names);
-    ((Map) field(cache, "idNameMap")).putAll(ids);
   }
 
   /** Real open rejects missing and malformed keys without changing database content files. */
@@ -1048,7 +995,7 @@ public class CollectionNameIndexTest {
     for (var malformed : new boolean[] {false, true}) {
       var root = folder.newFolder().toPath();
       int id;
-      try (var db = new Fixture(root, DatabaseType.DISK, StorageFormat.LAYOUT_28, true)) {
+      try (var db = new Fixture(root, DatabaseType.DISK, StorageFormat.LAYOUT_30, true)) {
         id = db.session.addCollection("diskvictim");
         corruptNameKey(db, id, malformed);
       }
@@ -1069,7 +1016,7 @@ public class CollectionNameIndexTest {
       var source = folder.newFolder().toPath();
       var backup = folder.newFolder().toPath();
       int id;
-      try (var db = new Fixture(source, DatabaseType.DISK, StorageFormat.LAYOUT_28, true)) {
+      try (var db = new Fixture(source, DatabaseType.DISK, StorageFormat.LAYOUT_30, true)) {
         id = db.session.addCollection("restorevictim");
         if (incremental) {
           db.storage().backup(backup);
@@ -1151,7 +1098,7 @@ public class CollectionNameIndexTest {
   @Test(timeout = 60000)
   public void loadRejectsDuplicateNormalizedNames() throws Exception {
     for (var type : DatabaseType.values()) {
-      try (var db = database(type, StorageFormat.LAYOUT_28)) {
+      try (var db = database(type, StorageFormat.LAYOUT_30)) {
         var a = db.session.addCollection("duplicatea");
         var b = db.session.addCollection("duplicateb");
         db.operation(op -> {

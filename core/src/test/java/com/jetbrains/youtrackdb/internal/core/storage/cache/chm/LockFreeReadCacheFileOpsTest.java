@@ -12,6 +12,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.jetbrains.youtrackdb.internal.common.collection.ConcurrentFilePageMap;
 import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedException;
 import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
 import com.jetbrains.youtrackdb.internal.common.directmemory.DirectMemoryAllocator;
@@ -88,7 +89,7 @@ public class LockFreeReadCacheFileOpsTest {
   }
 
   @Test(timeout = 30_000)
-  public void overflowAtAnyPositionFinishesCleanupWithoutFurtherWaits() throws Exception {
+  public void ordinaryOverflowStopsTheSweepAtTheFailingCheck() throws Exception {
     for (var operation : FileOperation.values()) {
       for (int failedCheck = 1; failedCheck <= 3; failedCheck++) {
         var write = frameWriteCache();
@@ -116,35 +117,37 @@ public class LockFreeReadCacheFileOpsTest {
           return null;
         }).when(write).checkCacheOverflow();
 
-        Assert.assertSame(failure, Assert.assertThrows(IllegalStateException.class,
-            () -> runFileOperation(operation, write)));
-        verify(write, times(warmupChecks + failedCheck)).checkCacheOverflow();
-        verifyNoCloseOrDelete(write);
-        verify(write, times(shrink ? 1 : 0)).shrinkFile(anyLong(), anyLong());
-        onOtherThread(() -> {
-          assertConsistent(shrink ? 2 : 1);
+        try {
+          Assert.assertSame(failure, Assert.assertThrows(IllegalStateException.class,
+              () -> runFileOperation(operation, write)));
+          verify(write, times(warmupChecks + failedCheck)).checkCacheOverflow();
+          verifyNoCloseOrDelete(write);
+          verify(write, times(shrink ? 1 : 0)).shrinkFile(anyLong(), anyLong());
+          Assert.assertEquals((long) (warmupChecks - failedCheck) * PAGE_SIZE,
+              readCache.getUsedMemory());
+          Assert.assertEquals(failedCheck,
+              Arrays.stream(pages).filter(page -> page.entry().isDead()).count());
           for (var page : pages) {
-            assertEvicted(page);
+            if (page.entry().isDead()) {
+              assertEvicted(page);
+            } else {
+              assertDetached(page);
+            }
           }
           assertCached(other, write);
           if (shrink) {
             assertCached(prefix, write);
-          } else {
-            runFileOperation(operation, write);
-            if (operation == FileOperation.CLOSE) {
-              verify(write).close(80, false);
-            } else {
-              verify(write).deleteFile(80);
-            }
           }
+        } finally {
+          restoreDetachedPages(pages);
           readCache.clear();
-        });
+        }
       }
     }
   }
 
   @Test(timeout = 30_000)
-  public void successfulShrinkPurgesTailWhenQueuedAdmissionFailsBeforeScan() throws Exception {
+  public void ordinaryShrinkLeavesTailWhenQueuedAdmissionFailsBeforeTheSweep() throws Exception {
     readCache = new LockFreeReadCache(bufferPool, 32L * PAGE_SIZE, PAGE_SIZE);
     var closingWrite = frameWriteCache();
     cachePage(closingWrite, 82, 0);
@@ -196,40 +199,16 @@ public class LockFreeReadCacheFileOpsTest {
     verify(write).shrinkFile(80, PAGE_SIZE);
     verify(write, times(33)).checkCacheOverflow();
     verifyNoCloseOrDelete(write);
-    onOtherThread(() -> {
-      assertConsistent(30);
-      assertCached(prefix, write);
-      assertEvicted(firstTail);
-      assertEvicted(secondTail);
-    });
+    // The write-cache delegate succeeded, but buffer draining failed before map removal.
+    for (var page : new CachedPage[] {prefix, firstTail, secondTail}) {
+      Assert.assertSame(page.entry(),
+          readCache.getCacheEntryOptimistic(80, page.entry().getPageIndex()));
+    }
   }
 
   @Test(timeout = 30_000)
-  public void interruptedOverflowWrapsCauseAndStillReleasesEveryPage() throws Exception {
-    var write = frameWriteCache();
-    var first = cachePage(write, 80, 1);
-    var second = cachePage(write, 80, 2);
-    var interruption = new InterruptedException("overflow wait interrupted");
-    when(write.getStorageName()).thenReturn("file-ops");
-    doThrow(interruption).when(write).checkCacheOverflow();
-
-    var failure = Assert.assertThrows(ThreadInterruptedException.class,
-        () -> runFileOperation(FileOperation.DELETE, write));
-    Assert.assertSame(interruption, failure.getCause());
-    Assert.assertEquals("file-ops", failure.getDbName());
-    verify(write, times(3)).checkCacheOverflow();
-    verifyNoCloseOrDelete(write);
-    onOtherThread(() -> {
-      assertConsistent(0);
-      assertEvicted(first);
-      assertEvicted(second);
-    });
-  }
-
-  @Test(timeout = 30_000)
-  public void interruptedCloseOverflowDoesNotRestoreInterruptAndStillReleasesEveryPage()
-      throws Exception {
-    onOtherThread(() -> {
+  public void interruptedOrdinaryCloseAndDeleteLeaveTheUnprocessedTailDetached() throws Exception {
+    for (var operation : new FileOperation[] {FileOperation.CLOSE, FileOperation.DELETE}) {
       var write = frameWriteCache();
       var first = cachePage(write, 80, 1);
       var second = cachePage(write, 80, 2);
@@ -248,22 +227,26 @@ public class LockFreeReadCacheFileOpsTest {
       try {
         Assert.assertFalse(Thread.currentThread().isInterrupted());
         var failure = Assert.assertThrows(ThreadInterruptedException.class,
-            () -> readCache.closeFile(80, false, write));
+            () -> runFileOperation(operation, write));
         Assert.assertFalse(Thread.currentThread().isInterrupted());
         Assert.assertSame(interruption.get(), failure.getCause());
         Assert.assertEquals("file-ops", failure.getDbName());
         Assert.assertEquals("Check of write cache overflow was interrupted", failure.getMessage());
+        verify(write, times(4)).checkCacheOverflow();
+        verifyNoCloseOrDelete(write);
+        verify(write, never()).close();
+        Assert.assertEquals(2L * PAGE_SIZE, readCache.getUsedMemory());
+        var released = first.entry().isDead() ? first : second;
+        var detached = released == first ? second : first;
+        assertEvicted(released);
+        assertDetached(detached);
+        assertCached(survivor, write);
       } finally {
         Thread.interrupted();
+        restoreDetachedPages(first, second);
+        readCache.clear();
       }
-      verify(write, times(4)).checkCacheOverflow();
-      verifyNoCloseOrDelete(write);
-      verify(write, never()).close();
-      assertConsistent(1);
-      assertEvicted(first);
-      assertEvicted(second);
-      assertCached(survivor, write);
-    });
+    }
   }
 
   @Test(timeout = 30_000)
@@ -289,14 +272,13 @@ public class LockFreeReadCacheFileOpsTest {
   }
 
   @Test(timeout = 30_000)
-  public void overflowRemainsPrimaryWhenLaterPinnedPageIsReinserted() throws Exception {
+  public void overflowRemainsPrimaryWhenAStillDetachedPageIsPinned() throws Exception {
     var write = frameWriteCache();
     var first = cachePage(write, 80, 1);
     var second = cachePage(write, 80, 2);
     var pinned = new AtomicReference<CachedPage>();
     var rejection = new IllegalStateException("overflow rejected");
     doAnswer(call -> {
-      // Pin the entry still awaiting cleanup without depending on hash traversal order.
       var remaining = first.entry().isDead() ? second : first;
       Assert.assertTrue(remaining.entry().acquireEntry());
       pinned.set(remaining);
@@ -305,67 +287,51 @@ public class LockFreeReadCacheFileOpsTest {
     try {
       Assert.assertSame(rejection, Assert.assertThrows(IllegalStateException.class,
           () -> runFileOperation(FileOperation.CLOSE, write)));
-      Assert.assertEquals(1, rejection.getSuppressed().length);
-      Assert.assertTrue(rejection.getSuppressed()[0] instanceof StorageException);
+      Assert.assertEquals(0, rejection.getSuppressed().length);
       verify(write, times(3)).checkCacheOverflow();
       verifyNoCloseOrDelete(write);
-      onOtherThread(() -> {
-        assertConsistent(1);
-        assertCached(pinned.get(), write);
-        assertEvicted(pinned.get() == first ? second : first);
-      });
+      Assert.assertNotNull(pinned.get());
+      assertDetached(pinned.get());
+      assertEvicted(pinned.get() == first ? second : first);
+      Assert.assertEquals(PAGE_SIZE, readCache.getUsedMemory());
     } finally {
       if (pinned.get() != null) {
         pinned.get().entry().releaseEntry();
       }
+      restoreDetachedPages(first, second);
+      readCache.clear();
     }
   }
 
   @Test(timeout = 30_000)
-  public void earlierPinnedRefusalDoesNotSkipLaterFailingOverflowCheck() throws Exception {
+  public void ordinaryOverflowStillRunsAfterAPinnedEntryHasBeenReinserted() throws Exception {
     var write = frameWriteCache();
     var first = cachePage(write, 80, 1);
     var second = cachePage(write, 80, 2);
+    var entries = pageMap();
+    // Observe the batch order with no concurrent users. Put both entries back before sweeping.
+    var order = entries.removeByFileId(80);
+    order.forEach(entry -> entries.put(entry.getFileId(), entry.getPageIndex(), entry));
+    var pinned = order.getFirst() == first.entry() ? first : second;
+    Assert.assertTrue(pinned.entry().acquireEntry());
     var rejection = new IllegalStateException("overflow rejected");
-    var pinned = new AtomicReference<CachedPage>();
-    Assert.assertTrue(first.entry().acquireEntry());
-    Assert.assertTrue(second.entry().acquireEntry());
-    when(write.getStorageName()).thenAnswer(call -> {
-      // The first refusal follows reinsertion. Unpin the other page before its turn.
-      var refused = readCache.getCacheEntryOptimistic(80, 1) == null ? second : first;
-      var next = refused == first ? second : first;
-      Assert.assertSame(refused.frame(), readCache.getCacheEntryOptimistic(80,
-          refused.entry().getPageIndex()).getCachePointer().getPageFrame());
-      Assert.assertTrue(pinned.compareAndSet(null, refused));
-      next.entry().releaseEntry();
-      return "file-ops";
-    });
     doAnswer(call -> {
-      Assert.assertNotNull(pinned.get());
+      Assert.assertSame(pinned.entry(),
+          readCache.getCacheEntryOptimistic(80, pinned.entry().getPageIndex()));
       throw rejection;
     }).when(write).checkCacheOverflow();
     try {
       Assert.assertSame(rejection, Assert.assertThrows(IllegalStateException.class,
           () -> runFileOperation(FileOperation.CLOSE, write)));
-      var suppressed = rejection.getSuppressed();
-      Assert.assertEquals(1, suppressed.length);
-      Assert.assertTrue(suppressed[0] instanceof StorageException);
-      Assert.assertTrue(suppressed[0].getMessage().startsWith(
-          "Page with index " + pinned.get().entry().getPageIndex()));
+      Assert.assertEquals(0, rejection.getSuppressed().length);
       verify(write, times(3)).checkCacheOverflow();
       verifyNoCloseOrDelete(write);
-      onOtherThread(() -> {
-        assertConsistent(1);
-        assertCached(pinned.get(), write);
-        assertEvicted(pinned.get() == first ? second : first);
-      });
+      assertCached(pinned, write);
+      assertEvicted(pinned == first ? second : first);
     } finally {
-      if (pinned.get() == null) {
-        first.entry().releaseEntry();
-        second.entry().releaseEntry();
-      } else {
-        pinned.get().entry().releaseEntry();
-      }
+      pinned.entry().releaseEntry();
+      restoreDetachedPages(first, second);
+      readCache.clear();
     }
   }
 
@@ -397,53 +363,46 @@ public class LockFreeReadCacheFileOpsTest {
   }
 
   @Test(timeout = 30_000)
-  public void releaseFailuresAfterOverflowAreSuppressedOnceAndDoNotAbortAccounting()
-      throws Exception {
+  public void ordinaryOverflowFailureDoesNotReachLaterReleases() throws Exception {
     var write = frameWriteCache();
     var primary = new AssertionError("overflow rejected");
-    var later = new IllegalStateException("release failed");
-    var last = new IllegalStateException("another release failed");
     var releases = new AtomicInteger();
-    var pages = new CachedPage[6];
-    var pointers = new CachePointer[pages.length];
+    var pages = new CachedPage[3];
+    var inject = new AtomicBoolean(true);
     for (int i = 0; i < pages.length; i++) {
-      pointers[i] = spyRelease(write, 80, i, () -> {
-        switch (releases.incrementAndGet()) {
-          case 2 -> throw primary;
-          case 3, 5 -> throw later;
-          case 4 -> throw last;
-          default -> {
-          }
+      spyRelease(write, 80, i, () -> {
+        if (inject.get() && releases.incrementAndGet() > 1) {
+          throw new IllegalStateException("unexpected later release");
         }
       });
       pages[i] = cachePage(write, 80, i);
     }
     doThrow(primary).when(write).checkCacheOverflow();
 
-    Assert.assertSame(primary, Assert.assertThrows(AssertionError.class,
-        () -> runFileOperation(FileOperation.DELETE, write)));
-    Assert.assertArrayEquals(new Throwable[] {later, last}, primary.getSuppressed());
-    verify(write, times(pages.length + 1)).checkCacheOverflow();
-    verifyNoCloseOrDelete(write);
-    onOtherThread(() -> {
-      assertConsistent(0);
-      for (int i = 0; i < pages.length; i++) {
-        assertEvicted(pages[i]);
-        verify(pointers[i]).decrementReadersReferrer();
-      }
-    });
+    try {
+      Assert.assertSame(primary, Assert.assertThrows(AssertionError.class,
+          () -> runFileOperation(FileOperation.DELETE, write)));
+      Assert.assertEquals(0, primary.getSuppressed().length);
+      Assert.assertEquals(1, releases.get());
+      Assert.assertEquals(2L * PAGE_SIZE, readCache.getUsedMemory());
+      verify(write, times(pages.length + 1)).checkCacheOverflow();
+      verifyNoCloseOrDelete(write);
+    } finally {
+      inject.set(false);
+      restoreDetachedPages(pages);
+      readCache.clear();
+    }
   }
 
   @Test(timeout = 30_000)
-  public void firstReleaseFailureSkipsOverflowButStillAccountsForEveryPage() throws Exception {
+  public void ordinaryFirstReleaseFailureStopsBeforeAccountingAndOverflow() throws Exception {
     for (var operation : new FileOperation[] {FileOperation.CLOSE, FileOperation.DELETE}) {
       var write = frameWriteCache();
       var failure = new IllegalStateException("first primitive release failed");
       var releases = new AtomicInteger();
       var pages = new CachedPage[3];
-      var pointers = new CachePointer[pages.length];
       for (int i = 0; i < pages.length; i++) {
-        pointers[i] = spyRelease(write, 80, i, () -> {
+        spyRelease(write, 80, i, () -> {
           if (releases.incrementAndGet() == 1) {
             throw failure;
           }
@@ -451,18 +410,25 @@ public class LockFreeReadCacheFileOpsTest {
         pages[i] = cachePage(write, 80, i);
       }
 
-      Assert.assertSame(failure, Assert.assertThrows(IllegalStateException.class,
-          () -> runFileOperation(operation, write)));
-      Assert.assertEquals(0, failure.getSuppressed().length);
-      verify(write, times(pages.length)).checkCacheOverflow();
-      verifyNoCloseOrDelete(write);
-      onOtherThread(() -> {
-        assertConsistent(0);
-        for (int i = 0; i < pages.length; i++) {
-          assertEvicted(pages[i]);
-          verify(pointers[i]).decrementReadersReferrer();
+      try {
+        Assert.assertSame(failure, Assert.assertThrows(IllegalStateException.class,
+            () -> runFileOperation(operation, write)));
+        Assert.assertEquals(0, failure.getSuppressed().length);
+        Assert.assertEquals(1, releases.get());
+        Assert.assertEquals(3L * PAGE_SIZE, readCache.getUsedMemory());
+        verify(write, times(pages.length)).checkCacheOverflow();
+        verifyNoCloseOrDelete(write);
+        for (var page : pages) {
+          if (page.entry().isDead()) {
+            assertEvicted(page);
+          } else {
+            assertDetached(page);
+          }
         }
-      });
+      } finally {
+        restoreDetachedPages(pages);
+        readCache.clear();
+      }
     }
   }
 
@@ -540,6 +506,32 @@ public class LockFreeReadCacheFileOpsTest {
     readCache.releaseFromRead(loaded);
     Assert.assertSame(entry, loaded);
     verify(write).loadOrAdd(entry.getFileId(), entry.getPageIndex(), false);
+  }
+
+  private void assertDetached(CachedPage page) {
+    var entry = page.entry();
+    Assert.assertFalse(entry.isDead());
+    Assert.assertEquals(entry.getFileId(), page.frame().getFileId());
+    Assert.assertNull(readCache.getCacheEntryOptimistic(entry.getFileId(), entry.getPageIndex()));
+  }
+
+  private void restoreDetachedPages(CachedPage... pages) throws ReflectiveOperationException {
+    // A failed sweep leaves an unprocessed tail in the policy, but not in the map.
+    // Reattach it only after observing that state, so normal cleanup can release it.
+    var entries = pageMap();
+    for (var page : pages) {
+      var entry = page.entry();
+      if (!entry.isDead() && entries.get(entry.getFileId(), entry.getPageIndex()) == null) {
+        entries.put(entry.getFileId(), entry.getPageIndex(), entry);
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private ConcurrentFilePageMap<CacheEntry> pageMap() throws ReflectiveOperationException {
+    var mapField = LockFreeReadCache.class.getDeclaredField("data");
+    mapField.setAccessible(true);
+    return (ConcurrentFilePageMap<CacheEntry>) mapField.get(readCache);
   }
 
   private void assertEvicted(CachedPage page) {
@@ -686,52 +678,39 @@ public class LockFreeReadCacheFileOpsTest {
   }
 
   @Test
-  public void commitDropPurgesOnlyTheNormalizedFileBeforeForwardingTheEndPosition()
-      throws IOException, InterruptedException {
-    var endLsn = new LogSequenceNumber(5, 20);
-    assertCommitDropRouting(true, endLsn, 0);
-    assertCommitDropRouting(false, endLsn, 1);
-    assertCommitDropRouting(true, null, 1);
-  }
-
-  private void assertCommitDropRouting(boolean hideCapable, LogSequenceNumber endLsn,
-      int expectedOverflowChecks) throws IOException, InterruptedException {
+  public void ordinaryDeletePurgesOnlyTheNormalizedFileBeforeDelegating() throws Exception {
     var write = frameWriteCache();
     var otherOwner = frameWriteCache();
     when(write.getId()).thenReturn(7);
     when(otherOwner.getId()).thenReturn(8);
-    when(write.supportsCommitDropHide()).thenReturn(hideCapable);
     long id = AbstractWriteCache.composeFileId(7, 80);
     var dropped = cachePage(write, id, 0);
     var sameOwner = cachePage(write, AbstractWriteCache.composeFileId(7, 81), 1);
     var collision = cachePage(otherOwner, AbstractWriteCache.composeFileId(8, 80), 1);
     Assert.assertTrue(collision.entry().acquireEntry());
     try {
-      // Count only purge checks, not the overflow checks during admission.
+      // Count only sweep checks, not the overflow checks during admission.
       var overflowChecks = new AtomicInteger();
       doAnswer(call -> {
         overflowChecks.incrementAndGet();
         return null;
       }).when(write).checkCacheOverflow();
       doAnswer(call -> {
-        Assert.assertEquals(expectedOverflowChecks, overflowChecks.get());
-        Assert.assertSame(endLsn, call.getArgument(1));
+        Assert.assertEquals(1, overflowChecks.get());
         assertEvicted(dropped);
         assertCached(sameOwner, write);
         assertCached(collision, otherOwner);
         assertConsistent(2);
         return null;
-      }).when(write).deleteFile(id, endLsn);
+      }).when(write).deleteFile(id);
 
-      readCache.deleteFile(80, write, endLsn);
+      readCache.deleteFile(80, write);
 
-      Assert.assertEquals(expectedOverflowChecks, overflowChecks.get());
-      verify(write).deleteFile(id, endLsn);
-      verify(write, never()).deleteFile(anyLong());
+      Assert.assertEquals(1, overflowChecks.get());
+      verify(write).deleteFile(id);
     } finally {
       collision.entry().releaseEntry();
     }
-    readCache.clear();
   }
 
   // ---- shrinkFile ----

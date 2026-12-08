@@ -23,19 +23,18 @@ import java.util.concurrent.atomic.AtomicLong;
 /// transitions run concurrently under the shared compaction lock.
 public class AtomicOperationsTable {
 
-  private static final long UNKNOWN_TS = Long.MIN_VALUE;
-  private static final int MAX_FORWARD_SCAN = 128;
+  private static final long NO_PROOF = Long.MIN_VALUE;
 
   // This capacity is well below CASObjectArray's integer index boundary. A package-private
   // constructor supplies a smaller capacity to exercise splits without large allocations.
   private static final int DEFAULT_RANGE_CAPACITY = 1 << 20;
 
-  private static final VarHandle CACHED_MIN_ACTIVE_TS;
+  private static final VarHandle FINISHED_THROUGH;
 
   static {
     try {
-      CACHED_MIN_ACTIVE_TS = MethodHandles.lookup().findVarHandle(
-          AtomicOperationsTable.class, "cachedMinActiveTs", long.class);
+      FINISHED_THROUGH = MethodHandles.lookup().findVarHandle(
+          AtomicOperationsTable.class, "finishedThrough", long.class);
     } catch (ReflectiveOperationException e) {
       throw new ExceptionInInitializerError(e);
     }
@@ -46,6 +45,7 @@ public class AtomicOperationsTable {
   private final int rangeCapacity;
   private final long initialTs;
   private final Runnable directoryReadObserver;
+  private final Runnable snapshotEntryReadObserver;
   private final AtomicLong operationsStarted = new AtomicLong();
 
   // The directory publishes only fully initialized ranges, because a descriptor becomes
@@ -64,8 +64,10 @@ public class AtomicOperationsTable {
   private volatile long highestRegisteredTs;
   private volatile long lastCompactionOperation;
 
+  // Readers prove an inclusive finished prefix. A cutoff from the manager is nonnegative.
+  // Using its inclusive end lets us represent a proof through Long.MAX_VALUE without wrapping.
   @SuppressWarnings("FieldMayBeFinal") // accessed through a VarHandle
-  private volatile long cachedMinActiveTs = UNKNOWN_TS;
+  private volatile long finishedThrough = NO_PROOF;
 
   /// An immutable snapshot used to decide whether a record version is visible.
   public record AtomicOperationsSnapshot(long minActiveOperationTs,
@@ -104,6 +106,15 @@ public class AtomicOperationsTable {
       final long tsOffset,
       final int rangeCapacity,
       final Runnable directoryReadObserver) {
+    this(tableCompactionInterval, tsOffset, rangeCapacity, directoryReadObserver, null);
+  }
+
+  AtomicOperationsTable(
+      final int tableCompactionInterval,
+      final long tsOffset,
+      final int rangeCapacity,
+      final Runnable directoryReadObserver,
+      final Runnable snapshotEntryReadObserver) {
     if (rangeCapacity <= 0) {
       throw new IllegalArgumentException("Range capacity must be positive");
     }
@@ -111,35 +122,45 @@ public class AtomicOperationsTable {
     this.initialTs = tsOffset;
     this.rangeCapacity = rangeCapacity;
     this.directoryReadObserver = directoryReadObserver;
+    this.snapshotEntryReadObserver = snapshotEntryReadObserver;
     ranges = new RangeDirectory(directoryReadObserver);
   }
 
+  /// Captures with an arbitrary cutoff. It may use existing proof but cannot publish new proof.
   public AtomicOperationsSnapshot snapshotAtomicOperationTableState(long currentTimestamp) {
+    return captureSnapshot(currentTimestamp, false);
+  }
+
+  /// Captures with a cutoff sampled under the manager's shared segment lock.
+  /// Every allocated identifier through this cutoff has registered or failed registration.
+  AtomicOperationsSnapshot snapshotWithRegistrationCutoff(
+      AtomicOperationsManager.RegistrationCutoffSource cutoffSource) {
+    return captureSnapshot(cutoffSource.sampleFor(this), true);
+  }
+
+  private AtomicOperationsSnapshot captureSnapshot(long currentTimestamp, boolean publishProof) {
     var minOp = Long.MAX_VALUE;
     var maxOp = Long.MIN_VALUE;
     final var inProgressTs = new LongOpenHashSet();
 
     compactionLock.sharedLock();
     try {
-      final var cachedMin = cachedMinActiveTs;
-      final var scanFromTs = cachedMin != UNKNOWN_TS ? cachedMin : Long.MIN_VALUE;
+      final var provedThrough = finishedThrough;
+      final var registrationLimit = publishProof ? registrationProofLimit() : NO_PROOF;
       final var directory = ranges;
-      final var directorySize = directory.size();
 
-      // Registrations publish a descriptor and its first entry before the directory length
-      // grows. Descending positional traversal therefore preserves the happens-before
-      // visibility argument used by the previous single-array implementation, and it reads each
-      // descriptor with constant work.
-      for (var rangeIndex = directorySize - 1; rangeIndex >= 0; rangeIndex--) {
+      // Registration publishes the first entry before it publishes the descriptor.
+      // Read above the cutoff too. Those entries affect the payload, but not the proof.
+      for (var rangeIndex = directory.size() - 1; rangeIndex >= 0; rangeIndex--) {
         final var range = directory.get(rangeIndex);
-        if (range.lastTs() < scanFromTs) {
+        if (provedThrough != NO_PROOF && range.lastTs() <= provedThrough) {
           break;
         }
-        for (var i = range.size() - 1; i >= 0; i--) {
-          final var information = range.get(i);
-          if (information.operationTs < scanFromTs) {
-            break;
-          }
+        // The range check bounds the difference before we narrow it to an index.
+        final var firstIndex = provedThrough == NO_PROOF || provedThrough < range.startTs
+            ? 0 : (int) (provedThrough - range.startTs) + 1;
+        for (var i = range.size() - 1; i >= firstIndex; i--) {
+          final var information = readSnapshotEntry(range, i);
           if (information.status == AtomicOperationStatus.IN_PROGRESS) {
             inProgressTs.add(information.operationTs);
             minOp = Math.min(minOp, information.operationTs);
@@ -149,6 +170,11 @@ public class AtomicOperationsTable {
       }
 
       final var hasActiveOperations = maxOp != Long.MIN_VALUE;
+      if (publishProof) {
+        final var candidate = !inProgressTs.isEmpty() && minOp <= currentTimestamp
+            ? (minOp == Long.MIN_VALUE ? NO_PROOF : minOp - 1) : currentTimestamp;
+        advanceFinishedThrough(provedThrough, Math.min(candidate, registrationLimit));
+      }
       if (!hasActiveOperations) {
         final var boundary = currentTimestamp == Long.MAX_VALUE
             ? Long.MAX_VALUE : currentTimestamp + 1;
@@ -156,11 +182,33 @@ public class AtomicOperationsTable {
         maxOp = boundary;
       }
 
-      final var newCachedMin = hasActiveOperations ? minOp : UNKNOWN_TS;
-      updateCachedMinimum(newCachedMin);
       return new AtomicOperationsSnapshot(minOp, maxOp, inProgressTs, currentTimestamp);
     } finally {
       compactionLock.sharedUnlock();
+    }
+  }
+
+  private long registrationProofLimit() {
+    // Read the flag first. True makes the first high-water mark visible, and each mark
+    // follows entry publication. A stale sample only lowers the limit. Sample before the
+    // scan so the proof cannot cover an entry the scan missed during registration.
+    if (hasRegisteredOperation) {
+      return highestRegisteredTs;
+    }
+    return initialTs == Long.MIN_VALUE ? NO_PROOF : initialTs - 1;
+  }
+
+  private OperationInformation readSnapshotEntry(OperationRange range, int index) {
+    final var information = range.get(index);
+    if (snapshotEntryReadObserver != null) {
+      snapshotEntryReadObserver.run();
+    }
+    return information;
+  }
+
+  private void advanceFinishedThrough(long previous, long candidate) {
+    while (candidate > previous && !FINISHED_THROUGH.compareAndSet(this, previous, candidate)) {
+      previous = finishedThrough;
     }
   }
 
@@ -229,15 +277,6 @@ public class AtomicOperationsTable {
         registerOperation(operationTs, segment);
       } else {
         transitionOperation(operationTs, expectedStatus, newStatus);
-      }
-
-      if (expectedStatus == AtomicOperationStatus.IN_PROGRESS) {
-        final var currentMinimum = cachedMinActiveTs;
-        if (currentMinimum != UNKNOWN_TS && operationTs == currentMinimum) {
-          final var nextTs = operationTs == Long.MAX_VALUE
-              ? UNKNOWN_TS : findNextInProgressFrom(operationTs + 1);
-          CACHED_MIN_ACTIVE_TS.compareAndSet(this, operationTs, nextTs);
-        }
       }
     } finally {
       compactionLock.sharedUnlock();
@@ -337,46 +376,6 @@ public class AtomicOperationsTable {
   private static ArrayIndexOutOfBoundsException missingOperation(long operationTs) {
     return new ArrayIndexOutOfBoundsException(
         "Atomic operation " + operationTs + " is not retained in the table");
-  }
-
-  private long findNextInProgressFrom(long startTs) {
-    var scanned = 0;
-    final var directory = ranges;
-    final var directorySize = directory.size();
-    // A range that starts below the requested identifier can still contain it, so the scan
-    // starts at the floor descriptor. A descriptor that lies entirely below the requested
-    // identifier contributes no entry to the scan.
-    final var floorIndex = directory.floorIndex(startTs, directorySize);
-    final var firstRangeIndex = floorIndex < 0 ? 0 : floorIndex;
-
-    for (var rangeIndex = firstRangeIndex; rangeIndex < directorySize; rangeIndex++) {
-      final var range = directory.get(rangeIndex);
-      for (var index = range.firstIndexAtOrAfter(startTs); index < range.size(); index++) {
-        if (++scanned > MAX_FORWARD_SCAN) {
-          return UNKNOWN_TS;
-        }
-        final var information = range.get(index);
-        if (information.status == AtomicOperationStatus.IN_PROGRESS) {
-          return information.operationTs;
-        }
-      }
-    }
-    return UNKNOWN_TS;
-  }
-
-  private void updateCachedMinimum(long newCachedMin) {
-    while (true) {
-      final var currentMinimum = cachedMinActiveTs;
-      if (currentMinimum == newCachedMin
-          || (currentMinimum != UNKNOWN_TS && newCachedMin == UNKNOWN_TS)
-          || (currentMinimum != UNKNOWN_TS && newCachedMin != UNKNOWN_TS
-              && newCachedMin < currentMinimum)) {
-        return;
-      }
-      if (CACHED_MIN_ACTIVE_TS.compareAndSet(this, currentMinimum, newCachedMin)) {
-        return;
-      }
-    }
   }
 
   /// Removes the globally leading prefix of persisted, rolled-back, or empty entries.
@@ -583,14 +582,6 @@ public class AtomicOperationsTable {
       }
       // The range capacity bounds the proven non-negative difference before narrowing.
       return (int) (operationTs - startTs);
-    }
-
-    private int firstIndexAtOrAfter(long operationTs) {
-      if (operationTs <= startTs) {
-        return 0;
-      }
-      final var difference = operationTs - startTs;
-      return difference >= size() ? size() : (int) difference;
     }
 
     private int firstRetainedIndex() {

@@ -39,7 +39,7 @@ public class AbstractWriteCache {
       }
     }
     throw new StorageException(storageName,
-        "Auxiliary reconstruction requires a strict layout 28 rebuildable role: " + fileName);
+        "Auxiliary reconstruction requires a strict layout 30 rebuildable role: " + fileName);
   }
 
   public static long composeFileId(int storageId, int fileId) {

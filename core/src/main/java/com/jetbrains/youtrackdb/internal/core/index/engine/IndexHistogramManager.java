@@ -235,7 +235,7 @@ public class IndexHistogramManager extends StorageComponent {
         serializerId, null);
   }
 
-  /** Uses explicit file ownership on layout 28 while keeping the registry slot for snapshots. */
+  /** Uses explicit file ownership on layout 30 while keeping the registry slot for snapshots. */
   @SuppressWarnings("unchecked")
   public IndexHistogramManager(
       @Nonnull AbstractStorage storage, @Nonnull String name, int engineId,

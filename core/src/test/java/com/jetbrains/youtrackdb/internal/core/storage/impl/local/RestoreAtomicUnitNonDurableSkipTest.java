@@ -214,19 +214,6 @@ public class RestoreAtomicUnitNonDurableSkipTest {
 
     // Durable file processed
     verify(readCache).deleteFile(DURABLE_EXTERNAL_ID, writeCache);
-    verify(readCache, never()).deleteFileForReplay(anyLong(), any());
-  }
-
-  @Test
-  public void dropRedoUsesOnlyReplayDeleteForIdentityRecovery() throws Exception {
-    when(writeCache.supportsIdentityRecovery()).thenReturn(true);
-    final var unit = java.util.List.<WALRecord>of(new AtomicUnitStartRecord(false, 1),
-        new FileDeletedWALRecord(1, DURABLE_EXTERNAL_ID), new AtomicUnitEndRecord(1, false, null));
-
-    storage.restoreAtomicUnit(unit, new ModifiableBoolean());
-
-    verify(readCache).deleteFileForReplay(DURABLE_EXTERNAL_ID, writeCache);
-    verify(readCache, never()).deleteFile(anyLong(), any());
   }
 
   /**

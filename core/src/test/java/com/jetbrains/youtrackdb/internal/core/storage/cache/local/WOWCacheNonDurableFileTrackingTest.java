@@ -1,10 +1,9 @@
 package com.jetbrains.youtrackdb.internal.core.storage.cache.local;
 
-import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
-import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
@@ -21,6 +20,8 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.jetbrains.youtrackdb.api.DatabaseType;
+import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
@@ -29,10 +30,10 @@ import com.jetbrains.youtrackdb.internal.common.directmemory.PageFrame;
 import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
+import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
-import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLog;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogNoOP;
@@ -58,10 +59,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.List;
 import java.util.Locale;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -106,6 +104,132 @@ public class WOWCacheNonDurableFileTrackingTest {
   private CASDiskWriteAheadLog writeAheadLog;
   private WOWCache wowCache;
   private ClosableLinkedContainer<Long, File> files;
+
+  /** A blocked primary write leaves a newer shadow, but a valid primary still wins on reopen. */
+  @Test
+  public void ordinaryRegistrySavesShadowBeforePrimaryAndReopensWithPrimaryPreference()
+      throws Exception {
+    for (var format : StorageFormat.values()) {
+      var root = Files.createDirectory(storagePath.resolve("layout-" + format.layoutVersion()));
+      var directory = root.resolve("registry");
+      var primary = directory.resolve("non_durable_files.cm");
+      var shadow = directory.resolve("non_durable_files_shadow.cm");
+      var first = new PageFileIdentity(PageFileRole.RECORD_DATA, 12000);
+      var second = new PageFileIdentity(PageFileRole.RECORD_DATA, 12001);
+      String firstName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(first)
+          : "first.pcl";
+      String secondName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(second)
+          : "second.pcl";
+      byte[] older;
+      byte[] newer;
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString())) {
+        try (var selection =
+            StorageBirthTestSupport.selectBirthFormat(manager, "registry", format)) {
+          manager.create("registry", DatabaseType.DISK, "admin", "admin", "admin");
+        }
+        try (var session = manager.open("registry", "admin", "admin")) {
+          var cache = (WOWCache) session.getStorage().getWriteCache();
+          assertEquals(format, session.getStorage().getStorageFormat());
+          cache.addFile(firstName, cache.externalFileId(first.internalId()), true);
+          older = Files.readAllBytes(primary);
+          Files.delete(primary);
+          Files.createDirectory(primary);
+          try {
+            assertThrows(IOException.class,
+                () -> cache.addFile(secondName, cache.externalFileId(second.internalId()), true));
+            assertTrue(cache.exists(secondName));
+            assertTrue(cache.isNonDurable(cache.externalFileId(second.internalId())));
+            newer = Files.readAllBytes(shadow);
+            assertFalse(java.util.Arrays.equals(older, newer));
+          } finally {
+            Files.delete(primary);
+          }
+        }
+      }
+
+      for (boolean hasPrimary : new boolean[] {true, false}) {
+        Files.write(shadow, newer);
+        if (hasPrimary) {
+          Files.write(primary, older);
+        } else {
+          Files.deleteIfExists(primary);
+        }
+        try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString());
+            var session = manager.open("registry", "admin", "admin")) {
+          var cache = session.getStorage().getWriteCache();
+          assertEquals(format, session.getStorage().getStorageFormat());
+          assertTrue(cache.exists(secondName));
+          assertTrue(cache.isNonDurable(cache.externalFileId(first.internalId())));
+          assertEquals(!hasPrimary, cache.isNonDurable(cache.externalFileId(second.internalId())));
+        }
+      }
+    }
+  }
+
+  /** A stopped first save truncates the fallback shadow before it can create a new primary. */
+  @Test
+  public void ordinaryFirstRegistryWriteAfterFallbackCanLoseTheShadow() throws Exception {
+    for (var format : StorageFormat.values()) {
+      var root = Files.createDirectory(storagePath.resolve("fallback-" + format.layoutVersion()));
+      var directory = root.resolve("registry");
+      var primary = directory.resolve("non_durable_files.cm");
+      var shadow = directory.resolve("non_durable_files_shadow.cm");
+      var first = new PageFileIdentity(PageFileRole.RECORD_DATA, 12000);
+      var second = new PageFileIdentity(PageFileRole.RECORD_DATA, 12001);
+      var firstName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(first)
+          : "first.pcl";
+      var secondName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(second)
+          : "second.pcl";
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
+        try (var selection =
+            StorageBirthTestSupport.selectBirthFormat(manager, "registry", format)) {
+          manager.create("registry", DatabaseType.DISK, "admin", "admin", "admin");
+        }
+        try (var session = manager.open("registry", "admin", "admin")) {
+          var cache = (WOWCache) session.getStorage().getWriteCache();
+          cache.addFile(firstName, cache.externalFileId(first.internalId()), true);
+        }
+      }
+
+      Files.delete(primary);
+      assertTrue(Files.size(shadow) > 0);
+      byte[] failedShadow;
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root);
+          var session = manager.open("registry", "admin", "admin")) {
+        var cache = (WOWCache) session.getStorage().getWriteCache();
+        assertEquals(format, session.getStorage().getStorageFormat());
+        assertTrue(cache.isNonDurable(cache.externalFileId(first.internalId())));
+
+        long secondId = cache.externalFileId(second.internalId());
+        var failure = new IOException("first registry write stopped");
+        try (var io = mockStatic(IOUtils.class, CALLS_REAL_METHODS)) {
+          io.when(() -> IOUtils.writeByteBuffer(any(ByteBuffer.class), any(FileChannel.class),
+              eq(0L))).thenThrow(failure);
+          assertSame(failure,
+              assertThrows(IOException.class, () -> cache.addFile(secondName, secondId, true)));
+        }
+        assertTrue(cache.exists(secondId));
+        assertTrue(cache.isNonDurable(secondId));
+        assertFalse(Files.exists(primary));
+        failedShadow = Files.readAllBytes(shadow);
+        assertEquals("the first write must reach the open with truncate", 0, failedShadow.length);
+      }
+
+      // Clean close may rewrite the side files. Present the actual failed-write bytes to a
+      // fresh reader, while keeping the real map and page files from the closed storage.
+      Files.deleteIfExists(primary);
+      Files.write(shadow, failedShadow);
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root);
+          var session = manager.open("registry", "admin", "admin")) {
+        assertEquals(format, session.getStorage().getStorageFormat());
+        var cache = session.getStorage().getWriteCache();
+        for (var name : new String[] {firstName, secondName}) {
+          assertTrue(cache.exists(name));
+          assertFalse(cache.isNonDurable(cache.fileIdByName(name)));
+        }
+      }
+    }
+  }
 
   @BeforeClass
   public static void beforeClass() {
@@ -471,467 +595,6 @@ public class WOWCacheNonDurableFileTrackingTest {
     }
   }
 
-  @Test
-  public void layout28FailedPrimaryOpenAfterShadowDoesNotPublishNonDurableIdentity()
-      throws Exception {
-    assertFailedRegistryDoesNotPublish(false);
-  }
-
-  @Test
-  public void layout28FailedPrimaryWriteDoesNotPublishNonDurableIdentity() throws Exception {
-    assertFailedRegistryDoesNotPublish(true);
-  }
-
-  @Test
-  public void layout28DurableRetryRepairsShadowBeforePublishing() throws Exception {
-    for (boolean force : new boolean[] {false, true}) {
-      wowCache.delete();
-      createNewCache(force, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-      wowCache.pauseBackgroundFlush();
-      try {
-        final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
-        final var name = PageFileNames.layout28(identity);
-        final var id = wowCache.externalFileId(identity.internalId());
-        final var primary = storagePath.resolve("non_durable_files.cm");
-
-        assertRegistrationFailsWhileWritingPrimary(name, id, primary);
-        assertTrue(loadRegistryFromDisk().contains(identity.internalId()));
-        assertEquals(id, wowCache.addFile(name, id, false));
-        assertFalse("Recovery must not discard the durable retry",
-            loadRegistryFromDisk().contains(identity.internalId()));
-        assertFalse(wowCache.isNonDurable(id));
-        assertFalse(wowCache.logicalFiles().live(identity.internalId()).nonDurable());
-      } finally {
-        wowCache.resumeBackgroundFlush();
-      }
-    }
-  }
-
-  @Test
-  public void layout28FailedRepairDoesNotPublishDurableRetry() throws Exception {
-    for (boolean force : new boolean[] {false, true}) {
-      wowCache.delete();
-      createNewCache(force, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-      wowCache.pauseBackgroundFlush();
-      try {
-        final var retained = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
-        wowCache.addFile(PageFileNames.layout28(retained), retained.internalId(), true);
-        final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
-        final var name = PageFileNames.layout28(identity);
-        final var id = wowCache.externalFileId(identity.internalId());
-        final var primary = storagePath.resolve("non_durable_files.cm");
-
-        assertRegistrationFailsWhileWritingPrimary(name, id, primary);
-        assertRegistryWriteFails(primary, () -> wowCache.addFile(name, id, false));
-        assertFalse(wowCache.exists(id));
-        assertFalse(wowCache.isNonDurable(id));
-        assertFalse(Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(identity))));
-        assertEquals(id, wowCache.addFile(name, id, false));
-        assertFalse(wowCache.logicalFiles().live(identity.internalId()).nonDurable());
-        assertEquals(IntOpenHashSet.of(retained.internalId()), loadRegistryFromDisk());
-        assertEquals(java.util.Set.of(retained.internalId()), registryIds(primary));
-        assertEquals(java.util.Set.of(retained.internalId()),
-            registryIds(storagePath.resolve("non_durable_files_shadow.cm")));
-      } finally {
-        wowCache.resumeBackgroundFlush();
-      }
-    }
-  }
-
-  @Test
-  public void layout28DurableRegistrationDoesNotOpenRegistryWithoutEarlierFailure()
-      throws Exception {
-    for (boolean force : new boolean[] {false, true}) {
-      wowCache.delete();
-      createNewCache(force, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-      wowCache.pauseBackgroundFlush();
-      try {
-        final var retained = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
-        wowCache.addFile(PageFileNames.layout28(retained), retained.internalId(), true);
-        final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
-        final var id = wowCache.externalFileId(identity.internalId());
-        try (var channels = mockStatic(FileChannel.class, CALLS_REAL_METHODS)) {
-          assertEquals(id, wowCache.addFile(PageFileNames.layout28(identity), id, false));
-          channels.verifyNoInteractions();
-        }
-        assertEquals(IntOpenHashSet.of(retained.internalId()), loadRegistryFromDisk());
-      } finally {
-        wowCache.resumeBackgroundFlush();
-      }
-    }
-  }
-
-  @Test
-  public void registryRepairKeepsShadowWhenFirstWriteStops() throws Exception {
-    assertRegistrySurvivorAtWriteStop(1);
-  }
-
-  @Test
-  public void registryRepairKeepsPrimaryWhenSecondWriteStops() throws Exception {
-    assertRegistrySurvivorAtWriteStop(2);
-  }
-
-  @Test
-  public void healthyRegistrySaveOnlyWritesShadowThenPrimary() throws Exception {
-    wowCache.delete();
-    createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-    final var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
-    final var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
-    final var primary = storagePath.resolve("non_durable_files.cm");
-    final var shadow = storagePath.resolve("non_durable_files_shadow.cm");
-    assertFalse(Files.exists(primary));
-    assertFalse(Files.exists(shadow));
-    assertRegistrySaveOnlyWritesShadowThenPrimary(a, primary, shadow);
-    assertEquals(Set.of(a.internalId()), registryIds(primary));
-    assertEquals(Set.of(a.internalId()), registryIds(shadow));
-    assertRegistrySaveOnlyWritesShadowThenPrimary(b, primary, shadow);
-  }
-
-  private void assertRegistrySaveOnlyWritesShadowThenPrimary(PageFileIdentity identity,
-      Path primary, Path shadow) throws IOException {
-    final var events = new ArrayList<String>();
-    final var writeOptions = Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE,
-        StandardOpenOption.TRUNCATE_EXISTING);
-    try (var channels = mockStatic(FileChannel.class, invocation -> {
-      final Path path = invocation.getArgument(0);
-      // The varargs overload forwards here. Log before opening, even if the open fails.
-      if (invocation.getMethod().getParameterTypes()[1] == Set.class
-          && (primary.equals(path) || shadow.equals(path))) {
-        final var copy = primary.equals(path) ? "primary" : "shadow";
-        final Set<?> options = invocation.getArgument(1);
-        events.add(copy + " open" + (writeOptions.equals(options) ? "" : " with " + options));
-        final var channel = (FileChannel) invocation.callRealMethod();
-        final var delegate = delegatesTo(channel);
-        return mock(FileChannel.class, call -> {
-          final var method = call.getMethod().getName();
-          final var event = copy + " " + method;
-          // IOUtils can take multiple consecutive writes to drain one buffer.
-          if (!method.equals("write") || !event.equals(events.getLast())) {
-            events.add(event);
-          }
-          return delegate.answer(call);
-        });
-      }
-      return invocation.callRealMethod();
-    }); var paths = mockStatic(Files.class, invocation -> {
-      if (Arrays.stream(invocation.getArguments())
-          .anyMatch(arg -> primary.equals(arg) || shadow.equals(arg))) {
-        events.add("Files." + invocation.getMethod().getName());
-      }
-      return invocation.callRealMethod();
-    })) {
-      wowCache.addFile(PageFileNames.layout28(identity), identity.internalId(), true);
-    }
-    assertEquals("Saving " + identity,
-        List.of("shadow open", "shadow write", "shadow close",
-            "primary open", "primary write", "primary close"),
-        events);
-  }
-
-  private void assertRegistrySurvivorAtWriteStop(int stop) throws Exception {
-    wowCache.delete();
-    createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-    final var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
-    final var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
-    final var primary = storagePath.resolve("non_durable_files.cm");
-    final var shadow = storagePath.resolve("non_durable_files_shadow.cm");
-    wowCache.addFile(PageFileNames.layout28(a), a.internalId(), true);
-    assertTrue(wowCache.resolveRecoveryFile(PageFileNames.layout28(a),
-        wowCache.externalFileId(a.internalId()), RecoveryFilePermission.RESTORE));
-    assertRegistrationFailsWhileWritingPrimary(PageFileNames.layout28(b),
-        wowCache.externalFileId(b.internalId()), primary);
-
-    assertRegistryWriteStopsAt(stop,
-        () -> wowCache.addFile(PageFileNames.layout28(b), b.internalId(), false));
-    assertEquals("recovery selection at write " + stop,
-        stop == 1 ? IntOpenHashSet.of(a.internalId(), b.internalId())
-            : IntOpenHashSet.of(a.internalId()),
-        loadRegistryFromDisk());
-    assertEquals(0, Files.size(stop == 1 ? primary : shadow));
-    assertEquals(stop == 1 ? java.util.Set.of(a.internalId(), b.internalId())
-        : java.util.Set.of(a.internalId()), registryIds(stop == 1 ? shadow : primary));
-    assertFalse(wowCache.exists(wowCache.externalFileId(b.internalId())));
-    if (stop == 2) {
-      // The second write left only primary readable. Interrupt the next retry at its first write.
-      final var primaryBytes = Files.readAllBytes(primary);
-      assertRegistryWriteStopsAt(1,
-          () -> wowCache.addFile(PageFileNames.layout28(b), b.internalId(), false));
-      assertEquals(IntOpenHashSet.of(a.internalId()), loadRegistryFromDisk());
-      assertArrayEquals(primaryBytes, Files.readAllBytes(primary));
-      assertEquals(0, Files.size(shadow));
-    }
-    wowCache.addFile(PageFileNames.layout28(b), b.internalId(), false);
-    assertEquals(java.util.Set.of(a.internalId()), registryIds(primary));
-    assertEquals(java.util.Set.of(a.internalId()), registryIds(shadow));
-  }
-
-  @Test
-  public void layout28FirstSaveAfterShadowFallbackPreservesRecoveryEvidence() throws Exception {
-    wowCache.delete();
-    createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-    final var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
-    final var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
-    wowCache.addFile(PageFileNames.layout28(a), a.internalId(), true);
-    wowCache.close();
-    final var primary = storagePath.resolve("non_durable_files.cm");
-    Files.delete(primary);
-    createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-
-    // A first admission for an ID already in the registry is not a durable admission.
-    assertTrue(wowCache.resolveRecoveryFile(PageFileNames.layout28(a),
-        wowCache.externalFileId(a.internalId()), RecoveryFilePermission.RESTORE));
-    assertFalse(Files.exists(primary));
-
-    assertRegistryWriteStopsAt(1,
-        () -> wowCache.addFile(PageFileNames.layout28(b), b.internalId(), true));
-    assertEquals(IntOpenHashSet.of(a.internalId()), loadRegistryFromDisk());
-  }
-
-  @Test
-  public void registryValidationFailureLeavesTheSurvivorUntouched() throws Exception {
-    wowCache.delete();
-    createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-    final var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
-    final var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
-    final var primary = storagePath.resolve("non_durable_files.cm");
-    final var shadow = storagePath.resolve("non_durable_files_shadow.cm");
-    wowCache.addFile(PageFileNames.layout28(a), a.internalId(), true);
-    assertRegistrationFailsWhileWritingPrimary(PageFileNames.layout28(b), b.internalId(), primary);
-    final var primaryBytes = Files.readAllBytes(primary);
-    assertEquals(0, primaryBytes.length);
-    final var shadowBytes = Files.readAllBytes(shadow);
-    assertEquals(Set.of(a.internalId(), b.internalId()), registryIds(shadow));
-    for (var unreadable : List.of(primary, shadow)) {
-      final var failure = new IOException("registry readability check failed: " + unreadable);
-      try (var channels = mockStatic(FileChannel.class, invocation -> {
-        if (unreadable.equals(invocation.getArgument(0))
-            && invocation.getArgument(1) == StandardOpenOption.READ) {
-          throw failure;
-        }
-        return invocation.callRealMethod();
-      })) {
-        if (unreadable.equals(primary)) {
-          // Recovery can fall back after an I/O error. A save must not treat it as absence.
-          assertEquals(IntOpenHashSet.of(a.internalId(), b.internalId()), loadRegistryFromDisk());
-        }
-        assertEquals(failure, assertThrows(unreadable.toString(), IOException.class,
-            () -> wowCache.addFile(PageFileNames.layout28(b), b.internalId(), false)));
-      }
-      assertArrayEquals(primaryBytes, Files.readAllBytes(primary));
-      assertArrayEquals(shadowBytes, Files.readAllBytes(shadow));
-    }
-    assertFalse(wowCache.exists(wowCache.externalFileId(b.internalId())));
-    wowCache.addFile(PageFileNames.layout28(b), b.internalId(), false);
-    assertEquals(IntOpenHashSet.of(a.internalId()), loadRegistryFromDisk());
-  }
-
-  @Test
-  public void registryRetryValidatesBytesLeftByFailedForceAndCanDeleteBoth() throws Exception {
-    wowCache.delete();
-    createNewCache(true, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-    final var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
-    final var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
-    final var shadow = storagePath.resolve("non_durable_files_shadow.cm");
-    final var primary = storagePath.resolve("non_durable_files.cm");
-    final var failure = new IOException("shadow force failed");
-    try (var channels = mockStatic(FileChannel.class, invocation -> {
-      FileChannel channel = (FileChannel) invocation.callRealMethod();
-      if (invocation.getMethod().getParameterTypes()[1] == java.nio.file.OpenOption[].class
-          && shadow.equals(invocation.getArgument(0))) {
-        channel = spy(channel);
-        doThrow(failure).when(channel).force(true);
-      }
-      return channel;
-    })) {
-      assertEquals(failure, assertThrows(IOException.class,
-          () -> wowCache.addFile(PageFileNames.layout28(a), a.internalId(), true)));
-    }
-    assertFalse(Files.exists(primary));
-
-    assertRegistryWriteStopsAt(1,
-        () -> wowCache.addFile(PageFileNames.layout28(b), b.internalId(), true));
-    assertEquals(IntOpenHashSet.of(a.internalId()), loadRegistryFromDisk());
-
-    // A durable admission repairs the authoritative empty set without opening either copy.
-    try (var channels = mockStatic(FileChannel.class, CALLS_REAL_METHODS)) {
-      wowCache.addFile(PageFileNames.layout28(a), a.internalId(), false);
-      channels.verifyNoInteractions();
-    }
-    assertFalse(Files.exists(primary));
-    assertFalse(Files.exists(shadow));
-
-    // With no earlier members, a stopped first write leaves no image to protect.
-    assertRegistryWriteStopsAt(1,
-        () -> wowCache.addFile(PageFileNames.layout28(b), b.internalId(), true));
-    wowCache.addFile(PageFileNames.layout28(b), b.internalId(), true);
-    assertEquals(java.util.Set.of(b.internalId()), registryIds(primary));
-    assertEquals(java.util.Set.of(b.internalId()), registryIds(shadow));
-  }
-
-  @Test
-  public void layout28RestoreRepairsBeforeFirstDurableAdmissionButNotRefresh() throws Exception {
-    assertRestoreRepairsBeforeFirstAdmission(false);
-    assertRestoreRepairsBeforeFirstAdmission(true);
-  }
-
-  private void assertRestoreRepairsBeforeFirstAdmission(boolean existing) throws Exception {
-    wowCache.delete();
-    createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-    final var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
-    final var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
-    final var c = new PageFileIdentity(PageFileRole.RECORD_DATA, 12303);
-    final var name = PageFileNames.layout28(b);
-    final long id = wowCache.externalFileId(b.internalId());
-    final var primary = storagePath.resolve("non_durable_files.cm");
-    final var shadow = storagePath.resolve("non_durable_files_shadow.cm");
-    final var backing = storagePath.resolve(PageFileNames.layout28DiskName(b));
-    if (existing) {
-      assertTrue(wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.RESTORE));
-      detachIdentity(id);
-    }
-    assertEquals(existing, Files.exists(backing));
-    assertNull(files.get(id));
-    assertNull(wowCache.logicalFiles().live(b.internalId()));
-    wowCache.addFile(PageFileNames.layout28(a), a.internalId(), true);
-    // When the target already exists on disk, fail the save for a different identity.
-    final var unpublished = existing ? c : b;
-    assertRegistrationFailsWhileWritingPrimary(PageFileNames.layout28(unpublished),
-        unpublished.internalId(), primary);
-    assertEquals(Set.of(a.internalId(), unpublished.internalId()), registryIds(shadow));
-
-    // A directory cannot be read as registry bytes or replaced by the writer.
-    Files.delete(primary);
-    Files.createDirectory(primary);
-    try {
-      assertThrows("existing backing file: " + existing, IOException.class,
-          () -> wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.RESTORE));
-      assertNull(files.get(id));
-      assertNull(wowCache.logicalFiles().live(b.internalId()));
-      assertEquals(existing, Files.exists(backing));
-      assertEquals(Set.of(a.internalId(), unpublished.internalId()), registryIds(shadow));
-    } finally {
-      Files.delete(primary);
-    }
-
-    assertTrue(wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.RESTORE));
-    assertFalse(wowCache.logicalFiles().live(b.internalId()).nonDurable());
-    assertEquals(java.util.Set.of(a.internalId()), registryIds(primary));
-    assertEquals(java.util.Set.of(a.internalId()), registryIds(shadow));
-
-    assertRegistrationFailsWhileWritingPrimary(PageFileNames.layout28(c), c.internalId(), primary);
-    assertTrue(wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.RESTORE));
-    assertEquals(java.util.Set.of(a.internalId(), c.internalId()), registryIds(shadow));
-  }
-
-  private static void assertRegistryWriteStopsAt(int stop,
-      org.junit.function.ThrowingRunnable save) {
-    final var failure = new IOException("registry write stopped");
-    final var writes = new AtomicInteger();
-    try (var io = mockStatic(IOUtils.class, CALLS_REAL_METHODS)) {
-      io.when(() -> IOUtils.writeByteBuffer(any(ByteBuffer.class), any(FileChannel.class), eq(0L)))
-          .thenAnswer(invocation -> {
-            if (writes.incrementAndGet() == stop) {
-              throw failure;
-            }
-            return invocation.callRealMethod();
-          });
-      assertEquals(failure, assertThrows(IOException.class, save));
-    }
-    assertEquals(stop, writes.get());
-  }
-
-  private IntOpenHashSet loadRegistryFromDisk() throws Exception {
-    final var method = WOWCache.class.getDeclaredMethod("readNonDurableRegistry");
-    method.setAccessible(true);
-    // This sequential test pauses background flush and has no concurrent registry writers.
-    return (IntOpenHashSet) method.invoke(wowCache);
-  }
-
-  private void assertFailedRegistryDoesNotPublish(boolean failWrite) throws Exception {
-    for (boolean force : new boolean[] {false, true}) {
-      wowCache.delete();
-      createNewCache(force, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-      wowCache.pauseBackgroundFlush();
-      try {
-        var failed = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
-        var later = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
-        var name = PageFileNames.layout28(failed);
-        var id = wowCache.externalFileId(failed.internalId());
-        var primary = storagePath.resolve("non_durable_files.cm");
-        var shadow = storagePath.resolve("non_durable_files_shadow.cm");
-        if (failWrite) {
-          assertRegistrationFailsWhileWritingPrimary(name, id, primary);
-        } else {
-          Files.createDirectory(primary);
-          try {
-            assertThrows(IOException.class, () -> wowCache.addFile(name, id, true));
-          } finally {
-            Files.delete(primary);
-          }
-        }
-        assertEquals(java.util.Set.of(failed.internalId()), registryIds(shadow));
-        assertFalse(wowCache.exists(id));
-        assertFalse(wowCache.isNonDurable(id));
-        assertFalse(Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(failed))));
-        var saved = WOWCache.class.getDeclaredField("savedNonDurableFileIds");
-        saved.setAccessible(true);
-        assertFalse(((it.unimi.dsi.fastutil.ints.IntSet) saved.get(wowCache))
-            .contains(failed.internalId()));
-
-        wowCache.addFile(PageFileNames.layout28(later), later.internalId(), true);
-        assertEquals(java.util.Set.of(later.internalId()), registryIds(primary));
-        assertEquals(java.util.Set.of(later.internalId()), registryIds(shadow));
-        assertEquals(id, wowCache.addFile(name, id, true));
-        assertTrue(wowCache.isNonDurable(id));
-        assertTrue(wowCache.logicalFiles().live(failed.internalId()).nonDurable());
-        assertEquals(IntOpenHashSet.of(later.internalId(), failed.internalId()),
-            loadRegistryFromDisk());
-      } finally {
-        wowCache.resumeBackgroundFlush();
-      }
-    }
-  }
-
-  private void assertRegistrationFailsWhileWritingPrimary(String name, long id, Path primary)
-      throws IOException {
-    assertRegistryWriteFails(primary, () -> wowCache.addFile(name, id, true));
-  }
-
-  private static void assertRegistryWriteFails(Path primary,
-      org.junit.function.ThrowingRunnable add)
-      throws IOException {
-    final var options = new StandardOpenOption[] {
-        StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING
-    };
-    final var failure = new IOException("Primary registry write failed");
-    try (var channel = spy(FileChannel.open(primary, options));
-        var mockChannels = mockStatic(FileChannel.class, CALLS_REAL_METHODS)) {
-      doThrow(failure).when(channel).write(org.mockito.ArgumentMatchers.any(ByteBuffer.class),
-          org.mockito.ArgumentMatchers.anyLong());
-      final var setup = new FileChannel[1];
-      try {
-        mockChannels.when(() -> setup[0] = FileChannel.open(primary, options)).thenReturn(channel);
-      } finally {
-        if (setup[0] != null) {
-          setup[0].close();
-        }
-      }
-      org.junit.Assert.assertSame(failure, assertThrows(IOException.class, add));
-    }
-  }
-
-  private static java.util.Set<Integer> registryIds(Path path) throws IOException {
-    var bytes = ByteBuffer.wrap(Files.readAllBytes(path));
-    bytes.position(12);
-    var count = bytes.getInt();
-    var result = new java.util.HashSet<Integer>();
-    for (int i = 0; i < count; i++) {
-      result.add(bytes.getInt());
-    }
-    assertEquals(0, bytes.remaining());
-    return result;
-  }
-
   /** Clean close suppresses the rewritten registry force when fsync is disabled. */
   @Test
   public void testCleanCloseRegistryRewriteSkipsForceWhenFsyncIsDisabled() throws Exception {
@@ -942,91 +605,6 @@ public class WOWCacheNonDurableFileTrackingTest {
   @Test
   public void testCleanCloseRegistryRewriteForcesWhenFsyncIsEnabled() throws Exception {
     assertCleanCloseRegistryForces(true, 1);
-  }
-
-  /** Layout 28 close neither serializes nor forces the map, with either fsync setting. */
-  @Test
-  public void layout28CleanCloseLeavesMapBytesAndBackupPathUntouched() throws Exception {
-    for (boolean callFsync : new boolean[] {false, true}) {
-      if (wowCache != null) {
-        wowCache.delete();
-      }
-      createNewCache(callFsync, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-      final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, callFsync ? 43 : 42);
-      wowCache.addFile(PageFileNames.layout28(identity), identity.internalId());
-      final var map = storagePath.resolve("name_id_map_v3.cm");
-      final var bytes = new byte[] {7, 2, 8};
-      Files.write(map, bytes);
-      assertTrue(bytes.length > 0);
-      final var backup = storagePath.resolve("name_id_map_v2_backup.cm");
-      Files.createDirectory(backup);
-      // A legacy close cannot open this nonempty directory as its backup channel.
-      final var marker = backup.resolve("untouched");
-      Files.write(marker, new byte[] {3, 1, 4});
-      wowCache.close();
-      wowCache = null;
-      org.junit.Assert.assertArrayEquals(bytes, Files.readAllBytes(map));
-      org.junit.Assert.assertArrayEquals(new byte[] {3, 1, 4}, Files.readAllBytes(marker));
-      Files.delete(marker);
-      Files.delete(backup);
-    }
-  }
-
-  /** Layout 28 open ignores corrupt legacy variants and never creates a migrated V3 map. */
-  @Test
-  public void layout28OpenDoesNotMigrateLegacyMaps() throws Exception {
-    wowCache.delete();
-    final var bytes = new byte[] {9, 2, 6, 5};
-    final var legacy = storagePath.resolve("name_id_map.cm");
-    final var v2 = storagePath.resolve("name_id_map_v2.cm");
-    Files.write(legacy, bytes);
-    Files.write(v2, bytes);
-    final var v3 = storagePath.resolve("name_id_map_v3.cm");
-    createNewCache(true, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-    assertTrue(wowCache.files().isEmpty());
-    assertFalse(Files.exists(v3));
-    assertFalse(Files.exists(storagePath.resolve("name_id_map_v3_t.cm")));
-    org.junit.Assert.assertArrayEquals(bytes, Files.readAllBytes(legacy));
-    org.junit.Assert.assertArrayEquals(bytes, Files.readAllBytes(v2));
-    wowCache.close();
-    wowCache = null;
-    assertFalse(Files.exists(v3));
-    org.junit.Assert.assertArrayEquals(bytes, Files.readAllBytes(legacy));
-    org.junit.Assert.assertArrayEquals(bytes, Files.readAllBytes(v2));
-  }
-
-  /** Skipping map close does not hide a required file-close failure or lose its retry owner. */
-  @Test
-  public void layout28CloseReportsFileFailureWithoutAccessingMapBackup() throws Exception {
-    wowCache.delete();
-    createNewCache(true, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-    final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 42);
-    final var fileId = wowCache.externalFileId(identity.internalId());
-    assertTrue(wowCache.resolveRecoveryFile(PageFileNames.layout28(identity), fileId,
-        RecoveryFilePermission.RESTORE));
-    final var map = storagePath.resolve("name_id_map_v3.cm");
-    final var bytes = new byte[] {7, 2, 8};
-    Files.write(map, bytes);
-    final var backup = storagePath.resolve("name_id_map_v2_backup.cm");
-    Files.createDirectory(backup);
-    final var real = files.remove(fileId);
-    real.close();
-    final var file = mock(File.class);
-    when(file.isOpen()).thenReturn(true);
-    when(file.getName()).thenReturn(PageFileNames.layout28DiskName(identity));
-    final var failure = new StorageException(storageName, "required layout 28 file close failed");
-    doThrow(failure).doNothing().when(file).close();
-    files.add(fileId, file);
-    org.junit.Assert.assertSame(failure, assertThrows(StorageException.class, wowCache::close));
-    org.junit.Assert.assertSame(file, files.get(fileId));
-    org.junit.Assert.assertArrayEquals(bytes, Files.readAllBytes(map));
-    wowCache.close();
-    assertEquals(null, files.get(fileId));
-    wowCache = null;
-    verify(file, org.mockito.Mockito.times(2)).close();
-    org.junit.Assert.assertArrayEquals(bytes, Files.readAllBytes(map));
-    assertTrue(Files.isDirectory(backup));
-    Files.delete(backup);
   }
 
   private void assertCleanCloseRegistryForces(boolean callFsync, long expectedForces)
@@ -1575,194 +1153,6 @@ public class WOWCacheNonDurableFileTrackingTest {
 
   // --- Side file persistence tests ---
 
-  /** Present computed files survive repeated creation replay and WAL-cut open without map entries. */
-  @Test
-  public void identityOpenPreservesContentWithoutMapOrLogicalMembership() throws Exception {
-    wowCache.setStorageFormat(StorageFormat.LAYOUT_28);
-    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12002);
-    var name = PageFileNames.layout28(identity);
-    long id = wowCache.externalFileId(identity.internalId());
-    assertTrue(wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.RESTORE));
-    var file = files.get(id);
-    file.allocateSpace(PAGE_SIZE);
-    var bytes = new byte[PAGE_SIZE];
-    java.util.Arrays.fill(bytes, (byte) 42);
-    file.write(0, ByteBuffer.wrap(bytes));
-    detachIdentity(id);
-    var path = storagePath.resolve(PageFileNames.layout28DiskName(identity));
-    var before = Files.readAllBytes(path);
-    assertTrue(wowCache.resolveRecoveryFile(null, id, RecoveryFilePermission.OPEN_ONLY));
-    assertTrue(wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.REPLAY_CREATE));
-    assertTrue(java.util.Arrays.equals(before, Files.readAllBytes(path)));
-    assertEquals(1, wowCache.getFilledUpTo(id));
-    assertEquals(Integer.valueOf(identity.internalId()), wowCache.registeredFileId(name));
-    wowCache.deleteFile(id);
-  }
-
-  /** Restore admission validates both canonical spelling and expected id before any creation. */
-  @Test
-  public void identityRestoreRejectsWrongNameAndIdBeforeCreating() throws Exception {
-    wowCache.setStorageFormat(StorageFormat.LAYOUT_28);
-    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12003);
-    var name = PageFileNames.layout28(identity);
-    long id = wowCache.externalFileId(identity.internalId());
-    assertThrows(IllegalArgumentException.class,
-        () -> wowCache.resolveRecoveryFile("wrong.pcl", id, RecoveryFilePermission.RESTORE));
-    assertThrows(IllegalArgumentException.class,
-        () -> wowCache.resolveRecoveryFile(name, id + 1, RecoveryFilePermission.RESTORE));
-    assertFalse(Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(identity))));
-    try (var ignored = StorageBirthTestSupport.poisonSessionMaps(wowCache)) {
-      assertTrue(wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.RESTORE));
-      assertTrue(Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(identity))));
-    }
-    assertTrue(wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.REPLAY_CREATE));
-    assertTrue(wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.RESTORE));
-    wowCache.deleteFile(id);
-  }
-
-  /** Registry recovery retains unhydrated ids and cleanup deletes computed paths without deadlock. */
-  @Test(timeout = 10000)
-  public void identityCleanupWithoutMapOrHandleKeepsRegistryConsistent() throws Exception {
-    wowCache.setStorageFormat(StorageFormat.LAYOUT_28);
-    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12004);
-    var name = PageFileNames.layout28(identity);
-    long id = wowCache.addFile(name, wowCache.externalFileId(identity.internalId()), true);
-    wowCache.close();
-    // Model a crash image with a persisted registry but no identity-map evidence.
-    StorageBirthTestSupport.removeNameIdMaps(storagePath);
-    createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-    assertTrue(wowCache.isNonDurable(id));
-    var readCache = createReadCache();
-    try {
-      assertTrue(wowCache.deleteNonDurableFilesOnRecovery(readCache)
-          .contains(identity.internalId()));
-      assertFalse(wowCache.isNonDurable(id));
-      assertFalse(Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(identity))));
-      assertEquals("logical deletion remains visible without map hydration",
-          Integer.valueOf(-identity.internalId()), wowCache.registeredFileId(name));
-      var namesField = WOWCache.class.getDeclaredField("nameIdMap");
-      namesField.setAccessible(true);
-      assertTrue("handle-free deletion leaves the session map absent",
-          ((java.util.Map<?, ?>) namesField.get(wowCache)).isEmpty());
-      assertFalse(wowCache.resolveRecoveryFile(null, id, RecoveryFilePermission.OPEN_ONLY));
-      wowCache.deleteFile(id); // Repeating deletion must also make progress.
-    } finally {
-      readCache.clear();
-    }
-  }
-
-  /** Handle-free deletion preserves alias tombstones and tolerates undecodable absent ids. */
-  @Test
-  public void identityHandleFreeDeletionLeavesMapsUnchanged() throws Exception {
-    wowCache.setStorageFormat(StorageFormat.LAYOUT_28);
-    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12013);
-    var name = PageFileNames.layout28(identity);
-    long id = wowCache.externalFileId(identity.internalId());
-    assertTrue(wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.RESTORE));
-    detachIdentity(id);
-    var nameField = WOWCache.class.getDeclaredField("nameIdMap");
-    var idField = WOWCache.class.getDeclaredField("idNameMap");
-    nameField.setAccessible(true);
-    idField.setAccessible(true);
-    @SuppressWarnings("unchecked")
-    var names = (java.util.Map<String, Integer>) nameField.get(wowCache);
-    @SuppressWarnings("unchecked")
-    var ids = (java.util.Map<Integer, String>) idField.get(wowCache);
-    names.put("legacyAlias", -identity.internalId());
-    ids.put(-identity.internalId(), "legacyAlias");
-    var namesBefore = java.util.Map.copyOf(names);
-    var idsBefore = java.util.Map.copyOf(ids);
-    var registry = storagePath.resolve("name_id_map_v3.cm");
-    byte[] registryBefore = {3, 5, 8};
-    Files.write(registry, registryBefore);
-    // Seed live logical state without restoring a physical handle.
-    wowCache.logicalFiles().register(name, identity.internalId(), false);
-    wowCache.deleteFile(id);
-    assertFalse(Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(identity))));
-    assertTrue(wowCache.logicalFiles().deleted(identity.internalId()));
-    assertEquals(namesBefore, names);
-    assertEquals(idsBefore, ids);
-    assertTrue(java.util.Arrays.equals(registryBefore, Files.readAllBytes(registry)));
-    long invalidId = wowCache.externalFileId(Integer.MAX_VALUE);
-    assertThrows(IllegalArgumentException.class, () -> PageFileIdentity.decode(Integer.MAX_VALUE));
-    wowCache.deleteFile(invalidId);
-    wowCache.deleteFile(id);
-    assertEquals(namesBefore, names);
-    assertEquals(idsBefore, ids);
-    assertTrue(java.util.Arrays.equals(registryBefore, Files.readAllBytes(registry)));
-  }
-
-  /** Lookup waits for deletion's existing exclusion, then both threads finish without deadlock. */
-  @Test(timeout = 20_000)
-  public void identityDeletionAndLookupOverlapUnderExclusion() throws Exception {
-    wowCache.setStorageFormat(StorageFormat.LAYOUT_28);
-    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12008);
-    var name = PageFileNames.layout28(identity);
-    long id = wowCache.externalFileId(identity.internalId());
-    assertTrue(wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.RESTORE));
-    for (var fieldName : new String[] {"nameIdMap", "idNameMap"}) {
-      var field = WOWCache.class.getDeclaredField(fieldName);
-      field.setAccessible(true);
-      ((java.util.Map<?, ?>) field.get(wowCache)).clear();
-    }
-    wowCache.logicalFiles().clear();
-    var real = files.remove(id);
-    var deleting = new java.util.concurrent.CountDownLatch(1);
-    var release = new java.util.concurrent.CountDownLatch(1);
-    var lookupStarted = new java.util.concurrent.CountDownLatch(1);
-    var lookupThread = new java.util.concurrent.atomic.AtomicReference<Thread>();
-    var lockField = WOWCache.class.getDeclaredField("filesLock");
-    lockField.setAccessible(true);
-    var lock = lockField.get(wowCache);
-    var wrapped = spy(real);
-    doAnswer(invocation -> {
-      deleting.countDown();
-      assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS));
-      return invocation.callRealMethod();
-    }).when(wrapped).delete();
-    files.add(id, wrapped);
-    var executor = Executors.newFixedThreadPool(2);
-    try {
-      var deletion = executor.submit(() -> {
-        wowCache.deleteFile(id);
-        return null;
-      });
-      assertTrue(deleting.await(5, java.util.concurrent.TimeUnit.SECONDS));
-      var lookup = executor.submit(() -> {
-        lookupThread.set(Thread.currentThread());
-        lookupStarted.countDown();
-        return wowCache.resolveRecoveryFile(null, id, RecoveryFilePermission.OPEN_ONLY);
-      });
-      assertTrue(lookupStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
-      long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3);
-      while (java.util.concurrent.locks.LockSupport.getBlocker(lookupThread.get()) != lock
-          && !lookup.isDone() && System.nanoTime() < deadline) {
-        Thread.sleep(1);
-      }
-      org.junit.Assert.assertSame("lookup must park on filesLock before deletion is released", lock,
-          java.util.concurrent.locks.LockSupport.getBlocker(lookupThread.get()));
-      assertFalse("lookup cannot pass the active deletion exclusion", lookup.isDone());
-      release.countDown();
-      deletion.get(5, java.util.concurrent.TimeUnit.SECONDS);
-      assertFalse(lookup.get(5, java.util.concurrent.TimeUnit.SECONDS));
-      assertFalse(Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(identity))));
-    } finally {
-      release.countDown();
-      executor.shutdownNow();
-      assertTrue(executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS));
-    }
-  }
-
-  private void detachIdentity(long id) throws Exception {
-    files.remove(id).close();
-    for (var fieldName : new String[] {"nameIdMap", "idNameMap"}) {
-      var field = WOWCache.class.getDeclaredField(fieldName);
-      field.setAccessible(true);
-      ((java.util.Map<?, ?>) field.get(wowCache)).clear();
-    }
-    wowCache.logicalFiles().clear();
-  }
-
   /**
    * Reopens the WOWCache by closing the current instance and creating a new one against the
    * same storage path. The WAL is also closed and reopened.
@@ -1785,12 +1175,6 @@ public class WOWCacheNonDurableFileTrackingTest {
   }
 
   private void createNewCache(boolean callFsync, DoubleWriteLog doubleWriteLog) throws Exception {
-    createNewCache(callFsync, doubleWriteLog, StorageFormat.LAYOUT_27);
-  }
-
-  private void createNewCache(boolean callFsync, DoubleWriteLog doubleWriteLog,
-      StorageFormat format)
-      throws Exception {
     writeAheadLog.close();
     writeAheadLog =
         new CASDiskWriteAheadLog(
@@ -1835,7 +1219,6 @@ public class WOWCacheNonDurableFileTrackingTest {
             null,
             callFsync,
             Executors.newCachedThreadPool());
-    wowCache.setStorageFormat(format);
     wowCache.loadRegisteredFiles();
   }
 
@@ -1869,47 +1252,6 @@ public class WOWCacheNonDurableFileTrackingTest {
     assertFalse(
         "Durable file should remain durable after close/reopen",
         wowCache.isNonDurable(restoredDurableId));
-  }
-
-  /** An undecodable primary id invalidates the whole copy and selects the valid shadow. */
-  @Test
-  public void undecodablePrimaryFallsBackToShadow() throws Exception {
-    assertUndecodableRegistryFallback(false);
-  }
-
-  /** Two checksummed but undecodable copies use the existing empty-set fallback. */
-  @Test
-  public void undecodableCopiesUseEmptyFallback() throws Exception {
-    assertUndecodableRegistryFallback(true);
-  }
-
-  private void assertUndecodableRegistryFallback(boolean corruptShadow) throws Exception {
-    wowCache.close();
-    createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12200);
-    var name = PageFileNames.layout28(identity);
-    var id = wowCache.addFile(name, wowCache.externalFileId(identity.internalId()), true);
-    assertTrue(wowCache.isNonDurable(id));
-    assertTrue(wowCache.resolveRecoveryFile(name, id, RecoveryFilePermission.RESTORE));
-    wowCache.close();
-    // A valid entry before the invalid one also proves that the copy is not partially accepted.
-    var buffer = ByteBuffer.allocate(24).order(ByteOrder.BIG_ENDIAN);
-    buffer.putInt(1).putLong(0).putInt(2).putInt(identity.internalId()).putInt(0);
-    var hash = net.jpountz.xxhash.XXHashFactory.fastestInstance().hash64()
-        .hash(buffer, 12, 12, 0xADF678FE45L);
-    buffer.putLong(4, hash);
-    Files.write(storagePath.resolve("non_durable_files.cm"), buffer.array());
-    if (corruptShadow) {
-      Files.write(storagePath.resolve("non_durable_files_shadow.cm"), buffer.array());
-    }
-    createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_28);
-    assertTrue(wowCache.files().isEmpty());
-    assertTrue(wowCache.admitExpectedFile(identity));
-    assertEquals(!corruptShadow, wowCache.isNonDurable(id));
-    var state = wowCache.logicalFiles().live(identity.internalId());
-    assertEquals(!corruptShadow, state.nonDurable());
-    assertTrue(state.diskPresent());
-    assertTrue(Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(identity))));
   }
 
   /**
@@ -2104,12 +1446,6 @@ public class WOWCacheNonDurableFileTrackingTest {
     assertTrue(
         "Non-durable status must be recovered from shadow when primary is absent",
         wowCache.isNonDurable(restoredId));
-
-    final var retained = IntOpenHashSet.of(wowCache.internalFileId(restoredId));
-    final var next = wowCache.bookFileId("ndNext.tst");
-    assertRegistryWriteStopsAt(1, () -> wowCache.addFile("ndNext.tst", next, true));
-    assertEquals("first save after fallback must preserve the shadow", retained,
-        loadRegistryFromDisk());
   }
 
   /**

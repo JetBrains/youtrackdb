@@ -16,7 +16,6 @@ import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.CompletionHandler;
 import java.nio.file.Files;
-import java.nio.file.NoSuchFileException;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -27,7 +26,6 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -77,7 +75,7 @@ public final class AsyncFile implements File {
     });
   }
 
-  /** Notification runs after exclusive creation, before opening or initializing the header. */
+  /** Notifies the observer after exclusive creation and before opening the file. */
   public AsyncFile(
       Path osFile, int pageSize, boolean logFileDeletion, ExecutorService executor,
       String dbName, boolean callFsync, Runnable creationNotification) {
@@ -109,43 +107,22 @@ public final class AsyncFile implements File {
 
       Files.createFile(osFile);
       creationNotification.run();
-
       doOpen();
+      // Synchronize the new file before the cache publishes its name and ID.
+      markForSynchronization();
     } finally {
       lock.exclusiveUnlock();
     }
   }
 
   private void initSize() throws IOException {
-    if (fileChannel.size() < HEADER_SIZE) {
-      final var buffer = ByteBuffer.allocate(HEADER_SIZE);
-
-      var written = 0;
-      do {
-        buffer.position(written);
-        final var writeFuture = fileChannel.write(buffer, written);
-        try {
-          written += writeFuture.get();
-        } catch (java.lang.InterruptedException e) {
-          throw BaseException.wrapException(
-              new ThreadInterruptedException("File write was interrupted"), e, dbName);
-        } catch (ExecutionException e) {
-          throw BaseException.wrapException(
-              new StorageException(dbName, "Error during write operation to the file " + osFile), e,
-              dbName);
-        }
-      } while (written < HEADER_SIZE);
-
-      dirtyCounter.incrementAndGet();
-    }
-
-    var currentSize = fileChannel.size() - HEADER_SIZE;
+    var currentSize = fileChannel.size();
 
     if (currentSize % pageSize != 0) {
       final var initialSize = currentSize;
 
       currentSize = (currentSize / pageSize) * pageSize;
-      fileChannel.truncate(currentSize + HEADER_SIZE);
+      fileChannel.truncate(currentSize);
 
       LogManager.instance()
           .warn(
@@ -159,14 +136,9 @@ public final class AsyncFile implements File {
 
     if (size.get() < 0) {
       size.set(currentSize);
-    } else {
-      if (fileChannel.size() - HEADER_SIZE > size.get()) {
-        throw new IllegalStateException(
-            "Physical size of the file "
-                + (fileChannel.size() - HEADER_SIZE)
-                + " but logical size is "
-                + size.get());
-      }
+    } else if (currentSize > size.get()) {
+      throw new IllegalStateException(
+          "Physical size of the file " + currentSize + " but logical size is " + size.get());
     }
   }
 
@@ -193,7 +165,7 @@ public final class AsyncFile implements File {
     } catch (IOException | RuntimeException | Error failure) {
       try {
         doClose();
-      } catch (IOException | RuntimeException | Error closeFailure) {
+      } catch (IOException closeFailure) {
         failure.addSuppressed(closeFailure);
       }
       throw failure;
@@ -207,7 +179,7 @@ public final class AsyncFile implements File {
 
   @Override
   public long getUnderlyingFileSize() throws IOException {
-    return Files.size(osFile) - HEADER_SIZE;
+    return Files.size(osFile);
   }
 
   @Override
@@ -244,8 +216,7 @@ public final class AsyncFile implements File {
       var written = 0;
       do {
         buffer.position(written);
-        final var writeFuture =
-            fileChannel.write(buffer, offset + HEADER_SIZE + written);
+        final var writeFuture = fileChannel.write(buffer, offset + written);
         try {
           written += writeFuture.get();
         } catch (java.lang.InterruptedException e) {
@@ -284,7 +255,7 @@ public final class AsyncFile implements File {
       for (final var pair : buffers) {
         final var byteBuffer = pair.second;
         byteBuffer.rewind();
-        final var position = pair.first + HEADER_SIZE;
+        final var position = pair.first;
         final var handler = new WriteHandler(byteBuffer, asyncIOResult, position, syncSemaphore);
         // A callback may run inline before write returns. Count the slot only once.
         submitted++;
@@ -321,10 +292,24 @@ public final class AsyncFile implements File {
 
       do {
         buffer.position(read);
-        final var readFuture = fileChannel.read(buffer, offset + HEADER_SIZE + read);
-        final int bytesRead = awaitRead(readFuture, throwOnEof);
+        final var readFuture = fileChannel.read(buffer, offset + read);
+        final int bytesRead;
+        try {
+          bytesRead = readFuture.get();
+        } catch (java.lang.InterruptedException e) {
+          throw BaseException.wrapException(
+              new ThreadInterruptedException("File write was interrupted"), e, dbName);
+        } catch (ExecutionException e) {
+          throw BaseException.wrapException(
+              new StorageException(dbName, "Error during read operation from the file " + osFile),
+              e, dbName);
+        }
 
         if (bytesRead == -1) {
+          if (throwOnEof) {
+            throw new EOFException("End of file " + osFile + " is reached.");
+          }
+
           break;
         }
 
@@ -334,59 +319,6 @@ public final class AsyncFile implements File {
       lock.sharedUnlock();
       diskReadMeter.record(read);
     }
-  }
-
-  private int awaitRead(Future<Integer> readFuture, boolean throwOnEof) throws EOFException {
-    InterruptedException interrupted = null;
-    ExecutionException readFailure = null;
-    int bytesRead = 0;
-    try {
-      while (true) {
-        try {
-          bytesRead = readFuture.get();
-          break;
-        } catch (InterruptedException e) {
-          // The caller can release the buffer when we return. Keep waiting for this read.
-          if (interrupted == null) {
-            interrupted = e;
-          }
-        }
-      }
-    } catch (ExecutionException e) {
-      readFailure = e;
-    }
-
-    // A future that completes as the interrupt arrives can return without clearing the flag.
-    if (interrupted == null && Thread.currentThread().isInterrupted()) {
-      interrupted = new InterruptedException();
-    }
-    final var eof = bytesRead == -1 && throwOnEof
-        ? new EOFException("End of file " + osFile + " is reached.") : null;
-    if (interrupted != null) {
-      Thread.currentThread().interrupt();
-      final var failure = BaseException.wrapException(
-          new ThreadInterruptedException("File read was interrupted"), interrupted, dbName);
-      if (readFailure != null) {
-        failure.addSuppressed(readFailure.getCause());
-      } else if (eof != null) {
-        failure.addSuppressed(eof);
-      }
-      throw failure;
-    }
-    if (readFailure != null) {
-      throw BaseException.wrapException(
-          new StorageException(dbName, "Error during read operation from the file " + osFile),
-          readFailure, dbName);
-    }
-    if (eof != null) {
-      throw eof;
-    }
-    return bytesRead;
-  }
-
-  @Override
-  public void reserveSpaceThrough(long size) {
-    this.size.accumulateAndGet(size, Math::max);
   }
 
   @Override
@@ -436,10 +368,15 @@ public final class AsyncFile implements File {
       // Set the in-memory logical size to the target. A partial shrink must preserve
       // the size for subsequent allocateSpace calls.
       this.size.set(size);
-      fileChannel.truncate(size + HEADER_SIZE);
+      fileChannel.truncate(size);
     } finally {
       lock.exclusiveUnlock();
     }
+  }
+
+  /** Marks a file that needs a force even if no page write dirtied it. */
+  public void markForSynchronization() {
+    dirtyCounter.incrementAndGet();
   }
 
   @Override
@@ -566,43 +503,15 @@ public final class AsyncFile implements File {
   public void delete() throws IOException {
     lock.exclusiveLock();
     try {
-      closeForDeletion();
-      unlink();
-    } finally {
-      lock.exclusiveUnlock();
-    }
-  }
+      doClose();
 
-  /**
-   * Returns null if unlink succeeds or reports a missing path. Returns the exception for any
-   * other unlink refusal. Close failures and errors propagate.
-   */
-  public Exception deleteForReplay() throws IOException {
-    lock.exclusiveLock();
-    try {
-      closeForDeletion();
-      try {
-        unlink();
-      } catch (NoSuchFileException missing) {
-        return null;
-      } catch (Exception refusal) {
-        return refusal;
+      if (logFileDeletion) {
+        LogManager.instance().info(this, "File " + osFile + " has been deleted.");
       }
-      return null;
+      Files.delete(osFile);
     } finally {
       lock.exclusiveUnlock();
     }
-  }
-
-  private void closeForDeletion() throws IOException {
-    doClose();
-    if (logFileDeletion) {
-      LogManager.instance().info(this, "File " + osFile + " has been deleted.");
-    }
-  }
-
-  protected void unlink() throws IOException {
-    Files.delete(osFile);
   }
 
   @Override

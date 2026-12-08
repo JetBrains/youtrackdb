@@ -4694,8 +4694,8 @@ public class IncrementalBackupExtensionTest {
             new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity(
                 1))
             .readActiveRequired().storageFormat().layoutVersion();
-        if (format == StorageFormat.LAYOUT_28) {
-          assertTrue("the source must really persist a non-default layout", persisted != 27);
+        if (format == StorageFormat.LAYOUT_30) {
+          assertTrue("the source must really persist a non-default layout", persisted != 29);
         }
         assertEquals(format.layoutVersion(), persisted);
         storage.fullBackup(backupPath);
@@ -4731,7 +4731,7 @@ public class IncrementalBackupExtensionTest {
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
           storage = createSourceDatabase(manager);
         }
-        for (var otherLayout : new int[] {24, 25, 26, 27, 28, 29}) {
+        for (var otherLayout : new int[] {24, 25, 26, 27, 28, 29, 30, 31}) {
           if (otherLayout == format.layoutVersion()) {
             continue;
           }
@@ -4793,8 +4793,9 @@ public class IncrementalBackupExtensionTest {
    */
   @Test
   public void checksumValidOtherLayoutDamagedOutputKeepsEveryUnit() throws Exception {
-    for (var layouts : new int[][] {{27, 28}, {28, 27}, {27, 25}, {27, 26}, {28, 25}, {28, 26}}) {
-      var format = layouts[0] == 27 ? StorageFormat.LAYOUT_27 : StorageFormat.LAYOUT_28;
+    for (var layouts : new int[][] {
+        {29, 30}, {30, 29}, {29, 25}, {29, 26}, {30, 25}, {30, 26}}) {
+      var format = layouts[0] == 29 ? StorageFormat.LAYOUT_29 : StorageFormat.LAYOUT_30;
       try (var manager = openManager()) {
         AbstractStorage storage;
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
@@ -4835,8 +4836,8 @@ public class IncrementalBackupExtensionTest {
    */
   @Test
   public void checksumValidSameLayoutDamagedOutputIsRemoved() throws Exception {
-    for (var layout : new int[] {27, 28}) {
-      var format = layout == 27 ? StorageFormat.LAYOUT_27 : StorageFormat.LAYOUT_28;
+    for (var layout : new int[] {29, 30}) {
+      var format = layout == 29 ? StorageFormat.LAYOUT_29 : StorageFormat.LAYOUT_30;
       try (var manager = openManager()) {
         AbstractStorage storage;
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
@@ -4888,7 +4889,7 @@ public class IncrementalBackupExtensionTest {
         }
         for (var continuityPresent : new boolean[] {false, true}) {
           for (var plain : new boolean[] {false, true}) {
-            for (var layout : new int[] {26, format == StorageFormat.LAYOUT_27 ? 28 : 27,
+            for (var layout : new int[] {26, format == StorageFormat.LAYOUT_29 ? 30 : 29,
                 format.layoutVersion()}) {
               var sameLayout = layout == format.layoutVersion();
               var damaged = BackupUnitFiles.writeUnit(backupPath, storage.getUuid(), SOURCE,

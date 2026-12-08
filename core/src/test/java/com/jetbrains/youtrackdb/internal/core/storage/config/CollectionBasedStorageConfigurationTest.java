@@ -50,6 +50,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -87,7 +88,7 @@ public class CollectionBasedStorageConfigurationTest {
       new org.junit.rules.TemporaryFolder();
 
   /** Fixed configuration registrations survive a real disk restart and remain distinct from
-   * ordinary collections. Layout 27 retains its custom names and cache-assigned registrations. */
+   * ordinary collections. Layout 29 retains its custom names and cache-assigned registrations. */
   @Test
   public void configurationRegistrationsAcrossLayoutsAndStorageKinds() throws Exception {
     for (var format : StorageFormat.values()) {
@@ -106,6 +107,10 @@ public class CollectionBasedStorageConfigurationTest {
             var field = AbstractStorage.class.getDeclaredField("configuration");
             field.setAccessible(true);
             var configuration = (CollectionBasedStorageConfiguration) field.get(selected);
+            var treeField = CollectionBasedStorageConfiguration.class.getDeclaredField("btree");
+            treeField.setAccessible(true);
+            assertEquals(BTree.FormatPolicy.EAGER_PAGES,
+                ((BTree<?>) treeField.get(configuration)).getFormatPolicy());
             selected.getAtomicOperationsManager().executeInsideAtomicOperation(
                 op -> configuration.setProperty(op, "activation", "persisted"));
           }
@@ -127,21 +132,21 @@ public class CollectionBasedStorageConfigurationTest {
     }
   }
 
-  /** Deleting a real configuration makes all six files undiscoverable by name and identifier. */
+  /** Deleting a real configuration removes all six registrations and their disk files. */
   @Test
   public void configurationDeleteRemovesAllSixFixedIdentities() throws Exception {
     for (var type : DatabaseType.values()) {
       var root = configurationFolder.newFolder("delete-" + type).toPath();
       try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
         try (var selection = StorageBirthTestSupport.selectBirthFormat(
-            manager, "selected", StorageFormat.LAYOUT_28)) {
+            manager, "selected", StorageFormat.LAYOUT_30)) {
           manager.create("selected", type, "admin", DbTestBase.ADMIN_PASSWORD, "admin");
         }
         AbstractStorage selected;
         try (var opened = (DatabaseSessionEmbedded) manager.open(
             "selected", "admin", DbTestBase.ADMIN_PASSWORD)) {
           selected = opened.getStorage();
-          assertConfigurationRegistrations(selected, StorageFormat.LAYOUT_28);
+          assertConfigurationRegistrations(selected, StorageFormat.LAYOUT_30);
         }
         var field = AbstractStorage.class.getDeclaredField("configuration");
         field.setAccessible(true);
@@ -159,6 +164,10 @@ public class CollectionBasedStorageConfigurationTest {
             assertFalse(name, cache.files().containsKey(name));
             assertFalse(name, cache.exists(name));
             assertFalse(name, cache.exists(cache.externalFileId(identity.internalId())));
+            if (type == DatabaseType.DISK) {
+              assertFalse(name, java.nio.file.Files.exists(
+                  root.resolve("selected").resolve(PageFileNames.layout28DiskName(identity))));
+            }
           }
         } finally {
           // The configuration is intentionally gone. Discard the storage instead of closing it,
@@ -191,7 +200,7 @@ public class CollectionBasedStorageConfigurationTest {
     var root = configurationFolder.newFolder(missingRole.name()).toPath();
     try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
       try (var selection = StorageBirthTestSupport.selectBirthFormat(
-          manager, "selected", StorageFormat.LAYOUT_28)) {
+          manager, "selected", StorageFormat.LAYOUT_30)) {
         manager.create("selected", DatabaseType.DISK,
             "admin", DbTestBase.ADMIN_PASSWORD, "admin");
       }
@@ -239,12 +248,12 @@ public class CollectionBasedStorageConfigurationTest {
         continue;
       }
       var identity = new PageFileIdentity(role, PageFileIdentity.CONFIGURATION_COMPONENT_ID);
-      var name = format == StorageFormat.LAYOUT_28
+      var name = format == StorageFormat.LAYOUT_30
           ? PageFileNames.layout28(identity) : "config" + role.layout27Extension();
       long id = cache.fileIdByName(name);
       assertTrue(name, id > 0);
       assertTrue(name, ids.add(id));
-      if (format == StorageFormat.LAYOUT_28) {
+      if (format == StorageFormat.LAYOUT_30) {
         assertEquals(name, identity.internalId(), cache.internalFileId(id));
         assertFalse(cache.exists("config" + role.layout27Extension()));
       }
@@ -265,7 +274,7 @@ public class CollectionBasedStorageConfigurationTest {
       try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
         try (var selection =
             StorageBirthTestSupport.selectBirthFormat(manager, "selected",
-                StorageFormat.LAYOUT_28)) {
+                StorageFormat.LAYOUT_30)) {
           manager.create("selected", DatabaseType.DISK,
               "admin", DbTestBase.ADMIN_PASSWORD, "admin");
         }
@@ -280,7 +289,7 @@ public class CollectionBasedStorageConfigurationTest {
         } else {
           try (var opened = (DatabaseSessionEmbedded) manager.open(
               "selected", "admin", DbTestBase.ADMIN_PASSWORD)) {
-            assertConfigurationRegistrations(opened.getStorage(), StorageFormat.LAYOUT_28);
+            assertConfigurationRegistrations(opened.getStorage(), StorageFormat.LAYOUT_30);
           }
         }
       }
@@ -296,7 +305,7 @@ public class CollectionBasedStorageConfigurationTest {
     var operation = org.mockito.Mockito.mock(AtomicOperation.class);
     org.mockito.Mockito.when(selected.getAtomicOperationsManager())
         .thenReturn(org.mockito.Mockito.mock(AtomicOperationsManager.class));
-    org.mockito.Mockito.when(selected.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_28);
+    org.mockito.Mockito.when(selected.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
     org.mockito.Mockito.when(selected.getWriteCache()).thenReturn(cache);
     org.mockito.Mockito.when(cache.getId()).thenReturn(17);
     new CollectionBasedStorageConfiguration(selected);
@@ -520,7 +529,7 @@ public class CollectionBasedStorageConfigurationTest {
     // Invalid evidence fails in both the writer and the tag-driven decoder without a default.
     for (var componentId : new int[] {-1, 33554432}) {
       var message = "Component id " + componentId
-          + " in collection 'x' is outside the layout 28 range 0..33554431";
+          + " in collection 'x' is outside the layout 30 range 0..33554431";
       atomicOps.executeInsideAtomicOperation(op -> {
         collectionTestOperation = op;
         var writerError = assertThrows(StorageException.class,

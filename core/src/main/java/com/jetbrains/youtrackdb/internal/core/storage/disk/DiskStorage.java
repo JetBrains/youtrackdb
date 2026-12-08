@@ -49,9 +49,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.BackupForceCapability;
 import com.jetbrains.youtrackdb.internal.core.gremlin.BackupTailReadCapability;
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
-import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
-import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerBackup;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
@@ -68,7 +66,6 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StartupMetadata;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.LineageFloorAdoption;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
@@ -332,7 +329,7 @@ public class DiskStorage extends AbstractStorage {
   protected static final String IV_NAME = "data" + IV_EXT;
 
   private static final String[] ALL_FILE_EXTENSIONS =
-      PageFileNames.LAYOUT_27_FALLBACK_EXTENSIONS.toArray(String[]::new);
+      PageFileNames.LAYOUT_29_FALLBACK_EXTENSIONS.toArray(String[]::new);
 
   private final int deleteMaxRetries;
   private final int deleteWaitTime;
@@ -346,6 +343,9 @@ public class DiskStorage extends AbstractStorage {
   private final Path storagePath;
   private final ClosableLinkedContainer<Long, File> files;
   // Replaced under lifecycle exclusion. Checkpoint callers retain storage state exclusion.
+  // Cold-open tests sample the real task before it is handed to the scheduler.
+  @Nullable Consumer<PeriodicFlushTask> beforeFirstCacheSubmissionForTesting;
+
   private volatile ChangedPageTracker changedPageTracker;
 
   /**
@@ -398,9 +398,6 @@ public class DiskStorage extends AbstractStorage {
 
   private Future<?> fuzzyCheckpointTask;
   private Future<?> recordsGcTask;
-
-  // Cold-open tests sample the real task before it is handed to the scheduler.
-  @Nullable Consumer<PeriodicFlushTask> beforeFirstCacheSubmissionForTesting;
 
   private final long walMaxSegSize;
   private final long doubleWriteLogMaxSegSize;
@@ -1077,8 +1074,8 @@ public class DiskStorage extends AbstractStorage {
             }
             continue;
           }
-          // Canonical layout 28 files in the parent are not ours. Skip them before the
-          // layout 27 extension rule, since both layouts use the same extensions.
+          // Canonical layout 30 files in the parent are not ours. Skip them before the
+          // layout 29 extension rule, since both layouts use the same extensions.
           if (PageFileNames.parseLayout28DiskName(f.getName()).isPresent()) {
             if (usingParentDirectory) {
               continue;
@@ -1334,23 +1331,10 @@ public class DiskStorage extends AbstractStorage {
 
             @Override
             public String currentName(int internalId) {
-              if (owner.cache.supportsIdentityRecovery()) {
-                return currentRecoveryFileName(internalId);
-              }
               return owner.cache.fileNameById(owner.cache.externalFileId(internalId));
             }
           });
       startupHistoryBarrier();
-    }
-  }
-
-  private String currentRecoveryFileName(int internalId) {
-    try {
-      var identity = PageFileIdentity.decode(internalId);
-      return Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(identity)))
-          ? PageFileNames.layout28(identity) : null;
-    } catch (IllegalArgumentException invalidId) {
-      return null;
     }
   }
 
@@ -1536,7 +1520,6 @@ public class DiskStorage extends AbstractStorage {
             tracker,
             contextConfiguration.getValueAsInteger(
                 GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT),
-            getStorageFormat(),
             beforeFirstCacheSubmissionForTesting);
 
     // Failure cleanup must see the constructed cache even when registry loading fails.
@@ -2777,30 +2760,9 @@ public class DiskStorage extends AbstractStorage {
       LogSequenceNumber[] lastLsn) throws IOException {
     final var cacheEntry =
         readCache.silentLoadForRead(fileId, backupPageIndex(pageIndex), writeCache, true);
-    // A silent miss inside layout 28 allocation is a known blank only outside written bytes.
-    // loadOrAdd preserves strict missing-file and EOF errors within the written range.
-    CachePointer blankPointer = null;
-    if (cacheEntry == null && getStorageFormat() == StorageFormat.LAYOUT_28
-        && pageIndex < writeCache.physicalSizeForBackupSnapshot(fileId)) {
-      blankPointer = writeCache.loadOrAdd(fileId, pageIndex, true);
-    }
-    if (cacheEntry == null && blankPointer == null) {
-      throw new IOException("Missing backup page " + pageIndex + " of file " + fileId);
-    }
-    // The fallback can return a live write-cache page that commits modify in place.
-    final long sharedStamp;
-    if (cacheEntry == null) {
-      sharedStamp = blankPointer.acquireSharedLock();
-    } else {
-      sharedStamp = cacheEntry.acquireSharedLock();
-    }
+    long sharedStamp = cacheEntry.acquireSharedLock();
     try {
-      final CachePointer cachePointer;
-      if (cacheEntry == null) {
-        cachePointer = blankPointer;
-      } else {
-        cachePointer = cacheEntry.getCachePointer();
-      }
+      var cachePointer = cacheEntry.getCachePointer();
       assert cachePointer != null;
       var cachePointerBuffer = cachePointer.getBuffer();
       assert cachePointerBuffer != null;
@@ -2819,13 +2781,8 @@ public class DiskStorage extends AbstractStorage {
         }
       }
     } finally {
-      if (cacheEntry != null) {
-        cacheEntry.releaseSharedLock(sharedStamp);
-        readCache.releaseFromRead(cacheEntry);
-      } else {
-        blankPointer.releaseSharedLock(sharedStamp);
-        blankPointer.decrementReadersReferrer();
-      }
+      cacheEntry.releaseSharedLock(sharedStamp);
+      readCache.releaseFromRead(cacheEntry);
     }
   }
 
@@ -3207,10 +3164,6 @@ public class DiskStorage extends AbstractStorage {
       // therefore a no-operation for the production restore path, because the target already
       // carries the restore-in-progress lifecycle state. The call serves an in-place restore
       // into an already active storage, which only a test performs today.
-      if (bootstrapSnapshot.state() == StorageBootstrapMetadata.State.ACTIVE
-          && writeCache instanceof WOWCache cache) {
-        cache.prepareForInPlaceRestore();
-      }
       beginLineageReplacement();
       var result = preprocessingIncrementalRestore();
       for (var ibuFilePair : chain.units()) {
@@ -3296,6 +3249,7 @@ public class DiskStorage extends AbstractStorage {
           ((CollectionBasedStorageConfiguration) configuration).close(atomicOperation);
         });
 
+    atomicOperationsManager.getBTreeFileStates().clear();
     configuration = null;
 
     return new IncrementalRestorePreprocessingResult(contextConfiguration, charset, locale);
@@ -3366,7 +3320,6 @@ public class DiskStorage extends AbstractStorage {
 
   private void postProcessIncrementalRestore(ContextConfiguration contextConfiguration)
       throws IOException {
-    hydrateConfigurationFiles();
     if (CollectionBasedStorageConfiguration.exists(writeCache)) {
       configuration = new CollectionBasedStorageConfiguration(this);
       atomicOperationsManager.executeInsideAtomicOperation(
@@ -3380,7 +3333,6 @@ public class DiskStorage extends AbstractStorage {
     }
 
     refreshRecordedMaxIndexKeySize(null);
-    atomicOperationsManager.executeInsideAtomicOperation(this::hydrateComponentFiles);
     atomicOperationsManager.executeInsideAtomicOperation(this::seedComponentIds);
     atomicOperationsManager.executeInsideAtomicOperation(this::openCollections);
     linkCollectionsBTreeManager.close();
@@ -3501,10 +3453,7 @@ public class DiskStorage extends AbstractStorage {
       }
 
       var fileName = zipEntryPath.getFileName().toString();
-      if (writeCache.supportsIdentityRecovery()) {
-        writeCache.resolveRecoveryFile(fileName, expectedFileId, RecoveryFilePermission.RESTORE);
-        fileId = writeCache.externalFileId(writeCache.internalFileId(expectedFileId));
-      } else if (!writeCache.exists(fileName)) {
+      if (!writeCache.exists(fileName)) {
         fileId = readCache.addFile(fileName, expectedFileId, writeCache);
       } else {
         fileId = writeCache.fileIdByName(fileName);

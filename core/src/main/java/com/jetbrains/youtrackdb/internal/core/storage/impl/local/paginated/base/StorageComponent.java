@@ -43,6 +43,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.CacheEntryChanges;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -123,8 +124,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     if (identity == null) {
       return;
     }
-    if (storage.getStorageFormat() != StorageFormat.LAYOUT_28) {
-      throw new StorageException(storage.getName(), "Page-file identities require layout 28");
+    if (storage.getStorageFormat() != StorageFormat.LAYOUT_30) {
+      throw new StorageException(storage.getName(), "Page-file identities require layout 30");
     }
     if (!extension.equals(identity.role().layout27Extension())
         || !java.util.List.of(allowedRoles).contains(identity.role())) {
@@ -263,10 +264,10 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * at runtime — its only job is to anchor audit-grep for the question "where does this storage
    * component read physical size from, and why is the physical surface the right answer here?".
    *
-   * <p>Each constant pins one of the five behavioural shapes enumerated by the surviving consumer
-   * set. A new consumer should pick the closest matching shape; a shape that does not fit any
-   * existing constant is a signal to revisit the cross-transaction discovery contract on the
-   * enclosing class rather than introduce a sixth flavour without review.
+   * <p>Each constant describes a supported shape. {@link #BOOTSTRAP_EMPTINESS_CHECK} has no
+   * production caller. A new consumer should pick the closest matching shape. If none fits,
+   * revisit the cross-transaction discovery contract on the enclosing class before adding an
+   * intent.
    */
   public enum PhysicalReadIntent {
     /**
@@ -312,8 +313,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
   }
 
   /**
-   * Reads the operation-visible allocated extent in pages. Layout 28 disk storage includes
-   * cache-only allocation, not just written disk pages. Routes through {@link AtomicOperation#filledUpTo(long)} so the per-fileId
+   * Reads the physical (in-memory) file size, in pages, of the given file via the atomic
+   * operation. Routes through {@link AtomicOperation#filledUpTo(long)} so the per-fileId
    * {@code FileChanges} placeholder side-effect on {@code AtomicOperationBinaryTracking} is
    * preserved on first touch — bypassing the atomic-operation layer would change in-transaction
    * semantics for callers that depend on the placeholder being registered before the next
@@ -333,7 +334,7 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * @param atomicOperation the enclosing atomic operation
    * @param fileId          external file id of the target file
    * @param intent          audit-grep anchor naming the canonical call-site shape
-   * @return operation-visible allocated extent in pages
+   * @return current physical file size in pages
    */
   protected long physicalSize(
       @Nonnull final AtomicOperation atomicOperation,
@@ -448,11 +449,9 @@ public abstract class StorageComponent extends SharedResourceAbstract {
   // --- Recovery-time orphan-truncation template method ---
 
   /**
-   * Returns the disk-cache file id of this component's primary data file. The four
-   * entry-point-equipped components (BTree, SharedLinkBagBTree, CollectionPositionMapV2,
-   * PaginatedCollectionV2) override this with their stored {@code fileId} field; EP-less
-   * components (FreeSpaceMap, CollectionDirtyPageBitSet, IndexHistogramManager) inherit the
-   * default-throw because the recovery-time orphan-truncation pass never iterates over them.
+   * Returns the cache file ID of this component's primary file. Components that expose
+   * a backing file ID override this method. Recovery uses it for orphan truncation.
+   * Collection root discovery also uses it for the free space map and dirty page bit set.
    */
   protected long getFileId() {
     throw new UnsupportedOperationException(
@@ -469,6 +468,10 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * logical horizon (the partial-flush "orphan" pages that survive a crash between an
    * allocator-only physical extend and the corresponding logical-counter advance).
    *
+   * <p>Components that allow an absent entry point check the physical extent first. A zero extent
+   * runs only the sibling hook. The corruption check reuses a positive extent. The logical
+   * count and page size determine the truncate target.
+   *
    * <p>The {@code max(pageSize, ...)} floor preserves the EP page itself on the fresh-component
    * branch ({@code logicalPages == 0}): a healthy CPMV2 or PCV2 computes a target of
    * {@code 1 * pageSize}, which keeps the EP / state page and is a no-op against current
@@ -482,9 +485,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * <ul>
    *   <li>(a) a true {@code logical < physical} corruption shape that WAL replay is supposed
    *       to prevent — operators handle this through the storage-corruption runbook;</li>
-   *   <li>(b) a fresh-create + partial-flush-orphan case: a brand-new component whose
-   *       {@code create()} bumped physical via an allocation that reached AsyncFile but
-   *       crashed before the commit landed on disk, so the EP counter is still its initial
+   *   <li>(b) a bootstrap with a partial-flush orphan: an allocation extended the
+   *       physical file before a crash, but the EP counter is still its initial
    *       0 while physical now holds the partial-flushed orphan tail. The escape valve is
    *       the allocator-only {@code op.loadOrAddPageForWrite} contract — the next allocation
    *       observes the physical orphan via the {@code op.filledUpTo > knownIndex} check and
@@ -495,10 +497,9 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * <p>Both shapes are handled identically here: skip-with-WARN, leaving the truncate for
    * operator review. Asymmetry note: BTree / SLBB EPs {@code init()} their counter to
    * {@code 1}, so {@code logicalPages == 0} is itself anomalous; CPMV2 / PCV2 EPs
-   * {@code init()} their counter to {@code 0}, which is the legitimate post-create state — the
-   * {@code physicalBytes > pageSize} second clause is what discriminates a healthy fresh
-   * CPMV2 / PCV2 (physical == {@code pageSize}, one EP page only) from a real
-   * {@code logical < physical} shape.
+   * initialize their counters to {@code 0}. An opted-in component with zero extent needs
+   * no entry-point read or shrink. The second clause distinguishes an initialized empty
+   * collection file (one EP page) from a file with a zero counter and an orphan tail.
    *
    * <p>EP-read failures (e.g., a corrupted EP page surfaced by
    * {@code checksumMode=StoreAndThrow}) propagate the {@link IOException} through this
@@ -506,10 +507,9 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * intentional: without the EP we cannot compute the truncate target, and silently skipping
    * the component would re-introduce the partial-flush-orphan path the pass exists to fix.
    *
-   * <p>After the primary truncate dispatches, {@link #verifyAndTruncateOrphansSiblings} runs
-   * so components with embedded sibling files (PCV2's embedded CPM is the only current case)
-   * can delegate their sibling's truncate without exposing the embedded reference to the
-   * orchestrator.
+   * <p>{@link #verifyAndTruncateOrphansSiblings} checks the embedded position map even
+   * when the primary file has no pages. The corruption warning ends the pass before
+   * the sibling check.
    *
    * @param atomicOperation enclosing recovery-pass atomic operation
    * @param readCache       read cache the truncate dispatches through
@@ -522,13 +522,21 @@ public abstract class StorageComponent extends SharedResourceAbstract {
       @Nonnull final WriteCache writeCache)
       throws IOException {
     final long fileId = getFileId();
-    final int logicalPages = readLogicalPageCountFromEntryPoint(atomicOperation);
+    final boolean allowsPageless = allowsPagelessOrphanCheck();
+    final int logicalPages;
+    final long physicalPages;
+    if (allowsPageless) {
+      physicalPages = physicalSize(atomicOperation, fileId, PhysicalReadIntent.RECOVERY_REBUILD);
+      if (physicalPages == 0) {
+        verifyAndTruncateOrphansSiblings(atomicOperation, readCache, writeCache);
+        return;
+      }
+      logicalPages = readLogicalPageCountFromEntryPoint(atomicOperation);
+    } else {
+      logicalPages = readLogicalPageCountFromEntryPoint(atomicOperation);
+      physicalPages = physicalSize(atomicOperation, fileId, PhysicalReadIntent.RECOVERY_REBUILD);
+    }
     final int pageSize = writeCache.pageSize();
-    // Physical size in pages, read via the gated StorageComponent.physicalSize helper
-    // (RECOVERY_REBUILD intent — the recovery pass is a one-shot scan over committed
-    // pages to decide whether to drop a physical-orphan tail).
-    final long physicalPages =
-        physicalSize(atomicOperation, fileId, PhysicalReadIntent.RECOVERY_REBUILD);
     final long physicalBytes = physicalPages * (long) pageSize;
 
     if (logicalPages == 0 && physicalBytes > pageSize) {
@@ -549,6 +557,11 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     // Hook for components with embedded sibling files (PCV2's embedded CPM is the only
     // current case). Default no-op; overridden where needed.
     verifyAndTruncateOrphansSiblings(atomicOperation, readCache, writeCache);
+  }
+
+  /** Whether zero extent permits skipping the entry-point read while still checking siblings. */
+  protected boolean allowsPagelessOrphanCheck() {
+    return false;
   }
 
   /**
@@ -647,14 +660,12 @@ public abstract class StorageComponent extends SharedResourceAbstract {
   }
 
   /**
-   * Performs an optimistic cache lookup: returns a {@link PageView} for the given page
-   * without CAS-based pinning. The caller must read data from the PageView's buffer and
-   * validate cached-frame identity and the stamp afterward (via
+   * Returns an optimistic {@link PageView} without pinning a cache hit.
+   * On a miss during an attempt, a supporting cache can load an existing page.
+   * The load releases its temporary pin before returning the view.
+   * After reading the buffer, validate its cached-frame identity and stamp with
    * {@link OptimisticReadScope#validateOrThrow()} or
-   * {@link OptimisticReadScope#validateLastOrThrow()}).
-   *
-   * <p>Throws {@link OptimisticReadFailedException} on cache miss, stamp == 0 (exclusive
-   * lock held), or coordinate mismatch (frame reused for a different page).
+   * {@link OptimisticReadScope#validateLastOrThrow()}.
    *
    * @param atomicOperation the current atomic operation (provides the scope)
    * @param fileId          the file ID of the page
@@ -670,7 +681,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     assert pageIndex >= 0 && pageIndex <= Integer.MAX_VALUE
         : "pageIndex out of int range: " + pageIndex;
 
-    atomicOperation.getOptimisticReadScope().checkFailed();
+    final var scope = atomicOperation.getOptimisticReadScope();
+    scope.checkFailed();
 
     // If the current transaction has uncommitted WAL changes for this page,
     // the optimistic path would return stale committed data. Force fallback.
@@ -680,6 +692,10 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     }
 
     final var entry = readCache.getCacheEntryOptimistic(fileId, pageIndex);
+    // Outside an attempt the transaction load can grow the file.
+    if (entry == null && scope.isAttemptActive() && readCache.supportsOptimisticReads()) {
+      return loadMissingPageOptimistic(atomicOperation, scope, fileId, pageIndex);
+    }
     final var pointer = entry == null ? null : entry.getCachePointer();
     final PageFrame frame = pointer == null ? null : pointer.getPageFrame();
     if (frame == null) {
@@ -692,26 +708,54 @@ public abstract class StorageComponent extends SharedResourceAbstract {
       throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.STAMP);
     }
 
-    // Verify coordinates match to detect frame reuse (frame may have been
-    // recycled for a different page between the CHM lookup and stamp acquisition)
-    if (frame.getFileId() != fileId || frame.getPageIndex() != (int) pageIndex) {
-      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.COORDINATES);
-    }
-
-    final OptimisticReadScope scope = atomicOperation.getOptimisticReadScope();
+    checkPageCoordinates(frame, fileId, pageIndex);
     scope.record(frame, stamp, entry);
-
     return new PageView(frame.getBuffer(), frame, stamp, entry);
   }
 
+  private PageView loadMissingPageOptimistic(
+      AtomicOperation operation, OptimisticReadScope scope, long fileId, long pageIndex) {
+    final CacheEntry entry;
+    try {
+      entry = operation.loadPageForRead(fileId, pageIndex);
+    } catch (IOException e) {
+      scope.fail(OptimisticReadFailureCounters.Cause.LOAD);
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+    if (entry == null) {
+      // The transaction or cache already marked the attempt.
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+
+    try {
+      if (entry instanceof CacheEntryChanges) {
+        throw OptimisticReadFailureCounters
+            .failure(OptimisticReadFailureCounters.Cause.LOCAL_CHANGES);
+      }
+      // Reuse the identity and stamp that the scoped load recorded while pinned.
+      final int last = scope.count() - 1;
+      final var frame = scope.getFrame(last);
+      checkPageCoordinates(frame, fileId, pageIndex);
+      return new PageView(frame.getBuffer(), frame, scope.getStamp(last), entry);
+    } finally {
+      operation.releasePageFromRead(entry);
+    }
+  }
+
+  private static void checkPageCoordinates(PageFrame frame, long fileId, long pageIndex) {
+    // A frame can move after a lookup. A load can normalize the file ID.
+    if (frame.getFileId() != fileId || frame.getPageIndex() != (int) pageIndex) {
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.COORDINATES);
+    }
+  }
+
   /**
-   * Executes a read operation using the optimistic (no-CAS) path, falling back to the
-   * CAS-pinned path if validation fails.
+   * Tries an optimistic read before taking the component's shared lock.
    *
-   * <p>The optimistic lambda reads data without pinning pages. Writers and frame-pool reuse
-   * invalidate stamps. Final validation also checks cached-frame identity, because eviction
-   * alone need not invalidate stamps. If validation fails, the pinned lambda runs instead
-   * under the component's shared lock.
+   * <p>Optimistic lookups do not pin cache hits. Loads pin pages while recording their stamps.
+   * Writers and frame-pool reuse invalidate stamps. Final validation also checks cached-frame
+   * identity because eviction alone need not invalidate stamps. If validation rejects the read,
+   * the pinned lambda runs under the component's shared lock.
    *
    * <p>A shared-cache load failure that a locked hit cannot repeat is kept in the scope.
    * Loads then return no page and validation signals a failed attempt. Only the outermost

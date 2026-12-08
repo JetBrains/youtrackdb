@@ -20,6 +20,7 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations;
 
 import com.jetbrains.youtrackdb.internal.common.directmemory.Pointer;
+import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.index.engine.HistogramDeltaHolder;
@@ -37,7 +38,6 @@ import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPosit
 import com.jetbrains.youtrackdb.internal.core.storage.collection.SnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.VisibilityKey;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
@@ -48,6 +48,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.L
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates;
 import com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryOnlyDiskCache;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeSnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeVisibilityKey;
@@ -60,6 +61,7 @@ import it.unimi.dsi.fastutil.longs.Long2BooleanOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.longs.LongLists;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
@@ -72,6 +74,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.NoSuchElementException;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -96,8 +99,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   private final int storageId;
   @Nullable private AbstractStorage creationStorage;
   private boolean suppliedFileCreated;
-  private final ArrayList<Runnable> bookingReleases = new ArrayList<>();
-  // Retain the pair after a pending supplied creation is deleted, so only its exact
+  // Retain ownership after a pending supplied creation is deleted, so only its exact
   // name and internal id can reuse the booking without weakening cache conflict checks.
   private final Object2LongOpenHashMap<String> suppliedBookings = new Object2LongOpenHashMap<>();
 
@@ -113,7 +115,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   private final Long2ObjectOpenHashMap<FileChanges> fileChanges = new Long2ObjectOpenHashMap<>();
   private final Object2LongOpenHashMap<String> newFileNamesId = new Object2LongOpenHashMap<>();
   private final LongOpenHashSet deletedFiles = new LongOpenHashSet();
-  private LongOpenHashSet cancelledNewFiles;
+  @Nullable private LongLinkedOpenHashSet lifecycleFileIds;
   // Positive committed-file IDs deleted by this operation.
   // Commit deletes the committed file from the cache.
   private final Object2LongOpenHashMap<String> deletedFileNameIdMap =
@@ -144,6 +146,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   private final Map<String, AtomicOperationMetadata<?>> metadata = new LinkedHashMap<>();
 
   private boolean active;
+  @Nullable private Map<Long, CommitResultCallback> commitResultCallbacks;
 
   private final Map<IntIntImmutablePair, IntSet> deletedRecordPositions = new HashMap<>();
   private final @Nonnull AtomicOperationsSnapshot snapshot;
@@ -302,16 +305,6 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
     checkIfActive();
     if (suppliedFileCreated) {
       requireCreationLock();
-    }
-    if (writeCache.supportsIdentityRecovery()) {
-      for (final var file : fileChanges.values()) {
-        // The first write creates the file. An unchanged allocation cannot trigger that write.
-        if (file.isNew && file.pageChangesMap.values().stream()
-            .noneMatch(page -> page.changes.hasChanges())) {
-          throw new StorageException(writeCache.getStorageName(),
-              "New page file has no changed pages: " + file.fileName);
-        }
-      }
     }
   }
 
@@ -918,7 +911,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
     hasPendingOperations = false;
   }
 
-  // The committed-file fall-through below reads allocated extent via WriteCache.getFilledUpTo,
+  // The committed-file fall-through below reads physical size via WriteCache.getFilledUpTo,
   // one of the retained internal callers documented on that method's Javadoc. Layer B
   // helpers (StorageComponent.physicalSize) intentionally route through this method so the
   // FileChanges placeholder side-effect is registered on first in-TX touch — the read
@@ -935,9 +928,10 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
           "File with id " + fileId + " is deleted.");
     }
     // A missing entry registers an empty FileChanges placeholder and falls through
-    // to the committed-file branch. A new or page-overlay-bearing entry returns only its
-    // overlay extent. Allocation starts at the committed extent, and the component lock excludes
-    // competing growth, so the overlay already includes it. The placeholder avoids repeated entries.
+    // to the committed-file branch. A new or page-overlay-bearing entry returns
+    // the logical extent (maxNewPageIndex + 1); otherwise the physical extent
+    // from the write cache is the answer. The placeholder is registered so
+    // subsequent in-TX queries do not allocate another entry.
     var changesContainer = fileChanges.get(fileId);
     if (changesContainer == null) {
       fileChanges.put(fileId, new FileChanges());
@@ -983,36 +977,10 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       deletedFiles.remove(fileId);
       isNew = false;
     } else {
-      var booking = writeCache.bookFileIdWithOwnership(fileName, null, false);
-      bookingReleases.add(booking.release());
-      fileId = booking.fileId();
+      fileId = writeCache.bookFileId(fileName);
       isNew = true;
     }
     return bufferNewFile(fileName, fileId, nonDurable, isNew);
-  }
-
-  // Finalization runs before component locks drain, but need not hold creation exclusion.
-  // Cache releases use filesLock and reservation identity to protect newer or published state.
-  void releaseFileBookings() {
-    Throwable failure = null;
-    for (var release : bookingReleases) {
-      try {
-        release.run();
-      } catch (RuntimeException | Error secondary) {
-        if (failure == null) {
-          failure = secondary;
-        } else if (failure != secondary) {
-          failure.addSuppressed(secondary);
-        }
-      }
-    }
-    bookingReleases.clear();
-    if (failure instanceof RuntimeException runtime) {
-      throw runtime;
-    }
-    if (failure != null) {
-      throw (Error) failure;
-    }
   }
 
   private void validateReuseDurability(long fileId, boolean nonDurable) {
@@ -1031,6 +999,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
     fileChanges.fileName = fileName;
     fileChanges.nonDurable = nonDurable;
     fileChanges.maxNewPageIndex = -1;
+    recordFileLifecycle(fileId);
 
     // In-memory engine: eagerly register the file with the read cache so subsequent
     // allocatePageForWrite calls in this TX can take the eager-install branch even for
@@ -1102,10 +1071,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
             throw identityConflict(fileName, expectedId);
           }
         }
-        var booking = writeCache.bookFileIdWithOwnership(fileName, expectedId,
-            reconstructAuxiliary);
-        bookingReleases.add(booking.release());
-        fileId = booking.fileId();
+        fileId = writeCache.bookFileId(fileName, expectedId, reconstructAuxiliary);
         suppliedBookings.put(fileName, fileId);
         isNew = true;
       }
@@ -1138,13 +1104,6 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       throw identityConflict(name, expectedId);
     }
     long deletedId = deletedFileNameIdMap.getLong(name);
-    if (writeCache.supportsIdentityRecovery()) {
-      var identity = PageFileNames.parseLayout28(name)
-          .orElseThrow(() -> identityConflict(name, expectedId));
-      if (identity.internalId() != internalId) {
-        throw identityConflict(name, expectedId);
-      }
-    }
     Integer registered = writeCache.registeredFileId(name);
     if ((localId != -1 && AbstractWriteCache.extractFileId(localId) != internalId)
         || (deletedId != -1 && AbstractWriteCache.extractFileId(deletedId) != internalId)
@@ -1168,8 +1127,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       // This operation deleted the pending file. Its retained booking reserves only the name and ID.
       return false;
     }
-    return (writeCache.supportsIdentityRecovery() || writeCache.registeredFileId(name) != null)
-        && writeCache.exists(name);
+    return writeCache.registeredFileId(name) != null && writeCache.exists(name);
   }
 
   @Override
@@ -1219,6 +1177,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
 
     fileId = checkFileIdCompatibility(fileId, storageId);
 
+    recordFileLifecycle(fileId);
     final var fileChanges = this.fileChanges.remove(fileId);
     if (fileChanges != null && fileChanges.fileName != null) {
       newFileNamesId.removeLong(fileChanges.fileName);
@@ -1226,11 +1185,6 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
         // Reuse cancelled a committed-file deletion. Deleting the replacement restores it.
         deletedFiles.add(fileId);
         deletedFileNameIdMap.put(fileChanges.fileName, fileId);
-      } else {
-        if (cancelledNewFiles == null) {
-          cancelledNewFiles = new LongOpenHashSet();
-        }
-        cancelledNewFiles.add(fileId);
       }
       if (fileChanges.isNew && suppliedBookings.containsKey(fileChanges.fileName)
           && fileChanges.eagerlyInstalledInCache) {
@@ -1314,9 +1268,6 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       assert !hasPendingOperations
           : "hasPendingOperations still true after flushPendingOperations in commitChanges";
 
-      // Only final drops of preexisting files whose deletion this loop logs belong here.
-      // A deletion record for a new file created and cancelled in this operation never qualifies.
-      LongOpenHashSet loggedDrops = null;
       var deletedFilesIterator = deletedFiles.longIterator();
       while (deletedFilesIterator.hasNext()) {
         final var deletedFileId = deletedFilesIterator.nextLong();
@@ -1328,12 +1279,6 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
           walUnitStarted = true;
         }
         writeAheadLog.log(new FileDeletedWALRecord(operationCommitTs, deletedFileId));
-        if (cancelledNewFiles == null || !cancelledNewFiles.contains(deletedFileId)) {
-          if (loggedDrops == null) {
-            loggedDrops = new LongOpenHashSet();
-          }
-          loggedDrops.add(deletedFileId);
-        }
       }
 
       final var commitPages = new CommitPageSet(fileChanges.size());
@@ -1497,11 +1442,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
         deletedFilesIterator = deletedFiles.longIterator();
         while (deletedFilesIterator.hasNext()) {
           var deletedFileId = deletedFilesIterator.nextLong();
-          if (loggedDrops != null && loggedDrops.contains(deletedFileId)) {
-            readCache.deleteFile(deletedFileId, writeCache, txEndLsn);
-          } else {
-            readCache.deleteFile(deletedFileId, writeCache);
-          }
+          readCache.deleteFile(deletedFileId, writeCache);
         }
 
         for (final var fileChangesEntry : fileChanges.long2ObjectEntrySet()) {
@@ -1516,13 +1457,11 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
             // readCache.addFile call would throw "File with id ... already exists" from
             // DirectMemoryOnlyDiskCache.addFile.
             if (!fileChanges.eagerlyInstalledInCache) {
-              if (writeCache.supportsIdentityRecovery()) {
-                readCache.addFile(fileChanges.fileName,
-                    newFileNamesId.getLong(fileChanges.fileName), writeCache, nonDurable, txEndLsn);
-              } else {
-                readCache.addFile(fileChanges.fileName,
-                    newFileNamesId.getLong(fileChanges.fileName), writeCache, nonDurable);
-              }
+              readCache.addFile(
+                  fileChanges.fileName,
+                  newFileNamesId.getLong(fileChanges.fileName),
+                  writeCache,
+                  nonDurable);
             }
           }
 
@@ -1863,6 +1802,118 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   @Override
   public void deactivate() {
     active = false;
+  }
+
+  @Override
+  public void registerCommitResult(long fileId, @Nonnull CommitResultCallback callback) {
+    if (!active || operationCommitTs == -1) {
+      throw new IllegalStateException("Commit result requires an active admitted write operation");
+    }
+    fileId = checkFileIdCompatibility(fileId, storageId);
+    Objects.requireNonNull(callback);
+    if (commitResultCallbacks == null) {
+      commitResultCallbacks = new LinkedHashMap<>();
+    }
+    if (commitResultCallbacks.putIfAbsent(fileId, callback) != null) {
+      throw new IllegalStateException("Commit result already registered for file " + fileId);
+    }
+  }
+
+  private void recordFileLifecycle(long id) {
+    if (lifecycleFileIds == null) {
+      lifecycleFileIds = new LongLinkedOpenHashSet();
+    }
+    lifecycleFileIds.add(id);
+  }
+
+  @Override
+  public void beginBTreeFileLifecycle(BTreeFileStates.Registry registry) {
+    if (lifecycleFileIds != null) {
+      for (var ids = lifecycleFileIds.iterator(); ids.hasNext();) {
+        long id = ids.nextLong();
+        var changes = fileChanges.get(id);
+        if (changes != null && changes.isNew) {
+          registry.beginCreate(this, id);
+        }
+      }
+    }
+  }
+
+  @Override
+  public void finishBTreeFileLifecycle(BTreeFileStates.Registry registry, CommitResult result) {
+    if (lifecycleFileIds == null) {
+      return;
+    }
+    if (result == CommitResult.IN_DOUBT) {
+      invalidateBTreeFileLifecycle(registry);
+      return;
+    }
+    for (var ids = lifecycleFileIds.iterator(); ids.hasNext();) {
+      long id = ids.nextLong();
+      var changes = fileChanges.get(id);
+      if (deletedFiles.contains(id)) {
+        if (result == CommitResult.APPLIED) {
+          registry.deleted(id);
+        }
+      } else if (changes == null || changes.isNew) {
+        registry.finishCreate(this, id, result == CommitResult.APPLIED && changes != null);
+      } else if (result == CommitResult.APPLIED) {
+        registry.readded(id);
+      }
+    }
+    lifecycleFileIds = null;
+  }
+
+  @Override
+  public void invalidateBTreeFileLifecycle(BTreeFileStates.Registry registry) {
+    if (lifecycleFileIds != null) {
+      // Do not allocate an iterator here. Invalidation also handles allocation failures.
+      while (!lifecycleFileIds.isEmpty()) {
+        long id = lifecycleFileIds.firstLong();
+        registry.invalidate(id);
+        try {
+          lifecycleFileIds.removeFirstLong();
+        } catch (OutOfMemoryError ignored) {
+          // The set removes the ID before attempting to shrink its backing arrays.
+        }
+      }
+      lifecycleFileIds = null;
+    }
+  }
+
+  @Override
+  public void publishCommitResult(CommitResult result) {
+    var callbacks = commitResultCallbacks;
+    if (callbacks == null) {
+      return;
+    }
+
+    // Detach before invoking any callback. Rollback skips commitChanges and needs deactivation.
+    commitResultCallbacks = null;
+    deactivate();
+    for (var entry : callbacks.entrySet()) {
+      long fileId = entry.getKey();
+      try {
+        entry.getValue().accept(fileId, result);
+      } catch (Throwable failure) {
+        reportCallbackFailure(fileId, result, failure);
+      }
+    }
+  }
+
+  @SuppressWarnings("SystemOut") // Report even if the logging backend fails.
+  private void reportCallbackFailure(long fileId, CommitResult result, Throwable failure) {
+    try {
+      LogManager.instance().error(AtomicOperationBinaryTracking.class,
+          "Commit result callback failed for file %d (%s)", failure, fileId, result);
+    } catch (Throwable loggingFailure) {
+      try {
+        System.err.println("Commit result callback failed for file " + fileId + " (" + result
+            + "): " + failure.getClass().getName());
+      } catch (Throwable fallbackFailure) {
+        // Reporting must not interrupt delivery or replace the commit failure.
+      }
+    }
   }
 
   @Override

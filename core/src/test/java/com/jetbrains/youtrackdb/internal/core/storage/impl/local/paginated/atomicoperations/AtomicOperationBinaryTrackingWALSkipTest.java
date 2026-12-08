@@ -320,7 +320,7 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
   }
 
   /**
-   * Only the final durable drop logs a deletion and receives the exact unit end position.
+   * Only the final durable drop logs a deletion and reaches the read cache.
    */
   @Test
   public void deleteDurableFileProducesWALRecord() throws IOException {
@@ -349,9 +349,8 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
         .isEqualTo(existingFileId);
     assertThat(loggedRecords.getLast()).isInstanceOf(AtomicUnitEndRecord.class);
     assertThat(endLsn).isEqualTo(loggedRecords.getLast().getLsn());
-    verify(readCache).deleteFile(existingFileId, writeCache, endLsn);
-    verify(readCache, never()).deleteFile(existingFileId, writeCache);
-    verify(readCache, never()).deleteFile(eq(reused), eq(writeCache), any());
+    verify(readCache).deleteFile(existingFileId, writeCache);
+    verify(readCache, never()).deleteFile(reused, writeCache);
   }
 
   /** Cancelling a new durable file never sends a file deletion to the read cache at commit. */
@@ -359,26 +358,21 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
   public void createAndCancelDurableFileDoesNotDeleteFromCacheAtCommit() throws IOException {
     var op = createOperationWithWAL();
     long fileId = composeFileId(12, STORAGE_ID);
-    when(writeCache.bookFileIdWithOwnership("cancelled.dat", null, false))
-        .thenReturn(new WriteCache.FileBooking(fileId, () -> {
-        }));
+    when(writeCache.bookFileId("cancelled.dat")).thenReturn(fileId);
     assertThat(op.addFile("cancelled.dat", false)).isEqualTo(fileId);
     op.deleteFile(fileId);
 
     op.commitChanges(42L, wal);
 
     verify(readCache, never()).deleteFile(eq(fileId), any());
-    verify(readCache, never()).deleteFile(eq(fileId), any(), any());
   }
 
   @Test
-  public void repeatedCancellationKeepsLoggedEagerDeleteWithoutDispatchingHide()
+  public void repeatedCancellationKeepsLoggedEagerDelete()
       throws IOException {
     var op = createOperationWithWAL();
     long fileId = composeFileId(12, STORAGE_ID);
-    when(writeCache.bookFileIdWithOwnership("cancelled.dat", null, false))
-        .thenReturn(new WriteCache.FileBooking(fileId, () -> {
-        }));
+    when(writeCache.bookFileId("cancelled.dat")).thenReturn(fileId);
     assertThat(op.addFile("cancelled.dat", false)).isEqualTo(fileId);
     op.deleteFile(fileId);
     op.deleteFile(fileId);
@@ -389,7 +383,6 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
         .map(FileDeletedWALRecord.class::cast).map(FileDeletedWALRecord::getFileId).toList())
         .containsExactly(fileId);
     verify(readCache).deleteFile(fileId, writeCache);
-    verify(readCache, never()).deleteFile(eq(fileId), any(), any());
   }
 
   /**
@@ -806,9 +799,7 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
   public void unusedAllocationDoesNotEmitRecord() throws IOException {
     var op = createOperationWithWAL();
     long fileId = composeFileId(60, STORAGE_ID);
-    when(writeCache.bookFileIdWithOwnership("unused.dat", null, false))
-        .thenReturn(new WriteCache.FileBooking(fileId, () -> {
-        }));
+    when(writeCache.bookFileId("unused.dat")).thenReturn(fileId);
     op.addFile("unused.dat");
     op.allocatePageForWrite(fileId, 0);
 
@@ -891,9 +882,7 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
       throws IOException {
     long nextInternalId = fileIdCounter.getAndIncrement();
     long fullFileId = composeFileId(nextInternalId, STORAGE_ID);
-    when(writeCache.bookFileIdWithOwnership(fileName, null, false))
-        .thenReturn(new WriteCache.FileBooking(fullFileId, () -> {
-        }));
+    when(writeCache.bookFileId(fileName)).thenReturn(fullFileId);
 
     long fileId = op.addFile(fileName, nonDurable);
 

@@ -103,6 +103,17 @@ public final class AtomicOperationTestBridge {
         hook == null ? null : hook::pause);
   }
 
+  /** Returns the private registration holder without calling an operation method. */
+  static Object commitResultRegistrations(AtomicOperation operation) {
+    try {
+      var field = AtomicOperationBinaryTracking.class.getDeclaredField("commitResultCallbacks");
+      field.setAccessible(true);
+      return field.get(operation);
+    } catch (ReflectiveOperationException e) {
+      throw new AssertionError("Cannot inspect commit result registrations", e);
+    }
+  }
+
   /** Forces this operation to use the fallback protocol and its page-apply hook. */
   public static void forceEpochApply(final AtomicOperation operation) {
     ((AtomicOperationBinaryTracking) operation).setForceEpochApplyForTesting(true);

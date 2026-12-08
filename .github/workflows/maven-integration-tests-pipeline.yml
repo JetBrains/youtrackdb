@@ -1,20 +1,17 @@
 name: Java CI/CD Integration Tests Pipeline
 on:
   workflow_dispatch:
-  push:
-    branches: [ "develop" ]
+    inputs:
+      merge_to_main:
+        description: Move main to the tested commit after all tests pass.
+        type: boolean
+        default: false
   schedule:
     # Run at 2 AM CET (1 AM UTC)
     - cron: '0 1 * * *'
 
-# Concurrency policy is trigger-dependent:
-#   - push / schedule: cancel-in-progress=false. A new run does NOT kill the
-#     running build; it becomes "pending" and starts only after the current
-#     build finishes. GitHub keeps at most one pending run per group, so a
-#     burst of pushes collapses to the latest commit — the queued run checks
-#     out the develop tip, so it always tests the last change.
-#   - workflow_dispatch: cancel-in-progress=true. A manual trigger cancels the
-#     in-progress (and any pending) run and starts immediately.
+# A scheduled run waits for the current run. GitHub queues at most one run per group.
+# A manual start cancels the current and queued runs in its group.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
@@ -31,16 +28,20 @@ jobs:
     # Define outputs so the next job can read them
     outputs:
       should_run: ${{ steps.check.outputs.should_run }}
-      # Range boundaries for the YouTrack fixed-notifier: the SHA this run
-      # tested/deployed, and the SHA of the last successful push or scheduled run.
-      current_sha: ${{ steps.check.outputs.current_sha }}
+      # Start of the YouTrack notification range: the last successful push or scheduled run.
       last_success_sha: ${{ steps.check.outputs.last_success_sha }}
     steps:
+      - name: Require the develop branch
+        shell: bash
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/develop ]; then
+            echo "::error::The nightly workflow must start from the develop branch."
+            exit 1
+          fi
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'develop' }}
-          # We only need the tip (depth 1) to get the current SHA. Very fast.
+          ref: ${{ github.sha }}
           fetch-depth: 1
       - name: Check against last successful run
         id: check
@@ -58,9 +59,8 @@ jobs:
           # 2. Get the current commit SHA (on develop)
           CURRENT_SHA=$(git rev-parse HEAD)
 
-          # 3. Find the latest successful push or scheduled run on develop. Both
-          # tested and deployed; a manual dispatch can succeed without notifying
-          # YouTrack, so it must not become the skip or notification boundary.
+          # 3. Find the latest successful scheduled run or historical push run on develop.
+          # Manual runs never set the starting point for skipping tests or updating YouTrack.
           # Filter by event on the server: --limit applies before client-side jq.
           PUSH_SUCCESS=$(gh run list --branch develop \
             --workflow "Java CI/CD Integration Tests Pipeline" \
@@ -74,9 +74,7 @@ jobs:
           echo "Current SHA: $CURRENT_SHA"
           echo "Last Success SHA: $LAST_SUCCESS_SHA"
 
-          # Expose both SHAs so the post-deploy update-youtrack job can
-          # diff the commit range since the last successful push or schedule.
-          echo "current_sha=$CURRENT_SHA" >> $GITHUB_OUTPUT
+          # Expose the range start. The post-deploy job uses the tested event SHA as the end.
           echo "last_success_sha=$LAST_SUCCESS_SHA" >> $GITHUB_OUTPUT
 
           # 4. Compare
@@ -111,21 +109,18 @@ jobs:
             required_report_kinds: 'surefire,failsafe'
             java_arch: x64
           - arch: arm
-            # Supplied hosted ARM runner. It runs the light test build: clean
-            # package with unit tests only, no failsafe integration-test/verify
-            # phase. The Docker image build is bound to the package phase, so it
-            # still produces the arm64 image without running integration tests.
+            # This leg runs unit tests and builds the arm64 Docker image.
+            # The integration job below runs Failsafe separately.
             runs_on: ubuntu-24.04-8-cores-arm64-public
             maven_goals: 'clean package'
-            mvn_opts: '-Dmaven.test.failure.ignore=true -P ci-integration-tests -P docker-images -Ddocker.platforms=linux/arm64/v8'
-            # The ARM leg never reaches integration tests, so it requires unit test reports only.
+            mvn_opts: '-Dmaven.test.failure.ignore=true -Dyoutrackdb.storage.callFsync=false -P ci-integration-tests -P docker-images -Ddocker.platforms=linux/arm64/v8'
             required_report_kinds: 'surefire'
             java_arch: aarch64
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'develop' }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Set up JDK ${{ matrix.java }}
@@ -151,11 +146,8 @@ jobs:
         # the test-linux diagnostics upload in maven-pipeline.yml): always() still makes the
         # upload ELIGIBLE after the job timeout, and the upload is ordered before the heavy
         # publish step so it is LIKELY to finish — but on this job that remains best-effort
-        # inside GitHub's roughly five minutes of forced-termination time, because only a
-        # step-level timeout removes that time box. That is the trade accepted here: a
-        # best-effort upload on a 600-minute nightly, versus a step cap that could kill runs
-        # which legitimately need more than 360 minutes. The small-cache job in
-        # maven-pipeline.yml keeps its step timeout because 105 is comfortably in range.
+        # within GitHub's roughly five minutes of forced termination after the 360-minute
+        # job limit. The small-cache job in maven-pipeline.yml has a 105-minute step limit.
         run: ./mvnw -s .github/workflows/settings.xml ${{ matrix.maven_goals }} -B ${{ matrix.mvn_opts }}
         env:
           MAVEN_MIRROR_USERNAME: ${{ secrets.MAVEN_MIRROR_USERNAME }}
@@ -279,7 +271,7 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || 'develop' }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Set up JDK ${{ matrix.java }}
@@ -297,12 +289,14 @@ jobs:
         with:
           python-version: '3.11'
 
-      # Windows uses memory storage to stay within the 6-hour hosted job limit.
-      # Linux keeps disk-storage coverage.
+      # The disk-mode user property also activates the server module's ci profile.
       - name: Run Maven Test
         id: tests
         shell: bash
-        run: ./mvnw -s .github/workflows/settings.xml clean package -B -Dmaven.test.failure.ignore=true
+        run: >-
+          ./mvnw -s .github/workflows/settings.xml clean package -B
+          -Dyoutrackdb.test.env=ci -Dyoutrackdb.storage.callFsync=false
+          -Dmaven.test.failure.ignore=true
         env:
           MAVEN_MIRROR_USERNAME: ${{ secrets.MAVEN_MIRROR_USERNAME }}
           MAVEN_MIRROR_PASSWORD: ${{ secrets.MAVEN_MIRROR_PASSWORD }}
@@ -359,10 +353,121 @@ jobs:
           check_run_annotations: none
           check_name: Integration Tests Results (Windows x64, JDK ${{ matrix.java }} - ${{ matrix.distribution }})
 
+  integration-arm-windows:
+    name: Integration tests (${{ matrix.platform }}, JDK ${{ matrix.java }}, shard ${{ matrix.shard }})
+    needs: check-changes
+    if: needs.check-changes.outputs.should_run == 'true'
+    runs-on: ${{ matrix.runs_on }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ 'Linux Arm', 'Windows x64' ]
+        java: [ '21', '25' ]
+        shard: [ 1, 2, 3 ]
+        include:
+          - platform: Linux Arm
+            runs_on: ubuntu-24.04-8-cores-arm64-public
+            java_arch: aarch64
+          - platform: Windows x64
+            runs_on: windows-latest-8-cores-x64-public
+            java_arch: x64
+    steps:
+      - name: Checkout Source Code
+        uses: actions/checkout@v7
+        timeout-minutes: 10
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Set up JDK ${{ matrix.java }}
+        uses: actions/setup-java@v6
+        timeout-minutes: 10
+        with:
+          java-version: ${{ matrix.java }}
+          distribution: temurin
+          architecture: ${{ matrix.java_arch }}
+          overwrite-settings: false
+
+      - name: Set up Python
+        id: python
+        uses: actions/setup-python@v7
+        timeout-minutes: 10
+        with:
+          python-version: '3.11'
+
+      - name: Run and Gate Integration Tests
+        # A step timeout fails the job. The step limits total 335 minutes before post actions.
+        # Leave room under the 360-minute job cap for checkout cleanup and runner overhead.
+        timeout-minutes: 300
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          PYTHON: ${{ steps.python.outputs.python-path }}
+          SHARD_1: >-
+            com.jetbrains.youtrackdb.internal.core.storage.index.edgebtree.btree.BTreeTestIT,
+            com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLogIT
+          SHARD_2: >-
+            com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeTestIT,
+            com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBackupMTIT
+          MAVEN_MIRROR_USERNAME: ${{ secrets.MAVEN_MIRROR_USERNAME }}
+          MAVEN_MIRROR_PASSWORD: ${{ secrets.MAVEN_MIRROR_PASSWORD }}
+        run: |
+          shard_1=${SHARD_1// /}
+          shard_2=${SHARD_2// /}
+          maven_args=()
+          gate_args=()
+          case "$SHARD" in
+            1|2)
+              classes=$shard_1
+              if [[ "$SHARD" == 2 ]]; then
+                classes=$shard_2
+              fi
+              # Peer reactor modules do not contain these core classes.
+              maven_args+=("-Dit.test=$classes" -Dfailsafe.failIfNoSpecifiedTests=false)
+              gate_args+=(--expected-modules core --require-failsafe-classes "$classes")
+              ;;
+            3)
+              # Keep every module's Failsafe includes. Use a native absolute path for Java.
+              excludes=$(mktemp)
+              trap 'rm -f -- "$excludes"' EXIT
+              # An explicit exclusion file must also list Failsafe's default for nested classes.
+              printf '%s\n' '**/*$*' > "$excludes"
+              printf '%s\n' "$shard_1,$shard_2" | tr ',' '\n' | tr '.' '/' >> "$excludes"
+              if [[ "$RUNNER_OS" == Windows ]]; then
+                maven_args+=("-Dfailsafe.excludesFile=$(cygpath -am "$excludes")")
+              else
+                maven_args+=("-Dfailsafe.excludesFile=$excludes")
+              fi
+              ;;
+          esac
+          ./mvnw -s .github/workflows/settings.xml clean verify -B -P ci-integration-tests \
+            -DskipUnitTests -Dyoutrackdb.storage.callFsync=false \
+            -Dmaven.test.failure.ignore=true "${maven_args[@]}"
+          "$PYTHON" .github/scripts/test-failure-gate.py --root . --require failsafe "${gate_args[@]}"
+
+      - name: Upload Integration Test Reports and Diagnostics
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: integration-${{ matrix.platform }}-jdk${{ matrix.java }}-shard${{ matrix.shard }}-attempt${{ github.run_attempt }}
+          path: |
+            **/target/deadlock-report.txt
+            **/target/failsafe-reports/TEST-*.xml
+            **/target/failsafe-reports/*.dumpstream
+            **/target/failsafe-reports/*.dump
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # Fails without updating main if current develop history lacks the tested commit.
   merge-to-main:
-    name: Merge develop into main
-    needs: [ test-linux, test-windows ]
-    if: success() && github.event_name != 'workflow_dispatch'
+    name: Fast-forward main to the tested commit
+    needs: [ test-linux, test-windows, integration-arm-windows ]
+    if: >-
+      success() && (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.merge_to_main))
     runs-on: ubuntu-latest-8-cores-x64-public
     # Every GitHub operation here authenticates with the minted App token
     # (checkout + persisted push credential); no step uses GITHUB_TOKEN, so the
@@ -385,12 +490,9 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          ref: 'main'
+          ref: refs/heads/main
           fetch-depth: 0
-          # Short-lived GitHub App installation token replaces the previous PAT.
-          # persist-credentials defaults to true, so the later git push origin main
-          # reuses this credential; an App-authored push to protected main also
-          # fires downstream push-triggered workflows (a GITHUB_TOKEN push would not).
+          # Checkout saves the App token for the push. The App push can start other workflows.
           token: ${{ steps.app-token.outputs.token }}
 
       - name: Configure Git
@@ -398,37 +500,38 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Verify branches are aligned for fast-forward
+      - name: Verify history and fast-forward main
+        shell: bash
+        env:
+          TESTED_SHA: ${{ github.sha }}
         run: |
-          git fetch origin develop
+          git fetch --no-tags origin refs/heads/develop
 
-          # Check if main is an ancestor of develop (required for fast-forward)
-          if ! git merge-base --is-ancestor origin/main origin/develop; then
-            echo "ERROR: main branch contains commits not present in develop."
-            echo "Fast-forward merge is not possible. Branches have diverged."
-            echo ""
-            echo "Commits in main not in develop:"
-            git log origin/develop..origin/main --oneline
+          if ! git merge-base --is-ancestor HEAD FETCH_HEAD; then
+            echo "::error::Current develop history does not contain main."
             exit 1
           fi
+          if ! git merge-base --is-ancestor "$TESTED_SHA" FETCH_HEAD; then
+            echo "::error::Current develop history does not contain the tested commit."
+            exit 1
+          fi
+          if git merge-base --is-ancestor "$TESTED_SHA" HEAD; then
+            echo "Main already contains the tested commit. No update needed."
+            exit 0
+          fi
 
-          echo "Verification passed: main is an ancestor of develop, fast-forward is possible."
-
-      - name: Merge develop into main (fast-forward only)
-        run: |
-          git merge origin/develop --ff-only
-          git push origin main
+          git merge --ff-only "$TESTED_SHA"
+          git push origin "$TESTED_SHA:refs/heads/main"
 
   # ------------------------------------------------------------------
   # JOB: DEPLOY
-  # Publishes artifacts to Maven Central, gated on the integration
-  # tests passing. Runs on develop pushes, the nightly schedule, and
-  # manual dispatch. Parallel to merge-to-main; both
-  # depend on test-linux + test-windows. Uses JDK 21.
+  # Publishes artifacts to Maven Central after every test job passes.
+  # Fails without publishing if current develop history lacks the tested commit.
+  # Runs on the nightly schedule and on manual starts. Uses JDK 21.
   # ------------------------------------------------------------------
   deploy:
     name: Deploy Artifacts
-    needs: [ test-linux, test-windows ]
+    needs: [ test-linux, test-windows, integration-arm-windows ]
     if: success()
     runs-on: ubuntu-latest-8-cores-x64-public
     # The timestamped coordinate is the uniquely addressable artifact just
@@ -439,10 +542,8 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          # Always publish develop. A workflow_dispatch run must not be able to
-          # publish an arbitrary branch or tag to Maven Central under the
-          # project's coordinates, so the ref is pinned regardless of trigger.
-          ref: 'develop'
+          ref: ${{ github.sha }}
+          fetch-depth: 0
 
       - name: Set Short SHA and Timestamp
         id: vars
@@ -457,6 +558,18 @@ jobs:
           distribution: 'temurin'
           cache: 'maven'
           overwrite-settings: false
+
+      - name: Verify the tested commit is in develop
+        shell: bash
+        env:
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          git fetch --no-tags origin refs/heads/develop
+          if ! git merge-base --is-ancestor "$TESTED_SHA" FETCH_HEAD; then
+            echo "::error::Current develop history does not contain the tested commit."
+            exit 1
+          fi
+
       - name: Maven deploy
         #1. Deploy to Maven Central as -dev-SNAPSHOT
         #2. Deploy to Maven Central with -TIMESTAMP-SHA-dev-SNAPSHOT suffix (sortable by date)
@@ -491,10 +604,9 @@ jobs:
   # Fixed state. Issues already in a resolved state are skipped, so a
   # Verified/Closed issue is never re-opened and re-runs are idempotent.
   #
-  # Push and schedule only: a manual workflow_dispatch may test an arbitrary
-  # branch while publishing develop, so it must not mutate the issue tracker.
+  # Scheduled runs update issues. Manual runs do not update issues.
   # Skipped entirely when no prior successful push or scheduled run exists,
-  # and when the current commit equals that last successful run's SHA.
+  # and when the tested event commit equals that last successful run's SHA.
   #
   # A failure here does NOT fire the build-failure siren and does NOT
   # dispatch the CI Fix Agent (a sync failure is operational — token /
@@ -510,7 +622,7 @@ jobs:
       success() &&
       (github.event_name == 'push' || github.event_name == 'schedule') &&
       needs.check-changes.outputs.last_success_sha != '' &&
-      needs.check-changes.outputs.last_success_sha != needs.check-changes.outputs.current_sha
+      needs.check-changes.outputs.last_success_sha != github.sha
     runs-on: ubuntu-latest-8-cores-x64-public
     # Least privilege: the only write target is YouTrack (via YOUTRACK_TOKEN).
     # checkout needs read access to clone the range; nothing here uses the
@@ -521,10 +633,9 @@ jobs:
       - name: Checkout Source Code
         uses: actions/checkout@v7
         with:
-          # Pin to the exact commit this run deployed so the range end
-          # matches the published artifact, and fetch full history so the
-          # last-success SHA is reachable for the git-log diff.
-          ref: ${{ needs.check-changes.outputs.current_sha }}
+          # Use the same event commit as deploy and fetch full history
+          # so the last successful commit is reachable for the range diff.
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - name: Mark fixed issues in YouTrack
@@ -534,7 +645,7 @@ jobs:
           # run: shell, so a value can never be expanded as shell syntax (the
           # GitHub-recommended pattern for untrusted-or-derived expansions).
           FROM_SHA: ${{ needs.check-changes.outputs.last_success_sha }}
-          TO_SHA: ${{ needs.check-changes.outputs.current_sha }}
+          TO_SHA: ${{ github.sha }}
           DEPLOYED_VERSION: ${{ needs.deploy.outputs.version }}
         run: |
           python3 .github/scripts/youtrack-fixed-notifier.py \
@@ -544,13 +655,14 @@ jobs:
 
   notify-failure:
     name: Notify build failure on Zulip
-    needs: [ test-linux, test-windows, merge-to-main, deploy ]
+    needs: [ test-linux, test-windows, integration-arm-windows, merge-to-main, deploy ]
     if: >-
       always() &&
       github.event_name != 'workflow_dispatch' &&
       (
         needs.test-linux.result == 'failure' ||
         needs.test-windows.result == 'failure' ||
+        needs.integration-arm-windows.result == 'failure' ||
         needs.merge-to-main.result == 'failure' ||
         needs.deploy.result == 'failure'
       )
@@ -581,8 +693,7 @@ jobs:
     # transition rejected — not a code/test regression, so we page at low
     # severity (:warning:) and never dispatch the CI Fix Agent. always()
     # is required so this job still runs after its dependency failed;
-    # update-youtrack only runs on push or schedule, so its result is
-    # 'skipped' on dispatch (or when the range guard excludes the job).
+    # update-youtrack skips manual runs and runs without a new commit range.
     if: always() && needs.update-youtrack.result == 'failure'
     runs-on: ubuntu-latest-8-cores-x64-public
     permissions: {}
@@ -609,13 +720,10 @@ jobs:
     # now eligible on the nightly schedule, so a successful scheduled deploy
     # may fire the fixed signal when the previous run failed. If a needed job
     # is skipped, GitHub skips this job despite the success() condition.
-    needs: [ test-linux, test-windows, merge-to-main, deploy ]
+    needs: [ test-linux, test-windows, integration-arm-windows, merge-to-main, deploy ]
     if: success() && github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest-8-cores-x64-public
     steps:
-      - name: Checkout Source Code
-        uses: actions/checkout@v7
-
       - name: Get Previous Run Status
         id: previous_run
         env:

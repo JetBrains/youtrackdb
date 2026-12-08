@@ -2,17 +2,17 @@
 
 [![License](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0) [![official JetBrains project](https://jb.gg/badges/official.svg)](https://confluence.jetbrains.com/display/ALL/JetBrains+on+GitHub)</br>
 [![Bluesky](https://img.shields.io/badge/Bluesky-0285FF?style=for-the-badge&logo=Bluesky&logoColor=white)](https://bsky.app/profile/youtrackdb.io)
-[![Zulip](https://img.shields.io/badge/Zulip-50ADFF?style=for-the-badge&logo=Zulip&logoColor=white)](https://youtrackdb.zulipchat.com/)
+[![GitHub Discussions](https://img.shields.io/badge/GitHub%20Discussions-181717?style=for-the-badge&logo=github&logoColor=white)](https://github.com/JetBrains/youtrackdb/discussions)
 [![Medium](https://img.shields.io/badge/Medium-12100E?style=for-the-badge&logo=medium&logoColor=white)](https://medium.com/@youtrackdb)
 [![Reddit](https://img.shields.io/badge/Reddit-%23FF4500.svg?style=for-the-badge&logo=Reddit&logoColor=white)](https://www.reddit.com/r/youtrackdb/)<br/>
 
 ------
 [Issue tracker](https://youtrack.jetbrains.com/issues/YTDB) | [Getting started](docs/getting-started.md) | [Documentation](docs/README.md) | [Daily LDBC benchmarks](https://bench.youtrackdb.io/)
 
-### Join our Zulip community!
+### Join our community on GitHub Discussions!
 
-If you are interested in YouTrackDB, consider joining our [Zulip](https://youtrackdb.zulipchat.com/)
-community.
+If you are interested in YouTrackDB, consider joining our community on
+[GitHub Discussions](https://github.com/JetBrains/youtrackdb/discussions).
 Tell us about exciting applications you are building, ask for help, or just chat with friends 😃
 
 ### What is YouTrackDB?
@@ -32,7 +32,7 @@ YouTrackDB's key features are:
    reads, non-repeatable reads, and phantom reads.
 4. **Implementation of TinkerPop API and [Gremlin query language](https://tinkerpop.apache.org/)**:
    You can use both Gremlin query language for your queries and TinkerPop API out of the box. 
-   Support of `GQL` with seamless integration with `Gremlin` is [in progress](https://youtrackdb.zulipchat.com/#narrow/channel/511446-dev/topic/GQL.20.20implementation/with/567918479).
+   Support of `GQL` with seamless integration with `Gremlin` is in progress.
    For maximum query performance, we suggest using [YQL](docs/yql/YQL-Introduction.md) for initial
    data prefetching.
 5. **[YQL](docs/yql/YQL-Introduction.md) (YouTrackDB Query Language)**: A SQL-based query language

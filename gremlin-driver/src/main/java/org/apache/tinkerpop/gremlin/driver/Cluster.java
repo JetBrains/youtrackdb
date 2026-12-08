@@ -45,6 +45,7 @@ import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.lang.ref.WeakReference;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -172,8 +173,14 @@ public final class Cluster {
     }
 
     public static Builder build(final File configurationFile) throws FileNotFoundException {
-        final Settings settings = Settings.read(new FileInputStream(configurationFile));
-        return getBuilderFromSettings(settings);
+        try (final InputStream stream = new FileInputStream(configurationFile)) {
+            final Settings settings = Settings.read(stream);
+            return getBuilderFromSettings(settings);
+        } catch (final FileNotFoundException e) {
+            throw e;
+        } catch (final IOException e) {
+            throw new UncheckedIOException("Could not close cluster configuration file: " + configurationFile, e);
+        }
     }
 
     public static Builder build(final Configuration configuration) {

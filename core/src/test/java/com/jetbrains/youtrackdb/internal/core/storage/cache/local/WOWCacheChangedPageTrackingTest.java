@@ -372,8 +372,8 @@ public class WOWCacheChangedPageTrackingTest {
       setField(cache, "fileIdGen", new Random(seed));
       String name = "unknown" + seed + ".tst";
       Path path = cache.getRootDirectory().resolve("unknown" + seed + "_" + internal + ".tst");
-      // A complete physical page follows the file header. Opening must not truncate this fixture.
-      byte[] content = new byte[File.HEADER_SIZE + pageSize];
+      // The fixture contains one complete page. Opening must not truncate it.
+      byte[] content = new byte[pageSize];
       new Random(seed).nextBytes(content);
       Files.write(path, content);
       long file = cache.externalFileId(internal);
@@ -503,7 +503,7 @@ public class WOWCacheChangedPageTrackingTest {
       internal = cache.internalFileId(file);
       int dot = name.lastIndexOf('.');
       Files.write(cache.getRootDirectory().resolve(name.substring(0, dot) + "_" + internal
-          + name.substring(dot)), new byte[File.HEADER_SIZE + pageSize]);
+          + name.substring(dot)), new byte[pageSize]);
       var seal = seedTrustedGenerations(file);
       var names = Map.copyOf((Map<?, ?>) field(cache, "nameIdMap"));
       var ids = Map.copyOf((Map<?, ?>) field(cache, "idNameMap"));
@@ -536,7 +536,7 @@ public class WOWCacheChangedPageTrackingTest {
       long original = cache.bookFileId(name);
       int internal = cache.internalFileId(original);
       var physical = cache.getRootDirectory().resolve("retake" + event + "_" + internal + ".tst");
-      Files.write(physical, new byte[File.HEADER_SIZE + pageSize]);
+      Files.write(physical, new byte[pageSize]);
       var observed = spy(tracker);
       setField(cache, "changedPageTracker", observed);
       var worker = Executors.newSingleThreadExecutor();
@@ -649,31 +649,6 @@ public class WOWCacheChangedPageTrackingTest {
       cache.loadRegisteredFiles();
       cache.deleteFile(file);
     }
-  }
-
-  /** Layout 28 ignores map-backed handles even when log open fails, then retries cleanly. */
-  @Test
-  public void layout28FailedLogOpenIgnoresMapHandlesAndRetries() throws Exception {
-    var file = cache.addFile("partial.tst");
-    cache.close();
-    cache.setStorageFormat(
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_28);
-    var log = spy(new DoubleWriteLogNoOP());
-    org.mockito.Mockito.doThrow(new IOException("double-write log open failed"))
-        .when(log).open(org.mockito.ArgumentMatchers.anyString(),
-            org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(), anyInt());
-    setField(cache, "doubleWriteLog", log);
-    try {
-      assertThrows(IOException.class, cache::loadRegisteredFiles);
-      var handles = (ClosableLinkedContainer<Long, File>) field(cache, "files");
-      assertNull(handles.get(file));
-      cache.close();
-      assertTrue(cache.logicalFiles().inventory().isEmpty());
-    } finally {
-      setField(cache, "doubleWriteLog", new DoubleWriteLogNoOP());
-      cache.loadRegisteredFiles();
-    }
-    assertTrue(cache.files().isEmpty());
   }
 
   /** Real registry loading opens handles before a double-write log open failure. */
@@ -2035,7 +2010,7 @@ public class WOWCacheChangedPageTrackingTest {
       int dot = name.lastIndexOf('.');
       Files.write(cache.getRootDirectory().resolve(name.substring(0, dot) + "_"
           + cache.internalFileId(file) + name.substring(dot)),
-          new byte[File.HEADER_SIZE + pageSize]);
+          new byte[pageSize]);
     } else if (event == 3 || event == 4) {
       cache.addFile(name, file);
       if (event == 3) {
@@ -2192,7 +2167,7 @@ public class WOWCacheChangedPageTrackingTest {
               if (adoption) {
                 long file = wow.bookFileId("adopted.tst");
                 Files.write(wow.getRootDirectory().resolve("adopted_"
-                    + wow.internalFileId(file) + ".tst"), new byte[File.HEADER_SIZE + pageSize]);
+                    + wow.internalFileId(file) + ".tst"), new byte[pageSize]);
                 assertEquals(file, op.loadFile("adopted.tst"));
                 assertTrue(!Files.exists(authority) || Files.size(authority) == 0);
               } else {

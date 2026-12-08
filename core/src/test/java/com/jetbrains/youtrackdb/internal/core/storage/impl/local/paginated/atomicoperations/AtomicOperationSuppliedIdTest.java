@@ -16,8 +16,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
-import static org.mockito.Mockito.doNothing;
-import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -36,16 +35,9 @@ import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
-import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogNoOP;
-import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AtomicOperationIdGen;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
@@ -62,7 +54,6 @@ import java.nio.file.Files;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import org.junit.After;
@@ -112,16 +103,101 @@ public class AtomicOperationSuppliedIdTest {
   }
 
   private AtomicOperationBinaryTracking operation(ReadCache readCache, WriteCache writeCache) {
-    var op = newOperation(readCache, writeCache);
+    var op = new AtomicOperationBinaryTracking(storage, readCache, writeCache, wal, 1,
+        new AtomicOperationsSnapshot(0, 100, new LongOpenHashSet(), 0),
+        new ConcurrentSkipListMap<>(), new ConcurrentSkipListMap<>(), new AtomicLong(),
+        new ConcurrentSkipListMap<>(), new ConcurrentSkipListMap<>(), new AtomicLong());
     op.startToApplyOperations(42);
     return op;
   }
 
-  private AtomicOperationBinaryTracking newOperation(ReadCache readCache, WriteCache writeCache) {
-    return new AtomicOperationBinaryTracking(storage, readCache, writeCache, wal, 1,
-        new AtomicOperationsSnapshot(0, 100, new LongOpenHashSet(), 0),
-        new ConcurrentSkipListMap<>(), new ConcurrentSkipListMap<>(), new AtomicLong(),
-        new ConcurrentSkipListMap<>(), new ConcurrentSkipListMap<>(), new AtomicLong());
+  /** Release failure wins in each phase without changing the real table or blocking freezer exit. */
+  @Test
+  public void componentReleaseFailureDrainsLocksAfterRollbackFailedApplyAndSuccessfulApply()
+      throws Exception {
+    for (var result : AtomicOperation.CommitResult.values()) {
+      var currentTable = spy(new AtomicOperationsTable(100, 0));
+      currentTable.startOperation(42, 7);
+      assertEquals(AtomicOperationStatus.IN_PROGRESS, tableStatus(currentTable, 42));
+      var manager = new AtomicOperationsManager(storage, currentTable);
+      var first = mock(StorageComponent.class);
+      var later = mock(StorageComponent.class);
+      when(first.getLockName()).thenReturn("first");
+      when(later.getLockName()).thenReturn("later");
+      when(first.isExclusiveOwner()).thenReturn(true);
+      when(later.isExclusiveOwner()).thenReturn(true);
+      var releaseFailure = new IllegalMonitorStateException("component release failed");
+      doThrow(releaseFailure).when(first).unlockExclusive();
+      var op = spy(operation(cache, cache));
+      manager.acquireExclusiveLockTillOperationComplete(op, first);
+      manager.acquireExclusiveLockTillOperationComplete(op, later);
+      var applyFailure = new IOException("apply failed");
+      if (result == AtomicOperation.CommitResult.IN_DOUBT) {
+        doThrow(applyFailure).when(op).commitChanges(42, wal);
+      }
+      var freezer = AtomicOperationsManager.class.getDeclaredField("writeOperationsFreezer");
+      freezer.setAccessible(true);
+      var freezerInstance = freezer.get(manager);
+      var count = freezerInstance.getClass().getDeclaredField("operationsCount");
+      count.setAccessible(true);
+      var active = (LongAdder) count.get(freezerInstance);
+      primeFreezer(manager);
+      assertEquals(1, active.sum());
+      Throwable inbound = result == AtomicOperation.CommitResult.ROLLED_BACK
+          ? new IOException("rollback") : null;
+      try {
+        assertSame(releaseFailure, assertThrows(IllegalMonitorStateException.class,
+            () -> manager.endAtomicOperation(op, inbound)));
+        assertEquals(0, releaseFailure.getSuppressed().length);
+        var expectedStatus = switch (result) {
+          case ROLLED_BACK -> AtomicOperationStatus.ROLLED_BACK;
+          case IN_DOUBT -> AtomicOperationStatus.IN_PROGRESS;
+          case APPLIED -> AtomicOperationStatus.PERSISTED;
+        };
+        assertEquals(result.name(), expectedStatus, tableStatus(currentTable, 42));
+        assertEquals(result == AtomicOperation.CommitResult.IN_DOUBT ? 7 : -1,
+            currentTable.getSegmentEarliestNotPersistedOperation());
+        var order = inOrder(op, currentTable, first, later);
+        if (result == AtomicOperation.CommitResult.ROLLED_BACK) {
+          verify(op, never()).commitChanges(42, wal);
+          order.verify(currentTable).rollbackOperation(42);
+        } else {
+          order.verify(op).commitChanges(42, wal);
+        }
+        order.verify(op).publishCommitResult(result);
+        if (result == AtomicOperation.CommitResult.APPLIED) {
+          order.verify(currentTable).commitOperation(42);
+          order.verify(currentTable).persistOperation(42);
+        } else {
+          verify(currentTable, never()).commitOperation(42);
+          verify(currentTable, never()).persistOperation(42);
+        }
+        order.verify(first).unlockExclusive();
+        order.verify(later).unlockExclusive();
+        assertFalse(op.lockedComponents().iterator().hasNext());
+        assertFalse(op.lockedObjects().iterator().hasNext());
+        verify(op, never()).deactivate();
+        assertEquals(0, active.sum());
+      } finally {
+        op.deactivate();
+      }
+    }
+  }
+
+  // Query the exact entry without attempting another state transition on it.
+  private static AtomicOperationStatus tableStatus(AtomicOperationsTable table, long timestamp)
+      throws ReflectiveOperationException {
+    var findRange = AtomicOperationsTable.class.getDeclaredMethod("findRange", long.class);
+    findRange.setAccessible(true);
+    var range = findRange.invoke(table, timestamp);
+    var indexOf = range.getClass().getDeclaredMethod("indexOf", long.class);
+    indexOf.setAccessible(true);
+    var get = range.getClass().getDeclaredMethod("get", int.class);
+    get.setAccessible(true);
+    var information = get.invoke(range, indexOf.invoke(range, timestamp));
+    var status = information.getClass().getDeclaredMethod("status");
+    status.setAccessible(true);
+    return (AtomicOperationStatus) status.invoke(information);
   }
 
   private void end(AtomicOperation op) throws IOException {
@@ -634,278 +710,6 @@ public class AtomicOperationSuppliedIdTest {
       assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
       pool.clear();
     }
-  }
-
-  // Rollback, cancellation, validation and partial apply all drain only owned unpublished state.
-  @Test
-  public void layout28FinalizationReleasesOnlyOwnedUnpublishedBookings() throws Exception {
-    var path = diskDirectory.getRoot().toPath();
-    var executor = Executors.newCachedThreadPool();
-    var pool = new ByteBufferPool(4096);
-    wal = spy(new MemoryWriteAheadLog());
-    org.mockito.Mockito.doReturn(new LogSequenceNumber(0, Integer.MAX_VALUE))
-        .when(wal).getFlushedLsn();
-    when(storage.getWALInstance()).thenReturn(wal);
-    var disk = new WOWCache(4096, false, pool, wal, new DoubleWriteLogNoOP(), 0, 10000,
-        100, path, "owned", new ClosableLinkedContainer<>(1024), 1,
-        ContextConfiguration.DOUBLE_WRITE_LOG_DEFAULT_NAME, ChecksumMode.StoreAndVerify,
-        null, null, false, executor);
-    var read = spy(new LockFreeReadCache(pool, 64L * 1024 * 1024, 4096));
-    try {
-      disk.setStorageFormat(StorageFormat.LAYOUT_28);
-      disk.loadRegisteredFiles();
-      disk.pauseBackgroundFlush();
-      for (int scenario = 0; scenario < 6; scenario++) {
-        var identity = new PageFileIdentity(PageFileRole.FREE_SPACE_MAP, 700 + scenario);
-        var name = PageFileNames.layout28(identity);
-        long expected = identity.internalId();
-        if (scenario == 1) {
-          disk.bookFileId(name, expected, false);
-        }
-        var op = operation(read, disk);
-        long id = op.addFile(name, expected, false, scenario == 1);
-        if (scenario == 0 || scenario == 1) {
-          op.rollbackInProgress();
-        } else if (scenario == 2 || scenario == 3) {
-          op.deleteFile(id);
-          if (scenario == 3) {
-            assertEquals(id, op.addFile(name, expected, false, false));
-            initStatePage(op, id);
-          }
-        } else if (scenario == 4) {
-          // Validation fails before cache application when creation exclusion is lost.
-          stateLock.exclusiveUnlock();
-        } else {
-          var second = new PageFileIdentity(PageFileRole.RECORD_DATA, 800);
-          var secondName = PageFileNames.layout28(second);
-          long secondId = op.addFile(secondName, second.internalId(), false, false);
-          initStatePage(op, id);
-          initStatePage(op, secondId);
-          var applied = new java.util.concurrent.atomic.AtomicInteger();
-          doAnswer(invocation -> {
-            if (applied.incrementAndGet() == 2) {
-              throw new IOException("partial apply");
-            }
-            return invocation.callRealMethod();
-          }).when(read).addFile(anyString(), anyLong(), eq(disk), anyBoolean(), any());
-          assertThrows(IOException.class, () -> end(op));
-          assertEquals(2, applied.get());
-          // Iteration order is not a contract. Exactly one published file survives.
-          assertTrue(disk.exists(id) != disk.exists(secondId));
-          assertEquals(disk.exists(secondId) ? Integer.valueOf(second.internalId()) : null,
-              disk.registeredFileId(secondName));
-          assertEquals(disk.exists(id) ? Integer.valueOf(identity.internalId()) : null,
-              disk.registeredFileId(name));
-          continue;
-        }
-        if (scenario == 4) {
-          try {
-            assertThrows(StorageException.class, () -> end(op));
-          } finally {
-            stateLock.exclusiveLock();
-          }
-        } else {
-          end(op);
-        }
-        boolean live = scenario == 3;
-        var pageFile = path.resolve(PageFileNames.layout28DiskName(identity));
-        assertEquals(scenario == 1 ? Integer.valueOf(-identity.internalId())
-            : live ? Integer.valueOf(identity.internalId()) : null, disk.registeredFileId(name));
-        assertFalse(Files.exists(pageFile));
-        if (live) {
-          disk.flush(id);
-          assertTrue(Files.exists(pageFile));
-        }
-      }
-    } finally {
-      read.deleteStorage(disk);
-      executor.shutdownNow();
-      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
-      pool.clear();
-    }
-  }
-
-  @Test
-  public void layout28ApplyFailureRetainsPrimaryWhenBookingReleaseFails() throws Exception {
-    assertLayout28ReleaseFailure(true);
-  }
-
-  @Test
-  public void layout28BookingReleaseFailureAfterApplyKeepsAppliedState() throws Exception {
-    assertLayout28ReleaseFailure(false);
-  }
-
-  private void assertLayout28ReleaseFailure(boolean failApply) throws Exception {
-    var executor = Executors.newCachedThreadPool();
-    var pool = new ByteBufferPool(4096);
-    wal = spy(new MemoryWriteAheadLog());
-    doReturn(new LogSequenceNumber(0, Integer.MAX_VALUE)).when(wal).getFlushedLsn();
-    // Hold back the memory WAL's inline persistence callback to observe COMMITTED distinctly.
-    doNothing().when(wal).addEventAt(any(), any());
-    when(storage.getWALInstance()).thenReturn(wal);
-    when(storage.getIdGen()).thenReturn(new AtomicOperationIdGen());
-    var operations = new AtomicOperationsTable(100, 0);
-    var manager = new AtomicOperationsManager(storage, operations);
-    when(storage.getAtomicOperationsManager()).thenReturn(manager);
-    var component = new StorageComponent(storage, "completion", ".dat", "completion", true) {
-    };
-    var disk = spy(new WOWCache(4096, false, pool, wal, new DoubleWriteLogNoOP(), 0, 10000,
-        100, diskDirectory.getRoot().toPath(), "completion", new ClosableLinkedContainer<>(1024), 1,
-        ContextConfiguration.DOUBLE_WRITE_LOG_DEFAULT_NAME, ChecksumMode.StoreAndVerify,
-        null, null, false, executor));
-    var read = spy(new LockFreeReadCache(pool, 64L * 1024 * 1024, 4096));
-    try {
-      disk.setStorageFormat(StorageFormat.LAYOUT_28);
-      disk.loadRegisteredFiles();
-      disk.pauseBackgroundFlush();
-      var op = spy(newOperation(read, disk));
-      manager.acquireExclusiveLockTillOperationComplete(op, component);
-
-      long segment = wal.activeSegment();
-      var files = new PageFileIdentity[failApply ? 2 : 1];
-      var ids = new long[files.length];
-      var cleanup = new IllegalStateException("booking release");
-      var releases = new AtomicInteger();
-      var cancelled = new String[2];
-      for (int i = 0; i < cancelled.length; i++) {
-        var identity = new PageFileIdentity(PageFileRole.FREE_SPACE_MAP, 900 + i);
-        var name = PageFileNames.layout28(identity);
-        cancelled[i] = name;
-        doAnswer(invocation -> {
-          WriteCache.FileBooking booking = (WriteCache.FileBooking) invocation.callRealMethod();
-          return new WriteCache.FileBooking(booking.fileId(), () -> {
-            booking.release().run();
-            // Fault the first of these releases, whichever booking drains first.
-            if (releases.incrementAndGet() == 1) {
-              if (!failApply) {
-                // A state check after exception delivery cannot prove this ordering.
-                assertAppliedPageAndTableState(read, disk, ids[0], operations, segment);
-              }
-              throw cleanup;
-            }
-          });
-        }).when(disk).bookFileIdWithOwnership(eq(name), any(), eq(false));
-        op.deleteFile(op.addFile(name, identity.internalId(), false, false));
-        assertEquals(Integer.valueOf(-identity.internalId()), disk.registeredFileId(name));
-      }
-
-      for (int i = 0; i < files.length; i++) {
-        files[i] = new PageFileIdentity(PageFileRole.RECORD_DATA, 910 + i);
-        ids[i] = op.addFile(PageFileNames.layout28(files[i]), files[i].internalId(), false, false);
-        var page = op.allocatePageForWrite(ids[i], 0);
-        try {
-          new PaginatedCollectionStateV2(page).setFileSize(137);
-        } finally {
-          op.releasePageFromWrite(page);
-        }
-      }
-      var apply = new IOException("second file installation");
-      var installs = new AtomicInteger();
-      if (failApply) {
-        doAnswer(invocation -> {
-          if (installs.incrementAndGet() == 2) {
-            throw apply;
-          }
-          return invocation.callRealMethod();
-        }).when(read).addFile(anyString(), anyLong(), eq(disk), anyBoolean(), any());
-      }
-
-      var freezer = AtomicOperationsManager.class.getDeclaredField("writeOperationsFreezer");
-      freezer.setAccessible(true);
-      var count = freezer.getType().getDeclaredField("operationsCount");
-      count.setAccessible(true);
-      var admissions = (LongAdder) count.get(freezer.get(manager));
-      assertEquals(0, admissions.sum());
-      manager.startToApplyOperations(op);
-      assertEquals(segment, operations.getSegmentEarliestOperationInProgress());
-      assertEquals(1, admissions.sum());
-      assertTrue(component.isExclusiveOwner());
-
-      if (failApply) {
-        assertSame(apply,
-            assertThrows(IOException.class, () -> manager.endAtomicOperation(op, null)));
-        assertArrayEquals(new Throwable[] {cleanup}, apply.getSuppressed());
-        assertEquals(2, installs.get());
-        assertTrue(disk.exists(ids[0]) != disk.exists(ids[1]));
-        assertEquals(segment, operations.getSegmentEarliestOperationInProgress());
-      } else {
-        assertSame(cleanup, assertThrows(IllegalStateException.class,
-            () -> manager.endAtomicOperation(op, null)));
-        assertEquals(0, cleanup.getSuppressed().length);
-        assertAppliedPageAndTableState(read, disk, ids[0], operations, segment);
-      }
-      for (int i = 0; i < files.length; i++) {
-        assertEquals(disk.exists(ids[i]) ? Integer.valueOf(files[i].internalId()) : null,
-            disk.registeredFileId(PageFileNames.layout28(files[i])));
-      }
-      assertEquals(2, releases.get());
-      for (var name : cancelled) {
-        assertNull(disk.registeredFileId(name));
-      }
-      assertFalse(component.isExclusiveOwner());
-      verify(op).deactivate();
-      assertEquals(0, admissions.sum());
-    } finally {
-      read.deleteStorage(disk);
-      executor.shutdownNow();
-      assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
-      pool.clear();
-    }
-  }
-
-  private static void assertAppliedPageAndTableState(ReadCache read, WriteCache disk,
-      long id, AtomicOperationsTable operations, long segment) {
-    try {
-      var page = read.loadForRead(id, 0, disk, true);
-      try {
-        assertEquals(137, new PaginatedCollectionStateV2(page).getFileSize());
-      } finally {
-        read.releaseFromRead(page);
-      }
-    } catch (IOException e) {
-      throw new AssertionError("Could not read the applied page", e);
-    }
-    assertEquals(-1, operations.getSegmentEarliestOperationInProgress());
-    assertEquals(segment, operations.getSegmentEarliestNotPersistedOperation());
-  }
-
-  private static void initStatePage(AtomicOperation op, long id) throws IOException {
-    final var page = op.allocatePageForWrite(id, 0);
-    try {
-      new PaginatedCollectionStateV2(page).setFileSize(0);
-    } finally {
-      op.releasePageFromWrite(page);
-    }
-  }
-
-  // Cleanup failures preserve the commit failure, drain remaining releases and deactivate the op.
-  @Test
-  public void bookingReleaseFailureIsSuppressedAndFinalizationContinues() throws Exception {
-    var read = mock(ReadCache.class);
-    var write = mock(WriteCache.class);
-    var first = new IllegalStateException("release one");
-    var second = new AssertionError("release two");
-    when(write.bookFileIdWithOwnership("one", null, false))
-        .thenReturn(new WriteCache.FileBooking(7, () -> {
-          throw first;
-        }));
-    when(write.bookFileIdWithOwnership("two", null, false))
-        .thenReturn(new WriteCache.FileBooking(8, () -> {
-          throw second;
-        }));
-    var op = operation(read, write);
-    op.addFile("one", false);
-    op.addFile("two", false);
-    op.rollbackInProgress();
-    var primary = new IOException("primary");
-    var manager = new AtomicOperationsManager(storage, table);
-    primeFreezer(manager);
-    manager.endAtomicOperation(op, primary);
-    assertArrayEquals(new Throwable[] {first}, primary.getSuppressed());
-    assertArrayEquals(new Throwable[] {second}, first.getSuppressed());
-    assertThrows(com.jetbrains.youtrackdb.internal.core.exception.DatabaseException.class,
-        () -> op.addFile("inactive", false));
-    op.releaseFileBookings();
   }
 
   @Test

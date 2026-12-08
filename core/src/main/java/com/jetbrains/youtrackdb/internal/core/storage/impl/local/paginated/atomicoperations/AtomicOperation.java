@@ -12,6 +12,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeSnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeVisibilityKey;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.LinkBagValue;
@@ -151,7 +152,6 @@ public interface AtomicOperation {
 
   void releasePageFromWrite(CacheEntry cacheEntry) throws IOException;
 
-  /** Returns allocated extent visible through this operation and its private page overlay. */
   long filledUpTo(long fileId);
 
   /**
@@ -293,6 +293,41 @@ public interface AtomicOperation {
    */
   @Nonnull
   IndexCountDeltaHolder getOrCreateIndexCountDeltas();
+
+  /** The outcome of applying an atomic operation, independent of later table publication. */
+  enum CommitResult {
+    APPLIED,
+    /** The operation ended without a commit step or page apply. Table rollback may fail. */
+    ROLLED_BACK, IN_DOUBT
+  }
+
+  @FunctionalInterface
+  interface CommitResultCallback {
+    /** Receives one result before component unlock. Do not use the ended operation or throw. */
+    void accept(long fileId, CommitResult result);
+  }
+
+  /**
+   * Registers one callback for a file after admission as a writer and before the operation ends.
+   * Rejects a second registration for the same normalized file ID. The callback receives the
+   * storage-qualified ID if the storage has its own ID, as for page access.
+   */
+  void registerCommitResult(long fileId, @Nonnull CommitResultCallback callback);
+
+  /** Ends callback registration and delivers the result. For use by the operation manager only. */
+  void publishCommitResult(CommitResult result);
+
+  /** Marks new files before the commit can expose them in the shared cache. */
+  default void beginBTreeFileLifecycle(BTreeFileStates.Registry registry) {
+  }
+
+  /** Reports the outcome of file creation, deletion and replacement to the state registry. */
+  default void finishBTreeFileLifecycle(BTreeFileStates.Registry registry, CommitResult result) {
+  }
+
+  /** Discards remembered state for files touched by an uncertain apply or a failed report. */
+  default void invalidateBTreeFileLifecycle(BTreeFileStates.Registry registry) {
+  }
 
   // --- Edge snapshot methods (parallel to collection snapshot methods above) ---
 

@@ -98,9 +98,20 @@ Use those tests for the local changed-line coverage gate as well.
 For a measured module with no related test, follow the exception in
 `docs-internal/dev-workflow/coverage-verification.md` § The run.
 
-GitHub runners run the full unit suite, including disk mode, on every build-relevant pull request
-push, drafts included. A new push cancels the older running pipeline for that pull request.
-Draft continuous integration (CI) results provide information only. Local gates do not depend on them.
+The continuous integration (CI) unit test pipeline runs the full disk-mode unit suite on every
+build-relevant pull request push, including drafts. It runs unit tests only on Linux x86 with
+Java Development Kit (JDK) versions 21 and 25 on temporary self-hosted Hetzner servers.
+A merge group measures no coverage and runs neither the coverage gate nor the test count gate.
+`CI Status` requires both gates to succeed for a pull request that builds.
+A new push cancels the older running pipeline for that pull request.
+Draft CI results provide information only. Local gates do not depend on them.
+
+After a build-relevant push to `develop`, the pull request workflow runs unit tests before
+integration tests. The integration phase runs the integration tests of all modules.
+Both phases run on Linux x86 with JDK 21 and 25 on Hetzner servers.
+The nightly build runs on the schedule or on a manual start. It runs unit tests and
+integration tests on Linux x86, Linux Arm and Windows for both JDK versions.
+A scheduled run skips tests if an earlier scheduled run passed for the same commit.
 
 Pull request integration tests wait until ready for review and follow the pipeline skip rules.
 A developer machine never runs integration tests. The full-reactor compile gate stays unchanged.

@@ -132,7 +132,6 @@ public class GremlinServerIntegrateTest extends AbstractGremlinServerIntegration
         setProperty(GREMLIN_REMOTE_CONNECTION_CLASS, DriverRemoteConnection.class.getName());
         setProperty(DriverRemoteConnection.GREMLIN_REMOTE_DRIVER_SOURCENAME, "g");
         setProperty(GREMLIN_REMOTE + "attachment", graphGetter);
-        setProperty("clusterConfiguration.port", TestClientFactory.PORT);
         setProperty("clusterConfiguration.hosts", "localhost");
     }};
     private static final int POOL_SIZE_FOR_TIMEOUT_TESTS = 1;
@@ -151,6 +150,7 @@ public class GremlinServerIntegrateTest extends AbstractGremlinServerIntegration
 
     @Before
     public void setupForEachTest() {
+        conf.setProperty("clusterConfiguration.port", server.getPort());
 
         if (name.getMethodName().equals("shouldPingChannelIfClientDies") ||
                 name.getMethodName().equals("shouldCloseChannelIfClientDoesntRespond") ||
@@ -1096,7 +1096,7 @@ public class GremlinServerIntegrateTest extends AbstractGremlinServerIntegration
             //
 
             // restart server
-            this.startServer();
+            this.startServerOnSamePort();
 
             // try a bunch of times to reconnect. on slower systems this may simply take longer...looking at you travis
             for (int ix = 1; ix < 11; ix++) {

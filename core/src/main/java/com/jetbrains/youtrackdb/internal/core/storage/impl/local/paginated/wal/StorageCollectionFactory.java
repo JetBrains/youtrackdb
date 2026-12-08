@@ -34,7 +34,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
  */
 public final class StorageCollectionFactory {
 
-  /** Builds an ordinary layout 28 family with its owner and lock domain fixed before publication. */
+  /** Builds an ordinary layout 30 family with its owner and lock domain fixed before publication. */
   public static PaginatedCollectionV2 createCollection(
       String name, AbstractStorage storage, int componentId) {
     return new PaginatedCollectionV2(name, PageFileRole.RECORD_DATA.layout27Extension(),

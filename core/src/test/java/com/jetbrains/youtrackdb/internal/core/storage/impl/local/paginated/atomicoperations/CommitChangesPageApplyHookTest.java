@@ -162,9 +162,7 @@ public class CommitChangesPageApplyHookTest {
       AtomicOperationBinaryTracking op, String fileName, int pageCount) throws IOException {
     long internalId = fileIdCounter.getAndIncrement();
     long fullFileId = composeFileId(internalId, STORAGE_ID);
-    when(writeCache.bookFileIdWithOwnership(fileName, null, false))
-        .thenReturn(new WriteCache.FileBooking(fullFileId, () -> {
-        }));
+    when(writeCache.bookFileId(fileName)).thenReturn(fullFileId);
     long fileId = op.addFile(fileName);
 
     for (int pageIndex = 0; pageIndex < pageCount; pageIndex++) {
@@ -209,9 +207,7 @@ public class CommitChangesPageApplyHookTest {
     long fileId = composeFileId(100, STORAGE_ID);
     when(writeCache.isNonDurable(fileId)).thenReturn(nonDurable);
     if (newFile) {
-      when(writeCache.bookFileIdWithOwnership("set.dat", null, false))
-          .thenReturn(new WriteCache.FileBooking(fileId, () -> {
-          }));
+      when(writeCache.bookFileId("set.dat")).thenReturn(fileId);
       Assert.assertEquals(fileId, op.addFile("set.dat", nonDurable));
     } else {
       when(writeCache.loadFile("set.dat")).thenReturn(fileId);
@@ -306,10 +302,9 @@ public class CommitChangesPageApplyHookTest {
       }
     });
 
-    var endLsn = op.commitChanges(42, wal);
-    Assert.assertNotNull(endLsn);
+    Assert.assertNotNull(op.commitChanges(42, wal));
     Assert.assertTrue(appliedPageOrder.isEmpty());
-    verify(readCache).deleteFile(fileId, writeCache, endLsn);
+    verify(readCache).deleteFile(fileId, writeCache);
     Assert.assertEquals(1, epoch.enterSeq());
     Assert.assertEquals(1, epoch.exitSeq());
   }
@@ -342,7 +337,6 @@ public class CommitChangesPageApplyHookTest {
     verify(readCache).loadOrAddForWrite(eq(fileId), eq(0L), eq(writeCache),
         anyBoolean(), any());
     verify(readCache, never()).deleteFile(anyLong(), eq(writeCache));
-    verify(readCache, never()).deleteFile(anyLong(), eq(writeCache), any());
     verify(readCache, never()).addFile(any(), anyLong(), eq(writeCache), anyBoolean());
     var records = ArgumentCaptor.forClass(WriteableWALRecord.class);
     verify(wal, atLeastOnce()).log(records.capture());
@@ -369,9 +363,7 @@ public class CommitChangesPageApplyHookTest {
 
     long durableId = setupNewFileWithPages(op, "durable.dat", 2);
     long nonDurableId = composeFileId(101, STORAGE_ID);
-    when(writeCache.bookFileIdWithOwnership("non-durable.dat", null, false))
-        .thenReturn(new WriteCache.FileBooking(nonDurableId, () -> {
-        }));
+    when(writeCache.bookFileId("non-durable.dat")).thenReturn(nonDurableId);
     Assert.assertEquals(nonDurableId, op.addFile("non-durable.dat", true));
     op.allocatePageForWrite(nonDurableId, 2).getChanges()
         .setByteValue(null, (byte) 3, 100);
@@ -379,8 +371,7 @@ public class CommitChangesPageApplyHookTest {
 
     var offered = new HashMap<Long, List<Long>>();
     observePerFileSet(op, offered);
-    var endLsn = op.commitChanges(42, wal);
-    Assert.assertNotNull(endLsn);
+    Assert.assertNotNull(op.commitChanges(42, wal));
     var expected = Map.of(durableId, List.of(0L, 1L), nonDurableId, List.of(2L));
     Assert.assertEquals(expected, offered);
 
@@ -395,7 +386,7 @@ public class CommitChangesPageApplyHookTest {
     }
     applied.values().forEach(Collections::sort);
     Assert.assertEquals(expected, applied);
-    verify(readCache).deleteFile(deletedId, writeCache, endLsn);
+    verify(readCache).deleteFile(deletedId, writeCache);
     var records = ArgumentCaptor.forClass(WriteableWALRecord.class);
     verify(wal, atLeastOnce()).log(records.capture());
     Assert.assertEquals(List.of(FileDeletedWALRecord.class, FileCreatedWALRecord.class),

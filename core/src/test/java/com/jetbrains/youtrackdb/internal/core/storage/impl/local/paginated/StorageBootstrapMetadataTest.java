@@ -151,17 +151,17 @@ public class StorageBootstrapMetadataTest {
     var floor = new LogicalSequenceFloor(STORAGE, LINEAGE_ONE, 0);
     for (int size : new int[] {-1, 3, 65536}) {
       assertThatThrownBy(() -> new StorageBootstrapMetadata.Snapshot(
-          FORMAT, StorageFormat.LAYOUT_27, 1, StorageBootstrapMetadata.State.ACTIVE, floor, size))
+          FORMAT, StorageFormat.LAYOUT_29, 1, StorageBootstrapMetadata.State.ACTIVE, floor, size))
           .isInstanceOf(IllegalArgumentException.class)
           .hasMessageContaining("Invalid recorded page size");
     }
     assertThatThrownBy(() -> new StorageBootstrapMetadata.Snapshot(
-        new FeatureFormatIdentity(65536), StorageFormat.LAYOUT_27, 1,
+        new FeatureFormatIdentity(65536), StorageFormat.LAYOUT_29, 1,
         StorageBootstrapMetadata.State.ACTIVE, floor, 4))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("Feature version does not fit encoding two");
     assertThat(new StorageBootstrapMetadata.Snapshot(
-        new FeatureFormatIdentity(65535), StorageFormat.LAYOUT_27, 1,
+        new FeatureFormatIdentity(65535), StorageFormat.LAYOUT_29, 1,
         StorageBootstrapMetadata.State.ACTIVE, floor, 4).format().version()).isEqualTo(65535);
   }
 
@@ -224,8 +224,8 @@ public class StorageBootstrapMetadataTest {
     assertThat(Files.size(authorityPath(0))).isEqualTo(80);
     // Storage birth writes the storage layout version into the former spare field at offset 28.
     assertThat(readStorageLayoutVersion(authorityPath(0)))
-        .isEqualTo(27);
-    assertThat(birth.storageFormat()).isEqualTo(StorageFormat.LAYOUT_27);
+        .isEqualTo(29);
+    assertThat(birth.storageFormat()).isEqualTo(StorageFormat.LAYOUT_29);
   }
 
   /**
@@ -1845,16 +1845,16 @@ public class StorageBootstrapMetadataTest {
         .isInstanceOf(IllegalArgumentException.class);
   }
 
-  /** Layout 27 survives all lifecycle publications and repair. */
+  /** Layout 29 survives all lifecycle publications and repair. */
   @Test
-  public void publicationsAndRepairKeepLayout27() throws IOException {
-    assertPublicationLayout(StorageFormat.LAYOUT_27, 27);
+  public void publicationsAndRepairKeepLayout29() throws IOException {
+    assertPublicationLayout(StorageFormat.LAYOUT_29, 29);
   }
 
-  /** Literal 28 checks prevent the production birth default from masking a relabelled image. */
+  /** Literal 30 checks prevent the production birth default from masking a relabelled image. */
   @Test
-  public void publicationsAndRepairKeepLayout28() throws IOException {
-    assertPublicationLayout(StorageFormat.LAYOUT_28, 28);
+  public void publicationsAndRepairKeepLayout30() throws IOException {
+    assertPublicationLayout(StorageFormat.LAYOUT_30, 30);
   }
 
   private void assertPublicationLayout(final StorageFormat format, final int literal)
@@ -1902,7 +1902,7 @@ public class StorageBootstrapMetadataTest {
   public void freshRestorePublicationsKeepBothLayouts() throws IOException {
     final var root = directory;
     try {
-      for (var literal : List.of(27, 28)) {
+      for (var literal : List.of(29, 30)) {
         directory = Files.createDirectory(root.resolve("restore-" + literal));
         final var creator = metadata();
         final var birth = creator.createBirth(STORAGE, LINEAGE_ONE, StorageFormat.resolve(literal));
@@ -1929,7 +1929,7 @@ public class StorageBootstrapMetadataTest {
   public void interruptedPublicationsKeepBothLayouts() throws IOException {
     final var root = directory;
     try {
-      for (var literal : List.of(27, 28)) {
+      for (var literal : List.of(29, 30)) {
         for (var failAt = 1; failAt <= 4; failAt++) {
           for (var afterMove : List.of(false, true)) {
             directory = Files.createDirectory(root.resolve(
@@ -1988,14 +1988,14 @@ public class StorageBootstrapMetadataTest {
     final var root = directory;
     try {
       for (var distance : List.of(0, 1, 3)) {
-        for (var firstLayout : List.of(27, 28)) {
+        for (var firstLayout : List.of(29, 30)) {
           directory =
               Files.createDirectory(root.resolve("conflict-" + distance + "-" + firstLayout));
           final var creator = metadata();
           creator.activate(creator.createBirth(STORAGE, LINEAGE_ONE));
           final var active = Files.readAllBytes(authorityPath(1));
           writeLayoutFixture(0, active, firstLayout, 2);
-          writeLayoutFixture(1, active, firstLayout == 27 ? 28 : 27, 2 + distance);
+          writeLayoutFixture(1, active, firstLayout == 29 ? 30 : 29, 2 + distance);
           Files.write(temporaryPath(2), new byte[] {7, 8});
           final var before = authorityBytes();
 
@@ -2021,11 +2021,11 @@ public class StorageBootstrapMetadataTest {
     final var creator = metadata();
     creator.activate(creator.createBirth(STORAGE, LINEAGE_ONE));
     final var active = Files.readAllBytes(authorityPath(1));
-    writeLayoutFixture(0, active, 27, 2);
-    writeLayoutFixture(1, active, 28, 3);
+    writeLayoutFixture(0, active, 29, 2);
+    writeLayoutFixture(1, active, 30, 3);
     final var foreign = active.clone();
     ByteBuffer.wrap(foreign).putLong(32, 123);
-    writeLayoutFixture(2, foreign, 27, 5);
+    writeLayoutFixture(2, foreign, 29, 5);
     final var before = authorityBytes();
 
     assertThat(admissionRejection(metadata()::readActiveRequired).reason())
@@ -2041,8 +2041,8 @@ public class StorageBootstrapMetadataTest {
   public void unsupportedOlderLayoutsRejectWithoutRepair() throws IOException {
     final var root = directory;
     try {
-      for (var supported : List.of(27, 28)) {
-        for (var unsupported : List.of(Integer.MIN_VALUE, -1, 0, 24, 25, 26, 29, 99,
+      for (var supported : List.of(29, 30)) {
+        for (var unsupported : List.of(Integer.MIN_VALUE, -1, 0, 24, 25, 26, 27, 28, 31, 99,
             Integer.MAX_VALUE)) {
           directory =
               Files.createDirectory(root.resolve("unsupported-" + supported + "-" + unsupported));
@@ -2059,6 +2059,11 @@ public class StorageBootstrapMetadataTest {
           assertThat(rejection.reason()).isEqualTo(Reason.UNSUPPORTED_STORAGE_LAYOUT_VERSION);
           assertThat(rejection)
               .hasMessageContaining("Unsupported storage layout version: " + unsupported);
+          if (unsupported >= 25 && unsupported <= 28) {
+            assertThat(rejection).hasMessageContaining(
+                "Export the database with the older YouTrackDB version."
+                    + " Import that export with the new YouTrackDB version.");
+          }
           assertAuthorityBytesUnchanged(before);
           assertThat(Files.readAllBytes(temporaryPath(2))).containsExactly(9);
         }
@@ -2072,19 +2077,19 @@ public class StorageBootstrapMetadataTest {
   @Test
   public void explicitBirthLayoutCannotOverrideExistingAuthority() throws IOException {
     final var creator = metadata();
-    final var birth = creator.createBirth(STORAGE, LINEAGE_ONE, StorageFormat.LAYOUT_28);
+    final var birth = creator.createBirth(STORAGE, LINEAGE_ONE, StorageFormat.LAYOUT_30);
     final var before = authorityBytes();
-    assertThatThrownBy(() -> metadata().createBirth(STORAGE, LINEAGE_ONE, StorageFormat.LAYOUT_27))
+    assertThatThrownBy(() -> metadata().createBirth(STORAGE, LINEAGE_ONE, StorageFormat.LAYOUT_29))
         .isInstanceOf(IOException.class).hasMessageContaining("already exists");
     assertAuthorityBytesUnchanged(before);
-    assertPersistedLayout(birth, 28);
+    assertPersistedLayout(birth, 30);
 
     final var ordinary = Files.createDirectory(directory.resolve("ordinary"));
     final var defaultBirth = new StorageBootstrapMetadata(ordinary, FORMAT)
         .createBirth(STORAGE, LINEAGE_ONE);
-    assertThat(defaultBirth.storageFormat()).isEqualTo(StorageFormat.LAYOUT_27);
+    assertThat(defaultBirth.storageFormat()).isEqualTo(StorageFormat.LAYOUT_29);
     assertThat(readStorageLayoutVersion(
-        ordinary.resolve(StorageBootstrapMetadata.AUTHORITY_FILE_NAMES.get(0)))).isEqualTo(27);
+        ordinary.resolve(StorageBootstrapMetadata.AUTHORITY_FILE_NAMES.get(0)))).isEqualTo(29);
   }
 
   private void assertPersistedLayout(
