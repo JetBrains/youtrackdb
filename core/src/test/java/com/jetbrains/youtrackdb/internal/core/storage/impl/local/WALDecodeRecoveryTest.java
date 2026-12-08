@@ -303,7 +303,7 @@ public class WALDecodeRecoveryTest {
         new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageBrokenException(
             "broken replay"),
         new AssertionError("replay error"), new IOException("deletion IO failure"))) {
-      doThrow(cause).when(readCache).deleteFile(7, cache);
+      doThrow(cause).when(readCache).deleteFileForReplay(7, cache);
       try (var wal = open()) {
         var wrapper = assertThrows(java.lang.reflect.InvocationTargetException.class,
             () -> method.invoke(storage, wal, start,
@@ -339,7 +339,7 @@ public class WALDecodeRecoveryTest {
         new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALPageBrokenException(
             "broken replay"),
         new AssertionError("replay error"), new IOException("deletion IO failure"))) {
-      doThrow(cause).when(readCache).deleteFile(7, cache);
+      doThrow(cause).when(readCache).deleteFileForReplay(7, cache);
       try (var wal = open()) {
         var failure = assertThrows(IOException.class, () -> storage.restoreFrom(wal, start));
         assertSame(cause, failure.getCause());
@@ -501,7 +501,7 @@ public class WALDecodeRecoveryTest {
     assertEquals(end.getLsn(),
         replayWithIdentityEvidence(wal, start, end.getLsn(), cache, readCache));
 
-    verify(readCache).deleteFile(7, cache);
+    verify(readCache).deleteFileForReplay(7, cache);
     verifyNoMoreInteractions(readCache);
     var reads = inOrder(wal);
     reads.verify(wal).read(start, 1000);
@@ -610,7 +610,7 @@ public class WALDecodeRecoveryTest {
       }
       verify(cache, never()).resolveRecoveryFile(any(), anyLong(), any());
       verify(read, never()).loadOrAddForWrite(anyLong(), anyLong(), any(), anyBoolean(), any());
-      verify(read).deleteFile(7, cache);
+      verify(read).deleteFileForReplay(7, cache);
       verifyNoMoreInteractions(read);
     }
   }

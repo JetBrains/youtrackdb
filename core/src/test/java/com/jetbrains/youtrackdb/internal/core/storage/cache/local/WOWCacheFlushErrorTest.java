@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -30,6 +31,9 @@ import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.IOResult;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.PageIsBrokenListener;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -313,32 +317,64 @@ public class WOWCacheFlushErrorTest {
     verify(file, Mockito.never()).create();
   }
 
-  /** Forgotten work cancels. An unowned pending handle fails finitely and latches. */
-  @SuppressWarnings("unchecked")
+  /** Verified deleted and hidden files cancel changed-page work before any handle lookup. */
   @Test
-  public void staleAndPendingChangedWritesAreNotHandlePressure() throws Exception {
-    final var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
+  public void changedWritesForDeletedAndHiddenFilesCancelWithoutHandles() throws Exception {
     final var table = new LogicalPageFileTable();
-    setField(cache, "logicalFiles", table);
-    setField(cache, "backgroundExceptionListeners", List.of());
+    final var deleted = new PageFileIdentity(PageFileRole.RECORD_DATA, 1);
+    final var hidden = new PageFileIdentity(PageFileRole.RECORD_DATA, 2);
+    table.delete(PageFileNames.layout28(deleted), deleted.internalId());
+    table.hide(PageFileNames.layout28(hidden), hidden.internalId(), new LogSequenceNumber(1, 2));
     final var files = mock(ClosableLinkedContainer.class);
-    setField(cache, "files", files);
-    final var identity =
-        new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity(
-            com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole.RECORD_DATA,
-            1);
-    final long id = identity.internalId();
-    assertNull(invokePageWrites(cache, pageBuffers(id)));
+    final var cache = changedWriteCache(table, files);
+
+    assertNull(invokePageWrites(cache, pageBuffers(deleted.internalId())));
+    assertNull(invokePageWrites(cache, pageBuffers(hidden.internalId())));
+    assertNull(readFlushError(cache));
     Mockito.verifyNoInteractions(files);
-    table.register(
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames
-            .layout28(identity),
-        identity.internalId(), false, 1, 0, false);
+  }
+
+  /** A missing registration fails and latches before any handle lookup. */
+  @Test
+  public void changedWritesForMissingFileLatchWithoutHandles() throws Exception {
+    final var files = mock(ClosableLinkedContainer.class);
+    final var cache = changedWriteCache(new LogicalPageFileTable(), files);
+    final var id = new PageFileIdentity(PageFileRole.RECORD_DATA, 1).internalId();
+
+    final var failure = invokePageWrites(cache, pageBuffers(id));
+
+    assertTrue(failure instanceof PageFileFailure);
+    assertSame(failure, readFlushError(cache));
+    Mockito.verifyNoInteractions(files);
+  }
+
+  /** An unowned pending handle fails without waiting for a slot and latches its failure. */
+  @SuppressWarnings("unchecked")
+  @Test(timeout = 5000)
+  public void changedWritesForUnownedPendingHandleFailAndLatch() throws Exception {
+    final var table = new LogicalPageFileTable();
+    final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 1);
+    final long id = identity.internalId();
+    table.register(PageFileNames.layout28(identity), identity.internalId(), false, 1, 0, false);
+    final var files = mock(ClosableLinkedContainer.class);
     when(files.get(anyLong())).thenReturn(mock(File.class));
-    assertTrue(invokePageWrites(cache, pageBuffers(id)) instanceof PageFileFailure);
-    assertTrue(readFlushError(cache) instanceof PageFileFailure);
+    final var cache = changedWriteCache(table, files);
+
+    final var failure = invokePageWrites(cache, pageBuffers(id));
+
+    assertTrue(failure instanceof PageFileFailure);
+    assertSame(failure, readFlushError(cache));
     verify(files).get(anyLong());
     verify(files, Mockito.never()).tryAcquire(anyLong());
+  }
+
+  private static WOWCache changedWriteCache(LogicalPageFileTable table,
+      ClosableLinkedContainer<?, ?> files) throws Exception {
+    final var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
+    setField(cache, "logicalFiles", table);
+    setField(cache, "backgroundExceptionListeners", List.of());
+    setField(cache, "files", files);
+    return cache;
   }
 
   /** The latch is visible during notification and a second failure cannot replace its cause. */

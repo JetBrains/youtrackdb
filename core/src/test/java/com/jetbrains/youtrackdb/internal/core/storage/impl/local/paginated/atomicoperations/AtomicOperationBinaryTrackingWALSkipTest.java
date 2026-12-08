@@ -348,7 +348,7 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
   }
 
   /**
-   * Deleting a durable file produces a FileDeletedWALRecord as before.
+   * Only the final durable drop logs a deletion and receives the exact unit end position.
    */
   @Test
   public void deleteDurableFileProducesWALRecord() throws IOException {
@@ -359,9 +359,15 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
     when(writeCache.fileNameById(existingFileId))
         .thenReturn("durable-existing.dat");
 
+    var reused = composeFileId(11, STORAGE_ID);
+    when(writeCache.fileNameById(reused)).thenReturn("reused.dat");
+    op.deleteFile(reused);
+    assertThat(op.addFile("reused.dat", false)).isEqualTo(reused);
+    op.deleteFile(existingFileId);
+    assertThat(op.addFile("durable-existing.dat", false)).isEqualTo(existingFileId);
     op.deleteFile(existingFileId);
 
-    op.commitChanges(42L, wal);
+    var endLsn = op.commitChanges(42L, wal);
 
     var deletedRecords = loggedRecords.stream()
         .filter(r -> r instanceof FileDeletedWALRecord)
@@ -369,6 +375,49 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
     assertThat(deletedRecords).hasSize(1);
     assertThat(((FileDeletedWALRecord) deletedRecords.get(0)).getFileId())
         .isEqualTo(existingFileId);
+    assertThat(loggedRecords.getLast()).isInstanceOf(AtomicUnitEndRecord.class);
+    assertThat(endLsn).isEqualTo(loggedRecords.getLast().getLsn());
+    verify(readCache).deleteFile(existingFileId, writeCache, endLsn);
+    verify(readCache, never()).deleteFile(existingFileId, writeCache);
+    verify(readCache, never()).deleteFile(eq(reused), eq(writeCache), any());
+  }
+
+  /** Cancelling a new durable file never sends a file deletion to the read cache at commit. */
+  @Test
+  public void createAndCancelDurableFileDoesNotDeleteFromCacheAtCommit() throws IOException {
+    var op = createOperationWithWAL();
+    long fileId = composeFileId(12, STORAGE_ID);
+    when(writeCache.bookFileIdWithOwnership("cancelled.dat", null, false))
+        .thenReturn(new WriteCache.FileBooking(fileId, () -> {
+        }));
+    assertThat(op.addFile("cancelled.dat", false)).isEqualTo(fileId);
+    op.deleteFile(fileId);
+
+    op.commitChanges(42L, wal);
+
+    verify(readCache, never()).deleteFile(eq(fileId), any());
+    verify(readCache, never()).deleteFile(eq(fileId), any(), any());
+  }
+
+  @Test
+  public void repeatedCancellationKeepsLoggedEagerDeleteWithoutDispatchingHide()
+      throws IOException {
+    var op = createOperationWithWAL();
+    long fileId = composeFileId(12, STORAGE_ID);
+    when(writeCache.bookFileIdWithOwnership("cancelled.dat", null, false))
+        .thenReturn(new WriteCache.FileBooking(fileId, () -> {
+        }));
+    assertThat(op.addFile("cancelled.dat", false)).isEqualTo(fileId);
+    op.deleteFile(fileId);
+    op.deleteFile(fileId);
+
+    op.commitChanges(42L, wal);
+
+    assertThat(loggedRecords.stream().filter(FileDeletedWALRecord.class::isInstance)
+        .map(FileDeletedWALRecord.class::cast).map(FileDeletedWALRecord::getFileId).toList())
+        .containsExactly(fileId);
+    verify(readCache).deleteFile(fileId, writeCache);
+    verify(readCache, never()).deleteFile(eq(fileId), any(), any());
   }
 
   /**
@@ -825,6 +874,155 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
         .filter(r -> r instanceof PageAllocatedWALRecord)
         .map(r -> ((PageAllocatedWALRecord) r).getPageIndex()))
         .containsExactly(4L, 5L);
+  }
+
+  /** Flushed, pending and mixed redo all precede one WAL-only cancellation deletion. */
+  @Test
+  public void cancelledPageRecordsEndWithOneDeletionWithoutCacheMutation() throws IOException {
+    when(writeCache.supportsIdentityRecovery()).thenReturn(true);
+    for (int mode = 0; mode < 3; mode++) {
+      loggedRecords.clear();
+      var op = createOperationWithWAL();
+      long id = setupNewFileWithPage(op, "cancel-" + mode, false);
+      op.startToApplyOperations(42L);
+      registerMockPageOperation(op, id);
+      if (mode != 1) {
+        op.flushPendingOperations();
+      }
+      if (mode == 2) {
+        registerMockPageOperation(op, id);
+      }
+      op.deleteFile(id);
+      // A repeated cancellation uses the existing eager-delete path, without duplicate evidence.
+      if (mode == 2) {
+        op.deleteFile(id);
+      }
+      op.commitChanges(42L, wal);
+
+      int pages = mode == 2 ? 2 : 1;
+      assertThat(loggedRecords).hasSize(pages + 3);
+      assertThat(loggedRecords.getFirst()).isNull();
+      for (int index = 1; index <= pages; index++) {
+        assertThat(loggedRecords.get(index)).isInstanceOf(PageOperation.class);
+        assertThat(((PageOperation) loggedRecords.get(index)).getFileId()).isEqualTo(id);
+      }
+      assertThat(loggedRecords.get(pages + 1)).isInstanceOf(FileDeletedWALRecord.class);
+      assertThat(((FileDeletedWALRecord) loggedRecords.get(pages + 1)).getFileId())
+          .isEqualTo(id);
+      assertThat(loggedRecords.getLast()).isInstanceOf(AtomicUnitEndRecord.class);
+      if (mode != 2) {
+        verify(readCache, never()).deleteFile(id, writeCache);
+      } else {
+        verify(readCache).deleteFile(id, writeCache);
+      }
+      verify(readCache, never()).deleteFile(eq(id), eq(writeCache), any());
+      verify(readCache, never()).addFile(any(), eq(id), any(), anyBoolean(), any());
+      verify(readCache, never()).loadOrAddForWrite(eq(id), anyLong(), any(), anyBoolean(), any());
+    }
+  }
+
+  /** Page-free and non-durable cancellations need no WAL evidence in identity-aware storage. */
+  @Test
+  public void cancellationWithoutDurablePageRecordsProducesNoWal() throws IOException {
+    when(writeCache.supportsIdentityRecovery()).thenReturn(true);
+    for (int mode = 0; mode < 3; mode++) {
+      var op = createOperationWithWAL();
+      long id = setupNewFileWithPage(op, "no-evidence-" + mode, mode != 0);
+      if (mode != 0) {
+        registerMockPageOperation(op, id);
+      }
+      op.startToApplyOperations(42L);
+      if (mode == 2) {
+        op.flushPendingOperations();
+      }
+      op.deleteFile(id);
+      op.commitChanges(42L, wal);
+      assertThat(loggedRecords).isEmpty();
+    }
+  }
+
+  /** Cache non-durability at cancellation suppresses deletion even after durability returns. */
+  @Test
+  public void cacheNonDurabilityAtCancellationSuppressesDeletion() throws IOException {
+    assertCancellationDurabilityCapture(true);
+  }
+
+  /** A later cache durability change cannot remove deletion evidence captured at cancellation. */
+  @Test
+  public void cacheNonDurabilityAfterCancellationPreservesDeletion() throws IOException {
+    assertCancellationDurabilityCapture(false);
+  }
+
+  private void assertCancellationDurabilityCapture(boolean nonDurableAtCancellation)
+      throws IOException {
+    when(writeCache.supportsIdentityRecovery()).thenReturn(true);
+    var op = createOperationWithWAL();
+    // The local flag stays durable. Flush while the cache is durable to retain real page evidence.
+    long id = setupNewDurableFileWithFlushedOps(op, "cache-durability");
+    when(writeCache.isNonDurable(id)).thenReturn(nonDurableAtCancellation);
+    op.deleteFile(id);
+    when(writeCache.isNonDurable(id)).thenReturn(!nonDurableAtCancellation);
+    op.commitChanges(42L, wal);
+
+    assertThat(loggedRecords).hasSize(nonDurableAtCancellation ? 3 : 4);
+    assertThat(loggedRecords.getFirst()).isNull();
+    assertThat(loggedRecords.get(1)).isInstanceOf(PageOperation.class);
+    assertThat(((PageOperation) loggedRecords.get(1)).getFileId()).isEqualTo(id);
+    if (!nonDurableAtCancellation) {
+      assertThat(loggedRecords.get(2)).isInstanceOf(FileDeletedWALRecord.class);
+      assertThat(((FileDeletedWALRecord) loggedRecords.get(2)).getFileId()).isEqualTo(id);
+    }
+    assertThat(loggedRecords.getLast()).isInstanceOf(AtomicUnitEndRecord.class);
+    verify(readCache, never()).deleteFile(anyLong(), any());
+    verify(readCache, never()).deleteFile(anyLong(), any(), any());
+  }
+
+  /** No deletion can overtake another cancelled file's pending page operations. */
+  @Test
+  public void allPendingFilesDrainBeforeAnyCancellationDeletion() throws IOException {
+    when(writeCache.supportsIdentityRecovery()).thenReturn(true);
+    var op = createOperationWithWAL();
+    long first = setupNewDurableFileWithFlushedOps(op, "first");
+    long second = setupNewFileWithPage(op, "second", false);
+    registerMockPageOperation(op, second);
+    op.deleteFile(first);
+    op.deleteFile(second);
+    op.commitChanges(42, wal);
+    assertThat(loggedRecords).hasSize(6);
+    assertThat(loggedRecords.getFirst()).isNull();
+    assertThat(loggedRecords.get(1)).isInstanceOf(PageOperation.class);
+    assertThat(loggedRecords.get(2)).isInstanceOf(PageOperation.class);
+    assertThat(((PageOperation) loggedRecords.get(1)).getFileId()).isEqualTo(first);
+    assertThat(((PageOperation) loggedRecords.get(2)).getFileId()).isEqualTo(second);
+    assertThat(loggedRecords.subList(3, 5)).allMatch(FileDeletedWALRecord.class::isInstance);
+    assertThat(loggedRecords.subList(3, 5).stream().map(FileDeletedWALRecord.class::cast)
+        .map(FileDeletedWALRecord::getFileId)).containsExactlyInAnyOrder(first, second);
+    assertThat(loggedRecords.getLast()).isInstanceOf(AtomicUnitEndRecord.class);
+    verify(readCache, never()).deleteFile(anyLong(), any());
+    verify(readCache, never()).deleteFile(anyLong(), any(), any());
+  }
+
+  /** A name-only booking cannot alias a cancelled ID even under a different name. */
+  @Test
+  public void nameOnlyCreationRefusesResolvedCancelledIdAndMarksRollback() throws IOException {
+    when(writeCache.supportsIdentityRecovery()).thenReturn(true);
+    var op = createOperationWithWAL();
+    long id = setupNewFileWithPage(op, "old-name", false);
+    op.deleteFile(id);
+    when(writeCache.bookFileIdWithOwnership("new-name", null, false))
+        .thenReturn(new WriteCache.FileBooking(id, () -> {
+        }));
+    assertThatThrownBy(() -> op.addFile("new-name", false))
+        .isInstanceOf(StorageException.class).hasMessageContaining("cancelled");
+    assertThat(op.isRollbackInProgress()).isTrue();
+    assertThat(loggedRecords).isEmpty();
+  }
+
+  private void registerMockPageOperation(AtomicOperationBinaryTracking op, long id) {
+    var page = mock(PageOperation.class, CALLS_REAL_METHODS);
+    when(page.getFileId()).thenReturn(id);
+    when(page.getPageIndex()).thenReturn(0L);
+    op.registerPageOperation(id, 0, page);
   }
 
   // --- Helper methods ---

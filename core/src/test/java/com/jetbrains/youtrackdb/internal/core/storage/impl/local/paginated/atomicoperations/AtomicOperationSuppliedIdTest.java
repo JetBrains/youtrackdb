@@ -658,8 +658,8 @@ public class AtomicOperationSuppliedIdTest {
         } else if (scenario == 2 || scenario == 3) {
           op.deleteFile(id);
           if (scenario == 3) {
-            assertEquals(id, op.addFile(name, expected, false, false));
-            initStatePage(op, id);
+            assertThrows(StorageException.class, () -> op.addFile(name, expected, false, false));
+            assertTrue(op.isRollbackInProgress());
           }
         } else if (scenario == 4) {
           // Validation fails before cache application when creation exclusion is lost.
@@ -696,15 +696,10 @@ public class AtomicOperationSuppliedIdTest {
         } else {
           end(op);
         }
-        boolean live = scenario == 3;
         var pageFile = path.resolve(PageFileNames.layout28DiskName(identity));
-        assertEquals(scenario == 1 ? Integer.valueOf(-identity.internalId())
-            : live ? Integer.valueOf(identity.internalId()) : null, disk.registeredFileId(name));
+        assertEquals(scenario == 1 ? Integer.valueOf(-identity.internalId()) : null,
+            disk.registeredFileId(name));
         assertFalse(Files.exists(pageFile));
-        if (live) {
-          disk.flush(id);
-          assertTrue(Files.exists(pageFile));
-        }
       }
     } finally {
       read.deleteStorage(disk);
@@ -712,6 +707,40 @@ public class AtomicOperationSuppliedIdTest {
       assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
       pool.clear();
     }
+  }
+
+  /** Every creation entry point refuses a cancelled name or normalized ID and forces rollback. */
+  @Test
+  public void identityAwareCancellationRefusesAllCreationFormsEvenWhenCaught() throws Exception {
+    for (int mode = 0; mode < 5; mode++) {
+      var write = mock(WriteCache.class);
+      var read = mock(ReadCache.class);
+      when(write.supportsIdentityRecovery()).thenReturn(true);
+      var identity = new PageFileIdentity(PageFileRole.FREE_SPACE_MAP, 910);
+      String name = PageFileNames.layout28(identity);
+      long id = (1L << 32) | identity.internalId();
+      when(write.bookFileIdWithOwnership(name, null, false))
+          .thenReturn(new WriteCache.FileBooking(id, () -> {
+          }));
+      var op = operation(read, write);
+      op.addFile(name, mode == 4);
+      op.deleteFile(id);
+      int form = mode;
+      assertThrows(StorageException.class, () -> {
+        switch (form) {
+          case 0, 4 -> op.addFile(name, false);
+          case 1 -> op.addFile(name, identity.internalId(), false, false);
+          case 2 -> op.addFile("another-name", (9L << 32) | identity.internalId(), false, false);
+          default -> op.addFile(name, identity.internalId() + 1L, false, true);
+        }
+      });
+      assertTrue(op.isRollbackInProgress());
+      end(op);
+      verifyNoInteractions(read);
+    }
+    verifyNoInteractions(wal);
+    verify(table, times(5)).rollbackOperation(42);
+    verify(table, never()).commitOperation(anyLong());
   }
 
   private static void initStatePage(AtomicOperation op, long id) throws IOException {
