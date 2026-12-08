@@ -38,6 +38,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPosit
 import com.jetbrains.youtrackdb.internal.core.storage.collection.SnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.VisibilityKey;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.PureAdditionRanges;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
@@ -165,6 +166,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   // Histogram delta accumulator — lazily allocated to avoid overhead for
   // transactions that do not modify indexed data.
   @Nullable private HistogramDeltaHolder histogramDeltas;
+  @Nullable private ArrayList<PureAdditionRanges.Addition> pureAdditions;
 
   // Index entry count delta accumulator — lazily allocated to avoid overhead
   // for transactions that do not modify indexed data.
@@ -1802,6 +1804,32 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   @Override
   public void deactivate() {
     active = false;
+    pureAdditions = null;
+  }
+
+  @Override
+  public void stagePureAddition(PureAdditionRanges.Addition addition) {
+    java.util.Objects.requireNonNull(addition);
+    if (pureAdditions == null) {
+      pureAdditions = new ArrayList<>();
+    }
+    pureAdditions.add(addition);
+  }
+
+  @Override
+  public void publishPureAdditions(AbstractStorage storage) {
+    if (pureAdditions != null) {
+      var ranges = storage.getPureAdditionRanges();
+      if (ranges != null) {
+        try {
+          pureAdditions.forEach(ranges::publish);
+        } catch (RuntimeException | AssertionError failure) {
+          // The write already committed. Drop every staged proof before releasing the locks.
+          pureAdditions.forEach(addition -> ranges.forget(addition.rid()));
+          throw failure;
+        }
+      }
+    }
   }
 
   @Override
@@ -1888,9 +1916,10 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       return;
     }
 
-    // Detach before invoking any callback. Rollback skips commitChanges and needs deactivation.
+    // Detach callbacks and prevent registration during delivery, including on rollback.
+    // Keep staged ranges until the manager publishes them on success or clears them at cleanup.
     commitResultCallbacks = null;
-    deactivate();
+    active = false;
     for (var entry : callbacks.entrySet()) {
       long fileId = entry.getKey();
       try {
