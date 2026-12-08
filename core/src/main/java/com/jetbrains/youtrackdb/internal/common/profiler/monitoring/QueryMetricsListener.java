@@ -1,6 +1,7 @@
 package com.jetbrains.youtrackdb.internal.common.profiler.monitoring;
 
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
+import io.opentelemetry.context.Context;
 import javax.annotation.Nullable;
 
 /// Transaction-level listener that gets notified when a query is finished.
@@ -19,17 +20,80 @@ public interface QueryMetricsListener {
   QueryMetricsListener NO_OP = (queryDetails, startedAtMillis, executionTimeNanos) -> {
   };
 
-  /// Details about the current query.
+  /// Callback-scoped query view. Copy owned scalar values with [QueryCompletion#capture].
+  /// Do not retain this view, its plan or its Context. Query text is not a retained value.
+  /// For every completion value, null means that the value is not available.
+  /// A present zero is a real zero.
+  /// Check for null before reading a number as a primitive `long`.
   interface QueryDetails {
 
     /// Get the string representation of the query.
     String getQuery();
 
-    /// Optional client-provided summary of the query.
+    /// Client-provided query summary, or null if the client did not supply one.
     @Nullable String getQuerySummary();
 
-    /// Get transaction tracking id
-    String getTransactionTrackingId();
+    /// Transaction tracking identifier, or null when the operation has no transaction.
+    /// A producer must not substitute a numeric placeholder for absence.
+    @Nullable String getTransactionTrackingId();
+
+    /// Explicit caller tracking identifier, absent when unset or without a transaction.
+    @Nullable default String getExplicitTrackingId() {
+      return null;
+    }
+
+    /// Whole-call operation name, absent when classification cannot prove one operation.
+    @Nullable default String getOperationName() {
+      return null;
+    }
+
+    /// Whole-call collection name, absent when classification cannot prove one collection.
+    @Nullable default String getCollectionName() {
+      return null;
+    }
+
+    /// Database name captured for this operation, absent when unavailable.
+    @Nullable default String getDatabaseName() {
+      return null;
+    }
+
+    /// Known outcome, absent when the producer does not report it.
+    @Nullable default CompletionOutcome getOutcome() {
+      return null;
+    }
+
+    /// Failure class name, absent on success or when the outcome is unavailable.
+    @Nullable default String getErrorType() {
+      var outcome = getOutcome();
+      return outcome == null ? null : outcome.errorType();
+    }
+
+    /// Returned rows, absent when unavailable. A known zero is present.
+    @Nullable default Long getResultCount() {
+      return null;
+    }
+
+    /// Real start on the epoch timeline in nanoseconds, absent when unavailable.
+    @Nullable default Long getStartedAtEpochNanos() {
+      return null;
+    }
+
+    /// Real end on the epoch timeline in nanoseconds, absent when unavailable.
+    /// This endpoint includes consumer pauses and cleanup, unlike EXACT active time.
+    @Nullable default Long getFinishedAtEpochNanos() {
+      return null;
+    }
+
+    /// Captured transaction threshold in nanoseconds, absent when unset. Zero is valid.
+    @Nullable default Long getSlowQueryThresholdOverrideNanos() {
+      return null;
+    }
+
+    /// Entry-captured parent Context, absent when not captured.
+    /// Context can contain live objects. Use it only within the synchronous callback.
+    @Nullable default Context getParentContext() {
+      return null;
+    }
 
     /// The execution plan of the monitored query, or {@code null} if no plan was captured.
     ///

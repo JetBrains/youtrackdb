@@ -90,6 +90,7 @@ public class RecordBytes extends RecordAbstract implements Blob {
    */
   @Override
   public int fromInputStream(final @Nonnull InputStream in) throws IOException {
+    session.checkCommitOutcomeListenerAccess();
     try (var out = new MemoryStream()) {
       final var buffer = new byte[MemoryStream.DEF_SIZE];
       int readBytesCount;
