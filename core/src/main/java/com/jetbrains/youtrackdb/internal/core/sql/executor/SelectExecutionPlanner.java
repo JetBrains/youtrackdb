@@ -133,7 +133,7 @@ import javax.annotation.Nullable;
  *      UNWIND, ORDER BY,        |
  *      SKIP, LIMIT, DISTINCT)   |
  *  10. Timeout                  | AccumulatingTimeoutStep
- *  11. Cache plan (optional)    | YqlExecutionPlanCache.put()
+ *  11. Cache plan (optional)    | YqlExecutionPlanCache.put() or putLookup()
  * </pre>.
  *
  * <h2>Projection splitting for aggregation</h2>

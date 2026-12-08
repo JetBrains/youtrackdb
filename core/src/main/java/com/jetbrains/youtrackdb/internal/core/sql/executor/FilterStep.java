@@ -122,7 +122,7 @@ public class FilterStep extends AbstractExecutionStep {
     }
   }
 
-  /** Cacheable: the WHERE clause is a structural AST node that is deep-copied per execution. */
+  /** An ordinary plan cache hit copies this step and its WHERE clause. */
   @Override
   public boolean canBeCached() {
     return true;

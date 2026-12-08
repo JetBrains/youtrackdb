@@ -43,6 +43,7 @@ A check failure stops the run before measurement.
 
 Use the launcher to run one combination. Running the class directly with no JMH parameters
 would run all 36 combinations.
+The launcher needs Bash 4.4 or newer, `python3`, and `java` from JDK 21 or newer on `PATH`.
 Run from the root of the revision that supplies the classes.
 Set `launcher` to the absolute path of `run-cached-sql-lookup-benchmark.sh`.
 

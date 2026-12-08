@@ -186,11 +186,14 @@ ahead" section and return here later. A reader who wants to understand plan life
 caching, and sharing across sessions should stay.
 
 Chapter 4 mentioned `YqlStatementCache` as the reason the planner deep-copies its input
-AST. That is half the story. There is a second cache — `YqlExecutionPlanCache` — that
-sits one level deeper and stores the finished `SelectExecutionPlan` after all eight phases
-have run. Understanding both caches answers the question of whether the first execution
-of a query template pays a one-time planning cost, and what happens when multiple sessions
-run the same query concurrently.
+AST. A second cache, `YqlExecutionPlanCache`, avoids repeating planning on a hit.
+
+An *ordinary plan template* is a closed copy of the assembled plan. On a hit,
+the cache copies the template with the caller's `CommandContext`. This is copy-on-read.
+
+For eligible `SELECT` lookups, a *binder* gives each caller a plan with its own
+`CommandContext`. The plan runs the *shared lookup chain* without copying it.
+Eligible calls reuse the same execution steps. The chain stores no session or run context.
 
 ### The two-cache design
 
@@ -202,8 +205,8 @@ against the same database.
 `YqlStatementCache` stores parsed `SQLStatement` objects, keyed by the raw SQL text. Its
 role is to avoid re-running the JavaCC parser on every invocation. Because the parser is
 pure — the same text always produces the same AST — the result is safe to cache
-indefinitely subject to eviction. `YqlExecutionPlanCache` stores the fully assembled
-`SelectExecutionPlan`, again keyed by raw SQL text. Its role is to skip all eight
+indefinitely subject to eviction. `YqlExecutionPlanCache` stores an ordinary plan template
+or a binder, again keyed by raw SQL text. Its role is to skip all eight
 planning phases when a structurally identical query arrives a second time.
 
 The two caches share one configuration knob:
@@ -339,8 +342,7 @@ BEGIN;
 COMMIT;
 ```
 
-The plan cache makes the second call cheap to *plan* — it copies a template instead of
-replanning — but the copied plan still executes end to end. If nothing the transaction did
+A plan cache hit on the second call skips replanning. The plan still executes end to end. If nothing the transaction did
 between the two calls could have changed the answer, that second execution is pure
 repetition.
 

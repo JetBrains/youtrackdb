@@ -20,8 +20,9 @@ import javax.annotation.Nullable;
  *
  * <p><b>Metadata generation.</b> Every entry carries the generation captured before its build's
  * first metadata read. Invalidation advances the generation before clearing. Lookup accepts only
- * the current generation, including when an older build inserts after clearing. Hits return private
- * copies and take no cache-wide lock.
+ * the current generation, including when an older build inserts after clearing. A hit copies an
+ * ordinary plan template or binds a shared lookup chain to the caller's context. Neither path takes
+ * a cache-wide lock.
  *
  * <p><b>Null placement stamp.</b> A plan build can bake the position of null sort keys into a step,
  * so a plan prepared under one placement must never be served under another. Each stored plan

@@ -37,9 +37,13 @@ import javax.annotation.Nullable;
  *
  * <h2>Caching</h2>
  * Plans can be cached in the {@link com.jetbrains.youtrackdb.internal.core.sql.parser.YqlExecutionPlanCache}
- * for reuse across identical queries. Cached plans are deep-copied via {@link #copy(CommandContext)}
- * before each execution to ensure thread safety. A plan is cacheable only if every
- * step in the chain reports {@link ExecutionStepInternal#canBeCached()} as {@code true}.
+ * for reuse across identical queries. Copy-on-read copies the ordinary plan template via
+ * {@link #copy(CommandContext)}. For a shared lookup hit, a binder gives the caller a plan with
+ * its own {@link CommandContext}. Each caller runs the same step instances in the shared lookup
+ * chain. A step in that chain must not store run state in its fields.
+ *
+ * <p>A plan is cacheable only if every step reports {@link ExecutionStepInternal#canBeCached()}
+ * as {@code true}. That result alone does not permit sharing a step instance.
  *
  * @see SelectExecutionPlanner
  * @see ExecutionStepInternal
