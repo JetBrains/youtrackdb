@@ -177,6 +177,19 @@ public class WOWCachePhysicalSizeForBackupSnapshotTest {
     }
   }
 
+  /** A real allocation is visible to the snapshot before the file bytes are written. */
+  @Test
+  public void snapshotLengthIncludesUnflushedOrdinaryAllocation() throws IOException {
+    wowCache.pauseBackgroundFlush();
+    long id = wowCache.addFile(FILE_NAME);
+    var path = storagePath.resolve(wowCache.nativeFileNameById(id));
+
+    wowCache.loadOrAdd(id, 4, false).decrementReadersReferrer();
+
+    assertEquals(0, Files.size(path));
+    assertEquals(5, wowCache.physicalSizeForBackupSnapshot(id));
+  }
+
   /**
    * Fresh, never-extended file: both {@code getFilledUpTo} and
    * {@code physicalSizeForBackupSnapshot} must report zero pages. A divergence here would

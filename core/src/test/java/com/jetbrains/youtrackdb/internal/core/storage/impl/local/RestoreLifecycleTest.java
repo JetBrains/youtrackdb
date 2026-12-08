@@ -12,6 +12,7 @@ import static org.junit.Assert.assertTrue;
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YouTrackDB;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseLifecycleListener;
@@ -19,9 +20,13 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.SharedContext;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.BootstrapMetadataTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
@@ -29,6 +34,15 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.TestPageOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -1603,6 +1617,127 @@ public class RestoreLifecycleTest {
   }
 
   /** Creates the source database with one class and one record, and then takes one full backup. */
+  /** An archive name that conflicts with an existing file ID cannot replace the live file. */
+  @Test
+  public void ordinaryArchiveRejectsWrongNameForLiveFileId() throws Exception {
+    assertOrdinaryArchiveRejectsMismatchedRegistration(true);
+  }
+
+  /** A known archive name must carry the ID of its existing registration. */
+  @Test
+  public void ordinaryArchiveRejectsWrongIdForLiveFileName() throws Exception {
+    assertOrdinaryArchiveRejectsMismatchedRegistration(false);
+  }
+
+  private void assertOrdinaryArchiveRejectsMismatchedRegistration(boolean wrongName)
+      throws Exception {
+    for (var format : StorageFormat.values()) {
+      try (var manager = openManager();
+          var selection = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
+        createSourceDatabase(manager);
+        var storage = (DiskStorage) storageOf(manager, SOURCE);
+        assertEquals(format, storage.getStorageFormat());
+        var cache = storage.getWriteCache();
+        var entry = cache.files().entrySet().iterator().next();
+        long id = entry.getValue();
+        var path = storage.getStoragePath().resolve(cache.nativeFileNameById(id));
+        storage.synch();
+        var before = Files.readAllBytes(path);
+        var wrong = "wrong-registration.pcl";
+        var archive = new java.io.ByteArrayOutputStream();
+        try (var zip = new java.util.zip.ZipOutputStream(archive)) {
+          zip.putNextEntry(new java.util.zip.ZipEntry(wrongName ? wrong : entry.getKey()));
+          var rawId = new byte[Long.BYTES];
+          com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer
+              .serializeLiteral(wrongName ? id : id + 1, rawId, 0);
+          zip.write(rawId);
+          zip.closeEntry();
+        }
+        var restore = DiskStorage.class.getDeclaredMethod("restoreFromIncrementalBackup",
+            String.class, java.util.Locale.class,
+            com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration.class,
+            byte[].class, InputStream.class, boolean.class);
+        restore.setAccessible(true);
+
+        var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+            () -> restore.invoke(storage, "UTF-8", java.util.Locale.US,
+                storage.getContextConfiguration(), null,
+                new ByteArrayInputStream(archive.toByteArray()), false));
+
+        assertTrue(failure.getCause().toString(), failure.getCause() instanceof StorageException);
+        assertEquals(id, cache.fileIdByName(entry.getKey()));
+        assertFalse(cache.exists(wrong));
+        org.junit.Assert.assertArrayEquals(before, Files.readAllBytes(path));
+      } finally {
+        org.apache.commons.io.FileUtils.deleteDirectory(databasesPath.resolve(SOURCE).toFile());
+      }
+    }
+  }
+
+  /** A refused physical delete stops ordinary replay before a subsequent unit creates a page. */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void ordinaryReplayRefusedDeleteStopsBeforeLaterPageRedo() throws Exception {
+    try (var manager = openManager()) {
+      createSourceDatabase(manager);
+      var storage = storageOf(manager, SOURCE);
+      var cache = (WOWCache) storage.getWriteCache();
+      cache.pauseBackgroundFlush();
+      var name = "replay-drop.bin";
+      long id = cache.addFile(name);
+      var path = databasesPath.resolve(SOURCE).resolve(cache.nativeFileNameById(id));
+      var marker = new byte[] {2, 7, 1, 8};
+      Files.write(path, marker);
+      var field = WOWCache.class.getDeclaredField("files");
+      field.setAccessible(true);
+      var handles = (ClosableLinkedContainer<Long, File>) field.get(cache);
+      var original = (AsyncFile) handles.remove(id);
+      var observed = org.mockito.Mockito.spy(original);
+      var refusal = new java.nio.file.AccessDeniedException(path.toString());
+      org.mockito.Mockito.doAnswer(call -> {
+        observed.close();
+        throw refusal;
+      }).when(observed).delete();
+      handles.add(id, observed);
+      long laterId = cache.externalFileId(12021);
+      var laterName = "replay-later.bin";
+      assertFalse(cache.exists(laterId));
+      List<WriteableWALRecord> records = List.of(
+          new AtomicUnitStartRecord(false, 1),
+          new FileDeletedWALRecord(1, id),
+          new AtomicUnitEndRecord(1, false, null),
+          new AtomicUnitStartRecord(false, 2),
+          new TestPageOperation(0, laterId, 2, new LogSequenceNumber(-1, -1), 0),
+          new FileCreatedWALRecord(2, laterName, laterId),
+          new PageAllocatedWALRecord(0, laterId, 2),
+          new AtomicUnitEndRecord(2, false, null));
+      for (int i = 0; i < records.size(); i++) {
+        records.get(i).setLsn(new LogSequenceNumber(1, i + 1));
+      }
+      var wal = org.mockito.Mockito.mock(WriteAheadLog.class);
+      org.mockito.Mockito.when(wal.read(records.getFirst().getLsn(), 1000)).thenReturn(records);
+      var replay = org.mockito.Mockito.spy(storage);
+      try {
+        assertNull(replay.restoreFrom(wal, records.getFirst().getLsn()));
+        org.mockito.Mockito.verify(observed).delete();
+        org.mockito.Mockito.verify(replay).startupReplayFailed();
+        org.junit.Assert.assertArrayEquals(marker, Files.readAllBytes(path));
+        assertEquals(cache.internalFileId(id), cache.registeredFileId(name).intValue());
+        assertNull(handles.get(id));
+        assertFalse(cache.exists(laterId));
+        assertFalse(cache.exists(laterName));
+      } finally {
+        // The delete task closes and detaches the handle before attempting the physical delete.
+        if (handles.get(id) == null) {
+          Files.newByteChannel(path, java.nio.file.StandardOpenOption.WRITE,
+              java.nio.file.StandardOpenOption.TRUNCATE_EXISTING).close();
+          observed.open();
+          handles.add(id, observed);
+        }
+      }
+    }
+  }
+
   private void createSourceDatabaseAndBackup() {
     try (var youTrackDB = openManager()) {
       createSourceDatabase(youTrackDB);

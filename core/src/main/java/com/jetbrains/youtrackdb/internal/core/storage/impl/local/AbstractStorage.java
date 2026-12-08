@@ -1282,6 +1282,19 @@ public abstract class AbstractStorage
     }
   }
 
+  // Assertion-only observation at the shared open/restore boundary. No callback lookup runs
+  // with assertions disabled. Tests remove their thread-scoped observer in finally.
+  static final ThreadLocal<Consumer<AbstractStorage>> BEFORE_COMPONENT_ID_SEEDING =
+      new ThreadLocal<>();
+
+  private boolean observeComponentIdSeeding() {
+    var observer = BEFORE_COMPONENT_ID_SEEDING.get();
+    if (observer != null) {
+      observer.accept(this);
+    }
+    return true;
+  }
+
   /**
    * Seeds live allocation marks after configuration load and before any component load.
    * The caller owns the storage write lock. Configuration load must have released its own lock.
@@ -1305,6 +1318,7 @@ public abstract class AbstractStorage
    */
   protected final void seedComponentIds(final AtomicOperation atomicOperation) {
     assert stateLock.isWriteLockedByCurrentThread();
+    assert observeComponentIdSeeding();
     final var layout30 = storageFormat == StorageFormat.LAYOUT_30;
     final var config = (CollectionBasedStorageConfiguration) configuration;
     if (layout30) {

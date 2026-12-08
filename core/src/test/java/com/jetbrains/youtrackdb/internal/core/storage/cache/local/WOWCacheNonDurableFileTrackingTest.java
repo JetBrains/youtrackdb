@@ -3,6 +3,7 @@ package com.jetbrains.youtrackdb.internal.core.storage.cache.local;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
@@ -19,13 +20,17 @@ import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.jetbrains.youtrackdb.api.DatabaseType;
+import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
 import com.jetbrains.youtrackdb.internal.common.directmemory.PageFrame;
+import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
+import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
@@ -33,6 +38,11 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCach
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLog;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogNoOP;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
@@ -94,6 +104,132 @@ public class WOWCacheNonDurableFileTrackingTest {
   private CASDiskWriteAheadLog writeAheadLog;
   private WOWCache wowCache;
   private ClosableLinkedContainer<Long, File> files;
+
+  /** A blocked primary write leaves a newer shadow, but a valid primary still wins on reopen. */
+  @Test
+  public void ordinaryRegistrySavesShadowBeforePrimaryAndReopensWithPrimaryPreference()
+      throws Exception {
+    for (var format : StorageFormat.values()) {
+      var root = Files.createDirectory(storagePath.resolve("layout-" + format.layoutVersion()));
+      var directory = root.resolve("registry");
+      var primary = directory.resolve("non_durable_files.cm");
+      var shadow = directory.resolve("non_durable_files_shadow.cm");
+      var first = new PageFileIdentity(PageFileRole.RECORD_DATA, 12000);
+      var second = new PageFileIdentity(PageFileRole.RECORD_DATA, 12001);
+      String firstName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(first)
+          : "first.pcl";
+      String secondName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(second)
+          : "second.pcl";
+      byte[] older;
+      byte[] newer;
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString())) {
+        try (var selection =
+            StorageBirthTestSupport.selectBirthFormat(manager, "registry", format)) {
+          manager.create("registry", DatabaseType.DISK, "admin", "admin", "admin");
+        }
+        try (var session = manager.open("registry", "admin", "admin")) {
+          var cache = (WOWCache) session.getStorage().getWriteCache();
+          assertEquals(format, session.getStorage().getStorageFormat());
+          cache.addFile(firstName, cache.externalFileId(first.internalId()), true);
+          older = Files.readAllBytes(primary);
+          Files.delete(primary);
+          Files.createDirectory(primary);
+          try {
+            assertThrows(IOException.class,
+                () -> cache.addFile(secondName, cache.externalFileId(second.internalId()), true));
+            assertTrue(cache.exists(secondName));
+            assertTrue(cache.isNonDurable(cache.externalFileId(second.internalId())));
+            newer = Files.readAllBytes(shadow);
+            assertFalse(java.util.Arrays.equals(older, newer));
+          } finally {
+            Files.delete(primary);
+          }
+        }
+      }
+
+      for (boolean hasPrimary : new boolean[] {true, false}) {
+        Files.write(shadow, newer);
+        if (hasPrimary) {
+          Files.write(primary, older);
+        } else {
+          Files.deleteIfExists(primary);
+        }
+        try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString());
+            var session = manager.open("registry", "admin", "admin")) {
+          var cache = session.getStorage().getWriteCache();
+          assertEquals(format, session.getStorage().getStorageFormat());
+          assertTrue(cache.exists(secondName));
+          assertTrue(cache.isNonDurable(cache.externalFileId(first.internalId())));
+          assertEquals(!hasPrimary, cache.isNonDurable(cache.externalFileId(second.internalId())));
+        }
+      }
+    }
+  }
+
+  /** A stopped first save truncates the fallback shadow before it can create a new primary. */
+  @Test
+  public void ordinaryFirstRegistryWriteAfterFallbackCanLoseTheShadow() throws Exception {
+    for (var format : StorageFormat.values()) {
+      var root = Files.createDirectory(storagePath.resolve("fallback-" + format.layoutVersion()));
+      var directory = root.resolve("registry");
+      var primary = directory.resolve("non_durable_files.cm");
+      var shadow = directory.resolve("non_durable_files_shadow.cm");
+      var first = new PageFileIdentity(PageFileRole.RECORD_DATA, 12000);
+      var second = new PageFileIdentity(PageFileRole.RECORD_DATA, 12001);
+      var firstName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(first)
+          : "first.pcl";
+      var secondName = format == StorageFormat.LAYOUT_30 ? PageFileNames.layout28(second)
+          : "second.pcl";
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
+        try (var selection =
+            StorageBirthTestSupport.selectBirthFormat(manager, "registry", format)) {
+          manager.create("registry", DatabaseType.DISK, "admin", "admin", "admin");
+        }
+        try (var session = manager.open("registry", "admin", "admin")) {
+          var cache = (WOWCache) session.getStorage().getWriteCache();
+          cache.addFile(firstName, cache.externalFileId(first.internalId()), true);
+        }
+      }
+
+      Files.delete(primary);
+      assertTrue(Files.size(shadow) > 0);
+      byte[] failedShadow;
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root);
+          var session = manager.open("registry", "admin", "admin")) {
+        var cache = (WOWCache) session.getStorage().getWriteCache();
+        assertEquals(format, session.getStorage().getStorageFormat());
+        assertTrue(cache.isNonDurable(cache.externalFileId(first.internalId())));
+
+        long secondId = cache.externalFileId(second.internalId());
+        var failure = new IOException("first registry write stopped");
+        try (var io = mockStatic(IOUtils.class, CALLS_REAL_METHODS)) {
+          io.when(() -> IOUtils.writeByteBuffer(any(ByteBuffer.class), any(FileChannel.class),
+              eq(0L))).thenThrow(failure);
+          assertSame(failure,
+              assertThrows(IOException.class, () -> cache.addFile(secondName, secondId, true)));
+        }
+        assertTrue(cache.exists(secondId));
+        assertTrue(cache.isNonDurable(secondId));
+        assertFalse(Files.exists(primary));
+        failedShadow = Files.readAllBytes(shadow);
+        assertEquals("the first write must reach the open with truncate", 0, failedShadow.length);
+      }
+
+      // Clean close may rewrite the side files. Present the actual failed-write bytes to a
+      // fresh reader, while keeping the real map and page files from the closed storage.
+      Files.deleteIfExists(primary);
+      Files.write(shadow, failedShadow);
+      try (var manager = (YouTrackDBImpl) YourTracks.instance(root);
+          var session = manager.open("registry", "admin", "admin")) {
+        assertEquals(format, session.getStorage().getStorageFormat());
+        var cache = session.getStorage().getWriteCache();
+        for (var name : new String[] {firstName, secondName}) {
+          assertTrue(cache.exists(name));
+          assertFalse(cache.isNonDurable(cache.fileIdByName(name)));
+        }
+      }
+    }
+  }
 
   @BeforeClass
   public static void beforeClass() {

@@ -46,16 +46,32 @@ public enum StorageFormat {
     return switch (layoutVersion) {
       case 29 -> LAYOUT_29;
       case 30 -> LAYOUT_30;
-      case 25, 26, 27, 28 -> throw new IllegalArgumentException(
-          "Unsupported storage layout version: " + layoutVersion
-              + ". Export the database with the older YouTrackDB version."
-              + " Import that export with the new YouTrackDB version.");
-      default -> throw new IllegalArgumentException(
-          "Unsupported storage layout version: " + layoutVersion
-              + (layoutVersion > 30
-                  ? ". A newer YouTrackDB version created this database."
-                      + " Open it with that version."
-                  : ". This build supports storage layout versions 29 and 30 only."));
+      default -> throw unsupportedLayout(layoutVersion);
     };
+  }
+
+  /**
+   * Resolves an ordinary backup layout independently of the on-disk decoder's accepted layouts.
+   *
+   * @throws IllegalArgumentException if the layout is not admitted for ordinary backups
+   */
+  public static StorageFormat resolveBackupLayout(final int layoutVersion) {
+    return switch (layoutVersion) {
+      case 29 -> LAYOUT_29;
+      case 30 -> LAYOUT_30;
+      default -> throw unsupportedLayout(layoutVersion);
+    };
+  }
+
+  private static IllegalArgumentException unsupportedLayout(int layoutVersion) {
+    var guidance = switch (layoutVersion) {
+      case 25, 26, 27, 28 -> ". Export the database with the older YouTrackDB version."
+          + " Import that export with the new YouTrackDB version.";
+      default -> layoutVersion > 30
+          ? ". A newer YouTrackDB version created this database. Open it with that version."
+          : ". This build supports storage layout versions 29 and 30 only.";
+    };
+    return new IllegalArgumentException("Unsupported storage layout version: " + layoutVersion
+        + guidance);
   }
 }
