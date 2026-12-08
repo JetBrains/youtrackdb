@@ -1,19 +1,41 @@
 package com.jetbrains.youtrackdb.internal.core.index.engine;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.jetbrains.youtrackdb.internal.common.function.TxConsumer;
+import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
 import com.jetbrains.youtrackdb.internal.core.db.record.CurrentStorageComponentsFactory;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AtomicOperationIdGen;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
 import java.util.concurrent.ConcurrentHashMap;
 import org.junit.Test;
 
@@ -67,7 +89,7 @@ public class CheckpointFlushTest {
   // ═══════════════════════════════════════════════════════════════════════
 
   @Test
-  public void flushIfDirty_noArg_ioFailure_swallowedAndDirtyCountPreserved() {
+  public void flushIfDirty_noArg_admissionFailure_swallowedAndDirtyCountPreserved() {
     // Given a manager with dirtyMutations > 0, a valid fileId, and a cache
     // entry — the mocked atomicOperationsManager throws IOException when
     // executeInsideAtomicOperation is called.
@@ -79,8 +101,7 @@ public class CheckpointFlushTest {
     fixture.manager.flushIfDirty();
 
     // Then no exception propagates (IOException is caught and logged).
-    // dirtyMutations is NOT reset because the flush failed before
-    // reaching the reset line.
+    // Admission failed before the save could claim the changes.
     assertEquals(100, fixture.manager.getDirtyMutations());
   }
 
@@ -205,31 +226,20 @@ public class CheckpointFlushTest {
   }
 
   @Test
-  public void flushIfDirty_noArg_ioFailure_restoresDirtyCount() {
-    // Regression test: when flushSnapshotToPage fails, dirtyMutations must
-    // be restored to the pre-flush value so the next checkpoint re-triggers.
+  public void flushIfDirty_noArg_admissionFailure_leavesDirtyCountForRetry() {
     var fixture = new ManagerFixtureWithFailingFlush();
     setDirtyMutations(fixture.manager, 75);
     setFileId(fixture.manager, 42);
 
     fixture.manager.flushIfDirty();
 
-    // On failure, the CAS zeroed the count but the catch block restores it.
-    assertEquals("dirtyMutations must be restored on flush failure",
+    // A failure before the save callback leaves the count intact.
+    assertEquals("Admission failure must leave the counter unchanged",
         75, fixture.manager.getDirtyMutations());
   }
 
-  /**
-   * The strict flush variant reports an input and output failure and restores the dirty count.
-   *
-   * <p>The durability barrier of storage birth uses the strict variant. The barrier must observe a
-   * failed write of the index statistics page, because the write-ahead log never carries index
-   * statistics data. The scenario runs the strict variant over a manager whose page write fails.
-   * The expected outcome has two parts. The strict variant reports the failure to the caller. The
-   * dirty-mutation count returns to the value before the flush, so the next flush retries.
-   */
   @Test
-  public void flushIfDirtyOrFail_ioFailure_reachesTheCallerAndRestoresDirtyCount() {
+  public void flushIfDirtyOrFail_admissionFailure_reachesCallerAndLeavesDirtyCount() {
     var fixture = new ManagerFixtureWithFailingFlush();
     setDirtyMutations(fixture.manager, 75);
     setFileId(fixture.manager, 42);
@@ -238,10 +248,10 @@ public class CheckpointFlushTest {
         org.junit.Assert.assertThrows(
             IOException.class, () -> fixture.manager.flushIfDirtyOrFail());
 
-    assertTrue("the reported failure must name the simulated page write failure, saw: "
+    assertTrue("The reported failure must name the simulated admission failure, saw: "
         + failure.getMessage(),
         failure.getMessage().contains("simulated I/O failure"));
-    assertEquals("dirtyMutations must be restored on a reported flush failure",
+    assertEquals("Admission failure must leave the counter unchanged",
         75, fixture.manager.getDirtyMutations());
   }
 
@@ -269,16 +279,18 @@ public class CheckpointFlushTest {
   /**
    * Creates a real IndexHistogramManager with a mock storage that supports
    * basic StorageComponent initialization. The atomicOperationsManager is
-   * mock-based so flushSnapshotToPage returns early on cache miss.
+   * mock-based and runs the save callbacks on the calling thread.
    */
   private static class ManagerFixture {
     final int engineId = 0;
     final ConcurrentHashMap<Integer, HistogramSnapshot> cache =
         new ConcurrentHashMap<>();
     final IndexHistogramManager manager;
+    final AtomicOperationsManager ops;
 
     ManagerFixture() {
       var storage = createMockStorage();
+      ops = storage.getAtomicOperationsManager();
       var serializerFactory = BinarySerializerFactory.create(
           BinarySerializerFactory.CURRENT_BINARY_FORMAT_VERSION);
       var keySerializer =
@@ -291,10 +303,7 @@ public class CheckpointFlushTest {
   }
 
   /**
-   * Creates a manager where flushSnapshotToPage will fail with IOException.
-   * The mocked AtomicOperationsManager throws IOException when
-   * executeInsideAtomicOperation is called. Cache is pre-populated with a
-   * snapshot so flushSnapshotToPage doesn't return early on cache miss.
+   * Creates a manager whose atomic operation fails admission before the save can claim.
    */
   private static class ManagerFixtureWithFailingFlush {
     final int engineId = 0;
@@ -312,7 +321,7 @@ public class CheckpointFlushTest {
           storage, "test-idx", engineId, true, cache,
           keySerializer, serializerFactory,
           com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer.ID);
-      // Populate cache so flushSnapshotToPage doesn't return early
+      // Provide a statistics image so a save has data to write.
       var stats = new IndexStatistics(100, 100, 0);
       cache.put(engineId, new HistogramSnapshot(
           stats, null, 0, 100, 0, false, null, false));
@@ -324,11 +333,169 @@ public class CheckpointFlushTest {
     var factory = new CurrentStorageComponentsFactory(
         BinarySerializerFactory.currentBinaryFormatVersion());
     when(storage.getComponentsFactory()).thenReturn(factory);
-    when(storage.getAtomicOperationsManager())
-        .thenReturn(mock(AtomicOperationsManager.class));
+    var ops = RebalanceTriggerTest.mockRebalanceOperations();
+    stubSaveCallbacks(ops);
+    when(storage.getAtomicOperationsManager()).thenReturn(ops);
     when(storage.getReadCache()).thenReturn(mock(ReadCache.class));
     when(storage.getWriteCache()).thenReturn(mock(WriteCache.class));
     return storage;
+  }
+
+  static void stubSaveCallbacks(AtomicOperationsManager ops) {
+    try {
+      var op = ops.calculateInsideAtomicOperation(operation -> operation);
+      doAnswer(call -> {
+        call.<TxConsumer>getArgument(0).accept(op);
+        return null;
+      }).when(ops).executeInsideAtomicOperation(any());
+      doAnswer(call -> {
+        var component = call.<StorageComponent>getArgument(1);
+        component.lockExclusive();
+        try {
+          call.<TxConsumer>getArgument(2).accept(call.getArgument(0));
+        } finally {
+          component.unlockExclusive();
+        }
+        return null;
+      }).when(ops).executeInsideComponentOperation(any(), any(), any());
+    } catch (IOException e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  @Test
+  public void saveFailureAfterClearDoesNotRestoreDiscardedChanges() throws Exception {
+    var fixture = new SaveCompletionFixture();
+    var manager = fixture.manager;
+    var clear = fixture.operation(2L);
+    fixture.failFirstCompletionThen(() -> {
+      // The failed save released the lock. Commit a separate reset before the save can restore.
+      fixture.ops.executeInsideAtomicOperation(op -> {
+        assertSame(clear, op);
+        manager.resetOnClear(op);
+      });
+      verify(fixture.table).commitOperation(2L);
+      assertEquals(0, manager.getStatistics().totalCount());
+    }, clear);
+
+    assertSame(fixture.failure, assertThrows(IOException.class, manager::flushIfDirtyOrFail));
+    assertEquals("The save must not restore discarded changes", 0, manager.getDirtyMutations());
+  }
+
+  @Test
+  public void failedSaveRestoresClaimAlongsideNewChangesAndRetries() throws Exception {
+    var fixture = new SaveCompletionFixture();
+    var manager = fixture.manager;
+    var retry = fixture.operation(2L);
+    fixture.failFirstCompletionThen(() -> {
+      var delta = new HistogramDelta();
+      delta.totalCountDelta = 1;
+      delta.mutationCount = 2;
+      manager.applyDelta(delta);
+      assertEquals(2, manager.getDirtyMutations());
+    }, retry);
+
+    assertSame(fixture.failure, assertThrows(IOException.class, manager::flushIfDirtyOrFail));
+    assertEquals("The save must restore the claim alongside new changes", 9,
+        manager.getDirtyMutations());
+
+    manager.flushIfDirtyOrFail();
+
+    verify(retry).loadPageForWrite(42L, 0L, 1, true);
+    verify(fixture.table).commitOperation(2L);
+    assertEquals(0, manager.getDirtyMutations());
+  }
+
+  @Test
+  public void standaloneSaveHoldsStatisticsManagerLockThroughCompletion() throws Exception {
+    var fixture = new SaveCompletionFixture();
+    var manager = fixture.manager;
+    var save = fixture.save;
+    doReturn(save).when(fixture.ops).startAtomicOperation();
+    when(save.commitChanges(1L, fixture.wal)).thenAnswer(call -> {
+      verify(save).loadPageForWrite(42L, 0L, 1, true);
+      assertTrue("The save must hold the statistics manager lock after the page write",
+          manager.isExclusiveOwner());
+      return null;
+    });
+    doAnswer(call -> {
+      assertTrue("The save must hold the statistics manager lock through completion",
+          manager.isExclusiveOwner());
+      return null;
+    }).when(fixture.table).persistOperation(1L);
+
+    manager.flushIfDirtyOrFail();
+
+    verify(fixture.table).persistOperation(1L);
+    assertFalse(manager.isExclusiveOwner());
+  }
+
+  @FunctionalInterface
+  private interface AfterFailure {
+    void run() throws IOException;
+  }
+
+  private static final class SaveCompletionFixture {
+
+    final WriteAheadLog wal = mock(WriteAheadLog.class);
+    final AtomicOperationsTable table = mock(AtomicOperationsTable.class);
+    final AtomicOperationsManager ops;
+    final IndexHistogramManager manager;
+    final AtomicOperation save;
+    final IOException failure = new IOException("Save completion failed");
+
+    SaveCompletionFixture() throws IOException {
+      var storage = mock(AbstractStorage.class);
+      when(storage.getIdGen()).thenReturn(new AtomicOperationIdGen());
+      when(storage.getWALInstance()).thenReturn(wal);
+      // Run the real operation manager with mock pages and operation table.
+      ops = spy(new AtomicOperationsManager(storage, table));
+      when(storage.getAtomicOperationsManager()).thenReturn(ops);
+      var cache = new ConcurrentHashMap<Integer, HistogramSnapshot>();
+      cache.put(0, new HistogramSnapshot(new IndexStatistics(2, 2, 0),
+          null, 0, 2, 0, false, null, false));
+      var serializer = IntegerSerializer.INSTANCE;
+      manager = new IndexHistogramManager(storage, "save-completion", 0, true, cache,
+          serializer,
+          BinarySerializerFactory.create(BinarySerializerFactory.currentBinaryFormatVersion()),
+          serializer.getId());
+      manager.setFileIdForTest(42);
+      manager.setDirtyMutationsForTest(7);
+      save = operation(1L);
+    }
+
+    AtomicOperation operation(long timestamp) throws IOException {
+      var op = mock(AtomicOperation.class);
+      when(op.getCommitTs()).thenReturn(timestamp);
+      var locked = new ArrayList<StorageComponent>();
+      when(op.lockedComponents()).thenReturn(locked);
+      doAnswer(call -> {
+        locked.add(call.getArgument(0));
+        return null;
+      }).when(op).addLockedComponent(any());
+      var page = mock(CacheEntry.class);
+      var pointer = mock(CachePointer.class);
+      when(pointer.getBuffer()).thenReturn(
+          ByteBuffer.allocateDirect(DurablePage.MAX_PAGE_SIZE_BYTES)
+              .order(ByteOrder.nativeOrder()));
+      when(page.getCachePointer()).thenReturn(pointer);
+      when(op.filledUpTo(42L)).thenReturn(1L);
+      when(op.loadPageForWrite(42L, 0L, 1, true)).thenReturn(page);
+      return op;
+    }
+
+    void failFirstCompletionThen(AfterFailure afterFailure, AtomicOperation next)
+        throws IOException {
+      doReturn(save, next).when(ops).startAtomicOperation();
+      when(save.commitChanges(1L, wal)).thenThrow(failure);
+      doAnswer(call -> {
+        assertSame(failure, assertThrows(IOException.class, call::callRealMethod));
+        assertFalse(manager.isExclusiveOwner());
+        assertEquals("The save must have claimed the old counter", 0, manager.getDirtyMutations());
+        afterFailure.run();
+        throw failure;
+      }).when(ops).endAtomicOperation(same(save), isNull());
+    }
   }
 
   private static AbstractStorage createMockStorageWithFailingAtomicOps() {

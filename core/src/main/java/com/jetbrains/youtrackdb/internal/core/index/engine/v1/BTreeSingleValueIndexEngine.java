@@ -294,17 +294,8 @@ public final class BTreeSingleValueIndexEngine
   @Override
   public void clear(Storage storage, @Nonnull AtomicOperation atomicOperation) {
     try {
-      // Order is load-bearing for race-freedom on the clearIndex API path:
-      // when doClearTree() enters its while-loop body (the common case for any
-      // populated index), the per-tree exclusive lock is acquired transitively
-      // via tree.remove → executeInsideComponentOperation →
-      // acquireExclusiveLockTillOperationComplete and held for the remainder
-      // of this call. For genuinely empty indexes, no lock is taken; the
-      // snapshot reads then race against any concurrent commit's apply hook on
-      // the same engine, but currentTotal/currentNull are 0 in normal
-      // operation and the resulting (0, 0) delta is a no-op. The commit path
-      // independently holds the per-engine lock at AbstractStorage.lockIndexes
-      // before clear() runs, so this race is API-path-only.
+      // Take the tree lock before the statistics manager lock, even for an empty tree.
+      acquireAtomicExclusiveLock(atomicOperation);
       doClearTree(atomicOperation);
       // Postcondition: doClearTree must remove every entry from the B-tree.
       // If entries remain, the iterate-and-remove loop missed them (e.g., due
@@ -314,7 +305,7 @@ public final class BTreeSingleValueIndexEngine
       assert sbTree.firstKey(atomicOperation) == null
           : "doClearTree() left entries in engine=" + name + " id=" + id
               + " treeSize=" + sbTree.size(atomicOperation);
-      // Snapshot under the per-tree lock acquired by doClearTree() above.
+      // Read the counts while the tree lock excludes other commits.
       final long currentTotal = approximateIndexEntriesCount.get();
       final long currentNull = approximateNullCount.get();
       assert currentTotal >= 0 && currentNull >= 0 && currentNull <= currentTotal
@@ -362,15 +353,6 @@ public final class BTreeSingleValueIndexEngine
       // still ignores nullDelta for SV, but Hook A is a no-op for this seam
       // because clear() no longer writes to getTotalDelta()/getNullDelta().
       //
-      // Race posture vs the prior pure-delta encoding. Mixed-mode narrows the
-      // snapshot-read race the lock-window comment block above documents: the
-      // persisted side is now an absolute zero write (immune to a wrong
-      // (currentTotal, currentNull) snapshot); only the in-mem side keeps the
-      // race window. The consequence is bounded the same way the prior
-      // encoding documented: the in-mem-side delta is additively composable,
-      // so concurrent recalibrations on the same engine compose via
-      // AtomicLong.addAndGet, and any residual drift self-heals on the next
-      // buildInitialHistogram() recalibration.
       IndexCountDelta.accumulateInMemRecalibration(
           atomicOperation, id, -currentTotal, -currentNull);
       // mgr.resetOnClear() must remain LAST in this sequence. An IOException

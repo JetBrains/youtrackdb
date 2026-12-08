@@ -254,6 +254,7 @@ public class BTreeEngineHistogramBuildTest {
     when(pointer.getBuffer()).thenReturn(
         ByteBuffer.allocateDirect(DurablePage.MAX_PAGE_SIZE_BYTES).order(ByteOrder.nativeOrder()));
     when(page.getCachePointer()).thenReturn(pointer);
+    when(op.filledUpTo(42L)).thenReturn(1L);
     when(op.loadPageForWrite(42L, 0L, 1, true)).thenReturn(page);
   }
 
@@ -1576,6 +1577,19 @@ public class BTreeEngineHistogramBuildTest {
   // rather than expanding either group below.
   // ═══════════════════════════════════════════════════════════════════════
 
+  @Test
+  public void multiValueClearLocksBothTreesBeforeResetOnEmptyIndex() throws IOException {
+    var f = new MultiValueFixture();
+
+    f.engine.clear(f.storage, f.op);
+
+    var order = inOrder(f.svTree, f.nullTree, f.manager);
+    order.verify(f.svTree).acquireAtomicExclusiveLock(f.op);
+    order.verify(f.nullTree).acquireAtomicExclusiveLock(f.op);
+    order.verify(f.manager).resetOnClear(f.op);
+    verify(f.manager, never()).lockExclusive();
+  }
+
   /**
    * Mixed-mode contract for the single-value engine's clear(): the snapshot
    * read of the in-memory counters happens after doClearTree() acquires the
@@ -1628,9 +1642,10 @@ public class BTreeEngineHistogramBuildTest {
     // guard (sbTree.size(op) returns 0 on the Mockito fixture, so the loop
     // body is skipped) and the firstKey(op) read inside the post-doClearTree
     // assert. verifyNoMoreInteractions below then locks the full interaction
-    // set on the sbTree mock to {size, firstKey, setApproximateEntriesCount}.
+    // set on the sbTree mock, including the lock for an empty tree.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -1673,9 +1688,10 @@ public class BTreeEngineHistogramBuildTest {
     // guard (sbTree.size(op) returns 0 on the Mockito fixture, so the loop
     // body is skipped) and the firstKey(op) read inside the post-doClearTree
     // assert. verifyNoMoreInteractions below then locks the full interaction
-    // set on the sbTree mock to {size, firstKey, setApproximateEntriesCount}.
+    // set on the sbTree mock, including the lock for an empty tree.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -1720,9 +1736,10 @@ public class BTreeEngineHistogramBuildTest {
     // guard (sbTree.size(op) returns 0 on the Mockito fixture, so the loop
     // body is skipped) and the firstKey(op) read inside the post-doClearTree
     // assert. verifyNoMoreInteractions below then locks the full interaction
-    // set on the sbTree mock to {size, firstKey, setApproximateEntriesCount}.
+    // set on the sbTree mock, including the lock for an empty tree.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -1763,9 +1780,10 @@ public class BTreeEngineHistogramBuildTest {
     // guard (sbTree.size(op) returns 0 on the Mockito fixture, so the loop
     // body is skipped) and the firstKey(op) read inside the post-doClearTree
     // assert. verifyNoMoreInteractions below then locks the full interaction
-    // set on the sbTree mock to {size, firstKey, setApproximateEntriesCount}.
+    // set on the sbTree mock, including the lock for an empty tree.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -1817,9 +1835,10 @@ public class BTreeEngineHistogramBuildTest {
     // guard (sbTree.size(op) returns 0 on the Mockito fixture, so the loop
     // body is skipped) and the firstKey(op) read inside the post-doClearTree
     // assert. verifyNoMoreInteractions below then locks the full interaction
-    // set on the sbTree mock to {size, firstKey, setApproximateEntriesCount}.
+    // set on the sbTree mock, including the lock for an empty tree.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 

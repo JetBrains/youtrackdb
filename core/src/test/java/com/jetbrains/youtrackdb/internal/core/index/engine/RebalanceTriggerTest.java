@@ -778,6 +778,7 @@ public class RebalanceTriggerTest {
         ByteBuffer.allocateDirect(DurablePage.MAX_PAGE_SIZE_BYTES).order(ByteOrder.nativeOrder()));
     when(page.getCachePointer()).thenReturn(pointer);
     try {
+      when(writeOp.filledUpTo(anyLong())).thenReturn(1L);
       when(writeOp.loadPageForWrite(anyLong(), eq(0L), eq(1), eq(true))).thenReturn(page);
       doAnswer(invocation -> invocation.<TxFunction<?>>getArgument(0).accept(writeOp))
           .when(atomicOps).calculateInsideAtomicOperation(any());
