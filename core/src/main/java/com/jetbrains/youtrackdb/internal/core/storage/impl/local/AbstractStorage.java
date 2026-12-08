@@ -8426,6 +8426,18 @@ public abstract class AbstractStorage
       @SuppressWarnings("unused") boolean onDelete, boolean internalError, long lastTxId)
       throws IOException;
 
+  protected void postShutdownSteps(boolean internalError, long lastTxId, boolean clean)
+      throws IOException {
+    postCloseSteps(false, internalError, lastTxId);
+  }
+
+  protected boolean closeCacheForShutdown(boolean writesFrozen) throws IOException {
+    if (readCache != null) {
+      readCache.closeStorage(writeCache);
+    }
+    return false;
+  }
+
   @SuppressWarnings({"EmptyMethod"})
   protected Map<String, Object> preCloseSteps() {
     return new HashMap<>(2);
@@ -9517,10 +9529,9 @@ public abstract class AbstractStorage
 
         writeAheadLog.removeCheckpointListener(this);
 
+        boolean finalForcesSucceeded = false;
         try {
-          if (readCache != null) {
-            readCache.closeStorage(writeCache);
-          }
+          finalForcesSucceeded = closeCacheForShutdown(closeFreeze >= 0);
         } catch (Exception e) {
           cacheCloseFailure = e;
           LogManager.instance().error(this, "Error during closing of disk cache", e);
@@ -9534,8 +9545,10 @@ public abstract class AbstractStorage
           }
         }
 
+        boolean walClosed = false;
         try {
           writeAheadLog.close();
+          walClosed = true;
         } catch (Exception e) {
           LogManager.instance().error(this, "Error during closing of write ahead log", e);
         }
@@ -9547,7 +9560,7 @@ public abstract class AbstractStorage
             cacheCloseFailure.addSuppressed(metadataFailure);
           }
         } else {
-          postCloseSteps(false, isInError(), idGen.getLastId());
+          postShutdownSteps(isInError(), idGen.getLastId(), finalForcesSucceeded && walClosed);
         }
 
         migration = new CountDownLatch(1);

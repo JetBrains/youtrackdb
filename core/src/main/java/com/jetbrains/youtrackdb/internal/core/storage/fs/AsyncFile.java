@@ -553,6 +553,13 @@ public final class AsyncFile implements File {
 
   /** Attempts to release a newly opened but unregistered file after creation fails. */
   public void closeAfterFailedCreate() throws IOException {
+    closeWithoutSynchronization();
+  }
+
+  /**
+   * Releases the channel without forcing it. The caller must first drain every file write.
+   */
+  public void closeWithoutSynchronization() throws IOException {
     lock.exclusiveLock();
     try {
       try {

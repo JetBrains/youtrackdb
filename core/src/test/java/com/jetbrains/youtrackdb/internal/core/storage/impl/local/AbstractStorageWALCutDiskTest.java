@@ -23,25 +23,33 @@ import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.LogRecordCollector;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.common.collection.ConcurrentFilePageMap;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableEntry;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
+import com.jetbrains.youtrackdb.internal.common.thread.ScheduledThreadPoolExecutorWithLogging;
 import com.jetbrains.youtrackdb.internal.common.util.RawPairLongObject;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.index.Index;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.PageCacheCounters;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.PageEntryFixture;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerCheckpointTest;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.PeriodicFlushTask;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLog;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogGL;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPage;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPageAppendRecordOp;
@@ -66,6 +74,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.c
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.WALFile;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.EmptyWALRecord;
 import it.unimi.dsi.fastutil.ints.IntSets;
+import java.io.IOError;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
@@ -78,6 +87,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -85,6 +95,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -1718,9 +1729,1694 @@ public class AbstractStorageWALCutDiskTest {
       assertPersistedDirty(disk);
       storage.shutdown();
       assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
-      assertTrue(segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty());
+      assertEquals(after, segmentFiles(disk, DoubleWriteLogGL.EXTENSION));
       assertEquals(1, Files.readAllBytes(disk.getStoragePath().resolve("dirty.fl"))[12]);
     });
+  }
+
+  @Test(timeout = 60_000)
+  public void shutdownOrdersFinalForcesAfterTerminalPageCreationBeforeRecoveryRelease()
+      throws Exception {
+    assumeFalse(IOUtils.isOsWindows());
+    assertShutdownForceOrder(false);
+  }
+
+  @Test(timeout = 60_000)
+  public void windowsShutdownSkipsDirectoryForceButStillReleasesRecoveryProtection()
+      throws Exception {
+    assertShutdownForceOrder(true);
+  }
+
+  private void assertShutdownForceOrder(boolean windows) throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var cache = (WOWCache) storage.getWriteCache();
+      var order = new CopyOnWriteArrayList<String>();
+      var late = new AtomicBoolean();
+      var id = addCheckpointPage(storage, false);
+      var drop = addCheckpointPage(storage, false, 101);
+      var nonDurable = addCheckpointPage(storage, true, 102);
+      cache.flush();
+      var dropPath = pagePath(disk, 101);
+      var path = pagePath(disk, 105);
+      var pending = new AtomicLong();
+      var initiallyPresent = new AtomicBoolean();
+      var hiddenOnDisk = new AtomicBoolean();
+      var oldPageReady = new AtomicBoolean();
+      var segmentsAtDirectory = new AtomicBoolean();
+      var segmentsAtWalClose = new AtomicBoolean();
+      var pendingPayload = new AtomicReference<byte[]>();
+      var nonDurablePayload = new AtomicReference<byte[]>();
+      var forceDuringRelease = new AtomicBoolean();
+      var end = new AtomicReference<LogSequenceNumber>();
+      var flushed = new AtomicReference<LogSequenceNumber>();
+      var directoryChecks = (IoAction) () -> {
+        segmentsAtDirectory.set(!segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty());
+        pendingPayload.set(readClosePayload(cache, pending.get(), path));
+        nonDurablePayload.set(readClosePayload(cache, nonDurable, pagePath(disk, 102)));
+        order.add("directory-enter");
+      };
+      try (var probe = new CloseProbe(storage);
+          var directory = observeCloseDirectory(() -> windows && late.get(), () -> {
+            if (late.get()) {
+              directoryChecks.run();
+            }
+          }, () -> {
+            if (late.get()) {
+              order.add("directory-return");
+            }
+          })) {
+        probe.observeCleanByte(order);
+        probe.late(() -> {
+          appendCloseWitness(storage, id);
+          appendCloseWitness(storage, nonDurable);
+          pending.set(addCheckpointPage(storage, false, 105));
+          appendCloseWitness(storage, pending.get());
+          initiallyPresent.set(Files.exists(path));
+          // Rewrite the same page so an ordinary drop closer would try to force this handle.
+          var toDrop = (AsyncFile) probe.files.get(drop);
+          var pageBytes = ByteBuffer.allocate(cache.pageSize());
+          toDrop.read(0, pageBytes, true);
+          pageBytes.flip();
+          toDrop.write(0, pageBytes);
+          storage.getAtomicOperationsManager().executeInsideAtomicOperation(
+              operation -> operation.deleteFile(drop));
+          hiddenOnDisk.set(Files.exists(dropPath));
+          probe.channel((AsyncFile) probe.files.get(drop), () -> order.add("dropped-force"),
+              () -> {
+              }, () -> {
+              }, () -> {
+              });
+          probe.channel((AsyncFile) probe.files.get(id), () -> {
+            oldPageReady.set(Files.size(path) >= cache.pageSize());
+          }, () -> order.add("old-force"), () -> order.add("old-write"), () -> {
+          });
+          probe.channel((AsyncFile) probe.files.get(nonDurable), () -> {
+            if (order.contains("directory-return")) {
+              forceDuringRelease.set(true);
+            }
+          }, () -> order.add("non-durable-force"), () -> order.add("non-durable-write"), () -> {
+          });
+          probe.observeInventory(pending.get(), drop, order, dropPath);
+          probe.observeDwl(order, null, () -> {
+            if (windows || IOUtils.isOsWindows()) {
+              pendingPayload.set(readClosePayload(cache, pending.get(), path));
+              nonDurablePayload.set(readClosePayload(cache, nonDurable, pagePath(disk, 102)));
+            }
+          });
+          probe.walChannel(() -> order.add("wal-force"), () -> {
+            segmentsAtWalClose.set(!segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty());
+            order.add("wal-close");
+          });
+          probe.observeWal(end, flushed, order, false);
+          disk.setBeforeFinalFloorActionForTesting(() -> order.add("before-floor"));
+          late.set(true);
+        });
+        storage.shutdown();
+        probe.assertSetup();
+        boolean skipsDirectory = windows || IOUtils.isOsWindows();
+        if (skipsDirectory) {
+          assertFalse(order.contains("directory-enter"));
+          assertFalse(order.contains("directory-return"));
+        } else {
+          assertBefore(order, "new-force", "directory-enter");
+          assertBefore(order, "old-force", "directory-enter");
+          assertBefore(order, "non-durable-force", "directory-enter");
+          assertBefore(order, "unlink", "directory-enter");
+          assertBefore(order, "directory-enter", "directory-return");
+          assertBefore(order, "directory-return", "dwl-delete");
+          assertTrue(segmentsAtDirectory.get());
+        }
+        assertArrayEquals(PAYLOAD, pendingPayload.get());
+        assertArrayEquals(PAYLOAD, nonDurablePayload.get());
+        assertFalse(initiallyPresent.get());
+        assertTrue(hiddenOnDisk.get());
+        assertTrue(oldPageReady.get());
+        assertFalse(forceDuringRelease.get());
+        assertFalse(segmentsAtWalClose.get());
+        assertNotNull(end.get());
+        assertNotNull(flushed.get());
+        assertTrue(flushed.get().compareTo(end.get()) >= 0);
+        assertBefore(order, "wal-force", "wal-flush-return");
+        assertBefore(order, "wal-flush-return", "wal-position");
+        assertBefore(order, "wal-position", "page-batch");
+        assertBefore(order, "wal-position", "new-write");
+        assertBefore(order, "new-write", "new-force");
+        assertBefore(order, "new-force", "dwl-delete");
+        assertBefore(order, "non-durable-force", "dwl-delete");
+        assertBefore(order, "unlink", "dwl-delete");
+        assertBefore(order, "dwl-delete", "dwl-deleted");
+        assertBefore(order, "dwl-deleted", "wal-close");
+        assertBefore(order, "wal-close", "before-floor");
+        assertBefore(order, "dwl-delete-return", "wal-close-return");
+        assertBefore(order, "wal-close-return", "clean-byte");
+        assertBefore(order, "before-floor", "clean-byte");
+        assertFalse(probe.segments.isEmpty());
+        for (var event : List.of("wal-flush-return", "wal-position", "new-admission", "unlink",
+            "old-force", "new-force", "non-durable-force", "dwl-delete-call", "dwl-delete-return",
+            "wal-close-return", "before-floor", "clean-byte")) {
+          assertFrequency(order, event, 1);
+        }
+        assertFrequency(order, "directory-enter", skipsDirectory ? 0 : 1);
+        assertFrequency(order, "directory-return", skipsDirectory ? 0 : 1);
+        var confirmation = order.indexOf("wal-position");
+        var barrier = skipsDirectory
+            ? Math.min(order.indexOf("new-force"),
+                Math.min(order.indexOf("old-force"), order.indexOf("non-durable-force")))
+            : order.indexOf("directory-enter");
+        for (int i = 0; i < order.size(); i++) {
+          var event = order.get(i);
+          if (event.equals("page-batch") || event.endsWith("-write")) {
+            assertTrue("Terminal write outside barrier interval: " + order,
+                confirmation < i && i < barrier);
+          }
+        }
+        assertFalse(order.contains("dwl-keep"));
+        assertFalse(order.contains("dropped-force"));
+        assertFalse(order.contains("ordinary-close"));
+        assertFalse(Files.exists(dropPath));
+        assertEquals(0, Files.readAllBytes(disk.getStoragePath().resolve("dirty.fl"))[12]);
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void shortWalConfirmationDoesNotWriteOrCreateTerminalPages() throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      var order = new CopyOnWriteArrayList<String>();
+      var end = new AtomicReference<LogSequenceNumber>();
+      var actual = new AtomicReference<LogSequenceNumber>();
+      var late = new AtomicBoolean();
+      try (var probe = new CloseProbe(storage)) {
+        probe.late(() -> {
+          appendCloseWitness(storage, id);
+          var pending = addCheckpointPage(storage, false, 105);
+          appendCloseWitness(storage, pending);
+          late.set(Files.exists(pagePath(disk, 105)));
+          probe.channel((AsyncFile) probe.files.get(id), () -> {
+          }, () -> {
+          },
+              () -> order.add("old-write"), () -> {
+              });
+          probe.observeInventory(pending, -1, order, null);
+          probe.observeWal(end, actual, order, true);
+          probe.observeDwl(order, null);
+        });
+        assertThrows(StorageException.class, storage::shutdown);
+        probe.assertSetup();
+        assertNotNull(end.get());
+        assertNotNull(actual.get());
+        assertTrue(actual.get().compareTo(end.get()) >= 0);
+        assertBefore(order, "wal-flush-return", "wal-position");
+        assertNoTerminalWrites(order);
+        assertFalse(late.get());
+        assertFalse(Files.exists(pagePath(disk, 105)));
+        probe.assertKept(order);
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void interruptedWalConfirmationDrainsTheClosingStorageWithoutWritingPages()
+      throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var read = (LockFreeReadCache) storage.readCache;
+      var entries = closeReadEntries(read);
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      var wal = storage.writeAheadLog;
+      var order = new CopyOnWriteArrayList<String>();
+      var waiting = new CountDownLatch(1);
+      var unblock = new CountDownLatch(1);
+      var caller = new AtomicReference<Thread>();
+      var entry = new AtomicReference<CacheEntry>();
+      var interruptedWait = new AtomicReference<InterruptedException>();
+      var interruptAtWalClose = new AtomicBoolean();
+      var fixtureOwnsWalClose = new AtomicBoolean();
+      try (var probe = new CloseProbe(storage)) {
+        probe.observeCleanByte(order);
+        probe.late(() -> {
+          probe.watchUnwrittenPages(id, order);
+          var loaded = read.loadForRead(id, 0, cache, true);
+          entry.set(loaded);
+          read.releaseFromRead(loaded);
+          probe.replace(AbstractStorage.class, "readCache", storage,
+              mock(LockFreeReadCache.class, call -> {
+                var result = delegatesTo(read).answer(call);
+                if (call.getMethod().getName().equals("drainAllEntries")) {
+                  order.add(
+                      Thread.currentThread() == caller.get() ? "drain-return" : "wrong-thread");
+                }
+                return result;
+              }));
+          probe.replace(AbstractStorage.class, "writeAheadLog", storage,
+              mock(WriteAheadLog.class, call -> {
+                switch (call.getMethod().getName()) {
+                  case "flush" -> {
+                    waiting.countDown();
+                    try {
+                      if (!unblock.await(10, TimeUnit.SECONDS)) {
+                        throw new TimeoutException("Controller did not interrupt confirmation");
+                      }
+                    } catch (InterruptedException failure) {
+                      interruptedWait.set(failure);
+                      throw new IllegalStateException("Interrupted WAL wait", failure);
+                    }
+                    throw new IllegalStateException("Confirmation wait released without interrupt");
+                  }
+                  case "close" -> {
+                    interruptAtWalClose.set(Thread.currentThread().isInterrupted());
+                    // The fixture closes the real log without writing unconfirmed records.
+                    return null;
+                  }
+                  default -> {
+                    return delegatesTo(wal).answer(call);
+                  }
+                }
+              }));
+          fixtureOwnsWalClose.set(true);
+        });
+        try (var shutdown = Executors.newSingleThreadExecutor()) {
+          var result = shutdown.submit(() -> {
+            caller.set(Thread.currentThread());
+            try {
+              storage.shutdown();
+              return null;
+            } catch (StorageException failure) {
+              return failure;
+            }
+          });
+          try {
+            awaitSetup(waiting, "enter final WAL confirmation");
+            probe.assertSetup();
+            assertNotNull(entry.get());
+            assertSame(entry.get(), entries.get(id, 0));
+            assertTrue(closeReadInventory(entries, cache).contains(entry.get()));
+            caller.get().interrupt();
+            var failure = result.get(10, TimeUnit.SECONDS);
+            assertCacheCloseFailure(failure);
+            assertEquals("Write-cache close was interrupted", failure.getCause().getMessage());
+            assertCause(failure, interruptedWait.get());
+            assertTrue(interruptAtWalClose.get());
+            assertFrequency(order, "drain-return", 1);
+            assertTrue(closeReadInventory(entries, cache).isEmpty());
+            assertNoTerminalWrites(order);
+            assertFalse(Files.exists(pagePath(probe.disk, 105)));
+            assertFrequency(order, "dwl-delete-call", 0);
+            assertFrequency(order, "clean-byte", 0);
+            assertFalse(storage.hasRecordedForceFailure());
+            assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+            assertEquals(1,
+                Files.readAllBytes(probe.disk.getStoragePath().resolve("dirty.fl"))[12]);
+          } finally {
+            unblock.countDown();
+            result.get(10, TimeUnit.SECONDS);
+          }
+        } catch (TimeoutException failure) {
+          probe.assertSetup();
+          throw failure;
+        } finally {
+          if (fixtureOwnsWalClose.get() && storage.getStatus() == AbstractStorage.STATUS.CLOSED) {
+            try {
+              disposeResidualClosePages(read, cache);
+            } finally {
+              try {
+                probe.releaseInterruptedCache();
+              } finally {
+                wal.close(false);
+              }
+            }
+          }
+        }
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void rejectedDirtyPinLeavesSharedWriterFreeBeforeTheHolderReleases() throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var read = (LockFreeReadCache) storage.readCache;
+      var entries = closeReadEntries(read);
+      var writer = YouTrackDBEnginesManager.instance().getWowCacheFlushExecutor();
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      var order = new CopyOnWriteArrayList<String>();
+      var pinned = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      var entry = new AtomicReference<CacheEntry>();
+      var holder = new AtomicReference<Future<?>>();
+      try (var probe = new CloseProbe(storage)) {
+        Throwable outcome;
+        CacheEntry entryAtFence;
+        boolean dirtyAtFence;
+        try (var workers = Executors.newFixedThreadPool(2)) {
+          probe.late(() -> {
+            probe.watchUnwrittenPages(id, order);
+            holder.set(workers.submit(() -> {
+              var loaded = read.loadForRead(id, 0, cache, true);
+              try {
+                var pointer = loaded.getCachePointer();
+                var stamp = pointer.acquireExclusiveLock();
+                try {
+                  entry.set(loaded);
+                  pinned.countDown();
+                  if (!release.await(30, TimeUnit.SECONDS)) {
+                    throw new TimeoutException("Controller did not observe close and release pin");
+                  }
+                } finally {
+                  pointer.releaseExclusiveLock(stamp);
+                }
+              } finally {
+                read.releaseFromRead(loaded);
+              }
+              return null;
+            }));
+            awaitSetup(pinned, "pin and lock the dirty frame");
+          });
+          var result = workers.submit(() -> shutdownOutcome(storage));
+          try {
+            outcome = result.get(10, TimeUnit.SECONDS);
+            writer.submit(() -> null).get(5, TimeUnit.SECONDS);
+            entryAtFence = entries.get(id, 0);
+            var held = entry.get();
+            dirtyAtFence =
+                held != null && closeDirtyPages(cache).containsValue(held.getCachePointer());
+          } finally {
+            release.countDown();
+            try {
+              result.get(10, TimeUnit.SECONDS);
+            } finally {
+              if (holder.get() != null) {
+                holder.get().get(10, TimeUnit.SECONDS);
+              }
+            }
+          }
+        } finally {
+          if (storage.getStatus() == AbstractStorage.STATUS.CLOSED) {
+            disposeResidualClosePages(read, cache);
+          }
+        }
+        probe.assertSetup();
+        var failure = expectCacheCloseFailure(outcome);
+        assertTrue(failure.getCause().getCause().getMessage().contains(
+            "Page with index 0 for file id " + id + " is used and cannot be removed"));
+        assertSame(entry.get(), entryAtFence);
+        assertTrue(dirtyAtFence);
+        assertNoTerminalWrites(order);
+        probe.assertReleased();
+        probe.assertKept(order);
+        assertFalse(storage.hasRecordedForceFailure());
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void shortConfirmationRemainsPrimaryWhenTheDrainAlsoThrows() throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var read = (LockFreeReadCache) storage.readCache;
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      var order = new CopyOnWriteArrayList<String>();
+      var drainFailure = new AssertionError("Injected read-cache drain error");
+      try (var probe = new CloseProbe(storage)) {
+        probe.late(() -> {
+          probe.watchUnwrittenPages(id, order);
+          probe.observeWal(new AtomicReference<>(), new AtomicReference<>(), order, true);
+          probe.replace(AbstractStorage.class, "readCache", storage,
+              mock(LockFreeReadCache.class, call -> {
+                if (call.getMethod().getName().equals("drainAllEntries")) {
+                  throw drainFailure;
+                }
+                return delegatesTo(read).answer(call);
+              }));
+        });
+        try {
+          var failure = assertThrows(StorageException.class, storage::shutdown);
+          probe.assertSetup();
+          assertCacheCloseFailure(failure);
+          assertTrue(storage.hasRecordedForceFailure());
+          assertSame(storage.error.get(), failure.getCause().getCause());
+          assertTrue(
+              storage.error.get().getCause().getMessage().contains("WAL flush did not reach"));
+          assertArrayEquals(new Throwable[] {drainFailure}, failure.getCause().getSuppressed());
+          assertFalse(closeDirtyPages(cache).isEmpty());
+          assertNoTerminalWrites(order);
+          probe.assertReleased();
+          probe.assertKept(order);
+        } finally {
+          if (storage.getStatus() == AbstractStorage.STATUS.CLOSED) {
+            disposeResidualClosePages(read, cache);
+          }
+        }
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void genericErrorAtFirstDataReleaseKeepsRecoveryFilesAndDirtyMarker() throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      var injected = new IllegalStateException("Error at first strict data handle release");
+      var order = new CopyOnWriteArrayList<String>();
+      var late = new AtomicBoolean();
+      var atFirstRelease = new AtomicBoolean();
+      try (var probe = new CloseProbe(storage);
+          var directory = observeCloseDirectory(() -> false, () -> {
+          }, () -> {
+            if (late.get()) {
+              order.add("directory-return");
+            }
+          })) {
+        probe.observeCleanByte(order);
+        probe.late(() -> {
+          appendCloseWitness(storage, id);
+          probe.captureHandles();
+          probe.observeDwl(order, null);
+          probe.channel((AsyncFile) probe.files.get(id), () -> {
+          }, () -> order.add("old-force"), () -> {
+          }, () -> {
+          });
+          probe.replace(WOWCache.class, "files", cache, mock(ClosableLinkedContainer.class,
+              call -> {
+                if (call.getMethod().getName().equals("close") && call.getArguments().length == 2
+                    && atFirstRelease.compareAndSet(false, true)) {
+                  order.add("data-release");
+                  storage.moveToErrorStateIfNeeded(injected);
+                }
+                return delegatesTo(probe.files).answer(call);
+              }));
+          late.set(true);
+        });
+        storage.shutdown();
+        probe.assertSetup();
+        assertBefore(order, "old-force", "data-release");
+        if (!IOUtils.isOsWindows()) {
+          assertBefore(order, "directory-return", "data-release");
+        }
+        assertBefore(order, "data-release", "dwl-keep");
+        assertFrequency(order, "dwl-keep", 1);
+        assertFrequency(order, "clean-byte", 0);
+        assertSame(injected, storage.error.get());
+        assertFalse(storage.hasRecordedForceFailure());
+        probe.assertReleased();
+        probe.assertKept(order);
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void genericErrorAtFloorPublicationKeepsMarkerDirtyButPersistsTheFloor() throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var injected = new IllegalStateException("Error at final transaction floor publication");
+      var order = new CopyOnWriteArrayList<String>();
+      var id = addCheckpointPage(storage, false);
+      var previous = new AtomicLong();
+      var floor = new AtomicLong();
+      try (var probe = new CloseProbe(storage)) {
+        probe.observeCleanByte(order);
+        probe.late(() -> {
+          appendCloseWitness(storage, id);
+          previous.set(ByteBuffer.wrap(disk.readStartupMetadataForTesting()).getLong(13));
+          floor.set(storage.getIdGen().getLastId());
+          disk.setBeforeFinalFloorActionForTesting(
+              () -> storage.moveToErrorStateIfNeeded(injected));
+        });
+        storage.shutdown();
+        probe.assertSetup();
+        assertSame(injected, storage.error.get());
+        assertFalse(storage.hasRecordedForceFailure());
+        assertTrue(floor.get() > previous.get());
+        var metadata = Files.readAllBytes(disk.getStoragePath().resolve("dirty.fl"));
+        assertEquals(floor.get(), ByteBuffer.wrap(metadata).getLong(13));
+        assertFrequency(order, "clean-byte", 0);
+        assertEquals(1, metadata[12]);
+        assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void finalDataForceFailureStopsWriterReleasesFilesAndReplaysOnPhysicalOpen()
+      throws Exception {
+    assertFinalCloseForceFails(RequiredForce.DATA);
+  }
+
+  @Test(timeout = 60_000)
+  public void finalDirectoryForceFailureStopsWriterReleasesFilesAndReplaysOnPhysicalOpen()
+      throws Exception {
+    assumeFalse(IOUtils.isOsWindows());
+    assertFinalCloseForceFails(RequiredForce.DIRECTORY);
+  }
+
+  @Test(timeout = 60_000)
+  public void failedWalFutureStaysFailedThroughCacheTeardownAndPhysicalRecovery()
+      throws Exception {
+    assertFinalCloseForceFails(RequiredForce.WAL);
+  }
+
+  private void assertFinalCloseForceFails(RequiredForce force) throws Exception {
+    withDiskSession(StorageFormat.LAYOUT_28, session -> {
+      var disk = (DiskStorage) session.getStorage();
+      var storage = (AbstractStorage) disk;
+      var cache = (WOWCache) storage.getWriteCache();
+      var wal = storage.writeAheadLog;
+      var identity = new PageFileIdentity(PageFileRole.CONFIG_DATA,
+          PageFileIdentity.CONFIGURATION_COMPONENT_ID);
+      var id = cache.fileIdByName(PageFileNames.layout28(identity));
+      var latePage = addCheckpointPage(storage, false);
+      cache.flush(latePage);
+      var rid = session.computeInTx(tx -> {
+        var entity = tx.newEntity();
+        entity.setProperty("marker", "committed");
+        return entity.getIdentity();
+      });
+      var late = new AtomicBoolean();
+      var activeWalFile = new AtomicReference<WALFile>();
+      var cancelled = new AtomicBoolean();
+      var pendingWasPresent = new AtomicBoolean();
+      var injected = new IOException("Persistent final " + force + " force failure");
+      var order = new CopyOnWriteArrayList<String>();
+      try (var probe = new CloseProbe(storage);
+          var directory = observeCloseDirectory(() -> false, () -> {
+            if (late.get() && force == RequiredForce.DIRECTORY) {
+              throw injected;
+            }
+          }, () -> {
+          })) {
+        probe.late(() -> {
+          probe.captureHandles();
+          if (force == RequiredForce.DATA) {
+            probe.channel((AsyncFile) probe.files.get(id), () -> {
+              throw injected;
+            }, () -> {
+            }, () -> {
+            }, () -> {
+            });
+          } else if (force == RequiredForce.WAL) {
+            appendCloseWitness(storage, latePage);
+            var pending = addCheckpointPage(storage, false, 105);
+            appendCloseWitness(storage, pending);
+            pendingWasPresent.set(Files.exists(pagePath(disk, 105)));
+            probe.channel((AsyncFile) probe.files.get(latePage), () -> {
+            }, () -> {
+            },
+                () -> order.add("old-write"), () -> {
+                });
+            probe.observeInventory(pending, -1, order, null);
+            // Cancel the periodic task after the last append so it cannot touch freed buffers.
+            var periodic = (Future<?>) field(CASDiskWriteAheadLog.class, "recordsWriterFuture")
+                .get(wal);
+            cancelled.set(periodic.cancel(false));
+            activeWalFile.set(probe.walChannel(() -> {
+              throw injected;
+            }, () -> {
+            }));
+          }
+          probe.observeDwl(order, null);
+          late.set(true);
+        });
+        try {
+          var failure = assertThrows(StorageException.class, storage::shutdown);
+          probe.assertSetup();
+          assertCause(failure, injected);
+          assertRecordedCloseForce(storage, injected);
+          assertTrue((boolean) field(WOWCache.class, "stopFlush").get(cache));
+          probe.assertReleased();
+          probe.assertKept(order);
+          if (force == RequiredForce.WAL) {
+            assertTrue(cancelled.get());
+            assertFalse(pendingWasPresent.get());
+            assertFalse(Files.exists(pagePath(disk, 105)));
+            assertNoTerminalWrites(order);
+            var failed = (Future<?>) field(CASDiskWriteAheadLog.class, "writeFuture").get(wal);
+            assertCause(assertThrows(ExecutionException.class,
+                () -> failed.get(10, TimeUnit.SECONDS)), injected);
+          }
+        } finally {
+          if (activeWalFile.get() != null) {
+            // The current WAL close leaves the active channel open on a failed force result.
+            activeWalFile.get().close();
+          }
+        }
+      }
+      assertPhysicalCloseRecovery(session, rid);
+    });
+  }
+
+  private static void assertRecordedCloseForce(AbstractStorage storage, Throwable injected) {
+    assertTrue(storage.error.get() instanceof AbstractStorage.OrderedCheckpointForceException);
+    assertTrue(storage.hasRecordedForceFailure());
+    assertCause(storage.error.get(), injected);
+  }
+
+  @Test(timeout = 60_000)
+  public void walCloseFailureKeepsDirtyMarkerAndStoresLastIssuedTransactionBeforeRecovery()
+      throws Exception {
+    withDiskSession(StorageFormat.LAYOUT_28, session -> {
+      var disk = (DiskStorage) session.getStorage();
+      var storage = (AbstractStorage) disk;
+      var rid = session.computeInTx(tx -> {
+        var entity = tx.newEntity();
+        entity.setProperty("marker", "committed");
+        return entity.getIdentity();
+      });
+      var walCloseFailed = new AtomicBoolean();
+      var segmentsAtWalClose = new AtomicBoolean();
+      var last = new AtomicLong();
+      try (var probe = new CloseProbe(storage)) {
+        probe.late(() -> {
+          last.set(storage.getIdGen().getLastId());
+          probe.walChannel(() -> {
+          }, () -> {
+            segmentsAtWalClose.set(!segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty());
+            walCloseFailed.set(true);
+            throw new IOException("WAL channel close reported failure");
+          });
+        });
+        storage.shutdown();
+        probe.assertSetup();
+      }
+      assertTrue(walCloseFailed.get());
+      assertFalse(segmentsAtWalClose.get());
+      assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+      var metadata = Files.readAllBytes(disk.getStoragePath().resolve("dirty.fl"));
+      assertEquals(1, metadata[12]);
+      assertEquals(last.get(), ByteBuffer.wrap(metadata).getLong(13));
+      assertPhysicalCloseRecovery(session, rid);
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void cleanStorageInGenericErrorStateKeepsDwlWithoutWritingMarker() throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      storage.synch();
+      var before = segmentFiles(disk, DoubleWriteLogGL.EXTENSION);
+      assertFalse(before.isEmpty());
+      assertEquals(0, disk.readStartupMetadataForTesting()[12]);
+      storage.error.set(new IllegalStateException("Generic error without a write"));
+      withMarkerWrites(disk, () -> {
+        throw new AssertionError("Generic-error close must not write the marker");
+      }, storage::shutdown);
+      assertEquals(before, segmentFiles(disk, DoubleWriteLogGL.EXTENSION));
+      assertEquals(0, Files.readAllBytes(disk.getStoragePath().resolve("dirty.fl"))[12]);
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void missingHandleInTerminalInventoryCannotAuthorizeRecoveryRelease() throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      var removed = new AtomicReference<File>();
+      var closed = new AtomicBoolean();
+      try (var probe = new CloseProbe(storage)) {
+        probe.late(() -> {
+          closed.set(probe.files.close(id));
+          removed.set(probe.files.remove(id));
+        });
+        assertThrows(StorageException.class, storage::shutdown);
+        probe.assertSetup();
+      }
+      assertTrue(closed.get());
+      assertNotNull(removed.get());
+      assertNull(storage.error.get());
+      assertFalse(segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty());
+      assertEquals(1, Files.readAllBytes(disk.getStoragePath().resolve("dirty.fl"))[12]);
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void successfulShutdownWithoutDoubleWriteLogPublishesCleanMarker() throws Exception {
+    withDiskSession(StorageFormat.LAYOUT_28, false, session -> {
+      var disk = (DiskStorage) session.getStorage();
+      var storage = (AbstractStorage) disk;
+      var dirtyBeforeClose = new AtomicBoolean();
+      try (var probe = new CloseProbe(storage)) {
+        probe.late(() -> dirtyBeforeClose.set(storage.isDirty()));
+        storage.shutdown();
+        probe.assertSetup();
+      }
+      assertTrue(dirtyBeforeClose.get());
+      assertTrue(segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty());
+      assertEquals(0, Files.readAllBytes(disk.getStoragePath().resolve("dirty.fl"))[12]);
+    });
+  }
+
+  @Test
+  public void layout28MemoryShutdownDoesNotEnterDiskCacheClose() throws Exception {
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString());
+        var format = StorageBirthTestSupport.selectBirthFormat(manager, "memoryClose",
+            StorageFormat.LAYOUT_28)) {
+      manager.create("memoryClose", DatabaseType.MEMORY, "admin", "admin", "admin");
+      try (var session = manager.open("memoryClose", "admin", "admin")) {
+        var storage = (AbstractStorage) session.getStorage();
+        assertEquals(StorageFormat.LAYOUT_28, storage.getStorageFormat());
+        assertFalse(storage.usesOrderedCheckpoint());
+        storage.shutdown();
+        assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+      }
+    }
+  }
+
+  @Test(timeout = 60_000)
+  public void skippedDirtyPageRefusesRecoveryReleaseWithAValidHandle() throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      var locked = new CountDownLatch(1);
+      var unlock = new CountDownLatch(1);
+      var unlocked = new CountDownLatch(1);
+      var holder = new AtomicReference<Future<?>>();
+      var validAtSkip = new AtomicBoolean();
+      var releaseFailure = new AtomicReference<Exception>();
+      var counters = cache.pageCacheCounters();
+      var before = counters.flushSkips();
+      var order = new CopyOnWriteArrayList<String>();
+      try (var probe = new CloseProbe(storage); var worker = Executors.newSingleThreadExecutor()) {
+        probe.observeCleanByte(order);
+        probe.late(() -> {
+          appendCloseWitness(storage, id);
+          var dirty = (Map<?, ?>) field(WOWCache.class, "writeCachePages").get(cache);
+          var pointer = dirty.values().stream().map(CachePointer.class::cast)
+              .filter(page -> page.getFileId() == id).findFirst().orElseThrow();
+          probe.observeDwl(order, null);
+          probe.replace(WOWCache.class, "pageCacheCounters", cache,
+              mock(PageCacheCounters.Flush.class, call -> {
+                var result = delegatesTo(counters).answer(call);
+                if (call.getMethod().getName().equals("recordFlushSkip")) {
+                  validAtSkip.set(probe.files.get(id) != null);
+                  unlock.countDown();
+                  try {
+                    if (!unlocked.await(30, TimeUnit.SECONDS)) {
+                      releaseFailure.compareAndSet(null,
+                          new TimeoutException("Timed out waiting for the skipped page to unlock"));
+                    }
+                  } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    releaseFailure.compareAndSet(null, failure);
+                  }
+                }
+                return result;
+              }));
+          var task = worker.submit(() -> {
+            var stamp = pointer.acquireExclusiveLock();
+            try {
+              locked.countDown();
+              if (!unlock.await(30, TimeUnit.SECONDS)) {
+                throw new TimeoutException("Terminal flush did not skip the held dirty page");
+              }
+            } finally {
+              pointer.releaseExclusiveLock(stamp);
+              unlocked.countDown();
+            }
+            return null;
+          });
+          holder.set(task);
+          awaitSetup(locked, "hold the dirty page before terminal flush");
+        });
+        Throwable outcome;
+        try {
+          outcome = shutdownOutcome(storage);
+        } finally {
+          unlock.countDown();
+          try {
+            if (holder.get() != null) {
+              holder.get().get(10, TimeUnit.SECONDS);
+            }
+          } finally {
+            var fixtureFailure = releaseFailure.get();
+            if (fixtureFailure != null) {
+              throw new AssertionError(
+                  "Fixture failed while waiting for the skipped page to unlock",
+                  fixtureFailure);
+            }
+          }
+        }
+        probe.assertSetup();
+        var failure = expectCacheCloseFailure(outcome);
+        var cause = failure.getCause();
+        while (cause != null && !(cause instanceof IOException
+            && "Cannot close write cache with unwritten or unsynchronized pages"
+                .equals(cause.getMessage()))) {
+          cause = cause.getCause();
+        }
+        assertNotNull("Expected shutdown to refuse to close with an unwritten page", cause);
+        assertTrue(validAtSkip.get());
+        assertTrue(counters.flushSkips() > before);
+        assertFrequency(order, "clean-byte", 0);
+        assertNull(storage.error.get());
+        probe.assertKept(order);
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void realLayout27CloseDoesNotEnterStrictDiskDispatch() throws Exception {
+    withDiskSession(StorageFormat.LAYOUT_27, session -> {
+      var storage = (AbstractStorage) session.getStorage();
+      var disk = (DiskStorage) storage;
+      var original = (LockFreeReadCache) storage.readCache;
+      var routes = new CopyOnWriteArrayList<String>();
+      assertEquals(StorageFormat.LAYOUT_27, storage.getStorageFormat());
+      try (var probe = new CloseProbe(storage)) {
+        probe.late(() -> {
+          probe.replace(AbstractStorage.class, "readCache", storage,
+              mock(LockFreeReadCache.class, call -> {
+                var method = call.getMethod().getName();
+                if (method.equals("drainAllEntries") || method.equals("closeStorage")) {
+                  routes.add(method);
+                }
+                return delegatesTo(original).answer(call);
+              }));
+        });
+        storage.shutdown();
+        probe.assertSetup();
+      }
+      assertEquals(List.of("closeStorage"), routes);
+      assertTrue(segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty());
+      assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void directoryForceErrorRemainsPrimaryAfterIndependentReleaseErrors() throws Exception {
+    assumeFalse(IOUtils.isOsWindows());
+    assertCloseReleaseFailure(true);
+  }
+
+  @Test(timeout = 60_000)
+  public void releaseErrorAfterSuccessfulForcesStillKeepsRecoveryFiles() throws Exception {
+    assertCloseReleaseFailure(false);
+  }
+
+  private void assertCloseReleaseFailure(boolean failDirectory) throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      var primary = new IOError(new IOException("Directory force failed"));
+      var release = new IOException("First data channel close failed");
+      var keep = new IOException("Keep-close reported failure after closing the log");
+      var late = new AtomicBoolean();
+      var channelCloses = new AtomicLong();
+      var walClosed = new AtomicBoolean();
+      var metadataChannel = new AtomicReference<FileChannel>();
+      var order = new CopyOnWriteArrayList<String>();
+      try (var probe = new CloseProbe(storage);
+          var directory = observeCloseDirectory(() -> false, () -> {
+            if (late.get() && failDirectory) {
+              throw primary;
+            }
+          }, () -> {
+          })) {
+        probe.late(() -> {
+          appendCloseWitness(storage, id);
+          probe.captureHandles();
+          var metadata = field(DiskStorage.class, "startupMetadata").get(disk);
+          metadataChannel.set((FileChannel) field(StorageStartupMetadata.class, "channel")
+              .get(metadata));
+          probe.walChannel(() -> {
+          }, () -> walClosed.set(true));
+          probe.channel((AsyncFile) probe.files.get(id), () -> {
+          }, () -> {
+          }, () -> {
+          }, () -> {
+            if (channelCloses.incrementAndGet() == 1) {
+              throw release;
+            }
+          });
+          probe.observeDwl(order, failDirectory ? () -> {
+            throw keep;
+          } : null);
+          late.set(true);
+        });
+        var failure = assertThrows(StorageException.class, storage::shutdown);
+        probe.assertSetup();
+        if (failDirectory) {
+          assertRecordedCloseForce(storage, primary);
+          assertCause(failure, primary);
+          assertSuppressedCause(failure, release);
+          assertSuppressedCause(failure, keep);
+        } else {
+          assertNull(storage.error.get());
+          assertCause(failure, release);
+        }
+        assertEquals(2, channelCloses.get());
+        assertTrue(walClosed.get());
+        assertFalse(metadataChannel.get().isOpen());
+        probe.assertReleased();
+        probe.assertKept(order);
+      }
+    });
+  }
+
+  private static void assertSuppressedCause(Throwable failure, Throwable expected) {
+    for (var cause = failure; cause != null; cause = cause.getCause()) {
+      for (var suppressed : cause.getSuppressed()) {
+        for (var candidate = suppressed; candidate != null; candidate = candidate.getCause()) {
+          if (candidate == expected) {
+            return;
+          }
+        }
+      }
+    }
+    throw new AssertionError("Missing suppressed error: " + expected, failure);
+  }
+
+  @Test(timeout = 60_000)
+  public void nonDurableDataForceFailureKeepsRecoveryFilesAndReleasesAllHandles()
+      throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, true);
+      cache.flush(id);
+      var injected = new IOException("Non-durable data channel force failed");
+      var order = new CopyOnWriteArrayList<String>();
+      try (var probe = new CloseProbe(storage)) {
+        probe.late(() -> {
+          appendCloseWitness(storage, id);
+          probe.captureHandles();
+          probe.channel((AsyncFile) probe.files.get(id), () -> {
+            throw injected;
+          },
+              () -> {
+              }, () -> order.add("non-durable-write"), () -> {
+              });
+          probe.observeDwl(order, null);
+        });
+        var failure = assertThrows(StorageException.class, storage::shutdown);
+        probe.assertSetup();
+        assertCause(failure, injected);
+        assertRecordedCloseForce(storage, injected);
+        assertTrue(order.contains("non-durable-write"));
+        probe.assertReleased();
+        probe.assertKept(order);
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void coveredDropDoesNotReopenAClosedHandleWithAnAbsentPath() throws Exception {
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      var path = pagePath(disk, 100);
+      assertTrue(Files.exists(path));
+      var closed = new AtomicBoolean();
+      var order = new CopyOnWriteArrayList<String>();
+      try (var probe = new CloseProbe(storage)) {
+        probe.late(() -> {
+          storage.getAtomicOperationsManager().executeInsideAtomicOperation(
+              operation -> operation.deleteFile(id));
+          closed.set(probe.files.close(id));
+          Files.delete(path);
+          probe.captureHandles();
+          probe.observeInventory(-1, id, order, path);
+          probe.observeDwl(order, null);
+        });
+        storage.shutdown();
+        probe.assertSetup();
+        assertTrue(closed.get());
+        assertBefore(order, "unlink", "dwl-delete");
+        assertTrue(order.contains("dwl-deleted"));
+        assertFalse(Files.exists(path));
+        probe.assertReleased();
+        assertEquals(0, Files.readAllBytes(disk.getStoragePath().resolve("dirty.fl"))[12]);
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void terminalCloseWaitsForLiveWriterThenDrainsBeforeWritingPages() throws Exception {
+    withLayout28(storage -> {
+      var cache = (WOWCache) storage.getWriteCache();
+      var read = (LockFreeReadCache) storage.readCache;
+      var id = addCheckpointPage(storage, false);
+      var blank = addCheckpointPage(storage, false, 101);
+      cache.flush();
+      var engines = YouTrackDBEnginesManager.instance();
+      var writer = engines.getWowCacheFlushExecutor();
+      var caller = Thread.currentThread();
+      var entered = new CountDownLatch(1);
+      var finish = new CountDownLatch(1);
+      var periodic = new AtomicReference<Future<?>>();
+      var armed = new AtomicBoolean();
+      var expectedPause = new AtomicBoolean();
+      var rearmed = new AtomicLong();
+      var scheduled = new CopyOnWriteArrayList<Future<?>>();
+      var order = new CopyOnWriteArrayList<String>();
+      try (var probe = new CloseProbe(storage)) {
+        probe.late(() -> {
+          try {
+            appendCloseWitness(storage, id);
+            probe.channel((AsyncFile) probe.files.get(id), () -> {
+            }, () -> {
+            },
+                () -> order.add("page-write"), () -> {
+                });
+            probe.channel((AsyncFile) probe.files.get(blank), () -> {
+            }, () -> {
+            },
+                () -> order.add("blank-write"), () -> {
+                });
+
+            // Park a real periodic task after it has checked the scheduling gates and
+            // finished its exclusive-page pass. It holds no file or read-cache lock here.
+            var cacheWal = (WriteAheadLog) field(WOWCache.class, "writeAheadLog").get(cache);
+            probe.replace(WOWCache.class, "writeAheadLog", cache,
+                mock(WriteAheadLog.class, call -> {
+                  if (call.getMethod().getName().equals("begin") && entered.getCount() != 0) {
+                    entered.countDown();
+                    await(finish, "release the periodic task at shutdown quiescence");
+                  }
+                  return delegatesTo(cacheWal).answer(call);
+                }));
+            probe.replace(YouTrackDBEnginesManager.class, "wowCacheFlushExecutor", engines,
+                mock(ScheduledThreadPoolExecutorWithLogging.class, call -> {
+                  var method = call.getMethod().getName();
+                  if (method.equals("schedule")
+                      && call.getArgument(0) instanceof PeriodicFlushTask task
+                      && field(PeriodicFlushTask.class, "WOWCache").get(task) == cache) {
+                    if (armed.get()) {
+                      rearmed.incrementAndGet();
+                    }
+                    // Only the controlled tasks below should be due during the close.
+                    var delayed = writer.schedule(task, 1, TimeUnit.HOURS);
+                    scheduled.add(delayed);
+                    return delayed;
+                  }
+                  var result = delegatesTo(writer).answer(call);
+                  if (method.equals("submit") && Thread.currentThread() == caller
+                      && armed.get() && expectedPause.compareAndSet(false, true)) {
+                    finish.countDown();
+                  }
+                  return result;
+                }));
+            cache.resumeBackgroundFlush();
+            periodic.set(writer.submit(() -> {
+              try {
+                new PeriodicFlushTask(cache).run();
+              } finally {
+                order.add("periodic-return");
+              }
+            }));
+            awaitSetup(entered, "periodic work must be live before close quiescence");
+
+            // A real allocation queues blank initialization behind the parked invocation.
+            cache.loadOrAdd(blank, 1, false).decrementReadersReferrer();
+            var wal = storage.writeAheadLog;
+            probe.replace(AbstractStorage.class, "writeAheadLog", storage,
+                mock(WriteAheadLog.class, call -> {
+                  var method = call.getMethod().getName();
+                  if (method.equals("end")) {
+                    order.add("wal-end");
+                    // If no barrier was submitted, unblock only after recording the wrong order.
+                    finish.countDown();
+                  }
+                  var result = delegatesTo(wal).answer(call);
+                  if (method.equals("getFlushedLsn")) {
+                    order.add("wal-position");
+                  }
+                  return result;
+                }));
+            probe.replace(AbstractStorage.class, "readCache", storage,
+                mock(LockFreeReadCache.class, call -> {
+                  var result = delegatesTo(read).answer(call);
+                  if (call.getMethod().getName().equals("drainAllEntries")) {
+                    writer.submit(new PeriodicFlushTask(cache)).get(10, TimeUnit.SECONDS);
+                    order.add("drain-return");
+                  }
+                  return result;
+                }));
+            armed.set(true);
+          } finally {
+            if (!armed.get()) {
+              finish.countDown();
+            }
+          }
+        });
+        try {
+          storage.shutdown();
+          probe.assertSetup();
+          assertBefore(order, "periodic-return", "wal-end");
+          assertBefore(order, "blank-write", "wal-end");
+          assertBefore(order, "wal-position", "drain-return");
+          assertBefore(order, "drain-return", "page-write");
+          assertEquals(0, rearmed.get());
+          var triggered = (Map<?, ?>) field(WOWCache.class, "triggeredTasks").get(cache);
+          assertTrue(triggered.isEmpty());
+          assertTrue(((Future<?>) field(WOWCache.class, "flushFuture").get(cache)).isDone());
+          writer.submit(() -> {
+          }).get(10, TimeUnit.SECONDS);
+        } finally {
+          finish.countDown();
+          for (var delayed : scheduled) {
+            delayed.cancel(false);
+          }
+          if (periodic.get() != null) {
+            periodic.get().get(10, TimeUnit.SECONDS);
+          }
+        }
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void refusedUnlinkDoesNotAcknowledgeUnforcedDropBytes() throws Exception {
+    assumeFalse(IOUtils.isOsWindows());
+    withLayout28(storage -> {
+      var disk = (DiskStorage) storage;
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = addCheckpointPage(storage, false);
+      cache.flush(id);
+      var path = pagePath(disk, 100);
+      var writer = YouTrackDBEnginesManager.instance().getWowCacheFlushExecutor();
+      var pendingBeforeDrop = new AtomicBoolean();
+      var order = new CopyOnWriteArrayList<String>();
+      var retention = field(WOWCache.class, "pageRetentionState").get(cache);
+      var pending = retention.getClass().getDeclaredMethod("hasPendingSynchronization");
+      pending.setAccessible(true);
+      try (var probe = new CloseProbe(storage)) {
+        probe.late(() -> {
+          // The segment flush writes the page and its double-write image without
+          // synchronizing the data channel.
+          appendCloseWitness(storage, id);
+          var limit = storage.writeAheadLog.end().getSegment() + 1;
+          writer.submit(() -> cache.executeFlushTillSegment(limit)).get(10, TimeUnit.SECONDS);
+          pendingBeforeDrop.set(writer.submit(() -> (boolean) pending.invoke(retention))
+              .get(10, TimeUnit.SECONDS));
+          storage.getAtomicOperationsManager().executeInsideAtomicOperation(
+              operation -> operation.deleteFile(id));
+          // Keep the real channel live. The nonempty replacement makes unlink fail at the
+          // filesystem rather than simulating the return of the retention code.
+          Files.move(path, path.resolveSibling("dropped-image"));
+          Files.createDirectory(path);
+          Files.createFile(path.resolve("keeps-directory-nonempty"));
+          probe.channel((AsyncFile) probe.files.get(id), () -> order.add("dropped-force"),
+              () -> {
+              }, () -> {
+              }, () -> {
+              });
+          probe.captureHandles();
+          probe.observeDwl(order, null);
+        });
+        assertThrows(StorageException.class, storage::shutdown);
+        probe.assertSetup();
+        assertTrue("Expected genuine pending synchronization before the drop",
+            pendingBeforeDrop.get());
+        assertTrue(Files.isDirectory(path));
+        assertTrue(writer.submit(() -> (boolean) pending.invoke(retention))
+            .get(10, TimeUnit.SECONDS));
+        assertFalse(order.contains("dropped-force"));
+        assertNull(storage.error.get());
+        probe.assertReleased();
+        probe.assertKept(order);
+      }
+    });
+  }
+
+  private static void appendCloseWitness(AbstractStorage storage, long id) throws IOException {
+    storage.getAtomicOperationsManager().executeInsideAtomicOperation(operation -> {
+      try (var entry = operation.loadPageForWrite(id, 0, 1, true)) {
+        var slot = new CollectionPage(entry).appendRecord(
+            operation.getCommitTs(), PAYLOAD, -1, IntSets.EMPTY_SET);
+        if (slot != 0) {
+          throw new IOException("Expected the late record in slot zero, got " + slot);
+        }
+      }
+    });
+  }
+
+  private static Path pagePath(DiskStorage disk, int component) {
+    return disk.getStoragePath().resolve(
+        PageFileNames.layout28DiskName(new PageFileIdentity(PageFileRole.RECORD_DATA, component)));
+  }
+
+  private static byte[] readClosePayload(WOWCache cache, long id, Path path) throws IOException {
+    // Read the backing file independently of the write cache and its data handle.
+    try (var pages = new PageEntryFixture(cache.pageSize(), 0);
+        var channel = FileChannel.open(path)) {
+      var entry = pages.acquireReader(id, 0);
+      var bytes = entry.getCachePointer().getBuffer();
+      channel.position(File.HEADER_SIZE);
+      while (bytes.hasRemaining()) {
+        if (channel.read(bytes) <= 0) {
+          return null;
+        }
+      }
+      bytes.clear();
+      var page = new CollectionPage(entry);
+      return page.getRecordsCount() == 1
+          ? page.getRecordBinaryValue(0, 0, PAYLOAD.length) : null;
+    }
+  }
+
+  private static void assertBefore(List<String> order, String first, String second) {
+    assertTrue("Expected " + first + " before " + second + " in " + order,
+        order.indexOf(first) >= 0 && order.indexOf(first) < order.indexOf(second));
+  }
+
+  private static void assertFrequency(List<String> order, String event, int expected) {
+    assertEquals(event + " in " + order, expected, Collections.frequency(order, event));
+  }
+
+  private static void awaitSetup(CountDownLatch latch, String stage)
+      throws InterruptedException, TimeoutException {
+    try {
+      if (!latch.await(10, TimeUnit.SECONDS)) {
+        throw new TimeoutException("Timed out waiting to " + stage);
+      }
+    } catch (InterruptedException failure) {
+      Thread.currentThread().interrupt();
+      throw failure;
+    }
+  }
+
+  private static void assertNoTerminalWrites(List<String> order) {
+    for (var event : List.of("page-batch", "new-admission", "new-write", "old-write")) {
+      assertFalse("Unexpected " + event + " in " + order, order.contains(event));
+    }
+  }
+
+  private static Throwable shutdownOutcome(AbstractStorage storage) {
+    try {
+      storage.shutdown();
+      return null;
+    } catch (Throwable failure) {
+      return failure;
+    }
+  }
+
+  private static StorageException expectCacheCloseFailure(Throwable outcome) {
+    if (!(outcome instanceof StorageException failure)) {
+      throw new AssertionError(
+          outcome == null ? "Expected cache close to fail, but shutdown returned"
+              : "Expected a storage exception from cache close",
+          outcome);
+    }
+    assertCacheCloseFailure(failure);
+    return failure;
+  }
+
+  private static void assertCacheCloseFailure(StorageException failure) {
+    assertNotNull(failure);
+    assertTrue(failure.getMessage().contains("Error during closing of disk cache"));
+  }
+
+  @SuppressWarnings("unchecked")
+  private static ConcurrentFilePageMap<CacheEntry> closeReadEntries(LockFreeReadCache read)
+      throws ReflectiveOperationException {
+    return (ConcurrentFilePageMap<CacheEntry>) field(LockFreeReadCache.class, "data").get(read);
+  }
+
+  private static List<CacheEntry> closeReadInventory(ConcurrentFilePageMap<CacheEntry> entries,
+      WOWCache cache) {
+    var result = new ArrayList<CacheEntry>();
+    entries.forEach((fileId, pageIndex, entry) -> {
+      if ((int) (fileId >>> 32) == cache.getId()) {
+        result.add(entry);
+      }
+    });
+    return result;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<?, CachePointer> closeDirtyPages(WOWCache cache)
+      throws ReflectiveOperationException {
+    return (Map<?, CachePointer>) field(WOWCache.class, "writeCachePages").get(cache);
+  }
+
+  private static void disposeResidualClosePages(LockFreeReadCache read, WOWCache cache)
+      throws Exception {
+    read.drainAllEntries(cache);
+    var dirty = closeDirtyPages(cache);
+    var remove = WOWCache.class.getDeclaredMethod("doRemoveCachePages", int.class, int.class);
+    remove.setAccessible(true);
+    YouTrackDBEnginesManager.instance().getWowCacheFlushExecutor().submit(() -> {
+      var fileIds = dirty.values().stream().map(CachePointer::getFileId).distinct().toList();
+      for (var fileId : fileIds) {
+        remove.invoke(cache, cache.internalFileId(fileId), 0);
+      }
+      return null;
+    }).get(10, TimeUnit.SECONDS);
+  }
+
+  private record CloseHandle(AsyncFile file, AsynchronousFileChannel channel) {
+  }
+
+  private static final class CloseProbe implements AutoCloseable {
+
+    private final AbstractStorage storage;
+    private final DiskStorage disk;
+    private final WOWCache cache;
+    private final ClosableLinkedContainer<Long, File> files;
+    private final DoubleWriteLog log;
+    private final List<TestAction> restores = new ArrayList<>();
+    private final Map<Long, CloseHandle> handles = new java.util.concurrent.ConcurrentHashMap<>();
+    private Throwable setupFailure;
+    private Set<Path> segments;
+    private FileChannel logChannel;
+
+    CloseProbe(AbstractStorage storage) throws Exception {
+      this.storage = storage;
+      disk = (DiskStorage) storage;
+      cache = (WOWCache) storage.getWriteCache();
+      files = handles(cache);
+      log = (DoubleWriteLog) field(WOWCache.class, "doubleWriteLog").get(cache);
+    }
+
+    void late(TestAction setup) {
+      storage.setAfterCloseAtomicActionForTesting(ignored -> {
+        try {
+          setup.run();
+        } catch (Exception | AssertionError failure) {
+          setupFailure = failure;
+        }
+      });
+    }
+
+    void assertSetup() {
+      if (setupFailure != null) {
+        throw new AssertionError("Cannot install the terminal close fixture", setupFailure);
+      }
+    }
+
+    void watchUnwrittenPages(long id, List<String> order) throws Exception {
+      appendCloseWitness(storage, id);
+      var pending = addCheckpointPage(storage, false, 105);
+      appendCloseWitness(storage, pending);
+      if (Files.exists(pagePath(disk, 105))) {
+        throw new IOException("Expected a file that has not been materialized");
+      }
+      captureHandles();
+      channel((AsyncFile) files.get(id), () -> {
+      }, () -> {
+      }, () -> order.add("old-write"), () -> {
+      });
+      observeInventory(pending, -1, order, null);
+      observeDwl(order, null);
+    }
+
+    void releaseInterruptedCache() throws Exception {
+      try {
+        var close = WOWCache.class.getDeclaredMethod("closeShutdownHandle", long.class);
+        close.setAccessible(true);
+        for (var id : handles.keySet()) {
+          close.invoke(cache, id);
+          files.remove(id);
+        }
+      } finally {
+        log.closeKeepingSegments();
+      }
+    }
+
+    void captureHandles() throws Exception {
+      var inventory = WOWCache.class.getDeclaredMethod("fileIdsIncludingHidden");
+      inventory.setAccessible(true);
+      for (var id : (Iterable<?>) inventory.invoke(cache)) {
+        var externalId = cache.externalFileId((int) id);
+        var file = (AsyncFile) files.get(externalId);
+        if (file != null) {
+          captureHandle(externalId, file);
+        }
+      }
+    }
+
+    private void captureHandle(long id, AsyncFile file) throws ReflectiveOperationException {
+      handles.put(id, new CloseHandle(file,
+          (AsynchronousFileChannel) field(AsyncFile.class, "fileChannel").get(file)));
+    }
+
+    void assertReleased() {
+      assertFalse(handles.isEmpty());
+      handles.forEach((id, handle) -> {
+        assertNull("Still registered: " + id, files.get(id));
+        assertFalse("Wrapper still open: " + id, handle.file().isOpen());
+        if (handle.channel() != null) {
+          assertFalse("Channel still open: " + id, handle.channel().isOpen());
+        }
+      });
+    }
+
+    void replace(Class<?> type, String name, Object owner, Object delegate)
+        throws ReflectiveOperationException {
+      var member = field(type, name);
+      var original = member.get(owner);
+      restores.add(() -> member.set(owner, original));
+      member.set(owner, delegate);
+    }
+
+    void channel(AsyncFile file, IoAction beforeForce, IoAction afterForce,
+        IoAction onWrite, IoAction beforeClose) throws ReflectiveOperationException {
+      var original = (AsynchronousFileChannel) field(AsyncFile.class, "fileChannel").get(file);
+      var delegate = mock(AsynchronousFileChannel.class, call -> {
+        var method = call.getMethod().getName();
+        switch (method) {
+          case "force" -> beforeForce.run();
+          case "write" -> onWrite.run();
+          case "close" -> beforeClose.run();
+          default -> {
+          }
+        }
+        var result = delegatesTo(original).answer(call);
+        if (method.equals("force")) {
+          afterForce.run();
+        }
+        return result;
+      });
+      // The wrapper clears this field once it closes. Do not restore a closed channel into it.
+      restores.add(() -> {
+        var member = field(AsyncFile.class, "fileChannel");
+        if (member.get(file) == delegate) {
+          member.set(file, original);
+        }
+      });
+      field(AsyncFile.class, "fileChannel").set(file, delegate);
+    }
+
+    void observeInventory(long pending, long drop, List<String> order, Path droppedPath)
+        throws ReflectiveOperationException {
+      replace(WOWCache.class, "files", cache, mock(ClosableLinkedContainer.class, call -> {
+        var method = call.getMethod().getName();
+        if (method.equals("add") && call.getArgument(0).equals(pending)) {
+          var admitted = (AsyncFile) call.getArgument(1);
+          captureHandle(pending, admitted);
+          channel(admitted, () -> {
+          }, () -> order.add("new-force"),
+              () -> order.add("new-write"), () -> {
+              });
+          order.add("new-admission");
+        }
+        if (method.equals("close") && call.getArguments().length == 1) {
+          order.add("ordinary-close");
+        }
+        var result = delegatesTo(files).answer(call);
+        if (method.equals("remove") && call.getArgument(0).equals(drop)
+            && !Files.exists(droppedPath)) {
+          order.add("unlink");
+        }
+        return result;
+      }));
+    }
+
+    void observeCleanByte(List<String> order) throws ReflectiveOperationException {
+      var metadata = field(DiskStorage.class, "startupMetadata").get(disk);
+      var member = field(StorageStartupMetadata.class, "channel");
+      var original = (FileChannel) member.get(metadata);
+      var terminal = new AtomicBoolean();
+      storage.setAfterShutdownRemarkActionForTesting(() -> terminal.set(true));
+      var delegate = mock(FileChannel.class, call -> {
+        if (call.getMethod().getName().equals("implCloseChannel")) {
+          original.close();
+          return null;
+        }
+        if (terminal.get() && call.getMethod().getName().equals("write")
+            && call.getArguments().length == 2 && call.getArgument(1) instanceof Long offset) {
+          ByteBuffer source = call.getArgument(0);
+          long marker = 12 - offset;
+          boolean clean = marker >= 0 && marker < source.remaining()
+              && source.get(source.position() + (int) marker) == 0;
+          int written = (int) delegatesTo(original).answer(call);
+          if (clean && written > marker) {
+            order.add("clean-byte");
+          }
+          return written;
+        }
+        return delegatesTo(original).answer(call);
+      });
+      restores.add(() -> {
+        if (member.get(metadata) == delegate && original.isOpen()) {
+          member.set(metadata, original);
+        }
+      });
+      member.set(metadata, delegate);
+    }
+
+    void observeWal(AtomicReference<LogSequenceNumber> end,
+        AtomicReference<LogSequenceNumber> actual, List<String> order, boolean shortResult) {
+      var wal = storage.writeAheadLog;
+      restores.add(() -> storage.writeAheadLog = wal);
+      storage.writeAheadLog = mock(WriteAheadLog.class, call -> {
+        var result = delegatesTo(wal).answer(call);
+        switch (call.getMethod().getName()) {
+          case "close" -> order.add("wal-close-return");
+          case "end" -> end.set((LogSequenceNumber) result);
+          case "flush" -> order.add("wal-flush-return");
+          case "getFlushedLsn" -> {
+            actual.set((LogSequenceNumber) result);
+            order.add("wal-position");
+            if (shortResult) {
+              return null;
+            }
+          }
+          default -> {
+          }
+        }
+        return result;
+      });
+    }
+
+    WALFile walChannel(IoAction onFirstForce, IoAction afterClose)
+        throws ReflectiveOperationException {
+      var wal = storage.writeAheadLog;
+      var original = (WALFile) field(CASDiskWriteAheadLog.class, "walFile").get(wal);
+      var first = new AtomicBoolean(true);
+      replace(CASDiskWriteAheadLog.class, "walFile", wal, mock(WALFile.class, call -> {
+        var method = call.getMethod().getName();
+        if (method.equals("force") && first.getAndSet(false)) {
+          onFirstForce.run();
+        }
+        var result = delegatesTo(original).answer(call);
+        if (method.equals("close")) {
+          afterClose.run();
+        }
+        return result;
+      }));
+      return original;
+    }
+
+    void observeDwl(List<String> order, IoAction afterKeep) throws Exception {
+      observeDwl(order, afterKeep, () -> {
+      });
+    }
+
+    void observeDwl(List<String> order, IoAction afterKeep, IoAction beforeDelete)
+        throws Exception {
+      segments = segmentFiles(disk, DoubleWriteLogGL.EXTENSION);
+      logChannel = (FileChannel) field(DoubleWriteLogGL.class, "currentFile").get(log);
+      replace(WOWCache.class, "doubleWriteLog", cache, mock(DoubleWriteLog.class, call -> {
+        var method = call.getMethod().getName();
+        switch (method) {
+          case "write" -> order.add("page-batch");
+          case "close" -> {
+            order.add("dwl-delete-call");
+            beforeDelete.run();
+            if (!segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty()) {
+              order.add("dwl-delete");
+            }
+          }
+          case "closeKeepingSegments" -> order.add("dwl-keep");
+          default -> {
+          }
+        }
+        var result = delegatesTo(log).answer(call);
+        if (method.equals("close")) {
+          order.add("dwl-delete-return");
+          if (segmentFiles(disk, DoubleWriteLogGL.EXTENSION).isEmpty()) {
+            order.add("dwl-deleted");
+          }
+        }
+        if (method.equals("closeKeepingSegments") && afterKeep != null) {
+          afterKeep.run();
+        }
+        return result;
+      }));
+    }
+
+    void assertKept(List<String> order) throws Exception {
+      assertEquals(AbstractStorage.STATUS.CLOSED, storage.getStatus());
+      assertTrue(order.contains("dwl-keep"));
+      assertFrequency(order, "dwl-delete-call", 0);
+      assertFalse(order.contains("dwl-delete"));
+      assertFalse(order.contains("dwl-deleted"));
+      assertNotNull(logChannel);
+      assertFalse(logChannel.isOpen());
+      var current = (FileChannel) field(DoubleWriteLogGL.class, "currentFile").get(log);
+      assertFalse(current.isOpen());
+      assertFalse(segments.isEmpty());
+      assertTrue(segmentFiles(disk, DoubleWriteLogGL.EXTENSION).containsAll(segments));
+      assertEquals(1, Files.readAllBytes(disk.getStoragePath().resolve("dirty.fl"))[12]);
+    }
+
+    @Override
+    public void close() throws Exception {
+      for (var restore : restores.reversed()) {
+        restore.run();
+      }
+    }
+  }
+
+  private static AutoCloseable observeCloseDirectory(
+      java.util.function.BooleanSupplier windows, IoAction onForce, IoAction afterForce) {
+    return ChangedPageTrackerCheckpointTest.observeFilesystem(call -> {
+      if (call.getMethod().getName().equals("windows")) {
+        // The test forces the Windows policy only when it asks for it.
+        return windows.getAsBoolean() || IOUtils.isOsWindows();
+      }
+      if (call.getMethod().getName().equals("openFolder")) {
+        var channel = (FileChannel) call.callRealMethod();
+        return mock(FileChannel.class, channelCall -> {
+          var method = channelCall.getMethod().getName();
+          if (method.equals("force")) {
+            onForce.run();
+          }
+          if (method.equals("implCloseChannel")) {
+            channel.close();
+            return null;
+          }
+          var result = delegatesTo(channel).answer(channelCall);
+          if (method.equals("force")) {
+            afterForce.run();
+          }
+          return result;
+        });
+      }
+      return call.callRealMethod();
+    });
+  }
+
+  private static void assertPhysicalCloseRecovery(DatabaseSessionEmbedded session, RID rid) {
+    var previous = session.getStorage();
+    var manager = session.getSharedContext().getYouTrackDB();
+    var name = session.getDatabaseName();
+    session.close();
+    manager.forceDatabaseClose(name);
+    try (var reopened = manager.open(name, "admin", "admin")) {
+      assertTrue(previous != reopened.getStorage());
+      assertTrue(((AbstractStorage) reopened.getStorage()).wereDataRestoredAfterOpen());
+      assertEquals("committed", reopened.computeInTx(
+          tx -> (String) tx.loadEntity(rid).getProperty("marker")));
+    }
   }
 
   /** A force failure on a clean storage leaves recovery indicated through either close path. */
@@ -3049,8 +4745,16 @@ public class AbstractStorageWALCutDiskTest {
   }
 
   private void withDiskSession(StorageFormat format, SessionTest test) throws Exception {
+    withDiskSession(format, true, test);
+  }
+
+  private void withDiskSession(StorageFormat format, boolean doubleWriteLog, SessionTest test)
+      throws Exception {
     var database = DATABASE + Long.toUnsignedString(System.nanoTime());
     var config = checkpointConfig(true);
+    if (!doubleWriteLog) {
+      config.setProperty(GlobalConfiguration.STORAGE_USE_DOUBLE_WRITE_LOG.getKey(), false);
+    }
     // WAL worker force faults belong to the explicitly scheduled checkpoint.
     config.setProperty(GlobalConfiguration.WAL_COMMIT_TIMEOUT.getKey(), 3_600_000);
     try (

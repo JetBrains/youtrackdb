@@ -651,13 +651,9 @@ public interface WriteCache {
   }
 
   /**
-   * Pauses the background <i>periodic</i> page-flush task and drains any
-   * in-flight page write started by it. After this returns: every async
-   * page write started by the previous periodic-flush invocation has been
-   * awaited, no scheduled periodic flush will fire until
-   * {@link #resumeBackgroundFlush()} is called, and direct calls to
-   * {@link #flush()} from any thread are still allowed (so the storage's
-   * freeze / checkpoint paths keep working).
+   * Gates periodic page flushing and rearming until {@link #resumeBackgroundFlush()} is called.
+   * The single writer finishes work in progress and work queued to run ahead of the barrier,
+   * including queued initialization. The pause cancels a periodic task with a later due time.
    *
    * <p>Note: only the periodic flush task is gated. Foreground flush paths
    * (explicit {@link #flush()}, {@link #flushTillSegment(long)},
@@ -666,10 +662,9 @@ public interface WriteCache {
    * triggering writes from other threads while paused, otherwise pages
    * may still be written to disk during the pause window.
    *
-   * <p>Intended for tests that need to read raw storage files without racing
-   * with the periodic flusher (torn-page hazard). Not part of any
-   * production-runtime contract. The default is a no-op for in-memory and
-   * mock implementations that have no background flusher.
+   * <p>Raw-file test snapshots and strict disk shutdown use this pause. Strict shutdown uses
+   * lifecycle exclusion and a write freeze to prevent new work. The default is a no-op for
+   * in-memory and mock implementations that have no background flusher.
    */
   default void pauseBackgroundFlush() {
   }

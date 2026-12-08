@@ -313,10 +313,11 @@ public class ClosableLinkedContainer<K, V extends ClosableItem> {
   }
 
   @Nullable private ClosableEntry<K, V> doAcquireEntry(K key) {
-    return doAcquireEntry(key, false);
+    return doAcquireEntry(key, false, false);
   }
 
-  @Nullable private ClosableEntry<K, V> doAcquireEntry(K key, boolean skipCleanClosed) {
+  @Nullable private ClosableEntry<K, V> doAcquireEntry(K key, boolean skipCleanClosed,
+      boolean skipAllClosed) {
     final var entry = data.get(key);
 
     if (entry == null) {
@@ -330,7 +331,7 @@ public class ClosableLinkedContainer<K, V extends ClosableItem> {
         return null;
       } else if (entry.isClosed()) {
         // Explicit close does not need to reopen an already closed, clean file.
-        if (skipCleanClosed && !entry.get().needsSynchronizationOnClose()) {
+        if (skipAllClosed || (skipCleanClosed && !entry.get().needsSynchronizationOnClose())) {
           return null;
         }
         entry.makeAcquiredFromClosed(entry.get());
@@ -350,7 +351,8 @@ public class ClosableLinkedContainer<K, V extends ClosableItem> {
       logAcquire(entry);
     }
 
-    assert entry.get().isOpen();
+    // A custom closer can reconcile an open entry after its resource closed on retry.
+    assert skipAllClosed || entry.get().isOpen();
     return entry;
   }
 
@@ -539,8 +541,13 @@ public class ClosableLinkedContainer<K, V extends ClosableItem> {
    * @return <code>true</code> if item was closed and <code>false</code> otherwise.
    */
   public boolean close(K key) {
+    return close(key, null);
+  }
+
+  /** Closes an idle item. A supplied closer releases it without needing to reopen it. */
+  public boolean close(K key, @Nullable java.util.function.Consumer<? super V> closeOpenItem) {
     // Protect the target while draining the LRU list. Eviction must not swallow its sync error.
-    final var entry = doAcquireEntry(key, true);
+    final var entry = doAcquireEntry(key, true, closeOpenItem != null);
     if (entry == null) {
       emptyBuffers();
       return true;
@@ -556,7 +563,7 @@ public class ClosableLinkedContainer<K, V extends ClosableItem> {
         // A failed explicit close also leaves this entry idle and eligible for eviction.
         lastNoProgressOpenFiles.set(-1);
         // Hold the state lock across release and explicit close so eviction cannot intervene.
-        if (entry.makeClosed()) {
+        if (entry.makeClosed(closeOpenItem == null ? ClosableItem::close : closeOpenItem)) {
           countClosedFiles();
           return true;
         }

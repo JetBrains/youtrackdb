@@ -52,6 +52,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerBackup;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
@@ -1029,6 +1030,21 @@ public class DiskStorage extends AbstractStorage {
   @Override
   protected void postCloseSteps(
       final boolean onDelete, final boolean internalError, final long lastTxId) throws IOException {
+    finishClose(onDelete, internalError, lastTxId, true, false);
+  }
+
+  @Override
+  protected void postShutdownSteps(boolean internalError, long lastTxId, boolean clean)
+      throws IOException {
+    if (usesOrderedCheckpoint()) {
+      finishClose(false, internalError, lastTxId, clean, true);
+    } else {
+      super.postShutdownSteps(internalError, lastTxId, clean);
+    }
+  }
+
+  private void finishClose(boolean onDelete, boolean internalError, long lastTxId, boolean clean,
+      boolean checkCurrentError) throws IOException {
     if (onDelete) {
       startupMetadata.delete();
     } else {
@@ -1038,7 +1054,9 @@ public class DiskStorage extends AbstractStorage {
           beforeFinalFloor.run();
         }
         startupMetadata.publishLastTxIdFloor(lastTxId);
-        startupMetadata.clearDirty();
+        if (clean && (!checkCurrentError || !isInError())) {
+          startupMetadata.clearDirty();
+        }
       }
       startupMetadata.close();
     }
@@ -1291,6 +1309,17 @@ public class DiskStorage extends AbstractStorage {
   }
 
   @Override
+  protected boolean closeCacheForShutdown(boolean writesFrozen) throws IOException {
+    if (!usesOrderedCheckpoint() || readCache == null || hasRecordedForceFailure()) {
+      return super.closeCacheForShutdown(writesFrozen);
+    }
+    var cache = (WOWCache) writeCache;
+    return cache.closeForShutdown(() -> ((LockFreeReadCache) readCache).drainAllEntries(cache),
+        writesFrozen && !isInError() ? () -> confirmWalForce("close") : null,
+        this::recordCheckpointForceFailure, this::isInError);
+  }
+
+  @Override
   protected void checkpointOrdered(long boundary, boolean full, boolean clean) throws IOException {
     orderedCheckpointLock.lock();
     try {
@@ -1306,31 +1335,7 @@ public class DiskStorage extends AbstractStorage {
       startupMetadata.makeDirtyForCheckpoint(YouTrackDBConstants::getRawVersion);
 
       var cache = (WOWCache) writeCache;
-      var end = writeAheadLog.end();
-      try {
-        writeAheadLog.flush();
-      } catch (RuntimeException failure) {
-        if (failure.getCause() instanceof java.lang.InterruptedException) {
-          // The wait for the WAL writer was interrupted. No force is known to have failed.
-          Thread.currentThread().interrupt();
-          throw failure;
-        }
-        if (walForceWasInterrupted(failure)) {
-          // The WAL worker was interrupted, not the caller waiting for it.
-          throw new OrderedCheckpointForceException(failure);
-        }
-        throw recordCheckpointForceFailure(failure);
-      } catch (Error failure) {
-        if (!walForceWasInterrupted(failure)) {
-          recordCheckpointForceFailure(failure);
-        }
-        throw failure;
-      }
-      var flushed = writeAheadLog.getFlushedLsn();
-      if (end == null || flushed == null || flushed.compareTo(end) < 0) {
-        throw recordCheckpointForceFailure(
-            new IOException("WAL flush did not reach checkpoint end " + end + ": " + flushed));
-      }
+      confirmWalForce("checkpoint");
       // The data pass follows the WAL confirmation. The full flush repeats the file pass of its
       // preparation here, because a write can complete between that pass and the fixed limit.
       try {
@@ -1345,6 +1350,34 @@ public class DiskStorage extends AbstractStorage {
       }
     } finally {
       orderedCheckpointLock.unlock();
+    }
+  }
+
+  private void confirmWalForce(String phase) throws IOException {
+    var end = writeAheadLog.end();
+    try {
+      writeAheadLog.flush();
+    } catch (RuntimeException failure) {
+      if (failure.getCause() instanceof java.lang.InterruptedException) {
+        // The wait for the WAL writer was interrupted. No force is known to have failed.
+        Thread.currentThread().interrupt();
+        throw failure;
+      }
+      if (walForceWasInterrupted(failure)) {
+        // The WAL worker was interrupted, not the caller waiting for it.
+        throw new OrderedCheckpointForceException(failure);
+      }
+      throw recordCheckpointForceFailure(failure);
+    } catch (Error failure) {
+      if (!walForceWasInterrupted(failure)) {
+        recordCheckpointForceFailure(failure);
+      }
+      throw failure;
+    }
+    var flushed = writeAheadLog.getFlushedLsn();
+    if (end == null || flushed == null || flushed.compareTo(end) < 0) {
+      throw recordCheckpointForceFailure(
+          new IOException("WAL flush did not reach " + phase + " end " + end + ": " + flushed));
     }
   }
 

@@ -288,6 +288,14 @@ public final class ChangedPageTrackerFile {
     }
   }
 
+  static void forceDirectoryForClose(Path directory, Consumer<Throwable> forceFailureRecorder)
+      throws IOException {
+    var files = new FileOperations();
+    if (!files.windows()) {
+      files.forceFolder(directory, forceFailureRecorder);
+    }
+  }
+
   /** Package-private fault seam. Production uses NIO or a strict Windows native replacement. */
   static class FileOperations {
     void write(FileChannel channel, ChangedPageTracker.SaveState state, LogSequenceNumber coverage)

@@ -1145,7 +1145,7 @@ public final class LockFreeReadCache implements ReadCache {
    * count and is flushed/discarded only by {@code writeCache.close()}/{@code delete()}. Do not
    * move the {@code writeCache.close()}/{@code delete()} call ahead of this drain.
    */
-  private void drainAllEntries(final WriteCache writeCache) {
+  public void drainAllEntries(final WriteCache writeCache) {
     flushCurrentThreadReadBatch();
     evictionLock.lock();
     try {
