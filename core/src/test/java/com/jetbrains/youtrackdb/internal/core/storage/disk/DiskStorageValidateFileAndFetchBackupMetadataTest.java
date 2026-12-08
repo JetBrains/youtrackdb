@@ -1412,12 +1412,12 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     }
   }
 
-  /** Exact layout admission and failed-hash recognition cover all encodings and unknown layouts. */
+  /** Only layouts 29 and 30 are admitted or recognized as incomplete backup output. */
   @Test
   public void layoutAdmissionUsesExactSupportedSet() throws IOException {
     var uuid = UUID.randomUUID();
     for (var layout : new int[] {10, 24, 25, 26, 27, 28, 29, 30, 31}) {
-      for (var version : new int[] {3, 4, 5}) {
+      for (var version : new int[] {3, 4, 5, 7}) {
         for (var validHash : new boolean[] {true, false}) {
           var unit = backupUnitWithHeader(uuid, 1, version,
               BackupUnitFiles.supportedFeatureFormat(), layout,
@@ -1427,24 +1427,32 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
           var expected = !supported ? DiskStorage.BackupUnitClassification.UNCLASSIFIABLE
               : validHash ? DiskStorage.BackupUnitClassification.SUPPORTED
                   : DiskStorage.BackupUnitClassification.RECOGNIZED_INCOMPLETE;
-          Assert.assertEquals(expected, result.classification());
+          var scenario = "encoding " + version + ", layout " + layout + ", valid hash " + validHash;
+          Assert.assertEquals(scenario, expected, result.classification());
+          Assert.assertEquals(scenario, !validHash, result.contentCheckFailed());
           if (supported && validHash) {
             Assert.assertEquals(layout,
                 result.metadata().semanticIdentity().storageLayoutVersion());
           } else {
             Assert.assertNull(result.metadata());
           }
-          if (!supported && validHash) {
-            try {
-              StorageFormat.resolve(layout);
-              Assert.fail("an unsupported layout must refuse");
-            } catch (IllegalArgumentException refusal) {
-              Assert.assertEquals(refusal.getMessage(), result.detail());
+          var header = inspectHeader(unit, unitFileName(uuid, 1), uuid);
+          Assert.assertEquals(scenario, supported ? DiskStorage.BackupUnitClassification.SUPPORTED
+              : DiskStorage.BackupUnitClassification.UNCLASSIFIABLE, header.classification());
+          if (!supported) {
+            var guidance = switch (layout) {
+              case 25, 26, 27, 28 -> "Export the database with the older YouTrackDB version."
+                  + " Import that export with the new YouTrackDB version.";
+              case 31 -> "A newer YouTrackDB version created this database."
+                  + " Open it with that version.";
+              default -> "This build supports storage layout versions 29 and 30 only.";
+            };
+            var detail = "Unsupported storage layout version: " + layout + ". " + guidance;
+            Assert.assertEquals(scenario, detail, header.detail());
+            if (validHash) {
+              Assert.assertEquals(scenario, detail, result.detail());
             }
           }
-          var header = inspectHeader(unit, unitFileName(uuid, 1), uuid);
-          Assert.assertEquals(supported ? DiskStorage.BackupUnitClassification.SUPPORTED
-              : DiskStorage.BackupUnitClassification.UNCLASSIFIABLE, header.classification());
         }
       }
     }

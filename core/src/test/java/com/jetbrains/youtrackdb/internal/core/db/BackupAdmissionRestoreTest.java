@@ -705,33 +705,65 @@ public class BackupAdmissionRestoreTest {
     }
   }
 
-  /**
-   * One path restore refuses a chain of unsupported storage layout 31.
-   *
-   * <p>A storage layout version names the on-disk layout of one database. The expected outcome has
-   * two parts. The restore names the foreign layout version and gives newer-version guidance.
-   * No database and no directory of the target name exist.
-   */
+  /** A metadata-valid v7 layout-31 source is refused before a fresh target exists. */
   @Test
   public void pathRestoreRefusesAnIncompatibleStorageLayoutChain() throws Exception {
-    writeSyntheticUnit(0, true, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
-        BackupUnitFiles.supportedFeatureFormat(), 31,
-        BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
+    writeLayout31FullUnit();
 
     try (var youTrackDB = openManager()) {
-      var refusal =
-          assertThrows(
-              UnsupportedBackupException.class,
-              () -> internalOf(youTrackDB)
-                  .restore(TARGET, syntheticBackupPath.toString(), null, null));
+      var refusal = assertThrows(UnsupportedBackupException.class,
+          () -> internalOf(youTrackDB).restore(TARGET, syntheticBackupPath.toString(),
+              syntheticDatabaseId.toString(), null));
 
-      assertTrue(
-          "the refusal must name the foreign layout version, saw: " + refusal.getMessage(),
-          refusal.getMessage().contains("storage layout version: 31"));
-      assertTrue(refusal.getMessage(), refusal.getMessage().contains(
-          "A newer YouTrackDB version created this database. Open it with that version."));
+      assertLayout31Refusal(refusal);
       assertNoTargetExists(youTrackDB);
     }
+  }
+
+  /** The same inadmissible source cannot discard an eligible interrupted layout-29 target. */
+  @Test
+  public void restartRefusesLayout31AndKeepsInterruptedTargetEntriesAndBytes() throws Exception {
+    writeLayout31FullUnit();
+
+    try (var youTrackDB = openManager()) {
+      interruptRestoreOfTarget(youTrackDB);
+      var target = databasesPath.resolve(TARGET);
+      DiskStorage.requireInterruptedRestoreTarget(target);
+      var entries = entryNames(target);
+      var before = targetBytes();
+      var startupMetadata = before.get("dirty.fl");
+      assertNotNull("the interrupted target must contain startup metadata", startupMetadata);
+      assertFalse(startupMetadata.isEmpty());
+
+      var internal = internalOf(youTrackDB);
+      var deletions = new AtomicInteger();
+      internal.setRestartAfterDeletionForTesting(deletions::incrementAndGet);
+      try {
+        var refusal = assertThrows(UnsupportedBackupException.class,
+            () -> internal.restartInterruptedRestore(TARGET, syntheticBackupPath.toString(),
+                syntheticDatabaseId.toString(), null));
+
+        assertLayout31Refusal(refusal);
+        assertEquals("layout admission must precede target deletion", 0, deletions.get());
+        assertEquals(entries, entryNames(target));
+        assertEquals(before, targetBytes());
+        assertEquals(StorageAdmissionException.Reason.INTERRUPTED_RESTORE,
+            admissionReasonOf(TARGET));
+      } finally {
+        internal.setRestartAfterDeletionForTesting(null);
+      }
+    }
+  }
+
+  private void writeLayout31FullUnit() throws IOException {
+    writeSyntheticUnit(0, true, 7, BackupUnitFiles.supportedFeatureFormat(), 31,
+        BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
+  }
+
+  private static void assertLayout31Refusal(UnsupportedBackupException refusal) {
+    assertTrue(refusal.getMessage(), refusal.getMessage().contains(
+        "Unsupported storage layout version: 31."
+            + " A newer YouTrackDB version created this database. Open it with that version."));
   }
 
   /** Old-layout units give export/import guidance, keep their bytes and create no target. */

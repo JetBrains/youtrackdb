@@ -2277,7 +2277,7 @@ public class DiskStorage extends AbstractStorage {
     StorageFormat headerFormat;
     String layoutRefusal = null;
     try {
-      headerFormat = StorageFormat.resolve(metadataLayoutVersion);
+      headerFormat = StorageFormat.resolveBackupLayout(metadataLayoutVersion);
     } catch (IllegalArgumentException unsupportedLayout) {
       headerFormat = null;
       layoutRefusal = sourceFormat == null ? unsupportedLayout.getMessage()
@@ -3120,7 +3120,7 @@ public class DiskStorage extends AbstractStorage {
           "Full backup file is absent in the backup, restore is "
               + "impossible.");
     }
-    chain.completePreparation(backupLastTxId, StorageFormat.resolve(chainLayout));
+    chain.completePreparation(backupLastTxId, StorageFormat.resolveBackupLayout(chainLayout));
   }
 
   /**
