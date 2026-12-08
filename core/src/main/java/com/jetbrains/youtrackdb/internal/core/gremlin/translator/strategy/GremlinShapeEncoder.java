@@ -13,6 +13,7 @@ import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.NotP;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.Text;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
 import org.apache.tinkerpop.gremlin.process.traversal.util.AndP;
 import org.apache.tinkerpop.gremlin.process.traversal.util.OrP;
 
@@ -207,13 +208,18 @@ class GremlinShapeEncoder {
   }
 
   private int runtimeRidSlot = -1;
+  @Nullable GraphStep<?, ?> runtimeListOwner;
 
   @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart() {
     return runtimeRidStart;
   }
 
   void appendRuntimeRidStart() {
-    appendToken("rrs");
+    if (runtimeRidStart.list() == null) {
+      appendToken("rrs");
+    } else {
+      appendToken("rrl", Integer.toString(runtimeRidStart.list().size()));
+    }
     if (runtimeRidStart.idContainer() == null) {
       deferHarvest(this::bindRuntimeRidStart);
     }
@@ -221,7 +227,7 @@ class GremlinShapeEncoder {
 
   void bindRuntimeRidStart() {
     runtimeRidSlot = bindings == null ? 0 : bindings.size();
-    bindParam(runtimeRidStart.rid());
+    bindParam(runtimeRidStart.binding());
   }
 
   int runtimeRidSlot() {

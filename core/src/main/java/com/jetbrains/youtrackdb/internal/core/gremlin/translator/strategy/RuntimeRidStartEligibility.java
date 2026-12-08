@@ -4,8 +4,11 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.lambda.RecordIdS
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
 import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.ImmutableSchema;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
 import java.math.BigDecimal;
 import java.util.Collection;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Compare;
 import org.apache.tinkerpop.gremlin.process.traversal.Contains;
@@ -50,7 +53,77 @@ final class RuntimeRidStartEligibility {
    * The RID is an immutable snapshot, not the traversal's live identity.
    */
   record EligibleStart(GraphStep<?, ?> startStep, @Nullable HasContainer idContainer,
-      RecordId rid) {
+      @Nullable RecordId rid, @Nullable RuntimeRidListBinding list, @Nullable String listClass) {
+
+    EligibleStart(GraphStep<?, ?> startStep, @Nullable HasContainer idContainer, RecordId rid) {
+      this(startStep, idContainer, rid, null, null);
+    }
+
+    Object binding() {
+      return list == null ? rid : list;
+    }
+  }
+
+  static @Nullable EligibleStart evaluateList(Traversal.Admin<?, ?> traversal,
+      Supplier<ImmutableSchema> schemaSnapshot) {
+    var steps = traversal.getSteps();
+    if (!traversal.isRoot() || steps.size() < 3 || steps.size() > 4
+        || steps.getFirst().getClass() != GraphStep.class) {
+      return null;
+    }
+    var start = (GraphStep<?, ?>) steps.getFirst();
+    var ids = start.getIds();
+    if (!start.returnsVertex() || ids.length < 2 || ids.length > 128) {
+      return null;
+    }
+    var className = WalkerContext.VERTEX_ROOT_CLASS;
+    if (steps.size() == 4) {
+      if (steps.get(1).getClass() != HasStep.class) {
+        return null;
+      }
+      var containers = ((HasStep<?>) steps.get(1)).getHasContainers();
+      if (containers.size() != 1) {
+        return null;
+      }
+      var label = containers.getFirst();
+      if (!plainContainer(label) || !T.label.getAccessor().equals(label.getKey())
+          || !labelEquality(label)) {
+        return null;
+      }
+      className = (String) label.getPredicate().getValue();
+    }
+    var order = steps.get(steps.size() - 2);
+    var tail = steps.getLast();
+    if (order.getClass() != OrderGlobalStep.class
+        || (tail.getClass() != RangeGlobalStep.class
+            && tail.getClass() != RangeGlobalStepPlaceholder.class)) {
+      return null;
+    }
+    var limit = (RangeGlobalStepContract<?>) tail;
+    var low = limit.getLowRange();
+    var high = limit.getHighRange();
+    if (low == null || high == null || low != 0 || high < 0 || high == Long.MAX_VALUE
+        || !allowedOrder(traversal, (OrderGlobalStep<?, ?>) order)
+        || !unambiguousListSortKey((OrderGlobalStep<?, ?>) order)) {
+      return null;
+    }
+    var schema = schemaSnapshot.get();
+    var startClass = schema == null ? null : schema.getClassInternal(className);
+    if (startClass == null || !startClass.isVertexType()) {
+      return null;
+    }
+    var binding = RuntimeRidListBinding.admit(ids, startClass);
+    return binding == null ? null : new EligibleStart(start, null, null, binding, className);
+  }
+
+  private static boolean unambiguousListSortKey(OrderGlobalStep<?, ?> order) {
+    var key = ((ValueTraversal<?, ?>) order.getComparators().getFirst().getValue0())
+        .getPropertyKey();
+    // Only ordinary property names are proved here. The validator excludes the separators
+    // that could make one rendered key look like a direction, null ordering or another item.
+    return key != null && !key.isEmpty()
+        && (key.charAt(0) == '_' || Character.isLetter(key.charAt(0)))
+        && SchemaShared.checkPropertyNameIfValid(key) == null;
   }
 
   /**

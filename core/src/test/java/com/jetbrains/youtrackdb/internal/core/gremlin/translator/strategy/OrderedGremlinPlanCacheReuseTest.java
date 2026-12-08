@@ -19,6 +19,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraph;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MultiPlanMatchStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.CacheScope;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
@@ -291,7 +292,8 @@ public class OrderedGremlinPlanCacheReuseTest extends GraphBaseTest {
           GremlinPlanFingerprint.fingerprint(eligibleChild.inputs(), translation.shaping());
       InternalExecutionPlan injected = null;
       if (call == 1) {
-        cache.putInternal(privateKey, cache.peekStored(eligibleKey), db, cache.getGeneration());
+        cache.putInternal(privateKey, cache.peekStored(eligibleKey), db,
+            new CacheScope(cache.getGeneration(), true, db));
         injected = cache.peekStored(privateKey);
         assertThat(injected).isNotNull();
       }
@@ -462,7 +464,8 @@ public class OrderedGremlinPlanCacheReuseTest extends GraphBaseTest {
       var db = graphSession(privateGraph);
       var cache = GremlinPlanCache.instance(db);
       var key = GremlinStepWalker.extractShape(ordered(privateGraph, 1, 0).asAdmin(), db).key();
-      var sharedTranslation = cache.getTranslationInternal(key, db, cache.getGeneration());
+      var sharedTranslation =
+          cache.getTranslationInternal(key, db, new CacheScope(cache.getGeneration(), true, db));
       db.getMetadata().getSchema().createClass("PrivateOrderedClass");
       assertThat(db.getTxSchemaState()).isNotNull();
       var hits = cache.getTranslationHits();
@@ -474,7 +477,8 @@ public class OrderedGremlinPlanCacheReuseTest extends GraphBaseTest {
       assertThat(boundary(traversal).getPlan()).isSameAs(privatePlan);
       assertThat(cache.getTranslationHits()).isEqualTo(hits);
       var thirdDb = graphSession(third);
-      assertThat(cache.getTranslationInternal(key, thirdDb, cache.getGeneration()))
+      assertThat(cache.getTranslationInternal(key, thirdDb,
+          new CacheScope(cache.getGeneration(), true, thirdDb)))
           .isSameAs(sharedTranslation);
       var reused = ordered(third, 1, 0);
       GremlinToMatchStrategy.instance().apply(reused.asAdmin());

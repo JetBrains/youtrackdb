@@ -17,9 +17,14 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOutputType;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.RuntimeRidListBinding;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.RuntimeRidStartTestFactory;
+import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
+import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.EmptyStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.LimitExecutionStep;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.OrderByStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.RidFilterDescriptor;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.Pattern;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLMatchExpression;
@@ -58,12 +63,12 @@ public class RuntimeRidStartPlannerTest extends DbTestBase {
     }
   }
 
-  private MatchPlanInputs inputs(String query, Map<String, String> classes,
+  private static MatchPlanInputs inputs(String query, Map<String, String> classes,
       boolean runtime) {
     return inputs(query, classes, runtime, List.of());
   }
 
-  private MatchPlanInputs inputs(String query, Map<String, String> classes,
+  private static MatchPlanInputs inputs(String query, Map<String, String> classes,
       boolean runtime, List<SQLMatchExpression> existsChecks) {
     var statement = parse(query);
     var pattern = new Pattern();
@@ -116,6 +121,158 @@ public class RuntimeRidStartPlannerTest extends DbTestBase {
     var checks = parse(check).getMatchExpressions();
     return new MatchExecutionPlanner(inputs(positive, classes, runtime, checks))
         .createExecutionPlan(context, false, false);
+  }
+
+  static MatchPlanInputs listInputs(String query, String aliasClass, int length) {
+    return inputs(query, Map.of("s", aliasClass), false).toBuilder()
+        .runtimeRidStarts(Map.of("s", RuntimeRidStartTestFactory.createList("s", aliasClass, 0,
+            length)))
+        .build();
+  }
+
+  static InternalExecutionPlan listPlan(DatabaseSessionEmbedded db, String query, String aliasClass,
+      int length) {
+    return new MatchExecutionPlanner(listInputs(query, aliasClass, length))
+        .createExecutionPlan(new BasicCommandContext(db), false, false);
+  }
+
+  static List<RID> runListPlan(InternalExecutionPlan template, DatabaseSessionEmbedded db,
+      RuntimeRidListBinding binding) {
+    var context = new BasicCommandContext(db);
+    context.setInputParameters(Map.of(0, binding));
+    var copy = template.copy(context);
+    assertThat(copy.getSteps().getFirst()).isInstanceOf(RuntimeRidStartStep.class);
+    assertThat(copy.prettyPrint(0, 2)).contains("FETCH FROM RID LIST PARAMETER");
+    try {
+      var stream = copy.start();
+      try {
+        return stream.stream(context).map(row -> row.<RID>getProperty("rid")).toList();
+      } finally {
+        stream.close(context);
+      }
+    } finally {
+      copy.close();
+    }
+  }
+
+  static String literalListQuery(String aliasClass, List<? extends RID> rids, String suffix) {
+    return "MATCH {class:" + aliasClass + ", as:s, where:(@rid IN " + rids + ")}" + suffix;
+  }
+
+  private RecordId namedStart(String className, String name) {
+    var vertex = session.newVertex(className);
+    if (name != null) {
+      vertex.setProperty("name", name);
+    }
+    session.commit();
+    session.begin();
+    return new RecordId(vertex.getIdentity());
+  }
+
+  @Test
+  public void listSlotKeepsLiteralSortAndLimitWithTiesMissingKeysAndMixedCollations() {
+    session.createVertexClass("ListStart");
+    for (var label : List.of("Folded", "Exact")) {
+      session.createClass(label, "ListStart").createProperty("name",
+          com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.STRING)
+          .setCollate(label.equals("Folded") ? "ci" : "default");
+    }
+    session.begin();
+    var earlierTie = namedStart("Folded", "B");
+    var laterTie = namedStart("Exact", "B");
+    var missing = namedStart("Folded", null);
+    var upper = namedStart("Folded", "A");
+    var lower = namedStart("Exact", "a");
+    var smallest = namedStart("Folded", "0");
+    var binding = List.of(laterTie, missing, lower, earlierTie, smallest, upper);
+    for (var order : List.of("ASC LIMIT 6", "DESC LIMIT 4")) {
+      var suffix = " RETURN s.@rid AS rid ORDER BY s.name " + order;
+      var template = listPlan(session, "MATCH {as:s}" + suffix, "ListStart", binding.size());
+      assertThat(template.canBeCached()).isTrue();
+      assertThat(template.getSteps()).anyMatch(OrderByStep.class::isInstance)
+          .anyMatch(LimitExecutionStep.class::isInstance);
+      try (var literal = session.query(literalListQuery("ListStart", binding, suffix))) {
+        var expected = literal.stream().map(row -> row.<RID>getProperty("rid")).toList();
+        assertThat(literal.getExecutionPlan().prettyPrint(0, 2)).contains("FETCH FROM RIDs");
+        var proven = RuntimeRidStartTestFactory.bindList(session, "ListStart", binding.toArray());
+        assertThat(runListPlan(template, session, proven)).isEqualTo(expected);
+        assertThat(expected).containsSubsequence(laterTie, earlierTie);
+        if (order.startsWith("ASC")) {
+          assertThat(expected).contains(missing).containsSubsequence(upper, lower);
+        } else {
+          assertThat(expected).hasSize(4).containsSubsequence(lower, upper);
+        }
+      } finally {
+        template.close();
+      }
+    }
+  }
+
+  @Test
+  public void listSlotPreservesRepeatedMemberOrder() throws ReflectiveOperationException {
+    session.createVertexClass("ListStart");
+    session.begin();
+    var first = namedStart("ListStart", "first");
+    var second = namedStart("ListStart", "second");
+    var binding = RuntimeRidStartTestFactory.repeatedMembers(first, second, first);
+    var template = listPlan(session, "MATCH {as:s} RETURN s.@rid AS rid", "ListStart", 3);
+    try {
+      assertThat(runListPlan(template, session, binding)).containsExactly(first, second, first);
+    } finally {
+      template.close();
+    }
+  }
+
+  @Test
+  public void listEstimateUsesExactLengthAndOrderedEdgeIsRefused() {
+    session.createVertexClass("ListStart");
+    var input = listInputs("MATCH {as:s} RETURN s", "ListStart", 66);
+    assertThat(MatchExecutionPlanner.estimateRootEntries(input.aliasClasses(), Map.of(),
+        Map.of(), input.runtimeRidStarts(), new BasicCommandContext(session)))
+        .containsEntry("s", 66L);
+    assertThatExceptionOfType(RuntimeRidStartPlanningException.class)
+        .isThrownBy(() -> listPlan(session, "MATCH {as:s}.out('Knows'){as:t}"
+            + " RETURN t ORDER BY t.name LIMIT 4", "ListStart", 66));
+  }
+
+  @Test
+  public void listCopiesInterleaveAndIgnoreChangesToTheBoundListAndItsCoordinates() {
+    session.createVertexClass("ListStart");
+    session.begin();
+    var first = namedStart("ListStart", "first");
+    var second = namedStart("ListStart", "second");
+    var third = namedStart("ListStart", "third");
+    var template = listPlan(session, "MATCH {as:s} RETURN s.@rid AS rid", "ListStart", 2);
+    var left = new BasicCommandContext(session);
+    var right = new BasicCommandContext(session);
+    var mutableRid = new ChangeableRecordId(second);
+    var mutableIds = new Object[] {first, mutableRid};
+    left.setInputParameters(Map.of(0,
+        RuntimeRidStartTestFactory.bindList(session, "ListStart", mutableIds)));
+    right.setInputParameters(Map.of(0,
+        RuntimeRidStartTestFactory.bindList(session, "ListStart", second, third)));
+    var leftPlan = template.copy(left);
+    var rightPlan = template.copy(right);
+    assertThat(leftPlan.getSteps().getFirst()).isInstanceOf(RuntimeRidStartStep.class)
+        .isNotSameAs(rightPlan.getSteps().getFirst());
+    var leftRows = leftPlan.start();
+    var rightRows = rightPlan.start();
+    try {
+      assertThat(leftRows.next(left).<RID>getProperty("rid")).isEqualTo(first);
+      assertThat(rightRows.next(right).<RID>getProperty("rid")).isEqualTo(second);
+      mutableIds[1] = first;
+      mutableRid.setCollectionPosition(third.getCollectionPosition());
+      assertThat(leftRows.next(left).<RID>getProperty("rid")).isEqualTo(second);
+      assertThat(rightRows.next(right).<RID>getProperty("rid")).isEqualTo(third);
+      assertThat(leftRows.hasNext(left)).isFalse();
+      assertThat(rightRows.hasNext(right)).isFalse();
+    } finally {
+      leftRows.close(left);
+      rightRows.close(right);
+      leftPlan.close();
+      rightPlan.close();
+      template.close();
+    }
   }
 
   /** A remembered runtime tuple estimates one, so nested work wins for both singleton forms. */
