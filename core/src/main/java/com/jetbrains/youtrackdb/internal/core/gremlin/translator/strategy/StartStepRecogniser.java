@@ -165,6 +165,9 @@ final class StartStepRecogniser implements StepRecogniser {
     encoder.appendToken("gv", graphStep.returnsVertex() ? "1" : "0");
     var ids = graphStep.getIds();
     encoder.appendToken("ids", Integer.toString(ids == null ? 0 : ids.length));
+    if (encoder.admitLinkTarget && ids != null && ids.length != 0) {
+      encoder.noteId();
+    }
     int hasContainers = 0;
     if (step instanceof HasContainerHolder<?, ?> holder) {
       hasContainers = holder.getHasContainers().size();
@@ -312,10 +315,6 @@ final class StartStepRecogniser implements StepRecogniser {
    * record-attribute left side for the same promotion.
    */
   static SQLBooleanExpression buildRidInExpression(List<RecordIdInternal> rids) {
-    var ridAttr = new SQLRecordAttribute(-1);
-    ridAttr.setName("@rid");
-    var leftExpr = new SQLExpression(ridAttr, null);
-
     var values = new ArrayList<SQLExpression>(rids.size());
     for (var rid : rids) {
       // Each RID becomes an SQLExpression-wrapped SQLRid via the literal builder.
@@ -324,9 +323,14 @@ final class StartStepRecogniser implements StepRecogniser {
     // Wrap the element list in the parser's literal-list AST chain (collection → level-zero → base
     // identifier → base expression) so SQLInCondition.evaluateRight can reach the elements. Shared
     // with MatchWhereBuilder.in via literalCollectionExpression to keep a single copy.
-    var rightBase = MatchWhereBuilder.literalCollectionExpression(values);
+    return buildRidInCollection(values);
+  }
 
-    return buildRidInCondition(leftExpr, rightBase);
+  static SQLBooleanExpression buildRidInCollection(List<SQLExpression> values) {
+    var ridAttr = new SQLRecordAttribute(-1);
+    ridAttr.setName("@rid");
+    return buildRidInCondition(new SQLExpression(ridAttr, null),
+        MatchWhereBuilder.literalCollectionExpression(values));
   }
 
   /**

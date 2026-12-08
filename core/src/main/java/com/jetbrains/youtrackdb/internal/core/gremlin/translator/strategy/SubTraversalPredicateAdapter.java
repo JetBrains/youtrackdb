@@ -541,6 +541,11 @@ final class SubTraversalPredicateAdapter implements RecognitionContext {
   }
 
   @Override
+  public GremlinShapeEncoder.LinkTarget linkTarget() {
+    return parent.linkTarget();
+  }
+
+  @Override
   public void markRidBearing() {
     parent.markRidBearing();
   }
