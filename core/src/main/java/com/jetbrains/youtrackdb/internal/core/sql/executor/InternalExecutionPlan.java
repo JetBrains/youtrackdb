@@ -34,6 +34,14 @@ public interface InternalExecutionPlan extends ExecutionPlan {
   /** Key used in serialized Result objects to store the Java class name for deserialization. */
   String JAVA_TYPE = "javaType";
 
+  /**
+   * Reports whether any top-level step fetches from an index, without starting execution.
+   * Does not inspect nested plans or sub-steps.
+   */
+  default boolean hasTopLevelIndexFetch() {
+    return getSteps().stream().anyMatch(step -> step instanceof FetchFromIndexStep);
+  }
+
   /** Releases resources held by this plan (propagates to all steps). */
   void close();
 
