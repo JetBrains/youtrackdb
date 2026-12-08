@@ -39,7 +39,12 @@ public interface InternalExecutionPlan extends ExecutionPlan {
    * Does not inspect nested plans or sub-steps.
    */
   default boolean hasTopLevelIndexFetch() {
-    return getSteps().stream().anyMatch(step -> step instanceof FetchFromIndexStep);
+    for (var step : getSteps()) {
+      if (step instanceof FetchFromIndexStep) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Releases resources held by this plan (propagates to all steps). */
