@@ -21,7 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntryImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
@@ -42,9 +42,7 @@ import org.junit.Test;
  * dispatches to {@link ReadCache#shrinkFile(long, long, WriteCache)}. The SLBB EP's
  * {@code init()} sets pagesSize = 1 (root + EP), so a healthy SLBB carries
  * {@code pagesSize >= 1} — making {@code pagesSize == 0} an anomalous corruption signal
- * (paired with {@code physical > 1 page}) that the helper logs and skips. Source
- * anchors: {@code SharedLinkBagBTree.create()} at 51-77; {@code addPage} pattern at
- * 935-937.
+ * (paired with {@code physical > 1 page}) that the helper logs and skips.
  */
 public class SharedLinkBagBTreeVerifyAndTruncateOrphansTest {
 
@@ -56,7 +54,6 @@ public class SharedLinkBagBTreeVerifyAndTruncateOrphansTest {
   private ByteBufferPool bufferPool;
   private ReadCache mockReadCache;
   private WriteCache mockWriteCache;
-  private AbstractStorage mockStorage;
   private AtomicOperation atomicOperation;
 
   private int pageCount;
@@ -70,7 +67,8 @@ public class SharedLinkBagBTreeVerifyAndTruncateOrphansTest {
     mockReadCache = mock(ReadCache.class);
     mockWriteCache = mock(WriteCache.class);
     when(mockWriteCache.pageSize()).thenReturn(PAGE_SIZE_BYTES);
-    mockStorage = mock(AbstractStorage.class);
+    when(mockWriteCache.registeredFileId(TREE_NAME + EXTENSION)).thenReturn(null);
+    var mockStorage = mock(DiskStorage.class);
 
     var mockAtomicOperationsManager = mock(AtomicOperationsManager.class);
     // SharedLinkBagBTree.create() routes through executeInsideComponentOperation;
@@ -112,19 +110,37 @@ public class SharedLinkBagBTreeVerifyAndTruncateOrphansTest {
     pagePointers.clear();
   }
 
-  // Sanity-check anchor: create() left pagesSize at 1 (root + EP) and physical at 2
-  // pages. The fileId should be the FILE_ID stub. If this assert fires, the mock
-  // setup is broken and downstream assertions will give misleading messages.
   @Test
-  public void createLeavesTreeInExpectedShape() {
+  public void verifySkipsMetadataAndTruncationForFreshPagelessTree() throws IOException {
     assertThat(tree.getFileId()).isEqualTo(FILE_ID);
-    assertThat(pageCount).isEqualTo(2);
+    assertThat(pageCount).isZero();
+
+    tree.verifyAndTruncateOrphans(atomicOperation, mockReadCache, mockWriteCache);
+
+    verify(atomicOperation, never()).loadPageForRead(anyLong(), anyLong());
+    verify(mockReadCache, never()).shrinkFile(anyLong(), anyLong(), eq(mockWriteCache));
+    assertThat(pageCount).isZero();
   }
 
-  // Orphan-present: physical > (pagesSize + 1). The helper must dispatch shrinkFile
-  // at target = (pagesSize + 1) * pageSize.
+  // A one-page file takes the non-empty branch. Verification reads its metadata
+  // and asks the cache to shrink to the same one-page size.
+  @Test
+  public void verifyReadsMetadataWhenTheFileHasExactlyOnePage() throws IOException {
+    try (var entry = atomicOperation.allocatePageForWrite(FILE_ID, 0)) {
+      new EntryPoint(entry).init();
+      new EntryPoint(entry).setPagesSize(0);
+    }
+    assertThat(pageCount).isEqualTo(1);
+
+    tree.verifyAndTruncateOrphans(atomicOperation, mockReadCache, mockWriteCache);
+
+    verify(atomicOperation).loadPageForRead(FILE_ID, 0);
+    verify(mockReadCache).shrinkFile(FILE_ID, PAGE_SIZE_BYTES, mockWriteCache);
+  }
+
   @Test
   public void verifyAndTruncateOrphansShrinksWhenPhysicalExceedsLogical() throws IOException {
+    initializeTree();
     setPagesSizeOnEntryPoint(3);
     makePage(4);
     makePage(5);
@@ -141,7 +157,7 @@ public class SharedLinkBagBTreeVerifyAndTruncateOrphansTest {
   // — the cache layer's pre-flight handles the no-op semantics.
   @Test
   public void verifyAndTruncateOrphansNoOpOnCleanShape() throws IOException {
-    // create() left pagesSize == 1, pageCount == 2.
+    initializeTree();
     assertThat(pageCount).isEqualTo(2);
 
     tree.verifyAndTruncateOrphans(atomicOperation, mockReadCache, mockWriteCache);
@@ -154,6 +170,7 @@ public class SharedLinkBagBTreeVerifyAndTruncateOrphansTest {
   // computed pagesSize * pageSize by mistake, the target would be one page short.
   @Test
   public void verifyAndTruncateOrphansBoundaryExactTarget() throws IOException {
+    initializeTree();
     setPagesSizeOnEntryPoint(5);
     makePage(2);
     makePage(3);
@@ -183,6 +200,7 @@ public class SharedLinkBagBTreeVerifyAndTruncateOrphansTest {
   // capture rig here.
   @Test
   public void verifyAndTruncateOrphansSkipsOnCorruptionSignal() throws IOException {
+    initializeTree();
     setPagesSizeOnEntryPoint(0);
     makePage(2);
     pageCount = 3;
@@ -195,6 +213,15 @@ public class SharedLinkBagBTreeVerifyAndTruncateOrphansTest {
   // ---------------------------------------------------------------------------
   // Private helpers
   // ---------------------------------------------------------------------------
+
+  private void initializeTree() throws IOException {
+    try (var entry = atomicOperation.allocatePageForWrite(FILE_ID, 0)) {
+      new EntryPoint(entry).init();
+    }
+    try (var entry = atomicOperation.allocatePageForWrite(FILE_ID, 1)) {
+      new Bucket(entry).init(true);
+    }
+  }
 
   private void setPagesSizeOnEntryPoint(int pagesSize) throws IOException {
     try (var entry = atomicOperation.loadPageForWrite(FILE_ID, 0, 1, false)) {
