@@ -254,6 +254,7 @@ public class BTreeEngineHistogramBuildTest {
     when(pointer.getBuffer()).thenReturn(
         ByteBuffer.allocateDirect(DurablePage.MAX_PAGE_SIZE_BYTES).order(ByteOrder.nativeOrder()));
     when(page.getCachePointer()).thenReturn(pointer);
+    when(op.filledUpTo(42L)).thenReturn(1L);
     when(op.loadPageForWrite(42L, 0L, 1, true)).thenReturn(page);
   }
 
@@ -1576,6 +1577,19 @@ public class BTreeEngineHistogramBuildTest {
   // rather than expanding either group below.
   // ═══════════════════════════════════════════════════════════════════════
 
+  @Test
+  public void multiValueClearLocksBothTreesBeforeResetOnEmptyIndex() throws IOException {
+    var f = new MultiValueFixture();
+
+    f.engine.clear(f.storage, f.op);
+
+    var order = inOrder(f.svTree, f.nullTree, f.manager);
+    order.verify(f.svTree).acquireAtomicExclusiveLock(f.op);
+    order.verify(f.nullTree).acquireAtomicExclusiveLock(f.op);
+    order.verify(f.manager).resetOnClear(f.op);
+    verify(f.manager, never()).lockExclusive();
+  }
+
   /**
    * The single-value engine reads the in-memory counter snapshot under the exclusive tree lock.
    * It writes an absolute zero to the tree in the atomic operation. WAL tracks that write.
@@ -1618,12 +1632,10 @@ public class BTreeEngineHistogramBuildTest {
     // mutator and trip the assertion below.
     verify(f.sbTree).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    // doClearTree calls acquireAtomicExclusiveLock before size. The mock returns zero for size.
-    // The removal loop does not run. The postcondition reads firstKey.
-    // Verify those three calls and the absolute setApproximateEntriesCount write only.
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
+    // Verify the tree lock, the empty size check, and the postcondition read.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -1660,12 +1672,10 @@ public class BTreeEngineHistogramBuildTest {
     // untouched.
     verify(f.sbTree).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    // doClearTree calls acquireAtomicExclusiveLock before size. The mock returns zero for size.
-    // The removal loop does not run. The postcondition reads firstKey.
-    // Verify those three calls and the absolute setApproximateEntriesCount write only.
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
+    // Verify the tree lock, the empty size check, and the postcondition read.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -1704,12 +1714,10 @@ public class BTreeEngineHistogramBuildTest {
     // clear() seam.
     verify(f.sbTree).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    // doClearTree calls acquireAtomicExclusiveLock before size. The mock returns zero for size.
-    // The removal loop does not run. The postcondition reads firstKey.
-    // Verify those three calls and the absolute setApproximateEntriesCount write only.
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
+    // Verify the tree lock, the empty size check, and the postcondition read.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -1744,12 +1752,10 @@ public class BTreeEngineHistogramBuildTest {
     // mixed-mode regardless of null/non-null distribution.
     verify(f.sbTree).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    // doClearTree calls acquireAtomicExclusiveLock before size. The mock returns zero for size.
-    // The removal loop does not run. The postcondition reads firstKey.
-    // Verify those three calls and the absolute setApproximateEntriesCount write only.
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
+    // Verify the tree lock, the empty size check, and the postcondition read.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -1795,12 +1801,10 @@ public class BTreeEngineHistogramBuildTest {
     // The sibling delta-path mutator stays untouched on the clear() seam
     // under mixed-mode.
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    // doClearTree calls acquireAtomicExclusiveLock before size. The mock returns zero for size.
-    // The removal loop does not run. The postcondition reads firstKey.
-    // Verify those three calls and the absolute setApproximateEntriesCount write only.
-    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
+    // Verify the tree lock, the empty size check, and the postcondition read.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 

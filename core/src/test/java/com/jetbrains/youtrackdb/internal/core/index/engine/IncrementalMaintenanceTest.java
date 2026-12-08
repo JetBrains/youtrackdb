@@ -1192,6 +1192,7 @@ public class IncrementalMaintenanceTest {
         BinarySerializerFactory.currentBinaryFormatVersion());
     when(storage.getComponentsFactory()).thenReturn(factory);
     var atomicOps = RebalanceTriggerTest.mockRebalanceOperations();
+    CheckpointFlushTest.stubSaveCallbacks(atomicOps);
     when(storage.getAtomicOperationsManager()).thenReturn(atomicOps);
     when(storage.getReadCache()).thenReturn(mock(ReadCache.class));
     when(storage.getWriteCache()).thenReturn(mock(WriteCache.class));

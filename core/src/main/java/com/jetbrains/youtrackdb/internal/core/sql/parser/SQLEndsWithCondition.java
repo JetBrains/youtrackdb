@@ -31,10 +31,8 @@ import javax.annotation.Nullable;
  * the {@code startsWith} half-open range.
  *
  * <p>The node round-trips through {@link #copy}, {@link #toGenericStatement}, and {@link
- * #splitForAggregation} and is compared by value in {@link #equals} / {@link #hashCode}. The SQL
- * engine deep-copies plans on {@code clone()} / cache-get and reconstructs conditions field-by-field
- * in {@code splitForAggregation}, so every reconstruction site must carry both operands or a copied
- * plan silently loses the predicate.
+ * #splitForAggregation} and is compared by value in {@link #equals} / {@link #hashCode}.
+ * Both {@code copy()} and {@code splitForAggregation()} preserve the operands and the strict flag.
  */
 public class SQLEndsWithCondition extends SQLBooleanExpression {
 

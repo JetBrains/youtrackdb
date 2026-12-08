@@ -175,8 +175,8 @@ public final class BTreeSingleValueIndexEngine
   }
 
   private void doClearTree(@Nonnull AtomicOperation atomicOperation) {
-    // Clear and delete take the exclusive tree lock before the first size read, even if empty.
-    // The atomic operation retains the lock until it ends.
+    // Take the tree lock before the first size read and before any statistics manager lock,
+    // even for an empty tree. The atomic operation retains the tree lock until it ends.
     acquireAtomicExclusiveLock(atomicOperation);
     // Each removal changes a leaf in the same transaction. A refill resumes after the last
     // returned key. Run another pass if entries remain. The check below requires each completed
@@ -297,15 +297,13 @@ public final class BTreeSingleValueIndexEngine
   @Override
   public void clear(Storage storage, @Nonnull AtomicOperation atomicOperation) {
     try {
-      // On the direct clearIndex path, doClearTree takes the exclusive tree lock.
-      // On the commit path, AbstractStorage.lockIndexes already holds the same lock.
       doClearTree(atomicOperation);
       // Check that the removal passes emptied the tree before reading the counter snapshot.
       // The assertion fails if firstKey still finds a key after doClearTree returns.
       assert sbTree.firstKey(atomicOperation) == null
           : "doClearTree() left entries in engine=" + name + " id=" + id
               + " treeSize=" + sbTree.size(atomicOperation);
-      // Read both counters under the exclusive tree lock on either path.
+      // Read the counts while the tree lock excludes other commits.
       // The operation retains the lock through the post-commit count apply hook.
       final long currentTotal = approximateIndexEntriesCount.get();
       final long currentNull = approximateNullCount.get();
@@ -353,9 +351,6 @@ public final class BTreeSingleValueIndexEngine
       // of the null-counter delta on this engine — Hook A's persistCountDelta
       // still ignores nullDelta for SV, but Hook A is a no-op for this seam
       // because clear() no longer writes to getTotalDelta()/getNullDelta().
-      // The persisted zero write does not depend on the counter snapshot.
-      // Hook B adds adjustments with AtomicLong.addAndGet.
-      // buildInitialHistogram() recalibrates the counters against the tree.
       IndexCountDelta.accumulateInMemRecalibration(
           atomicOperation, id, -currentTotal, -currentNull);
       // mgr.resetOnClear() must remain LAST in this sequence. An IOException

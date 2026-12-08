@@ -5,6 +5,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -150,6 +151,7 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -234,6 +236,7 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -284,6 +287,7 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -301,6 +305,11 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
 
     f.engine.clear(f.storage, f.op);
 
+    var order = inOrder(f.sbTree, f.manager);
+    order.verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
+    order.verify(f.manager).resetOnClear(f.op);
+    verify(f.manager, never()).lockExclusive();
+
     var delta = f.op.getOrCreateIndexCountDeltas().getDeltas().get(f.engine.getId());
     assertNotNull(delta);
     assertEquals(0L, delta.getTotalDelta());
@@ -314,6 +323,7 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
@@ -348,6 +358,7 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
     verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
+    verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
     verifyNoMoreInteractions(f.sbTree);
   }
 
