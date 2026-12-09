@@ -1880,20 +1880,14 @@ public class BTreeEngineHistogramBuildTest {
   }
 
   /**
-   * Pins the single-value persistCountDelta one-tree-only mechanics directly:
-   * a (-10, -3) delta on the persist-side holder fields produces exactly one
-   * persisted-side write — addToApproximateEntriesCount(op, -10) on the
-   * single tree — and nullDelta is silently dropped because the SV engine
-   * holds nulls and non-nulls in the same tree. clear() under the mixed-mode
-   * encoding no longer feeds these fields (the persisted side runs via
-   * inline setApproximateEntriesCount); persistCountDelta remains the
-   * delta-path for put/remove deltas, and the one-tree-only mechanics still
-   * matter for that path. A future refactor that accidentally honoured
-   * nullDelta by issuing a second addToApproximateEntriesCount(op, nullDelta)
-   * write on the single tree would fail this test (the SV engine has no
-   * sibling tree, so the precision pin below is the only catch-mechanism for
-   * that mutation — plain verify is at-least-once and would not preclude
-   * additional matching calls).
+   * A (-10, -3) persisted delta produces exactly one write on the single tree:
+   * {@code addToApproximateEntriesCount(op, -10)}. The tree holds null and non-null
+   * entries, so {@code persistCountDelta} ignores {@code nullDelta}.
+   * {@code clear()} writes the persisted count with {@code setApproximateEntriesCount}.
+   * {@code persistCountDelta} applies put and remove deltas.
+   * Plain verify requires exactly one call with the expected arguments.
+   * The broader {@code times(1)} check counts calls with any arguments, so a second
+   * write for {@code nullDelta} fails the test.
    */
   @Test
   public void singleValue_persistCountDelta_dropsNullDeltaOnSingleTree()
@@ -1908,12 +1902,8 @@ public class BTreeEngineHistogramBuildTest {
     f.engine.persistCountDelta(f.op, -10L, -3L);
 
     verify(f.sbTree).addToApproximateEntriesCount(f.op, -10L);
-    // Pin "exactly one delta-path write" — nullDelta must not produce a
-    // second addToApproximateEntriesCount call on the single tree. Without
-    // this, a regression that issued addToApproximateEntriesCount(op,
-    // nullDelta) as a second write would slip past the contract verify
-    // above (Mockito's at-least-once matching does not preclude additional
-    // matching calls).
+    // Plain verify requires exactly one call with the expected arguments.
+    // This times(1) check matches any arguments and rejects a second write for nullDelta.
     verify(f.sbTree, times(1)).addToApproximateEntriesCount(any(), anyLong());
     // No setApproximateEntriesCount call from persistCountDelta — that
     // mutator is the buildInitialHistogram / clear() inline path, not the
@@ -2237,11 +2227,10 @@ public class BTreeEngineHistogramBuildTest {
 
     verify(f.svTree).addToApproximateEntriesCount(f.op, -7L);
     verify(f.nullTree).addToApproximateEntriesCount(f.op, -3L);
-    // Precision pin symmetric with the SV sibling at
-    // singleValue_persistCountDelta_dropsNullDeltaOnSingleTree. Without
-    // times(1), a regression that issued a second addToApproximateEntriesCount
-    // call on either tree (say, double-applying the split) would slip past
-    // the at-least-once verify above.
+    // As in singleValue_persistCountDelta_dropsNullDeltaOnSingleTree, plain verify
+    // requires exactly one call with the expected arguments. These times(1) checks
+    // count calls with any arguments, so they also reject a second write with a
+    // different delta on either tree.
     verify(f.svTree, times(1)).addToApproximateEntriesCount(any(), anyLong());
     verify(f.nullTree, times(1)).addToApproximateEntriesCount(any(), anyLong());
     // No setApproximateEntriesCount call on either tree from

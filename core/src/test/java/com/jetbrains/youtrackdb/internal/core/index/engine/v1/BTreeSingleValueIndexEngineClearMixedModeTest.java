@@ -132,7 +132,8 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
 
     // Plain verify already requires exactly one matching write to sbTree.
     // The explicit times(1) states that count in the test.
-    // verifyNoMoreInteractions rejects any other calls to sbTree.
+    // verifyNoMoreInteractions rejects every other unverified call on the mock.
+    // Mockito does not count toString() in this check.
     verify(f.sbTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     // Negative pin on the sibling delta-path mutator. The SV engine has no
     // sibling tree, so this assertion is the only catch-mechanism for a
@@ -228,7 +229,8 @@ public class BTreeSingleValueIndexEngineClearMixedModeTest {
 
     // Plain verify already requires exactly one matching call.
     // The explicit times(1) states that count in the test.
-    // verifyNoMoreInteractions rejects any other calls to sbTree.
+    // verifyNoMoreInteractions rejects every other unverified call on the mock.
+    // Mockito does not count toString() in this check.
     verify(f.sbTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
     var treeOrder = inOrder(f.sbTree);
