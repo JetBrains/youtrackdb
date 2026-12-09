@@ -336,8 +336,12 @@ start from a partially planned state and produce wrong results. The deep-copy gi
 private working copy while leaving the cached AST pristine.
 
 This is the one place where knowing about the statement cache matters for understanding the parser
-and planner boundary. The full cache story — the second cache that stores finished execution plans,
-the copy-on-read contract, eviction rules, and concurrent sharing — is covered in §7.9.
+and planner boundary. A second cache, `YqlExecutionPlanCache`, reuses plans instead of parsed
+statements. On a hit, it can copy a stored plan, the *ordinary plan template*, for the caller.
+For eligible `SELECT` lookups, it can instead give the caller a plan with its own
+`CommandContext`. That plan runs the *shared lookup chain*, the same execution steps for each
+eligible call. It does not copy the chain. See §7.9 for both hit paths, eviction rules, and
+concurrent sharing.
 
 ## The four classes to recognise
 

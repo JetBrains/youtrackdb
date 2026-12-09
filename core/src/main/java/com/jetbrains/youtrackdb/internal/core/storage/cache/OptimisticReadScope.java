@@ -287,9 +287,7 @@ public final class OptimisticReadScope {
     return frames[index];
   }
 
-  /**
-   * Returns the cache entry at the given index.
-   */
+  /** Returns the cache entry at the given index. */
   public CacheEntry getEntry(int index) {
     assert index >= 0 && index < count : "Index out of bounds: " + index;
     return entries[index];

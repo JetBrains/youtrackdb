@@ -6,13 +6,14 @@ import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.PlainPlanDecision;
 import java.util.List;
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.structure.Element;
 
 /**
  * Cached outcome of a Gremlin-to-MATCH walk, keyed by {@link GremlinStepWalker#extractShape}. A hit
- * skips the walker: {@link Decline} returns from {@code apply} immediately, and {@link Translate}
- * uses the stored plain-plan decision to keep native execution or splice the stored template with
- * this invocation's harvested bindings. The decision has exactly the plan entry's validity.
+ * skips the walker: {@link Decline} returns from {@code apply} immediately for non-list shapes.
+ * {@link Translate} can keep native execution on a plain non-list hit or splice the stored template
+ * with this invocation's harvested bindings. A list hit requires fresh admission and binding proof.
  *
  * <p>The cache wraps each outcome in an identity holder with its generation. The plan template
  * is the closed copy {@link GremlinPlanCache} already stores. The boundary step must not execute
@@ -32,6 +33,7 @@ sealed interface GremlinTranslationTemplate {
    * A recognised single-plan translation. The shaping contains no deferred property operands.
    * The slot count and each contribution's gate, fold mode and ordered roles must agree before
    * rebinding the template with this invocation's MATCH and native-filter operands.
+   * A list descriptor describes the slot without retaining its identifiers or binding.
    */
   record Translate(
       @Nonnull InternalExecutionPlan planTemplate,
@@ -42,8 +44,18 @@ sealed interface GremlinTranslationTemplate {
       int bindingCount,
       @Nonnull List<HasBindingContext.Contribution> hasContributions,
       @Nonnull PlainPlanDecision decision,
-      int runtimeRidSlot)
+      int runtimeRidSlot,
+      @Nullable RuntimeRidStart runtimeRidList)
       implements GremlinTranslationTemplate {
+
+    Translate(InternalExecutionPlan planTemplate, String boundaryAlias,
+        BoundaryOutputType outputType, Class<? extends Element> returnClass,
+        ResultShaping shaping, int bindingCount,
+        List<HasBindingContext.Contribution> hasContributions, PlainPlanDecision decision,
+        int runtimeRidSlot) {
+      this(planTemplate, boundaryAlias, outputType, returnClass, shaping, bindingCount,
+          hasContributions, decision, runtimeRidSlot, null);
+    }
 
     Translate(InternalExecutionPlan planTemplate, String boundaryAlias,
         BoundaryOutputType outputType, Class<? extends Element> returnClass,

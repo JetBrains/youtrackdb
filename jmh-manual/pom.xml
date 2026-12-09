@@ -12,7 +12,7 @@
 
   <artifactId>youtrackdb-jmh-manual</artifactId>
   <name>YouTrackDB Manual JMH Benchmarks</name>
-  <description>Manual write workloads for several disk databases</description>
+  <description>Manual write and index cursor refill benchmarks</description>
 
   <dependencies>
     <dependency>
@@ -54,6 +54,11 @@
       <version>${log4j.version}</version>
     </dependency>
 
+    <dependency>
+      <groupId>junit</groupId>
+      <artifactId>junit</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 
   <build>

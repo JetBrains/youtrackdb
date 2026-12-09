@@ -146,7 +146,9 @@ final class GremlinPlanFingerprint {
     for (var entry : new TreeMap<>(inputs.runtimeRidStarts()).entrySet()) {
       appendToken(sb, entry.getKey());
       appendToken(sb, entry.getValue().aliasClass());
-      appendToken(sb, Integer.toString(entry.getValue().parameterSlot()));
+      var start = entry.getValue();
+      var slot = Integer.toString(start.parameterSlot());
+      appendToken(sb, start.listLength() == 0 ? slot : slot + ":" + start.listLength());
     }
   }
 

@@ -1211,9 +1211,17 @@ public class CollectionNameIndexTest {
 
   private static Field declared(Object target, String name) throws Exception {
     var type = target instanceof AbstractStorage ? AbstractStorage.class : target.getClass();
-    var result = type.getDeclaredField(name);
-    result.setAccessible(true);
-    return result;
+    // Cursor state can be declared on a superclass of the concrete spliterator.
+    while (type != null) {
+      try {
+        var result = type.getDeclaredField(name);
+        result.setAccessible(true);
+        return result;
+      } catch (NoSuchFieldException ignored) {
+        type = type.getSuperclass();
+      }
+    }
+    throw new NoSuchFieldException(name);
   }
 
   private static Object field(Object target, String name) throws Exception {

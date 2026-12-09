@@ -19,12 +19,14 @@
  */
 package com.jetbrains.youtrackdb.internal.core.storage.cache.local;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.jetbrains.youtrackdb.internal.common.concur.lock.PartitionedLockManager;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -76,6 +78,23 @@ public class CachedPageCoverageTest {
       mutation.get(10, TimeUnit.SECONDS);
       assertTrue(coverage.covers(1, 8, token));
     }
+  }
+
+  @Test
+  public void scanThroughReturnsOrderedVisitsBoundedByUpperPageAndBudget() {
+    var coverage = new CachedPageCoverage();
+    var token = new LogicalPageFileTable.Extents(10, 0);
+    coverage.add(1, 1, token);
+    coverage.add(1, 4, token);
+    coverage.add(1, 6, token);
+    coverage.add(1, 9, token);
+
+    assertEquals(List.of(4L, 6L), coverage.scanThrough(1, token, 4, 5, 5));
+    assertEquals(List.of(4L), coverage.scanThrough(1, token, 4, 5, 1));
+    assertEquals(List.of(9L), coverage.scanThrough(1, token, 7, 10, 5));
+    assertEquals(List.of(), coverage.scanThrough(2, token, 0, 5, 5));
+    assertEquals(List.of(),
+        coverage.scanThrough(1, new LogicalPageFileTable.Extents(10, 0), 0, 5, 5));
   }
 
   // Coverage is an ordered suffix query, isolated by file and incarnation, and removed on purge.

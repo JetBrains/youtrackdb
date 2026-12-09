@@ -111,10 +111,9 @@ public class BTreeMultiValueIndexEngineClearMixedModeTest {
         3L,
         f.engine.getNullCount(f.op));
 
-    // Per-tree persisted-side verify with times(1) precision. Each tree
-    // receives exactly one setApproximateEntriesCount(op, 0L) write. A
-    // regression that issued a second matching call on either tree would
-    // slip past plain verify (at-least-once); times(1) catches it.
+    // Each tree receives exactly one setApproximateEntriesCount(op, 0L) write.
+    // Plain verify already rejects a second matching call on either tree.
+    // The explicit times(1) states that count in the test.
     verify(f.svTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.nullTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     // Negative pin on the sibling delta-path mutator. A regression that
@@ -127,8 +126,9 @@ public class BTreeMultiValueIndexEngineClearMixedModeTest {
     // before the inline absolute write: clearSVTree's iterate-and-remove
     // loop guard (size() returns 0 on Mockito's fixture, so the loop body
     // is skipped) and the post-clearSVTree firstKey() reads inside the
-    // postcondition asserts. verifyNoMoreInteractions below locks the full
-    // interaction set on each tree mock.
+    // postcondition asserts.
+    // verifyNoMoreInteractions rejects every other unverified call on the mock.
+    // Mockito does not count toString() in this check.
     verify(f.svTree).acquireAtomicExclusiveLock(f.op);
     verify(f.nullTree).acquireAtomicExclusiveLock(f.op);
     verify(f.svTree).size(any());
@@ -240,9 +240,10 @@ public class BTreeMultiValueIndexEngineClearMixedModeTest {
     assertEquals(-10L, delta.getInMemAdjustTotal());
     assertEquals(-3L, delta.getInMemAdjustNull());
 
-    // Interaction lockdown symmetric with the holder-shape test. Plain
-    // verify is at-least-once and would let a stray duplicate write slip;
-    // times(1) and verifyNoMoreInteractions catch that.
+    // As in the holder-shape test, plain verify requires exactly one matching call.
+    // The explicit times(1) states that count for each zero write.
+    // verifyNoMoreInteractions rejects every other unverified call on the mock.
+    // Mockito does not count toString() in this check.
     verify(f.svTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.nullTree, times(1)).setApproximateEntriesCount(f.op, 0L);
     verify(f.svTree, never()).addToApproximateEntriesCount(any(), anyLong());

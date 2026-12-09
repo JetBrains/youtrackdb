@@ -3106,6 +3106,7 @@ public class IndexHistogramManagerUnitTest {
         0, 0, cachePointer, false, null);
     entry.acquireExclusiveLock();
     var op = mock(AtomicOperation.class);
+    when(op.filledUpTo(org.mockito.ArgumentMatchers.anyLong())).thenReturn(1L);
     when(op.loadPageForWrite(org.mockito.ArgumentMatchers.anyLong(),
         org.mockito.ArgumentMatchers.eq(0L), org.mockito.ArgumentMatchers.anyInt(),
         org.mockito.ArgumentMatchers.anyBoolean())).thenReturn(entry);

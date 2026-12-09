@@ -51,6 +51,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -100,6 +101,44 @@ public class RestoreAtomicUnitPageOperationTest {
     setField(storage, "readCache", readCache);
     setField(storage, "name", "testStorage");
     setField(storage, "deletedNonDurableFileIds", new IntOpenHashSet());
+  }
+
+  @Test
+  public void replayDeletionClearsVerificationFailureForDeletedFileDuringOpen() throws Exception {
+    var fileName = writeCache.fileNameById(DURABLE_EXTERNAL_ID);
+    rememberVerificationFailuresDuringOpen(fileName);
+    replayFileTransition(new FileDeletedWALRecord(1, DURABLE_EXTERNAL_ID));
+    verify(readCache).deleteFile(DURABLE_EXTERNAL_ID, writeCache);
+    assertFalse(storage.pageFailedVerificationAtOpen(fileName, 0));
+    assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
+  }
+
+  @Test
+  public void replayCreationClearsVerificationFailureFromPreviousFileOfSameNameDuringOpen()
+      throws Exception {
+    var fileName = writeCache.fileNameById(DURABLE_EXTERNAL_ID);
+    rememberVerificationFailuresDuringOpen(fileName);
+    when(writeCache.exists(fileName)).thenReturn(false);
+    replayFileTransition(new FileCreatedWALRecord(1, fileName, DURABLE_EXTERNAL_ID));
+    verify(readCache).addFile(fileName, DURABLE_EXTERNAL_ID, writeCache);
+    assertFalse(storage.pageFailedVerificationAtOpen(fileName, 0));
+    assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
+  }
+
+  private void rememberVerificationFailuresDuringOpen(String fileName) throws Exception {
+    // Set the open state that the mock does not initialize. Record through the real listener.
+    storage.status = AbstractStorage.STATUS.CLOSED;
+    setField(storage, "openPageFailures", new ConcurrentHashMap<>());
+    storage.pageIsBroken(fileName, 0);
+    storage.pageIsBroken("other.dat", 0);
+    assertTrue(storage.pageFailedVerificationAtOpen(fileName, 0));
+    assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
+  }
+
+  private void replayFileTransition(WALRecord transition) throws Exception {
+    var end = new AtomicUnitEndRecord(1, false, null);
+    var wal = replayWal(List.of(new AtomicUnitStartRecord(false, 1), transition, end));
+    assertEquals(end.getLsn(), storage.restoreFrom(wal, new LogSequenceNumber(1, 1)));
   }
 
   /** Missing-file operations must skip rather than resurrect an empty, invalid page. */

@@ -154,7 +154,10 @@ public class IndexEngineFileBaseIdTest {
     }
   }
 
-  /** Immediate creation registers both page-free tree files and initializes statistics. */
+  /**
+   * Immediate creation registers both page-free tree files.
+   * It registers the statistics file without a page.
+   */
   @Test
   public void immediateCreationPersistsVersion5AndRegistersPageFreeTree() throws Exception {
     for (var format : StorageFormat.values()) {
@@ -173,11 +176,14 @@ public class IndexEngineFileBaseIdTest {
       assertTreePages(session.getStorage(), engineData, PageFileRole.INDEX_DATA,
           PageFileRole.INDEX_NULL_BUCKET, "");
       assertPageCount(session.getStorage(), engineData.getFileBaseId(),
-          PageFileRole.HISTOGRAM, "", ".ixs", 1);
+          PageFileRole.HISTOGRAM, "", ".ixs", 0);
     }
   }
 
-  /** Deferred creation registers both page-free trees and initializes statistics. */
+  /**
+   * Deferred creation registers both page-free trees.
+   * It registers the statistics file without a page.
+   */
   @Test
   public void deferredCreationPersistsVersion5AndRegistersPageFreeTrees() throws Exception {
     for (var format : StorageFormat.values()) {
@@ -202,7 +208,7 @@ public class IndexEngineFileBaseIdTest {
       assertTreePages(session.getStorage(), engineData, PageFileRole.NULL_KEY_DATA,
           PageFileRole.NULL_KEY_NULL_BUCKET, AbstractStorage.NULL_TREE_SUFFIX);
       assertPageCount(session.getStorage(), engineData.getFileBaseId(),
-          PageFileRole.HISTOGRAM, "", ".ixs", 1);
+          PageFileRole.HISTOGRAM, "", ".ixs", 0);
     }
   }
 

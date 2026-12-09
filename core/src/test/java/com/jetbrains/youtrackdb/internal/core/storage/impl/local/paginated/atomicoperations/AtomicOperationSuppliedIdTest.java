@@ -321,6 +321,24 @@ public class AtomicOperationSuppliedIdTest {
   }
 
   @Test
+  public void fileLifecycleQueryTracksOnlyChangedFileIds() throws IOException {
+    long replaced = cache.addFile("replaced", 7);
+    long untouched = cache.addFile("untouched", 8);
+    var op = operation(cache, cache);
+    assertFalse(op.hasFileLifecycleChange(replaced));
+    assertFalse(op.hasFileLifecycleChange(untouched));
+    long added = op.addFile("added", 9, false, false);
+    assertTrue(op.hasFileLifecycleChange(added));
+    assertFalse(op.hasFileLifecycleChange(replaced));
+    op.deleteFile(replaced);
+    assertTrue(op.hasFileLifecycleChange(replaced));
+    assertEquals(replaced, op.addFile("replaced", 7, false, false));
+    assertTrue(op.hasFileLifecycleChange(replaced));
+    assertTrue(op.hasFileLifecycleChange(added));
+    assertFalse(op.hasFileLifecycleChange(untouched));
+  }
+
+  @Test
   public void legacyCommittedDeleteReaddDeleteCommitsDeletion() throws IOException {
     assertCommittedDeleteReaddDelete(false);
   }
