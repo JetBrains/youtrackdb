@@ -391,6 +391,10 @@ public final class GremlinToMatchStrategy
   // Test-only seam to change the schema view after a valid list template lookup.
   volatile Runnable afterListTranslationLookup;
 
+  // Install these probes on isolated test strategies only.
+  Runnable beforeRootUnionWalk;
+  java.util.function.Consumer<GremlinTranslationTemplate.RootRidUnion> afterRootUnionCopy;
+
   /** Production components with translation-map routing selected by an isolated test source. */
   static GremlinToMatchStrategy withTranslationCache(boolean enabled) {
     return new GremlinToMatchStrategy(PRODUCTION_TRANSLATOR, PRODUCTION_PLAN_BUILDER, enabled);
@@ -694,24 +698,66 @@ public final class GremlinToMatchStrategy
     if (settings == null) {
       return false;
     }
-    var translation = shape.translate(traversal, environment, settings);
-    if (translation == null || !cache.canUse(session, scope)) {
+    var operands = shape.checkOperands(environment, settings);
+    if (operands == null || !cache.canUse(session, scope)) {
       return false;
     }
-
+    var key = populateTranslationCache && cache.isEnabled() ? shape.key(environment, settings)
+        : null;
+    var cached = key == null ? null : cache.getTranslationInternal(key, session, scope);
+    var pair = cached instanceof GremlinTranslationTemplate.RootRidUnion unionTemplate
+        ? unionTemplate : null;
     List<InternalExecutionPlan> plans = null;
     try {
-      plans = buildChildPlans(session, translation, scope);
-      if (!cache.canUse(session, scope)) {
-        var failure = new IllegalStateException("Could not release plans from a stale schema view");
-        closePlans(plans, failure);
-        plans = null;
-        if (failure.getSuppressed().length != 0) {
-          throw failure;
+      if (pair != null) {
+        plans = new ArrayList<>(2);
+        plans.add(copySharedChild(session, pair.left(), Map.of(0, operands.left())));
+        plans.add(copySharedChild(session, pair.right(), Map.of(0, operands.right())));
+        if (afterRootUnionCopy != null) {
+          afterRootUnionCopy.accept(pair);
         }
+      } else {
+        if (beforeRootUnionWalk != null) {
+          beforeRootUnionWalk.run();
+        }
+        var translation = shape.translate(traversal, environment, settings, operands);
+        if (translation == null || !cache.canUse(session, scope)) {
+          return false;
+        }
+        List<GremlinPlanCache.Entry<InternalExecutionPlan>> entries =
+            key == null ? null : new ArrayList<>(2);
+        plans = buildChildPlans(session, translation, scope, entries == null ? planBuilder
+            : (db, child, captured) -> {
+              var entry = planBuilder.buildPlanEntry(db, child, captured);
+              entries.add(entry);
+              return entry;
+            });
+        if (entries != null) {
+          var left = entries.getFirst();
+          var right = entries.getLast();
+          if (!isShareable(left, scope) || !isShareable(right, scope)) {
+            var rejected = plans;
+            plans = null;
+            releaseRootUnion(rejected);
+            return false;
+          }
+          if (cache.canUse(session, scope)) {
+            GremlinPlanCache.putTranslation(key,
+                new GremlinTranslationTemplate.RootRidUnion(left.value, right.value),
+                session, scope);
+          }
+        }
+      }
+      if (!cache.canUse(session, scope)) {
+        if (pair != null) {
+          cache.discardRootUnion(key, pair);
+        }
+        var rejected = plans;
+        plans = null;
+        releaseRootUnion(rejected);
         return false;
       }
-      replaceAllStepsWithBoundary(traversal, plans, translation);
+      RootRidUnionRecogniser.splice(traversal, plans);
       return true;
     } catch (RuntimeRidStartPlanningException refusal) {
       // The union stays native as a whole when either branch cannot use a bound start.
@@ -727,6 +773,20 @@ public final class GremlinToMatchStrategy
       if (plans != null) {
         closePlans(plans, failure);
       }
+      throw failure;
+    }
+  }
+
+  private static boolean isShareable(GremlinPlanCache.Entry<InternalExecutionPlan> entry,
+      CacheScope scope) {
+    return entry.sharedPlanTemplate && entry.generation == scope.generation
+        && entry.view == scope.view;
+  }
+
+  private static void releaseRootUnion(List<InternalExecutionPlan> plans) {
+    var failure = new IllegalStateException("Could not release unused union plans");
+    closePlans(plans, failure);
+    if (failure.getSuppressed().length != 0) {
       throw failure;
     }
   }
@@ -1154,18 +1214,24 @@ public final class GremlinToMatchStrategy
     return new GremlinPlanCache.Entry<>(plan, generation);
   }
 
+  private List<InternalExecutionPlan> buildChildPlans(DatabaseSessionEmbedded session,
+      GremlinToMatchTranslator.TranslationResult translation, CacheScope scope) {
+    return buildChildPlans(session, translation, scope, planBuilder);
+  }
+
   /**
    * Builds every child {@link InternalExecutionPlan} for a multi-plan translation inside the
-   * concurrent-DDL-guarded path (via {@link #planBuilder}), installs each child's positional
+   * captured schema scope, installs each child's positional
    * parameters onto that child's own context, and closes already-built children if a later child
    * throws. Each child is a single-plan translation: cache-eligible children hit {@link
-   * GremlinPlanCache} under their own fingerprint; RID-bearing children bypass. The multi-plan
-   * carrier itself is never one cache entry.
+   * GremlinPlanCache} under their own fingerprint. A root union also collects provenance for
+   * publishing its pair of detached templates.
    */
-  private List<InternalExecutionPlan> buildChildPlans(
+  private static List<InternalExecutionPlan> buildChildPlans(
       DatabaseSessionEmbedded session,
       GremlinToMatchTranslator.TranslationResult translation,
-      CacheScope cacheScope) {
+      CacheScope cacheScope,
+      MatchPlanBuilder builder) {
     var builtPlans = new ArrayList<InternalExecutionPlan>(translation.childPlans().size());
     try {
       for (var child : translation.childPlans()) {
@@ -1184,28 +1250,33 @@ public final class GremlinToMatchStrategy
                 child.parameters(),
                 child.cacheEligible(),
                 translation.shaping());
-        var childEntry = planBuilder.buildPlanEntry(session, childTranslation, cacheScope);
+        var childEntry = builder.buildPlanEntry(session, childTranslation, cacheScope);
         var childPlan = childEntry.value;
         // Multi-plan boundaries own every child. Provenance survives invalidation after return.
         if (childEntry.sharedPlanTemplate) {
-          if (childPlan.getContext() instanceof BasicCommandContext context
-              && context.hasLocalVariableKeys()) {
-            throw new IllegalStateException("Shared MATCH template context contains variable keys");
-          }
-          var isolatedCtx = new BasicCommandContext(session);
-          isolatedCtx.setInputParameters(child.parameters());
-          childPlan = childPlan.copy(isolatedCtx);
+          childPlan = copySharedChild(session, childPlan, child.parameters());
         }
+        builtPlans.add(childPlan);
         if (!child.parameters().isEmpty()) {
           childPlan.getContext().setInputParameters(child.parameters());
         }
-        builtPlans.add(childPlan);
       }
       return List.copyOf(builtPlans);
     } catch (RuntimeException | Error e) {
       closePlans(builtPlans, e);
       throw e;
     }
+  }
+
+  private static InternalExecutionPlan copySharedChild(DatabaseSessionEmbedded session,
+      InternalExecutionPlan template, Map<Object, Object> parameters) {
+    if (template.getContext() instanceof BasicCommandContext context
+        && context.hasLocalVariableKeys()) {
+      throw new IllegalStateException("Shared MATCH template context contains variable keys");
+    }
+    var isolated = new BasicCommandContext(session);
+    isolated.setInputParameters(parameters);
+    return template.copy(isolated);
   }
 
   /**

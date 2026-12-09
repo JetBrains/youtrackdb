@@ -2,8 +2,10 @@ package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -19,7 +21,9 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraph;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphFactory;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MultiPlanMatchStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.RuntimeRidStartEligibility.OrderProductivity;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.step.sideeffect.YTDBGraphStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphStepStrategy;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBOrderCollationStrategy;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBOrderNullsStrategy;
@@ -33,6 +37,7 @@ import com.jetbrains.youtrackdb.internal.core.sql.executor.match.RuntimeRidStart
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.RuntimeRidStartStep;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import org.apache.tinkerpop.gremlin.process.traversal.Order;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
@@ -124,7 +129,7 @@ public class RootRidUnionEquivalenceTest extends GraphBaseTest {
   }
 
   @Test
-  public void reusesBothPlansWhenTheTwoOperandsExchangeRoles() {
+  public void reusesBothPlansWhenTheTwoOperandsExchangeRoles() throws Exception {
     var a = group(1);
     var b = group(2);
     var x = group(3);
@@ -140,14 +145,338 @@ public class RootRidUnionEquivalenceTest extends GraphBaseTest {
         source -> source.union(left(a.id(), "JPBaseUserGroup"), right(b.id())).dedup();
     Function<GraphTraversalSource, GraphTraversal<?, Vertex>> second =
         source -> source.union(left(b.id(), "JPBaseUserGroup"), right(a.id())).dedup();
+    var strategy = GremlinToMatchStrategy.withTranslationCache(true);
+    var walks = new AtomicInteger();
+    var extractions = new AtomicInteger();
+    var resident = new AtomicReference<GremlinTranslationTemplate.RootRidUnion>();
+    strategy.beforeRootUnionWalk = walks::incrementAndGet;
+    strategy.extractionObserver = ignored -> extractions.incrementAndGet();
+    strategy.afterRootUnionCopy = resident::set;
+    var productive = ProductiveByStrategy.build()
+        .productiveKeys("localEntityId", (String) null).create();
+    var source = isolatedSource(graph.traversal().withStrategies(productive), strategy);
     try {
-      parity(graph.traversal(), first, true, x.id(), b.id());
+      parity(source, first, true, x.id(), b.id());
       assertThat(builds.get()).isEqualTo(2);
-      parity(graph.traversal(), second, true, y.id(), a.id());
+      assertThat(walks.get()).isOne();
+      assertThat(extractions.get()).isZero();
+      var hits = cache.getTranslationHits();
+      try (var reader = readerGraph()) {
+        reader.tx().readWrite();
+        var db = ((YTDBTransaction) reader.tx()).getDatabaseSession();
+        assertThat(db).isNotSameAs(session);
+        assertThat(GremlinPlanCache.instance(db)).isSameAs(cache);
+        parity(isolatedSource(reader.traversal().withStrategies(productive), strategy),
+            second, true, y.id(), a.id());
+      }
+      assertThat(cache.getTranslationHits()).isEqualTo(hits + 2);
       assertThat(builds.get()).isEqualTo(2);
+      assertThat(walks.get()).isOne();
+      assertThat(extractions.get()).isZero();
+      assertThat(resident.get()).isNotNull();
+      for (var template : List.of(resident.get().left(), resident.get().right())) {
+        var context = template.getContext();
+        assertThat(context.isDetachedPlanTemplate()).isTrue();
+        assertThat(context.getInputParameters()).isNullOrEmpty();
+        assertThat(context.getVariables()).isEmpty();
+        assertThat(catchThrowable(context::getDatabaseSession)).isNotNull();
+      }
     } finally {
       cache.beforeUncachedPlanning = null;
     }
+  }
+
+  @Test
+  public void unrelatedProductiveNamesReuseTheSamePair() {
+    var user = graph.addVertex(T.label, "JPUser");
+    var linked = group(1);
+    var right = group(2);
+    user.addEdge("groups_link", linked);
+    graph.tx().commit();
+
+    var cache = GremlinPlanCache.instance(session);
+    var source = graph.traversal();
+    var first = ProductiveByStrategy.build().productiveKeys("localEntityId", "unusedA").create();
+    var second = ProductiveByStrategy.build().productiveKeys("localEntityId", "unusedB").create();
+    parity(source.withStrategies(first), user.id(), right.id(), true, linked.id(), right.id());
+    var hits = cache.getTranslationHits();
+    var misses = cache.getTranslationMisses();
+    parity(source.withStrategies(second), user.id(), right.id(), true, linked.id(), right.id());
+    assertThat(cache.getTranslationHits()).isEqualTo(hits + 2);
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses);
+  }
+
+  @Test
+  public void walkKeepsTheCapturedProductiveRuleAfterTheBuilderChanges() {
+    var user = graph.addVertex(T.label, "JPUser");
+    var missing = graph.addVertex(T.label, "JPBaseUserGroup");
+    var ranked = group(1);
+    var right = group(2);
+    user.addEdge("groups_link", missing);
+    user.addEdge("groups_link", ranked);
+    graph.tx().commit();
+
+    var cache = GremlinPlanCache.instance(session);
+    for (boolean cacheTranslation : List.of(false, true)) {
+      var builder = ProductiveByStrategy.build();
+      var strategy = GremlinToMatchStrategy.withTranslationCache(cacheTranslation);
+      var walks = new AtomicInteger();
+      strategy.beforeRootUnionWalk = () -> {
+        walks.incrementAndGet();
+        builder.productiveKeys("localEntityId");
+      };
+      var configured = graph.traversal().withStrategies(builder.create())
+          .with(YTDBQueryConfigParam.orderIncludesMissingKey, false)
+          .with(YTDBQueryConfigParam.orderByNullsPlacementAsc, OrderByNullsPlacement.FIRST);
+      var source = isolatedSource(configured, strategy);
+      var nativeQuery = query(nativeSource(source), user.id(), right.id());
+      assertRoute(nativeQuery, false);
+      var expected = ids(nativeQuery);
+      assertThat(expected).containsExactly(missing.id(), ranked.id(), right.id());
+
+      var actual = query(source, user.id(), right.id());
+      assertRoute(actual, true);
+      assertThat(ids(actual)).containsExactlyElementsOf(expected);
+      assertThat(walks.get()).isOne();
+      if (cacheTranslation) {
+        builder.productiveKeys(List.of());
+        var hits = cache.getTranslationHits();
+        var warm = query(source, user.id(), right.id());
+        assertRoute(warm, true);
+        assertThat(ids(warm)).containsExactlyElementsOf(expected);
+        assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+        assertThat(walks.get()).isOne();
+      }
+    }
+  }
+
+  @Test
+  public void blankSortNameStaysNativeWithoutLookingUpOrWalkingTheUnion() {
+    var user = graph.addVertex(T.label, "JPUser");
+    var right = group(1);
+    graph.tx().commit();
+    var cache = GremlinPlanCache.instance(session);
+    var misses = cache.getTranslationMisses();
+    var strategy = GremlinToMatchStrategy.withTranslationCache(true);
+    var walks = new AtomicInteger();
+    strategy.beforeRootUnionWalk = walks::incrementAndGet;
+    var source = isolatedSource(graph.traversal(), strategy);
+    for (int i = 0; i < 2; i++) {
+      parity(source, s -> sortedUnion(s, user.id(), right.id(), " "), false, right.id());
+    }
+    assertThat(List.of(cache.getTranslationMisses() - misses, (long) walks.get()))
+        .as("translation misses and union walks").containsExactly(0L, 0L);
+  }
+
+  @Test
+  public void guardsAndRejectedOperandsLeaveTheStoredPairUsable() {
+    var user = graph.addVertex(T.label, "JPUser");
+    var group = group(1);
+    user.addEdge("groups_link", group);
+    graph.tx().commit();
+    var cache = GremlinPlanCache.instance(session);
+    var source = graph.traversal();
+    parity(source, user.id(), group.id(), true, group.id());
+    var hits = cache.getTranslationHits();
+    var misses = cache.getTranslationMisses();
+    parity(source, group.id(), group.id(), false, group.id());
+    parity(source.withoutStrategies(YTDBOrderCollationStrategy.class),
+        user.id(), group.id(), false, group.id());
+    assertThat(cache.getTranslationHits()).isEqualTo(hits);
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses);
+    parity(source, user.id(), group.id(), true, group.id());
+    assertThat(cache.getTranslationHits()).isEqualTo(hits + 2);
+  }
+
+  @Test
+  public void aSettingChangeMissesAndBothFormsRemainReusable() {
+    var user = graph.addVertex(T.label, "JPUser");
+    var group = group(1);
+    graph.tx().commit();
+    var cache = GremlinPlanCache.instance(session);
+    var misses = cache.getTranslationMisses();
+    var source = graph.traversal();
+    var exact = source.with(YTDBQueryConfigParam.polymorphicQuery, false);
+    parity(source.with(YTDBQueryConfigParam.polymorphicQuery, true),
+        user.id(), group.id(), true, group.id());
+    parity(exact, user.id(), group.id(), true, group.id());
+    parity(source.with(YTDBQueryConfigParam.polymorphicQuery, true),
+        user.id(), group.id(), true, group.id());
+    parity(exact, user.id(), group.id(), true, group.id());
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses + 2);
+  }
+
+  @Test
+  public void changingOnlyTheSortPropertyReusesTwoPairsWithOppositeOrders() {
+    var user = graph.addVertex(T.label, "JPUser");
+    var a = group(10);
+    var b = group(20);
+    var right = group(30);
+    a.property("otherRank", 2);
+    b.property("otherRank", 1);
+    user.addEdge("groups_link", a);
+    user.addEdge("groups_link", b);
+    graph.tx().commit();
+
+    var cache = GremlinPlanCache.instance(session);
+    var source = graph.traversal();
+    var misses = cache.getTranslationMisses();
+    for (int i = 0; i < 2; i++) {
+      parity(source, s -> sortedUnion(s, user.id(), right.id(), "localEntityId"),
+          true, a.id(), b.id(), right.id());
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses + (i == 0 ? 1 : 2));
+      parity(source, s -> sortedUnion(s, user.id(), right.id(), "otherRank"),
+          true, b.id(), a.id(), right.id());
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses + 2);
+    }
+  }
+
+  @Test
+  public void missingKeyAndNullPlacementOptionsReusePairsWithTheirOwnNativeOrder() {
+    var user = graph.addVertex(T.label, "JPUser");
+    var missing = graph.addVertex(T.label, "JPBaseUserGroup");
+    var ranked = group(1);
+    var right = group(2);
+    user.addEdge("groups_link", missing);
+    user.addEdge("groups_link", ranked);
+    graph.tx().commit();
+
+    var cache = GremlinPlanCache.instance(session);
+    var source = graph.traversal().withoutStrategies(ProductiveByStrategy.class);
+    var first = source.with(YTDBQueryConfigParam.orderIncludesMissingKey, true)
+        .with(YTDBQueryConfigParam.orderByNullsPlacementAsc, OrderByNullsPlacement.FIRST);
+    var last =
+        first.with(YTDBQueryConfigParam.orderByNullsPlacementAsc, OrderByNullsPlacement.LAST);
+    var filtered = first.with(YTDBQueryConfigParam.orderIncludesMissingKey, false);
+    var misses = cache.getTranslationMisses();
+    for (int i = 0; i < 2; i++) {
+      parity(first, user.id(), right.id(), true, missing.id(), ranked.id(), right.id());
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses + (i == 0 ? 1 : 3));
+      parity(last, user.id(), right.id(), true, ranked.id(), missing.id(), right.id());
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses + (i == 0 ? 2 : 3));
+      parity(filtered, user.id(), right.id(), true, ranked.id(), right.id());
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses + 3);
+    }
+  }
+
+  @Test
+  public void replacingOnlyTheSchemaViewDiscardsTheObservedPairBeforeRefill() {
+    var user = graph.addVertex(T.label, "JPUser");
+    var right = group(1);
+    graph.tx().commit();
+
+    var cache = GremlinPlanCache.instance(session);
+    var strategy = GremlinToMatchStrategy.withTranslationCache(true);
+    var source = isolatedSource(graph.traversal(), strategy)
+        .withoutStrategies(ProductiveByStrategy.class);
+    parity(source, user.id(), right.id(), true, right.id());
+    var admin = query(source, user.id(), right.id()).asAdmin();
+    var settings = YTDBStrategyUtil.translationSettings(admin, session);
+    var environment = TranslationEnvironment.resolve(admin, session);
+    var key = new RootRidUnionRecogniser.Key("JPUser", "JPBaseUserGroup", "groups_link",
+        "localEntityId", settings, environment.edgeLabelVerification(), OrderProductivity.ABSENT);
+    assertThat(cache.containsTranslation(key)).isTrue();
+
+    var hits = cache.getTranslationHits();
+    var misses = cache.getTranslationMisses();
+    var generation = cache.getGeneration();
+    var schema = session.getSharedContext().getSchema();
+    var view = schema.currentViewIdentity();
+    strategy.afterRootUnionCopy = ignored -> {
+      schema.forceSnapshot();
+      assertThat(schema.currentViewIdentity()).isNotSameAs(view);
+      assertThat(cache.getGeneration()).isEqualTo(generation);
+      assertThat(cache.containsTranslation(key)).as("pair still resident after view change")
+          .isTrue();
+    };
+    parity(source, user.id(), right.id(), false, right.id());
+    strategy.afterRootUnionCopy = null;
+    assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+    assertThat(cache.containsTranslation(key)).as("stale pair removed before refill").isFalse();
+
+    graph.tx().rollback();
+    parity(source, user.id(), right.id(), true, right.id());
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+    assertThat(cache.containsTranslation(key)).isTrue();
+  }
+
+  @Test
+  public void invalidationAfterACopyLeavesTheWholeUnionNativeAndRequiresARefill() {
+    var user = graph.addVertex(T.label, "JPUser");
+    var group = group(1);
+    graph.tx().commit();
+    var cache = GremlinPlanCache.instance(session);
+    var strategy = GremlinToMatchStrategy.withTranslationCache(true);
+    var source = isolatedSource(graph.traversal(), strategy);
+    parity(source, user.id(), group.id(), true, group.id());
+    var hits = cache.getTranslationHits();
+    var misses = cache.getTranslationMisses();
+    strategy.afterRootUnionCopy = ignored -> cache.invalidate();
+    parity(source, user.id(), group.id(), false, group.id());
+    strategy.afterRootUnionCopy = null;
+    assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+    parity(source, user.id(), group.id(), true, group.id());
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+
+    graph.tx().rollback();
+    session.executeInTx(transaction -> session.getSchema().createClass("UnionCacheSchemaChange"));
+    parity(source, user.id(), group.id(), true, group.id());
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses + 2);
+  }
+
+  @Test
+  public void disabledTranslationCacheAlwaysWalksBothBranchesAndStillTranslates() {
+    var user = graph.addVertex(T.label, "JPUser");
+    var group = group(1);
+    graph.tx().commit();
+    var strategy = GremlinToMatchStrategy.withTranslationCache(false);
+    var source = isolatedSource(graph.traversal(), strategy);
+    var cache = GremlinPlanCache.instance(session);
+    var misses = cache.getTranslationMisses();
+    var hits = cache.getTranslationHits();
+    var walks = new AtomicInteger();
+    strategy.beforeRootUnionWalk = walks::incrementAndGet;
+    for (int i = 0; i < 2; i++) {
+      var actual = query(source, user.id(), group.id());
+      assertRoute(actual, true);
+      assertThat(ids(actual)).containsExactly(group.id());
+    }
+    assertThat(walks.get()).isEqualTo(2);
+    assertThat(cache.getTranslationHits()).isEqualTo(hits);
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses);
+  }
+
+  @Test
+  public void unshareableRightPlanPreventsPublicationAndClosesOnlyPrivatePlans() {
+    var user = graph.addVertex(T.label, "JPUser");
+    var group = group(1);
+    graph.tx().commit();
+    var left = mock(InternalExecutionPlan.class);
+    var template = mock(InternalExecutionPlan.class);
+    var right = mock(InternalExecutionPlan.class);
+    var builds = new AtomicInteger();
+    var cache = GremlinPlanCache.instance(session);
+    var strategy = new GremlinToMatchStrategy(GremlinToMatchTranslator::translate,
+        (db, child, scope) -> {
+          if (builds.getAndIncrement() % 2 == 0) {
+            when(template.copy(any())).thenReturn(left);
+            when(left.getContext()).thenReturn(new BasicCommandContext(db));
+            return new GremlinPlanCache.Entry<>(template, scope.generation, scope.view, true);
+          }
+          when(right.getContext()).thenReturn(new BasicCommandContext(db));
+          return GremlinPlanCache.Entry.owned(right, scope.generation);
+        }, true);
+    var hits = cache.getTranslationHits();
+    var misses = cache.getTranslationMisses();
+    parity(isolatedSource(graph.traversal(), strategy), user.id(), group.id(), false, group.id());
+    assertThat(builds.get()).isEqualTo(2);
+    verify(left).close();
+    verify(right).close();
+    verify(template, never()).close();
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+    parity(graph.traversal(), user.id(), group.id(), true, group.id());
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses + 2);
+    assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
   }
 
   @Test
@@ -441,9 +770,25 @@ public class RootRidUnionEquivalenceTest extends GraphBaseTest {
 
   @Test
   public void strategyApplicationDoesNotReadEitherColdOperand() {
+    assertApplicationDoesNotReadOperands(false);
+  }
+
+  @Test
+  public void strategyApplicationDoesNotReadEitherNewOperandOnAHit() {
+    assertApplicationDoesNotReadOperands(true);
+  }
+
+  private void assertApplicationDoesNotReadOperands(boolean warmCache) {
     var user = graph.addVertex(T.label, "JPUser");
     var right = group(1);
-    graph.tx().commit();
+    if (warmCache) {
+      var warmUser = graph.addVertex(T.label, "JPUser");
+      var warmRight = group(2);
+      graph.tx().commit();
+      parity(graph.traversal(), warmUser.id(), warmRight.id(), true, warmRight.id());
+    } else {
+      graph.tx().commit();
+    }
 
     var userId = new RecordId((RID) user.id());
     var rightId = new RecordId((RID) right.id());
@@ -472,8 +817,11 @@ public class RootRidUnionEquivalenceTest extends GraphBaseTest {
     };
     db.registerHook(hook);
     try {
+      var cache = GremlinPlanCache.instance(db);
+      var hits = cache.getTranslationHits();
       var traversal = query(graph.traversal(), userId, rightId);
       assertRoute(traversal, true);
+      assertThat(cache.getTranslationHits()).isEqualTo(hits + (warmCache ? 1 : 0));
       assertThat(leftReads.get()).isZero();
       assertThat(rightReads.get()).isZero();
       assertThat(ids(traversal)).containsExactly(rightId);
@@ -493,6 +841,11 @@ public class RootRidUnionEquivalenceTest extends GraphBaseTest {
       assertThat(expected).isInstanceOf(SecurityException.class);
       assertThat(rightCollectionDenial(reader, operands, true))
           .isExactlyInstanceOf(expected.getClass()).hasMessage(expected.getMessage());
+      var cache = GremlinPlanCache.instance(session);
+      var hits = cache.getTranslationHits();
+      assertThat(rightCollectionDenial(reader, operands, true))
+          .isExactlyInstanceOf(expected.getClass()).hasMessage(expected.getMessage());
+      assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
     }
   }
 
@@ -602,6 +955,11 @@ public class RootRidUnionEquivalenceTest extends GraphBaseTest {
     return source.withoutStrategies(GremlinToMatchStrategy.class);
   }
 
+  private static GraphTraversalSource isolatedSource(GraphTraversalSource source,
+      GremlinToMatchStrategy strategy) {
+    return nativeSource(source).withStrategies(strategy);
+  }
+
   private static void parity(GraphTraversalSource source, Object a, Object b, boolean translated,
       Object... expected) {
     parity(source, s -> query(s, a, b), translated, expected);
@@ -619,6 +977,15 @@ public class RootRidUnionEquivalenceTest extends GraphBaseTest {
     var nativeIds = ids(nativeQuery);
     assertThat(nativeIds).containsExactly(expected);
     assertThat(ids(actual)).containsExactlyElementsOf(nativeIds);
+    if (translated) {
+      var cache = GremlinPlanCache.instance(
+          ((YTDBTransaction) source.tx()).getDatabaseSession());
+      var hits = cache.getTranslationHits();
+      var warm = make.apply(source);
+      assertRoute(warm, true);
+      assertThat(ids(warm)).containsExactlyElementsOf(nativeIds);
+      assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+    }
   }
 
   private static List<Object> ids(GraphTraversal<?, Vertex> traversal) {

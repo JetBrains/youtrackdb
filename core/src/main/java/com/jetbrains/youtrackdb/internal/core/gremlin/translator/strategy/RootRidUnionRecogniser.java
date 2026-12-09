@@ -1,15 +1,20 @@
 package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOutputType;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MultiPlanMatchStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.PostConcatOp;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.RuntimeRidStartEligibility.OrderProductivity;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.lambda.RecordIdSortKeyTraversal;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil.TranslationSettings;
 import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.ImmutableSchema;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.builder.MatchProjectionBuilder;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Order;
 import org.apache.tinkerpop.gremlin.process.traversal.Pick;
@@ -26,14 +31,35 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.map.VertexStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.VertexStepContract;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.VertexStepPlaceholder;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.ComputerAwareStep;
+import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.structure.Direction;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 
 /** Recognises the ordered pair of single-record starts at the head of a traversal. */
-record RootRidUnionRecogniser(Traversal.Admin<?, ?> left, Traversal.Admin<?, ?> right) {
+record RootRidUnionRecogniser(Traversal.Admin<?, ?> left, Traversal.Admin<?, ?> right,
+    String property, OrderProductivity productivity) {
 
   private static final String OUTPUT = "$g2m_root_union_result";
+  private static final List<PostConcatOp> DEDUP = List.of(new PostConcatOp.Dedup());
+
+  @SuppressWarnings({"rawtypes", "unchecked"})
+  static void splice(Traversal.Admin<?, ?> root, List<InternalExecutionPlan> plans) {
+    var boundary = new MultiPlanMatchStep(root, Vertex.class, plans, OUTPUT,
+        BoundaryOutputType.ELEMENT, ResultShaping.NONE, DEDUP);
+    TraversalHelper.removeAllSteps(root);
+    root.addStep(boundary);
+  }
+
+  // This type describes only OUT, ascending property then ascending RID, and plain dedup.
+  // Its ordered label fields distinguish the two binding roles.
+  record Key(String leftLabel, String rightLabel, String link, String property,
+      TranslationSettings settings, boolean edgeVerification,
+      OrderProductivity productivity) {
+  }
+
+  record Operands(RecordId left, RecordId right) {
+  }
 
   static @Nullable RootRidUnionRecogniser recognise(
       Traversal.Admin<?, ?> root, UnionStep<?, ?> union) {
@@ -57,13 +83,16 @@ record RootRidUnionRecogniser(Traversal.Admin<?, ?> left, Traversal.Admin<?, ?> 
     }
     var keys = order.getComparators();
     if (keys.size() != 2 || !Order.asc.equals(keys.getFirst().getValue1())
-        || keys.getLast().getValue0().getClass() != RecordIdSortKeyTraversal.class
-        || !RuntimeRidStartEligibility.allowedOrder(root, order)
-        || !plainArm(left, union) || !plainArm(right, union)) {
+        || keys.getLast().getValue0().getClass() != RecordIdSortKeyTraversal.class) {
       return null;
     }
+    var productivity = RuntimeRidStartEligibility.checkedOrderProductivity(root, order);
+    if (productivity == null || !plainArm(left, union) || !plainArm(right, union)) {
+      return null;
+    }
+    var property = ((ValueTraversal<?, ?>) keys.getFirst().getValue0()).getPropertyKey();
     // Native vertices hide names starting with @. MATCH can resolve them as metadata.
-    if (((ValueTraversal<?, ?>) keys.getFirst().getValue0()).getPropertyKey().startsWith("@")) {
+    if (property == null || property.isBlank() || property.startsWith("@")) {
       return null;
     }
     var hop = left.getSteps().get(2);
@@ -77,7 +106,7 @@ record RootRidUnionRecogniser(Traversal.Admin<?, ?> left, Traversal.Admin<?, ?> 
         || selector.getBypassTraversal() != null || selector.next() != Pick.any) {
       return null;
     }
-    return new RootRidUnionRecogniser(left, right);
+    return new RootRidUnionRecogniser(left, right, property, productivity);
   }
 
   private static boolean plainArm(Traversal.Admin<?, ?> arm, UnionStep<?, ?> union) {
@@ -107,25 +136,41 @@ record RootRidUnionRecogniser(Traversal.Admin<?, ?> left, Traversal.Admin<?, ?> 
         && RuntimeRidStartEligibility.labelEquality(label);
   }
 
-  @Nullable GremlinToMatchTranslator.TranslationResult translate(
-      Traversal.Admin<?, ?> root, TranslationEnvironment environment,
-      TranslationSettings settings) {
+  Key key(TranslationEnvironment environment, TranslationSettings settings) {
+    var hop = (VertexStepContract<?>) left.getSteps().get(2);
+    return new Key(label(left), label(right), hop.getEdgeLabels()[0], property,
+        settings, environment.edgeLabelVerification(), productivity);
+  }
+
+  @Nullable Operands checkOperands(TranslationEnvironment environment, TranslationSettings settings) {
     var schema = environment.session().getMetadata().getImmutableSchemaSnapshot();
     if (schema == null) {
       return null;
     }
     var leftRid = checkedRid(left, schema, settings.polymorphic());
     var rightRid = checkedRid(right, schema, settings.polymorphic());
-    if (leftRid == null || rightRid == null) {
-      return null;
-    }
-    var first = walk(left, leftRid, root, environment, settings);
-    var second = walk(right, rightRid, root, environment, settings);
+    return leftRid == null || rightRid == null ? null : new Operands(leftRid, rightRid);
+  }
+
+  @Nullable GremlinToMatchTranslator.TranslationResult translate(
+      Traversal.Admin<?, ?> root, TranslationEnvironment environment,
+      TranslationSettings settings, Operands operands) {
+    // Only the left order step consults productive keys. Its identifier tie-break has no property.
+    // Supply just the captured rule for that property to the walker.
+    Set<String> keys = switch (productivity) {
+      case ABSENT -> null;
+      case DECLARED_PRESENT -> Set.of(property);
+      case WRAPPED -> Set.of();
+    };
+    var walkEnvironment = new TranslationEnvironment(environment.session(),
+        environment.edgeLabelVerification(), keys, environment.references());
+    var first = walk(left, operands.left(), root, walkEnvironment, settings);
+    var second = walk(right, operands.right(), root, walkEnvironment, settings);
     if (first == null || second == null) {
       return null;
     }
     return GremlinToMatchTranslator.TranslationResult.multiPlan(List.of(first, second),
-        List.of(new PostConcatOp.Dedup()), OUTPUT, BoundaryOutputType.ELEMENT, Vertex.class,
+        DEDUP, OUTPUT, BoundaryOutputType.ELEMENT, Vertex.class,
         ResultShaping.NONE);
   }
 
@@ -137,8 +182,7 @@ record RootRidUnionRecogniser(Traversal.Admin<?, ?> left, Traversal.Admin<?, ?> 
     if (!rid.isPersistent()) {
       return null;
     }
-    var label = ((HasStep<?>) arm.getSteps().get(1)).getHasContainers().getFirst();
-    var name = (String) label.getPredicate().getValue();
+    var name = label(arm);
     int collection = rid.getCollectionId();
     var owner = schema.getClassByCollectionId(collection);
     var target = schema.getClassInternal(name);
@@ -151,6 +195,11 @@ record RootRidUnionRecogniser(Traversal.Admin<?, ?> left, Traversal.Admin<?, ?> 
     var matches = polymorphic ? target.hasPolymorphicCollectionId(collection)
         : target.hasCollectionId(collection);
     return matches ? rid : null;
+  }
+
+  private static String label(Traversal.Admin<?, ?> arm) {
+    var label = ((HasStep<?>) arm.getSteps().get(1)).getHasContainers().getFirst();
+    return (String) label.getPredicate().getValue();
   }
 
   private static @Nullable GremlinToMatchTranslator.TranslationResult.ChildPlan walk(
@@ -170,7 +219,8 @@ record RootRidUnionRecogniser(Traversal.Admin<?, ?> left, Traversal.Admin<?, ?> 
         settings.orderIncludesMissingKey(), settings.nullPlacements(), settings.polymorphic(), true,
         start, environment, null);
     if (child == null || child.inputs() == null || !child.cacheEligible()
-        || !ResultShaping.NONE.equals(child.shaping())) {
+        || !ResultShaping.NONE.equals(child.shaping())
+        || !Map.of(0, rid).equals(child.inputParameters())) {
       return null;
     }
     // Change only the result column. The bound source keeps its original alias and local slot.
