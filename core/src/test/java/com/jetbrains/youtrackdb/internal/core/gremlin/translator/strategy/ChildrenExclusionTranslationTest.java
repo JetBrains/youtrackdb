@@ -4,13 +4,19 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowable;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
+import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.api.gremlin.tokens.YTDBQueryConfigParam;
+import com.jetbrains.youtrackdb.internal.GlobalConfigurationScope;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.SessionPoolImpl;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.DBRecord;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RecordHook;
 import com.jetbrains.youtrackdb.internal.core.exception.CommandSQLParsingException;
 import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraph;
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphFactory;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphInternal;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.lambda.RecordIdSortKeyTraversal;
@@ -18,9 +24,21 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimiz
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBOrderRidTieBreakStrategy;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBStandardOrderSemanticsStrategy;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndMatchRequest;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndMatchRequest.Direction;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndMatchRequest.Hop;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndPlanningException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -48,6 +66,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.strategy.verification.Rese
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.verification.VerificationException;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
+import org.apache.tinkerpop.gremlin.structure.util.GraphFactory;
 import org.junit.Before;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -65,13 +84,9 @@ public class ChildrenExclusionTranslationTest extends GraphBaseTest {
 
   @Before
   public void createChildrenAndCandidates() {
-    for (var name : List.of("ExclusionParent", "ExclusionChild", "ExclusionTarget")) {
-      session.createVertexClass(name);
-    }
+    createQueryClasses(session);
     session.createVertexClass("EmptyExclusionTarget");
     session.createClass("ExclusionDocument");
-    session.createEdgeClass("FirstLink");
-    session.createEdgeClass("SecondLink");
     parent = graph.addVertex(T.label, "ExclusionParent");
     empty = graph.addVertex(T.label, "ExclusionParent");
     child = graph.addVertex(T.label, "ExclusionChild", "rank", 1);
@@ -149,6 +164,611 @@ public class ChildrenExclusionTranslationTest extends GraphBaseTest {
     assertThat(ids(warm)).containsExactlyElementsOf(ids(query(nativeSource(source), empty.id())));
     assertThat(metrics.getAttempts()).isEqualTo(attempts + 2);
     assertThat(metrics.getSuccesses()).isEqualTo(successes + 2);
+  }
+
+  @Test
+  public void unlabelledTrailingIdentityIsRemovedBeforeTranslation() {
+    var source = graph.traversal();
+    var actual = query(source, parent.id()).identity();
+    installed(actual);
+    assertThat(ids(actual)).containsExactlyElementsOf(
+        ids(query(nativeSource(source), parent.id()).identity()));
+  }
+
+  @Test
+  public void fiftyOneDifferentParentsEachBuildTheirOwnSetOnOnePlan() throws Exception {
+    var invocations = new ArrayList<ParentFixture>();
+    for (int i = 0; i < 51; i++) {
+      invocations.add(seedParent(graph, 1));
+    }
+    graph.tx().commit();
+    assertThat(invocations.stream().map(ParentFixture::id)).hasSize(51).doesNotHaveDuplicates();
+    var source = graph.traversal();
+    var oracle = nativeSource(source);
+    var cache = GremlinPlanCache.instance(database());
+    var entries = observePlanner(cache);
+    try {
+      var distinctRows = new HashSet<List<Object>>();
+      InternalExecutionPlan template = null;
+      for (var invocation : invocations) {
+        var expected = ids(query(oracle, invocation.id()));
+        assertThat(expected).doesNotContainAnyElementsOf(invocation.targetIds());
+        assertThat(distinctRows.add(expected)).as("distinct rows for %s", invocation.id()).isTrue();
+        var childReads = new HashSet<Object>();
+        var db = database();
+        // The candidate scan cannot read an ExclusionChild. Only this build visits these children.
+        var hook = db.registerHook(new ReadHook(id -> {
+          if (invocation.childIds().contains(id)) {
+            childReads.add(id);
+          }
+        }));
+        try {
+          template = assertRequestedRun(source, invocation.id(), template, expected,
+              invocation.targetIds());
+          assertThat(childReads).as("build-only child reads for parent %s", invocation.id())
+              .containsExactlyInAnyOrderElementsOf(invocation.childIds());
+        } finally {
+          db.unregisterHook(hook);
+        }
+      }
+      assertThat(entries.get()).as("planner entries including retries").isOne();
+    } finally {
+      cache.beforeUncachedPlanning = null;
+    }
+  }
+
+  @Test
+  public void smallAndLargeParentsReusePlansWarmedInOppositeOrdersInSeparateCaches()
+      throws Exception {
+    var otherName = databaseName + "Opposite";
+    var config = getBaseConfiguration();
+    config.setProperty(YTDBGraphFactory.CONFIG_DB_NAME, otherName);
+    config.setProperty(YTDBGraphFactory.CONFIG_DB_TYPE, dbType);
+    config.setProperty(YTDBGraphFactory.CONFIG_CREATE_IF_NOT_EXISTS, true);
+    config.setProperty(YTDBGraphFactory.CONFIG_USER_NAME, adminUser);
+    config.setProperty(YTDBGraphFactory.CONFIG_USER_ROLE, "admin");
+    config.setProperty(YTDBGraphFactory.CONFIG_USER_PWD, adminPassword);
+    try (var other = (YTDBGraph) GraphFactory.open(config)) {
+      createQueryClasses(database(other));
+      other.tx().rollback();
+      var first = seedSizes(graph);
+      var second = seedSizes(other);
+      var firstDb = database();
+      var firstCache = GremlinPlanCache.instance(firstDb);
+      var firstKey = physicalKey(firstDb);
+      graph.tx().rollback();
+      var secondDb = database(other);
+      var secondCache = GremlinPlanCache.instance(secondDb);
+      var secondKey = physicalKey(secondDb);
+      other.tx().rollback();
+      assertThat(firstCache).as("independent database caches").isNotSameAs(secondCache);
+
+      try {
+        var secondGeneration = secondCache.getGeneration();
+        var firstTemplate = assertOppositeSizes(graph, firstCache, first);
+        var firstGeneration = firstCache.getGeneration();
+        assertThat(firstCache.peekStored(firstKey))
+            .as("first physical template before peer warm-up")
+            .isSameAs(firstTemplate);
+        assertThat(secondCache.contains(secondKey)).as("unwarmed peer physical entry").isFalse();
+        assertThat(secondCache.getGeneration()).as("peer generation before warm-up")
+            .isEqualTo(secondGeneration);
+
+        var secondTemplate = assertOppositeSizes(other, secondCache, second.reversed());
+        assertThat(secondCache.peekStored(secondKey)).as("second physical template after warm-up")
+            .isSameAs(secondTemplate);
+        assertThat(secondTemplate).as("independent physical templates").isNotSameAs(firstTemplate);
+        assertPhysicalResident(firstCache, firstKey, firstTemplate, firstGeneration,
+            "peer population");
+        assertResident(graph, firstCache, first.getFirst(), firstTemplate, "peer population");
+
+        var generationBeforeInvalidation = secondCache.getGeneration();
+        secondCache.invalidate();
+        assertThat(secondCache.contains(secondKey)).as("invalidated physical entry").isFalse();
+        assertThat(secondCache.getGeneration()).as("invalidated generation")
+            .isGreaterThan(generationBeforeInvalidation);
+        assertPhysicalResident(firstCache, firstKey, firstTemplate, firstGeneration,
+            "peer invalidation");
+        assertResident(graph, firstCache, first.getLast(), firstTemplate, "peer invalidation");
+      } finally {
+        graph.tx().rollback();
+        other.tx().rollback();
+      }
+    } finally {
+      if (youTrackDB.exists(otherName)) {
+        youTrackDB.drop(otherName);
+      }
+    }
+  }
+
+  private static String physicalKey(DatabaseSessionEmbedded db) {
+    var keepMissing = db.getConfiguration()
+        .getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_ORDER_INCLUDES_MISSING_KEY);
+    return new FixedEndMatchRequest("ExclusionTarget", List.of(
+        new Hop(Direction.IN, "SecondLink", "ExclusionChild", keepMissing ? null : "rank"),
+        new Hop(Direction.OUT, "FirstLink", "ExclusionParent", null)), 0).physicalKey();
+  }
+
+  private static void assertPhysicalResident(GremlinPlanCache cache, String key,
+      InternalExecutionPlan template, long generation, String operation) {
+    // A translation hit uses its own template reference without looking up the physical entry.
+    assertThat(cache.peekStored(key)).as("resident physical template after %s", operation)
+        .isSameAs(template);
+    assertThat(cache.getGeneration()).as("local generation after %s", operation)
+        .isEqualTo(generation);
+  }
+
+  private static List<ParentFixture> seedSizes(YTDBGraph current) {
+    var fixtures = List.of(seedParent(current, 1), seedParent(current, 128));
+    current.tx().commit();
+    return fixtures;
+  }
+
+  private static InternalExecutionPlan assertOppositeSizes(YTDBGraph current,
+      GremlinPlanCache cache, List<ParentFixture> fixtures) throws Exception {
+    var source = current.traversal();
+    var oracle = nativeSource(source);
+    var entries = observePlanner(cache);
+    try {
+      InternalExecutionPlan template = null;
+      for (var fixture : fixtures) {
+        var other = fixture == fixtures.getFirst() ? fixtures.getLast() : fixtures.getFirst();
+        var expected = ids(query(oracle, fixture.id()));
+        assertThat(expected).doesNotContainAnyElementsOf(fixture.targetIds())
+            .containsAll(other.targetIds());
+        template =
+            assertRequestedRun(source, fixture.id(), template, expected, fixture.targetIds());
+        assertThat(entries.get()).as("planner entries after parent %s", fixture.id()).isOne();
+      }
+      return template;
+    } finally {
+      cache.beforeUncachedPlanning = null;
+      current.tx().rollback();
+    }
+  }
+
+  private static void assertResident(YTDBGraph current, GremlinPlanCache cache,
+      ParentFixture fixture, InternalExecutionPlan template, String operation) throws Exception {
+    var source = current.traversal();
+    var expected = ids(query(nativeSource(source), fixture.id()));
+    var hits = cache.getTranslationHits();
+    var misses = cache.getTranslationMisses();
+    try {
+      var used = assertRequestedRun(source, fixture.id(), null, expected, fixture.targetIds());
+      assertThat(cache.getTranslationHits() - hits).as("local hit after %s", operation).isOne();
+      assertThat(cache.getTranslationMisses() - misses).as("local miss after %s", operation)
+          .isZero();
+      assertThat(used).as("resident template after %s", operation).isSameAs(template);
+    } finally {
+      current.tx().rollback();
+    }
+  }
+
+  @Test
+  public void twoSessionsCompleteDifferentBuildsOnOneTemplateBeforeEitherReturnsARow()
+      throws Exception {
+    var left = seedParent(graph, 2);
+    var right = seedParent(graph, 2);
+    graph.tx().commit();
+    var source = graph.traversal();
+    var oracle = nativeSource(source);
+    var leftRows = ids(query(oracle, left.id()));
+    var rightRows = ids(query(oracle, right.id()));
+    assertThat(leftRows).containsAll(right.targetIds())
+        .doesNotContainAnyElementsOf(left.targetIds());
+    assertThat(rightRows).containsAll(left.targetIds())
+        .doesNotContainAnyElementsOf(right.targetIds());
+    var firstCandidate = leftRows.getFirst();
+    assertThat(rightRows.getFirst()).isEqualTo(firstCandidate);
+    var cache = GremlinPlanCache.instance(database());
+    var entries = observePlanner(cache);
+    var executor = Executors.newFixedThreadPool(2);
+    try {
+      InternalExecutionPlan template;
+      try (var warm = query(source, left.id())) {
+        template = installed(warm).getPlan();
+      }
+      graph.tx().rollback();
+      var overlap = new BuildOverlap();
+      var a = executor.submit(() -> runUntilPeerBuilds(left, leftRows, template, firstCandidate,
+          overlap, true));
+      var b = executor.submit(() -> runUntilPeerBuilds(right, rightRows, template, firstCandidate,
+          overlap, false));
+      // Allow the phase guards to report a stalled build before the worker join times out.
+      assertThat(await(a, "left worker completion", 360)).as("independent database sessions")
+          .isNotSameAs(await(b, "right worker completion", 360));
+      assertThat(entries.get()).as("planner entries for both sessions and the warm-up").isOne();
+    } finally {
+      executor.shutdownNow();
+      cache.beforeUncachedPlanning = null;
+      assertThat(executor.awaitTermination(30, TimeUnit.SECONDS))
+          .as("both session workers terminated").isTrue();
+    }
+  }
+
+  private DatabaseSessionEmbedded runUntilPeerBuilds(ParentFixture fixture, List<Object> expected,
+      InternalExecutionPlan template, Object firstCandidate, BuildOverlap overlap, boolean left)
+      throws Exception {
+    try {
+      var db = database();
+      try (var actual = query(graph.traversal(), fixture.id())) {
+        var boundary = installed(actual);
+        assertThat(boundary.getPlan()).as("shared cached template").isSameAs(template);
+        var arrivals = new AtomicInteger();
+        var buildReads = new HashSet<RID>();
+        var children = fixture.childIds();
+        var hook = db.registerHook(new ReadHook(id -> {
+          if (children.contains(id) && buildReads.add(id) && buildReads.size() == 2) {
+            overlap.midway(left);
+          }
+          if (id.equals(firstCandidate) && arrivals.getAndIncrement() == 0) {
+            // Neither build can reach this candidate. Its read happens inside the first pull.
+            try {
+              assertBuiltKeys(boundary.getPlan(), fixture.targetIds());
+            } catch (ReflectiveOperationException failure) {
+              throw new AssertionError("Could not inspect the forward build", failure);
+            }
+            overlap.beforeFirstRow(left);
+          }
+        }));
+        try {
+          if (!left) {
+            await(overlap.leftReading, "build overlap: left build reaches its child");
+          }
+          assertThat(actual.next().id()).isEqualTo(firstCandidate);
+          assertThat(buildReads).as("build-only child reads before the first row").hasSize(2);
+          assertThat(arrivals.get()).as("candidate read before the first row").isPositive();
+          assertThat(overlap.bothBuilt())
+              .as("both builds must finish before either session returns a row").isTrue();
+          assertThat(boundary.getPlan()).as("session-local running plan").isNotSameAs(template);
+          assertBuiltKeys(boundary.getPlan(), fixture.targetIds());
+          var rows = new ArrayList<>(List.of(firstCandidate));
+          actual.forEachRemaining(v -> rows.add(v.id()));
+          assertThat(rows).containsExactlyElementsOf(expected);
+        } finally {
+          db.unregisterHook(hook);
+        }
+        return db;
+      } finally {
+        graph.tx().rollback();
+      }
+    } catch (Exception | Error failure) {
+      overlap.fail(failure);
+      throw failure;
+    }
+  }
+
+  private static final class BuildOverlap {
+
+    private final CompletableFuture<Void> leftReading = new CompletableFuture<>();
+    private final CompletableFuture<Void> rightReading = new CompletableFuture<>();
+    private final CompletableFuture<Void> leftBuilt = new CompletableFuture<>();
+    private final CompletableFuture<Void> rightBuilt = new CompletableFuture<>();
+
+    void midway(boolean left) {
+      // Each fixture has one target per child. The build inserts the first target key before
+      // it reads the second child. Pause both builds at that read, then let the left finish first.
+      if (left) {
+        leftReading.complete(null);
+        await(rightReading, "build overlap: right build reaches its child");
+      } else {
+        rightReading.complete(null);
+        await(leftBuilt, "build overlap: left build finishes during the right build");
+      }
+    }
+
+    void beforeFirstRow(boolean left) {
+      var own = left ? leftBuilt : rightBuilt;
+      var peer = left ? rightBuilt : leftBuilt;
+      own.complete(null);
+      await(peer, "both builds complete before either first row");
+    }
+
+    boolean bothBuilt() {
+      return leftBuilt.isDone() && !leftBuilt.isCompletedExceptionally()
+          && rightBuilt.isDone() && !rightBuilt.isCompletedExceptionally();
+    }
+
+    void fail(Throwable failure) {
+      for (var phase : List.of(leftReading, rightReading, leftBuilt, rightBuilt)) {
+        phase.completeExceptionally(failure);
+      }
+    }
+  }
+
+  private static <T> T await(Future<T> signal, String phase) {
+    return await(signal, phase, 90);
+  }
+
+  private static <T> T await(Future<T> signal, String phase, long timeoutSeconds) {
+    try {
+      return signal.get(timeoutSeconds, TimeUnit.SECONDS);
+    } catch (TimeoutException failure) {
+      throw new AssertionError("Hang waiting for " + phase, failure);
+    } catch (ExecutionException failure) {
+      throw new AssertionError("Worker failed during " + phase, failure.getCause());
+    } catch (InterruptedException interrupted) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError("Interrupted while waiting for " + phase, interrupted);
+    }
+  }
+
+  private record ReadHook(Consumer<RID> read) implements RecordHook {
+
+    @Override
+    public void onUnregister() {
+    }
+
+    @Override
+    public void onTrigger(TYPE type, DBRecord record) {
+      if (type == TYPE.READ) {
+        read.accept(record.getIdentity());
+      }
+    }
+  }
+
+  @Test
+  public void requestedBuildAboveTenThousandDistinctTargetsCompletesForBothUsers()
+      throws Exception {
+    var fixed = graph.addVertex(T.label, "ExclusionParent");
+    var visible = graph.addVertex(T.label, "ExclusionChild", "rank", 1);
+    var hidden = graph.addVertex(T.label, "ExclusionChild", "rank", 2, "hidden", true);
+    visible.addEdge("FirstLink", fixed);
+    hidden.addEdge("FirstLink", fixed);
+    var survivor = graph.addVertex(T.label, "ExclusionTarget");
+    hidden.addEdge("SecondLink", survivor);
+    var targets = new ArrayList<Vertex>();
+    for (int i = 0; i < 10_001; i++) {
+      var target = graph.addVertex(T.label, "ExclusionTarget");
+      targets.add(target);
+      visible.addEdge("SecondLink", target);
+    }
+    visible.addEdge("SecondLink", targets.getFirst());
+    graph.tx().commit();
+    setReaderPolicy("ExclusionChild");
+    var admin = graph.traversal();
+    var adminOracle = nativeSource(admin);
+    var visibleTargets = adminOracle.V(visible.id()).out("SecondLink").dedup().id().toList();
+    assertThat(visibleTargets).containsExactlyInAnyOrderElementsOf(
+        targets.stream().map(Vertex::id).toList()).hasSizeGreaterThan(10_000);
+    assertThat(adminOracle.V(fixed.id()).in("FirstLink").hasId(hidden.id())
+        .out("SecondLink").id().toList()).containsExactly(survivor.id());
+    var adminKeys = new ArrayList<>(visibleTargets);
+    adminKeys.add(survivor.id());
+    var expected = ids(query(adminOracle, fixed.id()));
+    assertThat(expected).doesNotContain(survivor.id());
+    var limit = GlobalConfiguration.QUERY_MATCH_HASH_JOIN_THRESHOLD;
+    try (var ignored = GlobalConfigurationScope.set(limit, 10_000L)) {
+      var template = assertRequestedRun(admin, fixed.id(), null, expected, adminKeys);
+      graph.tx().rollback();
+      try (var reader = youTrackDB.cachedPool(databaseName, readerUser, readerPassword).asGraph()) {
+        assertUnreadable(reader, hidden.id());
+        var source = reader.traversal();
+        var oracle = nativeSource(source);
+        assertThat(oracle.V(visible.id()).out("SecondLink").dedup().id().toList())
+            .containsExactlyInAnyOrderElementsOf(visibleTargets).hasSizeGreaterThan(10_000);
+        var readerRows = ids(query(oracle, fixed.id()));
+        assertThat(readerRows).contains(survivor.id());
+        assertRequestedRun(source, fixed.id(), template, readerRows, visibleTargets);
+      }
+    }
+  }
+
+  @Test
+  public void hiddenParentMatchesNativeAcrossBothCacheWarmOrders() throws Exception {
+    assertRestrictedParity("ExclusionParent");
+  }
+
+  @Test
+  public void hiddenChildMatchesNativeAcrossBothCacheWarmOrders() throws Exception {
+    assertRestrictedParity("ExclusionChild");
+  }
+
+  @Test
+  public void hiddenTargetMatchesNativeAcrossBothCacheWarmOrders() throws Exception {
+    assertRestrictedParity("ExclusionTarget");
+  }
+
+  private void assertRestrictedParity(String resource) throws Exception {
+    var fixed = graph.addVertex(T.label, "ExclusionParent", "hidden", true);
+    var ranked = graph.addVertex(T.label, "ExclusionChild", "rank", 1, "hidden", true);
+    ranked.addEdge("FirstLink", fixed);
+    var first = graph.addVertex(T.label, "ExclusionTarget");
+    ranked.addEdge("SecondLink", first);
+    Object excludedId;
+    Object siblingId;
+    if (resource.equals("ExclusionTarget")) {
+      var second = graph.addVertex(T.label, "ExclusionTarget");
+      ranked.addEdge("SecondLink", second);
+      graph.tx().commit();
+
+      // Mark the first persisted neighbor as denied, independent of edge insertion order.
+      var oracle = nativeSource(graph.traversal());
+      var neighbors = oracle.V(ranked.id()).out("SecondLink").id().toList();
+      assertThat(neighbors).containsExactlyInAnyOrder(first.id(), second.id());
+      excludedId = neighbors.getFirst();
+      siblingId = neighbors.getLast();
+      oracle.V(excludedId).property("hidden", true).iterate();
+      graph.tx().commit();
+      assertThat(oracle.V(ranked.id()).out("SecondLink").id().toList())
+          .as("denied target precedes readable sibling in the neighbor walk")
+          .containsExactly(excludedId, siblingId);
+      graph.tx().rollback();
+    } else {
+      first.property("hidden", true);
+      graph.tx().commit();
+      excludedId = first.id();
+      siblingId = null;
+    }
+    setReaderPolicy(resource);
+    var denied = switch (resource) {
+      case "ExclusionParent" -> fixed.id();
+      case "ExclusionChild" -> ranked.id();
+      case "ExclusionTarget" -> excludedId;
+      default -> throw new IllegalArgumentException(resource);
+    };
+    var cache = GremlinPlanCache.instance(database());
+    graph.tx().rollback();
+    try (var reader = youTrackDB.cachedPool(databaseName, readerUser, readerPassword).asGraph()) {
+      assertUnreadable(reader, denied);
+      reader.tx().rollback();
+      for (boolean readerFirst : List.of(false, true)) {
+        cache.invalidate();
+        var entries = observePlanner(cache);
+        try {
+          InternalExecutionPlan template = null;
+          for (var current : readerFirst ? List.of(reader, graph) : List.of(graph, reader)) {
+            try {
+              assertThat(GremlinPlanCache.instance(database(current))).isSameAs(cache);
+              var source = current.traversal();
+              var oracle = nativeSource(source);
+              var expected = ids(query(oracle, fixed.id()));
+              // YTDB-1987: ordinary MATCH NOT can throw on hidden records. Compare with Gremlin,
+              // which skips hidden records, not with ordinary MATCH NOT.
+              assertThat(expected.contains(excludedId)).as("visibility of the excluded target")
+                  .isEqualTo(current == reader && !resource.equals("ExclusionTarget"));
+              var hits = cache.getTranslationHits();
+              var misses = cache.getTranslationMisses();
+              var cold = template == null;
+              var keys = new ArrayList<>();
+              if (current != reader) {
+                keys.add(excludedId);
+              }
+              if (siblingId != null) {
+                keys.add(siblingId);
+              }
+              var used = assertRequestedRun(source, fixed.id(), null, expected, keys);
+              if (siblingId != null) {
+                assertThat(expected).as("readable sibling excluded from native rows")
+                    .doesNotContain(siblingId);
+              }
+              assertThat(cache.getTranslationHits() - hits).as("cross-user translation hits")
+                  .isEqualTo(cold ? 0 : 1);
+              assertThat(cache.getTranslationMisses() - misses).as("cross-user translation misses")
+                  .isEqualTo(cold ? 1 : 0);
+              if (!cold) {
+                assertThat(used).as("cross-user cached template").isSameAs(template);
+              }
+              template = used;
+              assertThat(entries.get()).as("planner entries across users").isOne();
+              // A readable edge is not a vertex. Translation must not swallow this start error.
+              var error = catchThrowable(() -> ids(query(oracle, edgeParent)));
+              assertThat(error).isExactlyInstanceOf(IllegalStateException.class)
+                  .hasMessage("Entity is not a vertex");
+              try (var invalid = query(source, edgeParent)) {
+                assertThat(installed(invalid).getPlan()).isSameAs(template);
+                assertThat(catchThrowable(() -> ids(invalid)))
+                    .as("translated start error for %s", current == reader ? "reader" : "admin")
+                    .isExactlyInstanceOf(error.getClass()).hasMessage(error.getMessage());
+              }
+            } finally {
+              current.tx().rollback();
+            }
+          }
+        } finally {
+          cache.beforeUncachedPlanning = null;
+        }
+      }
+    }
+  }
+
+  private static void createQueryClasses(DatabaseSessionEmbedded db) {
+    for (var name : List.of("ExclusionParent", "ExclusionChild", "ExclusionTarget")) {
+      db.createVertexClass(name);
+    }
+    db.createEdgeClass("FirstLink");
+    db.createEdgeClass("SecondLink");
+  }
+
+  private static ParentFixture seedParent(YTDBGraph current, int size) {
+    var fixed = current.addVertex(T.label, "ExclusionParent");
+    var children = new ArrayList<Vertex>();
+    var targets = new ArrayList<Vertex>();
+    for (int i = 0; i < size; i++) {
+      var ranked = current.addVertex(T.label, "ExclusionChild", "rank", i);
+      var target = current.addVertex(T.label, "ExclusionTarget");
+      ranked.addEdge("FirstLink", fixed);
+      ranked.addEdge("SecondLink", target);
+      children.add(ranked);
+      targets.add(target);
+    }
+    return new ParentFixture(fixed, children, targets);
+  }
+
+  private record ParentFixture(Vertex parent, List<Vertex> children, List<Vertex> targets) {
+
+    Object id() {
+      return parent.id();
+    }
+
+    List<Object> childIds() {
+      return children.stream().map(Vertex::id).toList();
+    }
+
+    List<Object> targetIds() {
+      return targets.stream().map(Vertex::id).toList();
+    }
+  }
+
+  private static AtomicInteger observePlanner(GremlinPlanCache cache) {
+    var entries = new AtomicInteger();
+    cache.beforeUncachedPlanning = (input, context) -> {
+      entries.incrementAndGet();
+      assertThat(context.getInputParameters()).isNullOrEmpty();
+    };
+    return entries;
+  }
+
+  private static InternalExecutionPlan assertRequestedRun(GraphTraversalSource source, Object id,
+      InternalExecutionPlan warmTemplate, List<Object> expectedRows, List<Object> excluded)
+      throws Exception {
+    try (var actual = query(source, id)) {
+      var boundary = installed(actual);
+      var template = boundary.getPlan();
+      if (warmTemplate != null) {
+        assertThat(template).as("cached plan for parent %s", id).isSameAs(warmTemplate);
+      }
+      var rows = new ArrayList<Object>();
+      rows.add(actual.next().id());
+      assertBuiltKeys(boundary.getPlan(), excluded);
+      assertThat(boundary.getPlan()).as("live plan for parent %s", id).isNotSameAs(template);
+      actual.forEachRemaining(vertex -> rows.add(vertex.id()));
+      assertThat(rows).as("native rows for parent %s", id).containsExactlyElementsOf(expectedRows);
+      return template;
+    }
+  }
+
+  private static void assertBuiltKeys(InternalExecutionPlan plan, List<Object> excluded)
+      throws ReflectiveOperationException {
+    var hash = plan.getSteps().stream()
+        .filter(step -> step.getClass().getSimpleName().equals("HashJoinMatchStep"))
+        .findFirst().orElseThrow();
+    // Read the live set before traversal close clears it. Plan text alone proves no execution.
+    var field = hash.getClass().getDeclaredField("hashSet");
+    field.setAccessible(true);
+    var keys = (Set<?>) field.get(hash);
+    assertThat(keys).as("completed forward build").isNotNull();
+    assertThat(keys).extracting("value").as("forward build keys")
+        .containsExactlyInAnyOrderElementsOf(excluded);
+  }
+
+  private void setReaderPolicy(String resource) {
+    session.activateOnCurrentThread();
+    session.begin();
+    var security = session.getSharedContext().getSecurity();
+    var policy = security.createSecurityPolicy(session, "exclusionVisibility");
+    policy.setActive(true);
+    policy.setReadRule("hidden IS NOT DEFINED");
+    security.saveSecurityPolicy(session, policy);
+    security.setSecurityPolicy(session, security.getRole(session, "reader"),
+        "database.class." + resource, policy);
+    session.commit();
+  }
+
+  private static void assertUnreadable(YTDBGraph reader, Object id) {
+    var db = database(reader);
+    assertThat(catchThrowable(() -> db.getActiveTransaction().loadEntity((RID) id)))
+        .as("restricted reader cannot read %s", id).isInstanceOf(RecordNotFoundException.class);
   }
 
   @Test
@@ -1096,7 +1716,11 @@ public class ChildrenExclusionTranslationTest extends GraphBaseTest {
   }
 
   private DatabaseSessionEmbedded database() {
-    var tx = ((YTDBGraphInternal) graph).tx();
+    return database(graph);
+  }
+
+  private static DatabaseSessionEmbedded database(YTDBGraph current) {
+    var tx = ((YTDBGraphInternal) current).tx();
     tx.readWrite();
     return tx.getDatabaseSession();
   }

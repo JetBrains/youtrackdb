@@ -11,13 +11,11 @@ directly to `MatchExecutionPlanner` through its additive
 constructor `MatchExecutionPlanner(MatchPlanInputs)`. The translator generates no SQL text.
 The shared `createExecutionPlan` pipeline chooses MATCH access paths.
 It appends the projection, order and limit chain through
-`SelectExecutionPlanner.handleProjectionsBlock`. The translator is wired in
-as a TinkerPop `ProviderOptimizationStrategy` that walks the entire step
-list of a traversal. If every step is in the recognized set the strategy
-replaces the whole step list with a single terminating boundary step
-(`YTDBMatchPlanStep`). If **any** step is unrecognized the strategy
-declines the whole traversal and the native TinkerPop pipeline keeps
-handling it unmodified (D3 all-or-nothing).
+`SelectExecutionPlanner.handleProjectionsBlock`. The `GremlinToMatchStrategy` class
+implements TinkerPop's `ProviderOptimizationStrategy`. The strategy must recognize the
+whole traversal before replacing it with a boundary step such as `YTDBMatchPlanStep`.
+It can recognize the traversal step by step or as a complete shape.
+Otherwise the native TinkerPop pipeline handles the traversal (D3 all-or-nothing).
 
 A **hybrid** alternative — translating only the longest contiguous prefix
 of recognized steps and letting an unrecognized suffix continue natively
@@ -96,15 +94,11 @@ The design has four moving parts:
 
 ## Scope: recognized step set
 
-The translator recognizes the pattern-matching subset of Gremlin shown
-in the table below. Any step not in the recognized set causes the
-strategy to decline the entire traversal under D3 all-or-nothing —
-the native TinkerPop pipeline keeps handling it unmodified. The
-"Implemented in" column points at the implementation track that adds
-each row's recognizer. Until that track lands, the corresponding
-shape declines along with anything else unrecognized.
+The translator recognizes the Gremlin steps and complete traversal shapes below.
+A step that neither a step rule nor a whole-traversal rule accepts makes the strategy
+decline the traversal. The native run then uses the Gremlin steps instead of a MATCH plan.
 
-| Category | Gremlin step | MATCH IR target | Implemented in |
+| Category | Gremlin step or traversal | MATCH IR target | Implementation |
 |---|---|---|---|
 | Vertex source | `g.V()` | `Pattern` with single node, default class `V` | Track 2 |
 | Vertex source | `g.V(id)` | as above + `aliasRids[boundary] = SQLRid(id)` | Track 2 |
@@ -160,8 +154,9 @@ shape declines along with anything else unrecognized.
 | List shaping | `unfold()` (terminator after a list-projecting step) | per-`Result` flat-map: if the boundary's projected value is `Iterator`/`Iterable`/`Map`/array, emit one traverser per element; else emit the value unchanged (TP `UnfoldStep.flatMap` semantics) | Track 6 |
 | List shaping | `reverse()` (terminator) | per-traverser value transform: `String` → `StringBuilder.reverse().toString()`; `Iterable`/`Iterator`/array → `IteratorUtils.asList` + `Collections.reverse`; else unchanged (TP 3.8 `ReverseStep.map` semantics — NOT stream-order reverse) | Track 6 |
 | Pagination | `tail(n)` (terminator) | bounded ring buffer in boundary step: drains the entire input stream keeping the last `n` rows in arrival order, then emits them in arrival order (matches TP `TailGlobalStep` — distinct from `ORDER BY ... LIMIT`, which uses value order) | Track 6 |
+| Exclusion | [Exact children-link exclusion traversal](#children-link-exclusion) | `FixedEndMatchRequest` for a candidate scan and one [detached NOT pattern](#requested-match-plan) | `ChildrenExclusion` |
 
-**Transparent steps.** `LazyBarrierStrategy` may insert a `NoOpBarrierStep`
+**Transparent steps in the ordinary walker.** `LazyBarrierStrategy` may insert a `NoOpBarrierStep`
 between recognized steps. A barrier with positive capacity is transparent to
 the step cursor and does not break multi-hop recognition. `barrier(0)` has no
 capacity and emits no rows. It reaches normal dispatch and the translation
@@ -438,6 +433,11 @@ TinkerPop's downstream consumers (`.toList()`, `.iterate()`, …) expect.
 
 ## Workflow
 
+The diagram shows the ordinary step-by-step path.
+When a step fails the initial admission check, the strategy can instead test the
+[whole-traversal children-link exclusion rule](#children-link-exclusion).
+That rule produces a `FixedEndMatchRequest` rather than walking each step.
+
 ```mermaid
 sequenceDiagram
     participant Client
@@ -467,7 +467,7 @@ sequenceDiagram
                 Recog-->>Walker: true
             else no recognizer claims
                 Recog-->>Walker: false from every recognizer
-                Walker-->>Strat: Optional.empty() — decline whole
+                Walker-->>Strat: Optional.empty() — ordinary walk declines
             end
         end
         alt every step recognized
@@ -499,21 +499,21 @@ sequenceDiagram
     TP-->>Client: result
 ```
 
-The `applyStrategies` phase happens once per traversal lifecycle (defensive
-re-entry handled via idempotency). Translation is a pure function from a
-TinkerPop step list to a `MatchPlanInputs` record, which feeds the new
-additive `MatchExecutionPlanner(MatchPlanInputs)` constructor (D2). The
-planner's shared `createExecutionPlan` chooses MATCH access paths.
+TinkerPop applies strategies once per traversal lifecycle.
+The translator ignores a traversal that already has a MATCH boundary.
+The ordinary walker converts a TinkerPop step list to a `MatchPlanInputs` record.
+That record feeds the `MatchExecutionPlanner(MatchPlanInputs)` constructor (D2).
+The planner's shared `createExecutionPlan` chooses MATCH access paths.
 It internally invokes `SelectExecutionPlanner.handleProjectionsBlock` (the
 call site is inside `MatchExecutionPlanner.createExecutionPlan`, right
 after the pattern is finalized) with the fully populated info,
 producing the projection / order / limit / skip / group-by / distinct
 chain. The strategy does **not** call `handleProjectionsBlock` separately.
-Doing so would double-append projection steps (the consistency review
-caught this). Under D3 all-or-nothing the translated traversal contains
-exactly one step — `YTDBMatchPlanStep` — that terminates the chain. If
-any step in the original traversal is unrecognized, the strategy declines
-and the original step list is preserved verbatim for the native pipeline.
+A separate call would append the projection steps twice.
+Under D3 all-or-nothing, the strategy replaces the whole step list with a boundary
+such as `YTDBMatchPlanStep`.
+If neither the ordinary path nor the whole-traversal rule recognizes the prepared
+traversal, the translator leaves its steps in place for the native pipeline.
 
 The execution phase is straightforward: TinkerPop iterates as usual. The
 boundary step pulls one row at a time from `ExecutionStream`, projects
@@ -583,11 +583,11 @@ translation of `path()` is Phase 2 territory.
 ## List-shaping terminators (Track 6)
 
 `fold`, `unfold`, `reverse`, and `tail` are list-shaping terminators
-that the boundary step handles directly. They are accepted only when
-they appear as the **last** step of the traversal — mid-traversal use
-(e.g. `g.V().fold().unfold().has(...)`) declines under D3 all-or-
-nothing because the boundary step is the only step in a translated
-traversal. The recogniser walks back from the terminator: a list-
+that the boundary step handles directly when they appear last.
+For example, the ordinary walker declines `g.V().fold().unfold().has(...)`.
+The [children-link exclusion rule](#children-link-exclusion) recognizes a complete
+shape with `fold().flatMap(...)`. It replaces both steps as part of one MATCH plan.
+For list-shaping terminators, the recogniser walks back from the terminator: a list-
 shaping step may follow any other recognised terminator (vertex hop,
 projection, aggregate, group) or sit on its own at the end of the
 chain. The recogniser pins both the upstream boundary configuration
@@ -1523,6 +1523,142 @@ The wrapper does not publish its work allowance.
 See [Chapter 13](../../../yql-internals-book/chapters/13-hash-joins.md#finding-sources-from-a-known-endpoint) for eligibility, budgets and security.
 See [Chapter 16 §16.9](../../../yql-internals-book/chapters/16-reading-explain.md#169-observing-known-endpoint-choices) for exact plan fields.
 
+### Children-link exclusion
+
+The YouTrack entity query layer (DNQ) submits the following Gremlin traversal.
+The input `parentRid` is one record identifier (RID).
+The input `prop` names the child sort property.
+The input `key` names the aggregate side effect.
+
+```java
+g.V(parentRid).hasLabel(A).in(e1).hasLabel(B).order().by(prop, Order.asc)
+    .out(e2).dedup().aggregate(key).fold()
+    .flatMap(__.V().hasLabel(C).where(P.without(key)))
+```
+
+#### Admission
+
+The rule inspects the prepared step list when `GremlinToMatchStrategy` runs.
+Earlier strategies can change the submitted steps. On a default traversal source,
+`YTDBOrderRidTieBreakStrategy` runs before the translator. It appends an ascending RID
+comparison to the example's ascending property comparison.
+The rule requires this pair with no wrapper around either comparison.
+
+The call above must prepare to these ten root steps in order:
+`GraphStep`, `HasStep`, `VertexStep`, `HasStep`, `OrderGlobalStep`, `VertexStep`,
+`DedupGlobalStep`, `AggregateStep`, `FoldStep`, and `TraversalFlatMapStep`.
+The candidate traversal inside `flatMap` must contain only `GraphStep`, `HasStep`,
+and `WherePredicateStep`, in that order. Both vertex starts and both hops must
+have no step parameters. The candidate start must have no identifiers.
+The starts, hops, and class filters must use the concrete step classes listed here.
+
+`A`, `B`, and `C` name vertex classes. Each `HasStep` must compare the label to
+one literal string by equality, without using a predicate parameter.
+Each hop must use the direction shown and one literal edge label.
+`A`, `B`, and both edge labels must be nonblank. The candidate name has a separate
+character rule below.
+
+The fold uses the default list seed and reducer.
+The deduplication and aggregation use no modulators.
+The candidate `where` has no start key or child traversal.
+Its only *scope key*, the name it uses to look up the exclusion collection, must
+match the aggregate key. The predicate must be a singleton `without` on that same key.
+
+An extra step that remains at the translator position, including a trailing step,
+prevents translation. A suffix that an earlier strategy removes does not prevent a match on the remaining steps.
+For example, `IdentityRemovalStrategy` removes a trailing unlabelled `identity()`.
+The translator then sees the ten root steps listed above and installs the MATCH boundary.
+The boundary returns the same rows as the native Gremlin steps in this case
+(`ChildrenExclusionTranslationTest#unlabelledTrailingIdentityIsRemovedBeforeTranslation`).
+
+**Declines.** The rule leaves the Gremlin steps in place for these cases:
+
+- The prepared shape differs from the required form. Examples include extra candidate
+  filters, `where(P.within(key))` for intersection, or a different scope key.
+- The traversal has non-reserved step labels, requires path history, or carries a sack.
+  A sack is a value attached to an individual traverser.
+  Using the aggregate key as a step label also stays native.
+- The sort lacks the plain comparator pair, or the rule cannot prove the handling of
+  missing sort keys. Dropping mode needs a strategy that already enabled filtering
+  or the provider's scheduled `YTDBStandardOrderSemanticsStrategy` to enable it.
+- The caller registers the aggregate key with `withSideEffect` or stores a value
+  under it, even an empty collection. The rule requires `DefaultTraversalSideEffects`.
+  The key must use the default bulk set supplier and reducer. A bulk set stores a
+  count for each distinct value.
+- The source disables subclass matching or lacks `YTDBGraphStepStrategy`.
+  Only `StandardVerificationStrategy`, `ReadOnlyStrategy`, `ReservedKeysVerificationStrategy`,
+  and `EdgeLabelVerificationStrategy` can verify the translated shape.
+  The lambda restriction and custom verification strategies keep it native.
+- The candidate name is empty or contains characters other than letters, digits, and
+  underscores from the American Standard Code for Information Interchange (ASCII).
+  This excludes backticks, Unicode escape sequences, blank names, and non-ASCII names.
+  The storage character set must be present and valid. It must preserve printable
+  ASCII when encoding and decoding it.
+- A hop label starts and ends with the same quote character: a single quote, double
+  quote, or backtick. MATCH strips the enclosing pair. A one-character label has no
+  enclosing pair.
+- The sort property starts with neither an underscore nor a character that Java's
+  `Character.isLetter` accepts. The schema check rejects a colon, comma, semicolon,
+  space, or equals sign in the name after trimming it. The untrimmed name must also
+  avoid the adjacency prefixes `in_` and `out_`.
+
+**Validation errors.** An explicit `orderIncludesMissingKey=true` conflicts with
+`StandardOrderSemanticsStrategy`. This combination fails preparation with
+`ContradictoryOrderSemanticsException` before the rule can decline.
+On the root shape above, a step label that starts with `$` fails validation before recognition.
+The strategy rethrows `ReservedAliasException` without counting a decline.
+
+#### Requested MATCH plan
+
+The translator replaces the whole traversal with one MATCH boundary.
+A *detached pattern* is a NOT or EXISTS pattern of a MATCH plan.
+It checks a row without adding its internal aliases to the result.
+The `FixedEndMatchRequest` scans and returns class `C` with one detached NOT pattern.
+
+The detached NOT pattern follows `in(e2)` from the candidate to class `B`.
+It then follows `out(e1)` to class `A`. The last node is the *fixed end*.
+The plan binds the parent RID to that node in slot zero at run time.
+The [requested forward build][forward-build] starts at the fixed end and follows
+those hops in reverse. It collects candidate RIDs in an exclusion set before
+the plan tests any candidates.
+
+[forward-build]: ../../../yql-internals-book/chapters/13-hash-joins.md#requested-forward-build-from-a-fixed-end
+
+If the prepared sort drops children without `prop`, the first NOT hop checks
+`prop IS DEFINED`. A visible null counts as present. If the sort keeps those
+children, the hop has no presence test. The two modes use different plans.
+
+The planner checks that all three classes exist as vertex classes when it builds the plan.
+It does not exclude classes with both vertex and edge ancestry (YTDB-2003).
+Cached plans follow the existing schema invalidation rules (YTDB-1897).
+The name guards do not fix native class-name parsing (YTDB-2013) or MATCH edge-label
+unquoting (YTDB-2014). See the [result and effect contract][exclusion-effects]
+for the mixed-ancestry and native parse exceptions.
+
+**Reuse and routing.** The rule checks admission before every template lookup.
+A valid resident template hit skips planning. With the cache disabled or with
+schema changes in the caller's transaction, the strategy builds an uncached plan.
+A generation change makes a stale template a miss instead of allowing reuse.
+
+The translation template uses `children-exclusion/v1` and includes the missing-key
+mode, sort property, candidate class, and both ordered hops.
+The execution-plan key comes from the request. Neither cache entry retains the bound RID.
+Calls that differ only by parent or executing user can reuse both entries within a database.
+Each run binds its own parent and builds its own set in the caller's transaction.
+
+Set `youtrackdb.query.gremlin.toMatchTranslator.enabled` to false to disable translation.
+A `FixedEndPlanningException` means the planner refused the request. The strategy
+leaves the Gremlin steps in place and counts a decline. An unexpected planner runtime
+exception also leaves those steps in place but counts as an error. The strategy
+propagates deliberate validation errors.
+
+The strategy counts one success when it installs the boundary. Native variants retain
+their normal decline counts and validation errors. If the root keeps the candidate
+traversal, the strategy still visits that child during preparation. For example,
+the child can count as a separate decline or raise `ReservedAliasException`.
+
+[exclusion-effects]: #children-link-exclusion-result-and-effect-boundaries
+
 ### `OrStep` — boundary filters and scoped detached checks
 
 A pure-boundary OR combines its expressions with `MatchWhereBuilder.or(...)`.
@@ -1870,10 +2006,9 @@ stopped being O(1) and non-SI at YTDB-609, when count became the
 visibility scan.
 
 **`YTDBGraphCountStrategy` stays as a reordered fallback, not removed.**
-The translator is all-or-nothing under D3: one unrecognized step anywhere
-declines the whole traversal to the native pipeline, where the strategy
-is the only count optimizer. Reordered to run after the translator, it
-catches three residual cases. First, multi-label counts
+Under D3, a count traversal the translator cannot recognize keeps all its steps.
+`YTDBGraphCountStrategy` is the only count optimizer on that native path.
+It runs after the translator and catches three residual cases. First, multi-label counts
 (`hasLabel("A","B").count()`), which sum across classes while
 `CountFromClassStep` is single-class. Second, non-polymorphic counts,
 which `countClass(name, false)` serves directly but the single-class
@@ -2071,7 +2206,7 @@ single Alice node and walks her edges. Same result set, completely
 different traversal order.
 
 If a user relied on the natively-determined order, the translated
-result will differ. The fix is to add an explicit `order().by(...)` —
+result can differ. The fix is to add an explicit `order().by(...)` —
 which was always the right approach if order mattered. We pin
 multiset equivalence with `EdgeTraversalEquivalenceTest` for positive paths.
 Detached known-endpoint checks additionally retain source scan order before explicit sorting and paging.
@@ -2081,7 +2216,7 @@ Detached known-endpoint checks additionally retain source scan order before expl
 `YTDBMatchPlanStep(<alias>,<outputType>)`. So `traversal.explain()` on a
 translated traversal shows the native step chain collapsed to that single
 boundary step, while a declined traversal shows its native step boxes
-unchanged. The query runs identically. Only the EXPLAIN rendering changes.
+unchanged. The marker identifies translation, not equivalence of execution effects.
 The marker lets an operator see at a glance that a query was translated, and
 it is the assertion vehicle the per-track end-to-end tests use to pin which
 shapes translate and which decline
@@ -2096,6 +2231,51 @@ natively. Users profiling Gremlin queries see the native pipeline as
 they do today. Profiling translated traversals (i.e. profiling MATCH
 plan execution) requires either Phase 2 `profile()` recognition or
 falls under YQL's existing EXPLAIN/profile tooling.
+
+### Children-link exclusion: result and effect boundaries
+
+A *native run* executes the Gremlin steps. A *translated run* executes the MATCH plan
+that replaces them.
+
+**Results.** Both runs return the same vertices subject to the exceptions in this contract.
+The translated run emits each surviving vertex once, in native class-scan order.
+It uses the same subclass matching rule. It sees the caller's uncommitted changes.
+It preserves the filtering of children in both missing-key modes.
+An empty exclusion set leaves the class scan unchanged.
+
+These result rules apply to all parent sizes and to restricted readers.
+They do not cover classes with both vertex and edge ancestry (YTDB-2003).
+The native statement cache can reuse a parse from an earlier storage character set
+(YTDB-2024). If that parse resolves a different class, the result guarantee does not apply.
+Read hooks with effects can also change the rows, as described below.
+
+**Reads and errors.** Use the native Gremlin run to compare restricted reads.
+Ordinary MATCH NOT can raise record-not-found for a record that Gremlin skips (YTDB-1987).
+The translated run converts the parent to a vertex before checking its class.
+It reports the same start error for a parent that the native start rejects.
+
+The translated run does not sort the children or compare sort values.
+It does not load records linked from a sort value for sorting.
+It can return rows when one of these omitted reads would fail.
+For example, a linked record may belong to a collection the caller cannot read.
+If several reads fail, the first reported failure can differ.
+
+The translated run propagates errors from its own reads except where Gremlin skips
+records as missing. A presence test can decode the stored value.
+
+Record read hooks with effects can observe fewer reads or a different read order.
+With such hooks, the translated run can return different rows or cause different effects.
+
+**Caller-visible state.** Reset and clone behave as a fresh native traversal prepared
+with the same settings. They do not retain the exclusion set from a prior execution.
+The translated run does not populate the aggregate collection. A caller that reads
+the aggregate key after the run finds an empty collection.
+
+Equivalence does not cover changes through the traversal's administrative interface
+before or during execution. Examples include setting an aggregate value after preparation,
+injecting starting elements, or replacing the start record source.
+Equivalence also does not cover later custom strategies that inspect the native steps.
+The rule declines verification strategies outside its allowed set.
 
 ## Test strategy
 
@@ -2189,7 +2369,7 @@ requires execution-model changes, or warrants a dedicated design effort.
 | Optional sub-traversal | `optional(traversal)` | Gremlin drops the row when the sub-traversal yields nothing; MATCH emits the row with the inner alias `null`. The two outputs differ on the case `optional` exists to express. | Drop-on-null filter at the boundary step, or a MATCH-level alternative pattern, or both — designed in Phase 2 |
 | Nested NOT without a tree-bearing OR | `not(where(out(L)))`, `not(not(out(L)))` | Nested detached checks need a supported boolean scope. Only wrappers around a tree-bearing OR provide that scope. | Keep native execution. |
 | Variable-depth traversal | `repeat().until(...)`, `repeat().times(n)` | MATCH `WHILE` / `maxDepth` requires careful translation of the loop condition + termination semantics | Map `until` → `whileCondition`, `times` → `maxDepth` on `SQLMatchPathItem` |
-| Stateful side-effects | `sack()`, `store()`, `aggregate()` | TinkerPop traverser-state-machine has no MATCH analogue | Likely never; stay native |
+| Stateful side-effects | `sack()`, `store()`, and `aggregate()` outside [children-link exclusion](#children-link-exclusion) | MATCH does not provide Gremlin traverser state | Stay native |
 | Lambda steps | TinkerPop lambda steps (`map(λ)`, `filter(λ)`, `sideEffect(λ)`, …) | Arbitrary user code is untranslatable | Stay native; potentially inline simple Gremlin expression lambdas later |
 | Subgraph extraction | `subgraph(label)` | Not a pattern match | Stay native |
 | Path manipulation | `simplePath()`, `cyclicPath()`, advanced `path()` | Per-traverser path history isn't materialized by MATCH | `returnPaths = true` / `returnPathElements = true` on `MatchPlanInputs` covers basic `path()`; `simplePath` / `cyclicPath` need extra checks |
@@ -2197,7 +2377,7 @@ requires execution-model changes, or warrants a dedicated design effort.
 | Custom DSL steps | `executeInTx()`, `computeInTx()` | Execution-model concerns, not a query shape | Stay native |
 | Edge-returning terminals | bare `outE(L)` / `inE(L)` / `bothE(L)` without a closing vertex hop or `select` | Edge hops that close with `inV`/`outV`/`otherV` and `outE(…).as(e)….select(e)` translate and emit `Edge`. A bare edge terminal with no select still declines. | Accept bare edge terminals when projection is complete. |
 | User-facing edge alias (residue) | edge `as(e)` without a later `select(e)` that projects the edge | Bound edge aliases used by `select(e)` translate. Labels that never project as edges stay internal. | — |
-| Mid-traversal list-shaping (residue) | `fold().unfold().has(...)` and list-shapers that are not the admitted `groupCount().unfold()` entry path or a terminator | `groupCount().unfold()` entry emission is the admitted mid-chain unfold. Other mid-chain list-shapers still decline. | Per-step recognise-or-decline for remaining list-shapers. |
+| Mid-traversal list-shaping (residue) | `fold().unfold().has(...)` and other unsupported uses | The translator admits the `groupCount().unfold()` entry path and the `fold().flatMap(...)` of [children-link exclusion](#children-link-exclusion). Other mid-chain list-shapers decline. | Per-step recognise-or-decline for remaining list-shapers. |
 | `groupCount().unfold().limit(n)` without `order()` | entry-mode slice with no total order | Native `HashMap` iteration order and MATCH first-seen order cut different entry sets. `unfold().order().by(…).limit(n)` translates. | — |
 
 **Type-keyed recognizer dispatch ships in Phase 1** (see "Recogniser
