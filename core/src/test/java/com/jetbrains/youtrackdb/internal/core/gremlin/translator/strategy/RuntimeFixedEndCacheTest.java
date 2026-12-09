@@ -136,8 +136,9 @@ public class RuntimeFixedEndCacheTest extends GraphBaseTest {
         var template = new GremlinTranslationTemplate.Translate(resident.value, "c",
             BoundaryOutputType.ELEMENT, Vertex.class, ResultShaping.NONE, 1, List.of(),
             PlainPlanDecision.rejected(PlainPlanDecision.Reason.BOOLEAN_PROBE, null), SLOT,
-            request(SLOT));
-        assertThat(GremlinPlanCache.putTranslation(shape, template, db, resident.generation))
+            request(SLOT), null);
+        assertThat(GremlinPlanCache.putTranslation(shape, template, db,
+                new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true, db)))
             .isSameAs(template);
         var ids = new ArrayList<>(invocationKeys.keySet());
         ids.remove(first);
@@ -329,8 +330,8 @@ public class RuntimeFixedEndCacheTest extends GraphBaseTest {
                   new GremlinTranslationTemplate.Translate(plan, "c", BoundaryOutputType.ELEMENT,
                       Vertex.class, ResultShaping.NONE, 1, List.of(),
                       new PlainPlanDecision(PlainPlanDecision.Reason.PLAIN, null, null),
-                      resident == request ? 1 : resident.slot(), resident),
-                  db, cache.getGeneration());
+                      resident == request ? 1 : resident.slot(), resident, null),
+                  db, new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true, db));
             }
           };
           cache.invalidate();
@@ -1134,7 +1135,7 @@ public class RuntimeFixedEndCacheTest extends GraphBaseTest {
     var cache = GremlinPlanCache.instance(db);
     cache.prepare(db);
     return GremlinToMatchStrategy.buildPlanEntry(db, translation(request, id, request.slot()),
-        new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true));
+        new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true, db));
   }
 
   private static GremlinToMatchTranslator.TranslationResult translation(

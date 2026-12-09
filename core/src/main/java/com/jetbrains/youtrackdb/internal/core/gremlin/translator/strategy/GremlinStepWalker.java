@@ -1540,9 +1540,12 @@ final class GremlinStepWalker {
       if (ctx.runtimeStartAlias == null || ctx.runtimeStartSlot < 0 || ctx.ridBearing()) {
         throw new IllegalStateException("Runtime RID start binding is incomplete");
       }
-      runtimeStarts = Map.of(ctx.runtimeStartAlias,
-          new RuntimeRidStart(ctx.runtimeStartAlias,
-              ir.aliasClasses().get(ctx.runtimeStartAlias), ctx.runtimeStartSlot));
+      var alias = ctx.runtimeStartAlias;
+      var aliasClass = ir.aliasClasses().get(alias);
+      var list = ctx.runtimeRidStart.list();
+      runtimeStarts = Map.of(alias, list == null
+          ? new RuntimeRidStart(alias, aliasClass, ctx.runtimeStartSlot)
+          : RuntimeRidStart.forList(alias, aliasClass, ctx.runtimeStartSlot, list.size()));
     }
     var inputs =
         MatchPlanInputs.builder(ir.pattern())

@@ -55,6 +55,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTra
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerStartup;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.PageRetentionState;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.PeriodicFlushTask;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLog;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogGL;
@@ -342,6 +343,9 @@ public class DiskStorage extends AbstractStorage {
   private final Path storagePath;
   private final ClosableLinkedContainer<Long, File> files;
   // Replaced under lifecycle exclusion. Checkpoint callers retain storage state exclusion.
+  // Cold-open tests sample the real task before it is handed to the scheduler.
+  @Nullable Consumer<PeriodicFlushTask> beforeFirstCacheSubmissionForTesting;
+
   private volatile ChangedPageTracker changedPageTracker;
 
   /**
@@ -1515,7 +1519,8 @@ public class DiskStorage extends AbstractStorage {
             context.getIoExecutor(),
             tracker,
             contextConfiguration.getValueAsInteger(
-                GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT));
+                GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT),
+            beforeFirstCacheSubmissionForTesting);
 
     // Failure cleanup must see the constructed cache even when registry loading fails.
     writeCache = wowCache;
@@ -2272,7 +2277,7 @@ public class DiskStorage extends AbstractStorage {
     StorageFormat headerFormat;
     String layoutRefusal = null;
     try {
-      headerFormat = StorageFormat.resolve(metadataLayoutVersion);
+      headerFormat = StorageFormat.resolveBackupLayout(metadataLayoutVersion);
     } catch (IllegalArgumentException unsupportedLayout) {
       headerFormat = null;
       layoutRefusal = sourceFormat == null ? unsupportedLayout.getMessage()
@@ -2750,7 +2755,7 @@ public class DiskStorage extends AbstractStorage {
     return (int) pageIndex;
   }
 
-  private void copyBackupPage(long fileId, long pageIndex, LogSequenceNumber changeLsn,
+  void copyBackupPage(long fileId, long pageIndex, LogSequenceNumber changeLsn,
       ZipOutputStream stream, byte[] encryptionIv, byte[] aesKey, byte[] data,
       LogSequenceNumber[] lastLsn) throws IOException {
     final var cacheEntry =
@@ -3115,7 +3120,7 @@ public class DiskStorage extends AbstractStorage {
           "Full backup file is absent in the backup, restore is "
               + "impossible.");
     }
-    chain.completePreparation(backupLastTxId, StorageFormat.resolve(chainLayout));
+    chain.completePreparation(backupLastTxId, StorageFormat.resolveBackupLayout(chainLayout));
   }
 
   /**
@@ -3160,6 +3165,8 @@ public class DiskStorage extends AbstractStorage {
       // carries the restore-in-progress lifecycle state. The call serves an in-place restore
       // into an already active storage, which only a test performs today.
       beginLineageReplacement();
+      // Keep the target's open-time setting. No proof survives a lineage replacement.
+      clearPureAdditionRanges();
       var result = preprocessingIncrementalRestore();
       for (var ibuFilePair : chain.units()) {
         var ibuPath = ibuFilePair.left();

@@ -546,6 +546,17 @@ public class GremlinPlanFingerprintTest {
         input.toBuilder().runtimeRidStarts(Map.of()).build());
   }
 
+  @Test
+  public void listLengthAndScalarBindingHaveDistinctFingerprints() {
+    var scalar = withStart(new Pattern(), "a", "V", 0);
+    var one = scalar.toBuilder().runtimeRidStarts(Map.of("a",
+        RuntimeRidStart.forList("a", "V", 0, 1))).build();
+    var two = scalar.toBuilder().runtimeRidStarts(Map.of("a",
+        RuntimeRidStart.forList("a", "V", 0, 2))).build();
+    assertDistinct("binding form", scalar, one);
+    assertDistinct("list length", one, two);
+  }
+
   private static MatchPlanInputs withStart(Pattern pattern, String alias, String cls, int slot) {
     return MatchPlanInputs.builder(pattern)
         .runtimeRidStarts(Map.of(alias, new RuntimeRidStart(alias, cls, slot)))

@@ -692,6 +692,34 @@ public final class WOWCache extends AbstractWriteCache
       ExecutorService executor,
       ChangedPageTracker changedPageTracker,
       final int synchronizationLimit) {
+    this(pageSize, logFileDeletion, bufferPool, writeAheadLog, doubleWriteLog, pagesFlushInterval,
+        shutdownTimeout, exclusiveWriteCacheMaxSize, storagePath, storageName, files, id,
+        doubleWriteLogFileName, checksumMode, iv, aesKey, callFsync, executor, changedPageTracker,
+        synchronizationLimit, null);
+  }
+
+  /** Allows tests to observe the first background task before scheduling. */
+  public WOWCache(
+      final int pageSize,
+      final boolean logFileDeletion,
+      final ByteBufferPool bufferPool,
+      final WriteAheadLog writeAheadLog,
+      final DoubleWriteLog doubleWriteLog,
+      final long pagesFlushInterval,
+      final int shutdownTimeout,
+      final long exclusiveWriteCacheMaxSize,
+      final Path storagePath,
+      final String storageName,
+      final ClosableLinkedContainer<Long, File> files,
+      final int id, String doubleWriteLogFileName,
+      final ChecksumMode checksumMode,
+      final byte[] iv,
+      final byte[] aesKey,
+      final boolean callFsync,
+      ExecutorService executor,
+      ChangedPageTracker changedPageTracker,
+      final int synchronizationLimit,
+      @Nullable java.util.function.Consumer<PeriodicFlushTask> beforeFirstSubmission) {
     // Reject invalid settings before this cache can schedule any periodic work.
     this.pageRetentionState = new PageRetentionState(
         () -> ((ScheduledThreadPoolExecutorWithLogging) commitExecutor())
@@ -745,9 +773,11 @@ public final class WOWCache extends AbstractWriteCache
       this.doubleWriteLog = doubleWriteLog;
 
       if (pagesFlushInterval > 0) {
-        flushFuture =
-            commitExecutor().schedule(
-                new PeriodicFlushTask(this), pagesFlushInterval, TimeUnit.MILLISECONDS);
+        var task = new PeriodicFlushTask(this);
+        if (beforeFirstSubmission != null) {
+          beforeFirstSubmission.accept(task);
+        }
+        flushFuture = commitExecutor().schedule(task, pagesFlushInterval, TimeUnit.MILLISECONDS);
       }
       this.executor = executor;
     } finally {
@@ -3358,6 +3388,24 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
+  private volatile java.util.function.IntConsumer physicalCreationObserver;
+
+  // Scoped per-cache observation at the physical directory-entry creation boundary.
+  AutoCloseable observePhysicalCreation(java.util.function.IntConsumer observer) {
+    if (physicalCreationObserver != null) {
+      throw new IllegalStateException("Creation observer already installed");
+    }
+    physicalCreationObserver = observer;
+    return () -> physicalCreationObserver = null;
+  }
+
+  private void physicalFileCreated(int fileId) {
+    var observer = physicalCreationObserver;
+    if (observer != null) {
+      observer.accept(fileId);
+    }
+  }
+
   private AsyncFile createFileInstance(final String fileName, final int fileId) {
     final var internalFileName = createInternalFileName(fileName, fileId);
     return new AsyncFile(
@@ -3366,7 +3414,8 @@ public final class WOWCache extends AbstractWriteCache
         logFileDeletion,
         this.executor,
         storageName,
-        callFsync);
+        callFsync,
+        () -> physicalFileCreated(fileId));
   }
 
   private static String createInternalFileName(final String fileName, final int fileId) {

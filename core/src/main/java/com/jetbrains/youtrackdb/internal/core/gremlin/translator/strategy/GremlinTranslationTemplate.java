@@ -12,9 +12,9 @@ import org.apache.tinkerpop.gremlin.structure.Element;
 
 /**
  * Cached outcome of a Gremlin-to-MATCH walk, keyed by {@link GremlinStepWalker#extractShape}. A hit
- * skips the walker: {@link Decline} returns from {@code apply} immediately, and {@link Translate}
- * uses the stored plain-plan decision to keep native execution or splice the stored template with
- * this invocation's harvested bindings. The decision has exactly the plan entry's validity.
+ * skips the walker: {@link Decline} returns from {@code apply} immediately for non-list shapes.
+ * {@link Translate} can keep native execution on a plain non-list hit or splice the stored template
+ * with this invocation's harvested bindings. A list hit requires fresh admission and binding proof.
  *
  * <p>The cache wraps each outcome in an identity holder with its generation. The plan template
  * is the closed copy {@link GremlinPlanCache} already stores. The boundary step must not execute
@@ -34,6 +34,8 @@ sealed interface GremlinTranslationTemplate {
    * A recognised single-plan translation. The shaping contains no deferred property operands.
    * The slot count and each contribution's gate, fold mode and ordered roles must agree before
    * rebinding the template with this invocation's MATCH and native-filter operands.
+   * A list descriptor describes the slot without retaining its identifiers or binding.
+   * A fixed-end request describes a children-link exclusion build without retaining the parent.
    */
   record Translate(
       @Nonnull InternalExecutionPlan planTemplate,
@@ -45,7 +47,8 @@ sealed interface GremlinTranslationTemplate {
       @Nonnull List<HasBindingContext.Contribution> hasContributions,
       @Nonnull PlainPlanDecision decision,
       int runtimeRidSlot,
-      @Nullable FixedEndMatchRequest fixedEndRequest)
+      @Nullable FixedEndMatchRequest fixedEndRequest,
+      @Nullable RuntimeRidStart runtimeRidList)
       implements GremlinTranslationTemplate {
 
     Translate(InternalExecutionPlan planTemplate, String boundaryAlias,
@@ -54,7 +57,7 @@ sealed interface GremlinTranslationTemplate {
         List<HasBindingContext.Contribution> hasContributions, PlainPlanDecision decision,
         int runtimeRidSlot) {
       this(planTemplate, boundaryAlias, outputType, returnClass, shaping, bindingCount,
-          hasContributions, decision, runtimeRidSlot, null);
+          hasContributions, decision, runtimeRidSlot, null, null);
     }
 
     Translate(InternalExecutionPlan planTemplate, String boundaryAlias,

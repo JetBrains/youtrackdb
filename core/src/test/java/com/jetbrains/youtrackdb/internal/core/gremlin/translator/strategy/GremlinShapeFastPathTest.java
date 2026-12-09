@@ -7,6 +7,7 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.CacheScope;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
 import java.util.ArrayList;
 import java.util.List;
@@ -794,7 +795,16 @@ public class GremlinShapeFastPathTest extends GraphBaseTest {
       throws Exception {
     GremlinShapeBuffer.hasherForTests = value -> 5;
     var db = org.mockito.Mockito.mock(
-        com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded.class);
+        com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded.class,
+        org.mockito.Mockito.RETURNS_DEEP_STUBS);
+    var view = org.mockito.Mockito.mock(
+        com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ViewIdentity.class);
+    org.mockito.Mockito.when(db.getTxSchemaState()).thenReturn(null);
+    org.mockito.Mockito.when(db.getMetadata().getPinnedSchemaSnapshot()).thenReturn(null);
+    org.mockito.Mockito.when(db.getSharedContext().getSchema().currentViewIdentity())
+        .thenReturn(view);
+    org.mockito.Mockito.when(db.getMetadata().getSchema().committedViewIdentity())
+        .thenReturn(view);
     org.mockito.Mockito.when(db.getConfiguration())
         .thenReturn(new com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration());
     var cache = new GremlinPlanCache(8);
@@ -811,7 +821,7 @@ public class GremlinShapeFastPathTest extends GraphBaseTest {
           try (var lease = GremlinShapeBuffer.acquire()) {
             lease.append(index % 2);
             var winner = cache.putTranslationInternal(lease.freeze(),
-                publications.get(index), db, cache.getGeneration());
+                publications.get(index), db, new CacheScope(cache.getGeneration(), true, db));
             // Another same-generation write may replace the returned resident before lookup.
             assertThat(winner).satisfiesAnyOf(
                 value -> assertThat(value).isSameAs(publications.get(index % 2)),
@@ -839,11 +849,13 @@ public class GremlinShapeFastPathTest extends GraphBaseTest {
     var later = new GremlinTranslationTemplate.Decline();
     cache.afterTranslationPublication = () -> {
       cache.afterTranslationPublication = null;
-      assertThat(cache.putTranslationInternal(key, later, db, cache.getGeneration()))
+      assertThat(cache.putTranslationInternal(key, later, db,
+          new CacheScope(cache.getGeneration(), true, db)))
           .isSameAs(later);
     };
     try {
-      assertThat(cache.putTranslationInternal(key, publications.get(0), db, cache.getGeneration()))
+      assertThat(cache.putTranslationInternal(key, publications.get(0), db,
+          new CacheScope(cache.getGeneration(), true, db)))
           .isSameAs(later);
       assertThat(cache.getTranslationInternal(key, db)).isSameAs(later);
       assertThat(cache.getTranslationInternal(new GremlinShapeKey(new Object[] {1}), db))

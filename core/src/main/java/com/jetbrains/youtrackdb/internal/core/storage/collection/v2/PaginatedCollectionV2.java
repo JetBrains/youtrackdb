@@ -266,7 +266,10 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
    */
   private volatile int id;
 
-  /** Stable layout 30 identity. Null for layout 29 and the configuration-owned collection. */
+  /**
+   * Stable identity on layouts 30 and 31. Null on layout 29 and for the configuration-owned
+   * collection.
+   */
   private Integer componentId;
   private final @Nullable PageFileIdentity dataIdentity;
   private volatile long approximateRecordsCount;
@@ -388,8 +391,7 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
         throw new StorageException(
             storage.getName(), "Cannot replace collection page-file owner");
       }
-    } else if (storage.getStorageFormat()
-        == StorageFormat.LAYOUT_30
+    } else if (StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())
         && this.componentId != null && !this.componentId.equals(componentId)) {
       // Legacy construction receives its owner at registration. Never retarget that live object.
       throw new StorageException(
@@ -1097,6 +1099,24 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       var entry = current.entry();
       return readRecordFromHistoricalEntry(collectionPosition, entry.getPageIndex(),
           entry.getRecordPosition(), entry.getRecordVersion(), atomicOperation);
+    } finally {
+      releaseSharedLock();
+    }
+  }
+
+  /** Reads a known historical version without scanning the snapshot history. */
+  @Nullable public RawBuffer readHistoricalRecordVersion(long collectionPosition, long version,
+      AtomicOperation atomicOperation) throws IOException {
+    if (!atomicOperation.getAtomicOperationsSnapshot().isEntryVisible(version)) {
+      return null;
+    }
+    acquireSharedLock();
+    try {
+      var entry =
+          atomicOperation.getSnapshotEntry(new SnapshotKey(id, collectionPosition, version));
+      return entry == null ? null : readRecordFromHistoricalEntry(collectionPosition,
+          entry.getPageIndex(), entry.getRecordPosition(), entry.getRecordVersion(),
+          atomicOperation);
     } finally {
       releaseSharedLock();
     }

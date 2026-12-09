@@ -26,21 +26,34 @@ public class YTDBQueryMetricsStrategy
       return;
     }
 
-    if (traversal.getGraph().isEmpty() ||
-        !(traversal.getGraph().get() instanceof YTDBGraph ytdbGraph)) {
+    if (!(traversal.getGraph().orElse(null) instanceof YTDBGraph ytdbGraph)) {
       // this is not an embedded mode
       return;
     }
 
     final var ytdbTx = ((YTDBTransaction) ytdbGraph.tx());
-    if (!ytdbTx.isQueryMetricsEnabled()) {
+    if (!hasListeners(ytdbTx)) {
       return;
     }
 
+    installStep(traversal, ytdbTx);
+  }
+
+  private static boolean hasListeners(YTDBTransaction tx) {
+    var frontend = tx.activeFrontendForQuery();
+    var global = frontend == null ? GlobalMetricsListeners.snapshot()
+        : frontend.globalListenerSnapshot();
+    return !global.queryListeners().isEmpty() || tx.isQueryMetricsEnabled();
+  }
+
+  private static void installStep(Admin<?, ?> traversal, YTDBTransaction tx) {
+    // Use the same read-write behavior as the other inspection strategies. If it
+    // declines to open, first advance can still select listeners without a transaction.
+    tx.readWriteForTraversalStrategy();
     final var ticker = YouTrackDBEnginesManager.instance().getTicker();
     final String querySummary = YTDBStrategyUtil.getConfigValue(YTDBQueryConfigParam.querySummary,
         traversal);
-    final var metricsStep = new YTDBQueryMetricsStep<>(traversal, ytdbTx, querySummary, ticker);
+    final var metricsStep = new YTDBQueryMetricsStep<>(traversal, tx, querySummary, ticker);
     traversal.addStep(metricsStep);
   }
 

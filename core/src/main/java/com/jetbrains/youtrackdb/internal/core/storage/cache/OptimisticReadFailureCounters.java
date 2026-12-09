@@ -17,7 +17,7 @@ public final class OptimisticReadFailureCounters {
     EPOCH,
     /** A looked-up frame has unassigned coordinates or belongs to another page. */
     COORDINATES,
-    /** No page is available, including an out-of-range pinned load or a cache lookup miss. */
+    /** No usable frame, no eligible cache load, or a load that returns no page. */
     LOOKUP_MISS,
     /** The transaction has private changes, so shared contents cannot serve the read. */
     LOCAL_CHANGES,

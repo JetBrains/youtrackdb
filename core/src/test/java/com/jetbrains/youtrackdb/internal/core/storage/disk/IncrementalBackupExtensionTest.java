@@ -4684,7 +4684,7 @@ public class IncrementalBackupExtensionTest {
   /** Both layouts persist their identity and emit it in every independently read backup tail. */
   @Test
   public void backupEmitsPersistedSourceLayout() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       try (var manager = openManager()) {
         AbstractStorage storage;
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
@@ -4725,13 +4725,13 @@ public class IncrementalBackupExtensionTest {
    */
   @Test
   public void otherSourceLayoutKeepsEveryUnitAcrossReadModes() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       try (var manager = openManager()) {
         AbstractStorage storage;
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
           storage = createSourceDatabase(manager);
         }
-        for (var otherLayout : new int[] {24, 25, 26, 27, 28, 29, 30, 31}) {
+        for (var otherLayout : new int[] {24, 25, 26, 27, 28, 29, 30, 31, 32}) {
           if (otherLayout == format.layoutVersion()) {
             continue;
           }
@@ -4881,7 +4881,7 @@ public class IncrementalBackupExtensionTest {
    */
   @Test
   public void version6DamagedHeadRecognitionRequiresSourceLayout() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       try (var manager = openManager()) {
         AbstractStorage storage;
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {

@@ -12,6 +12,7 @@ import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.exception.GenesisIncompleteException;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
@@ -34,6 +35,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.junit.After;
@@ -334,9 +336,8 @@ public class StorageBirthActivationTest {
    * <p>An index histogram is index statistics data that the index engine keeps in a separate file.
    * The plain flush helper of the storage skips that data by contract, so only the wider barrier
    * writes that data out. The scenario inspects a freshly created image without any close and
-   * copies that image. The expected outcome has three parts. Genesis produced at least one index
-   * histogram file. Every such file carries content of a positive size. The copy holds the same
-   * files with the same sizes.
+   * copies that image. The populated ORole.name index starts with a file without pages and
+   * receives a statistics image at the barrier. The copy holds the same files with the same sizes.
    *
    * <p>This test proves no durability under power loss. The copy reads the files through the page
    * cache of the operating system, so the copy sees written bytes that no file synchronization
@@ -349,23 +350,29 @@ public class StorageBirthActivationTest {
     var databaseName = "barrierSource";
     var copyName = "barrierCopy";
 
-    try (var youTrackDB = openManager()) {
-      // The creation without an extra user keeps the barrier as the last write act of the image.
-      // The copy is taken while the manager stays open, so no close and no shutdown flush can
-      // contribute. Every byte of the copy therefore comes from the barrier or from genesis.
+    var roleFile = new AtomicReference<Path>();
+    try (var youTrackDB = openManager();
+        var ignored = StorageBirthTestSupport.observeBirthCompletion(
+            storage -> {
+              roleFile.set(roleStatisticsFile(storage));
+              try {
+                assertEquals("genesis starts with no role statistics page", 0,
+                    Files.size(roleFile.get()));
+              } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+              }
+            },
+            storage -> {
+            })) {
+      // No extra user writes after the barrier. Inspect the copy before any shutdown flush.
       youTrackDB.create(databaseName, DatabaseType.DISK);
       copyDirectory(directory.resolve(databaseName), directory.resolve(copyName));
+      assertTrue("the barrier must store the role statistics",
+          Files.size(directory.resolve(copyName).resolve(roleFile.get().getFileName())) > 0);
     }
 
     var originalHistograms = histogramFileSizes(directory.resolve(databaseName));
     var copiedHistograms = histogramFileSizes(directory.resolve(copyName));
-    assertFalse(
-        "genesis must create at least one index histogram file", originalHistograms.isEmpty());
-    for (var entry : originalHistograms.entrySet()) {
-      assertTrue(
-          "the barrier must leave written content in index histogram file " + entry.getKey(),
-          entry.getValue() > 0);
-    }
     assertEquals(
         "the copy must carry every index histogram file of the original",
         originalHistograms,
@@ -490,13 +497,6 @@ public class StorageBirthActivationTest {
     var crashName = "crashBeforeActivation";
     createBirthBoundaryCopy("beforeActivationSource", crashName, false);
 
-    var histograms = histogramFileSizes(directory.resolve(crashName));
-    assertFalse("the barrier must leave at least one index histogram file", histograms.isEmpty());
-    for (var entry : histograms.entrySet()) {
-      assertTrue(
-          "the barrier must leave written content in index histogram file " + entry.getKey(),
-          entry.getValue() > 0);
-    }
     assertInadmissibleAndDroppable(crashName);
   }
 
@@ -642,6 +642,11 @@ public class StorageBirthActivationTest {
         storage -> {
           try {
             copyDirectory(sourceDirectory, copyDirectory);
+            if (!beforeBarrier) {
+              var roleFile = copyDirectory.resolve(roleStatisticsFile(storage).getFileName());
+              assertTrue("the boundary copy must contain the role statistics",
+                  Files.size(roleFile) > 0);
+            }
           } catch (IOException failure) {
             throw new UncheckedIOException(failure);
           }
@@ -790,6 +795,18 @@ public class StorageBirthActivationTest {
           .map(path -> path.getFileName().toString())
           .filter(StorageBootstrapMetadata::isBootstrapArtifactName)
           .collect(Collectors.toCollection(TreeSet::new));
+    }
+  }
+
+  private static Path roleStatisticsFile(AbstractStorage storage) {
+    try {
+      var engine = (BTreeIndexEngine) storage.getIndexEngine(storage.loadIndexEngine("ORole.name"));
+      assertEquals(3, engine.getHistogramManager().getStatistics().totalCount());
+      var writes = storage.getWriteCache();
+      long id = writes.fileIdByName(engine.getHistogramManager().getFullName());
+      return ((DiskStorage) storage).getStoragePath().resolve(writes.nativeFileNameById(id));
+    } catch (Exception failure) {
+      throw new AssertionError("could not resolve the role statistics file", failure);
     }
   }
 

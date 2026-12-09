@@ -47,6 +47,7 @@ public final class AsyncFile implements File {
   private final ExecutorService executor;
   private final String dbName;
   private final boolean callFsync;
+  private final Runnable creationNotification;
 
   private final Counter dataFileFsyncCount;
   private final TimeRate diskReadMeter;
@@ -70,6 +71,15 @@ public final class AsyncFile implements File {
   public AsyncFile(
       final Path osFile, final int pageSize, boolean logFileDeletion, ExecutorService executor,
       String dbName, boolean callFsync) {
+    this(osFile, pageSize, logFileDeletion, executor, dbName, callFsync, () -> {
+    });
+  }
+
+  /** Notifies the observer after exclusive creation and before opening the file. */
+  public AsyncFile(
+      Path osFile, int pageSize, boolean logFileDeletion, ExecutorService executor,
+      String dbName, boolean callFsync, Runnable creationNotification) {
+    this.creationNotification = creationNotification;
     this.osFile = osFile;
     this.pageSize = pageSize;
     this.executor = executor;
@@ -96,6 +106,7 @@ public final class AsyncFile implements File {
       }
 
       Files.createFile(osFile);
+      creationNotification.run();
       doOpen();
       // Synchronize the new file before the cache publishes its name and ID.
       markForSynchronization();

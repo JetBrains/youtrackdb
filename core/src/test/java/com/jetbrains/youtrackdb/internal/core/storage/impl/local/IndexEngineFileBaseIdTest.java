@@ -154,11 +154,20 @@ public class IndexEngineFileBaseIdTest {
     }
   }
 
-  /** Immediate creation registers both page-free tree files and initializes statistics. */
+  /**
+   * Immediate creation registers both page-free tree files.
+   * It registers the statistics file without a page.
+   */
   @Test
   public void immediateCreationPersistsVersion5AndRegistersPageFreeTree() throws Exception {
-    var dbName = "indexImmediate5";
-    ytdb.create(dbName, DatabaseType.DISK, ADMIN, PWD, "admin");
+    for (var format : StorageFormat.values()) {
+      assertImmediateIndexCreation(format);
+    }
+  }
+
+  private void assertImmediateIndexCreation(StorageFormat format) throws Exception {
+    var dbName = "indexImmediate" + format.layoutVersion();
+    createIndexTestDatabase(dbName, format);
 
     try (var session = (DatabaseSessionEmbedded) ytdb.open(dbName, ADMIN, PWD)) {
       createIndexedClass(session, "Immediate");
@@ -167,15 +176,24 @@ public class IndexEngineFileBaseIdTest {
       assertTreePages(session.getStorage(), engineData, PageFileRole.INDEX_DATA,
           PageFileRole.INDEX_NULL_BUCKET, "");
       assertPageCount(session.getStorage(), engineData.getFileBaseId(),
-          PageFileRole.HISTOGRAM, "", ".ixs", 1);
+          PageFileRole.HISTOGRAM, "", ".ixs", 0);
     }
   }
 
-  /** Deferred creation registers both page-free trees and initializes statistics. */
+  /**
+   * Deferred creation registers both page-free trees.
+   * It registers the statistics file without a page.
+   */
   @Test
   public void deferredCreationPersistsVersion5AndRegistersPageFreeTrees() throws Exception {
-    var dbName = "indexDeferred5";
-    ytdb.create(dbName, DatabaseType.DISK, ADMIN, PWD, "admin");
+    for (var format : StorageFormat.values()) {
+      assertDeferredIndexCreation(format);
+    }
+  }
+
+  private void assertDeferredIndexCreation(StorageFormat format) throws Exception {
+    var dbName = "indexDeferred" + format.layoutVersion();
+    createIndexTestDatabase(dbName, format);
 
     try (var session = (DatabaseSessionEmbedded) ytdb.open(dbName, ADMIN, PWD)) {
       var cls = session.createClass("Deferred");
@@ -190,7 +208,13 @@ public class IndexEngineFileBaseIdTest {
       assertTreePages(session.getStorage(), engineData, PageFileRole.NULL_KEY_DATA,
           PageFileRole.NULL_KEY_NULL_BUCKET, AbstractStorage.NULL_TREE_SUFFIX);
       assertPageCount(session.getStorage(), engineData.getFileBaseId(),
-          PageFileRole.HISTOGRAM, "", ".ixs", 1);
+          PageFileRole.HISTOGRAM, "", ".ixs", 0);
+    }
+  }
+
+  private void createIndexTestDatabase(String dbName, StorageFormat format) throws Exception {
+    try (var selection = StorageBirthTestSupport.selectBirthFormat(ytdb, dbName, format)) {
+      ytdb.create(dbName, DatabaseType.DISK, ADMIN, PWD, "admin");
     }
   }
 
@@ -319,7 +343,7 @@ public class IndexEngineFileBaseIdTest {
 
   private static void assertPageCount(AbstractStorage storage, int baseId, PageFileRole role,
       String suffix, String extension, long expected) {
-    var fileName = storage.getStorageFormat() == StorageFormat.LAYOUT_30
+    var fileName = storage.getStorageFormat() != StorageFormat.LAYOUT_29
         ? PageFileNames.layout28(new PageFileIdentity(role, baseId))
         : AbstractStorage.indexEngineFileStem(baseId) + suffix + extension;
     var cache = storage.getWriteCache();
@@ -700,7 +724,7 @@ public class IndexEngineFileBaseIdTest {
   }
 
   /**
-   * Scenario: a database whose storage configuration carries unsupported layout 31 opens,
+   * Scenario: a database whose storage configuration carries unsupported layout 32 opens,
    * while the bootstrap authority record carries the supported version.
    *
    * <p>Expected outcome: the later layout check reports the named inconsistent-metadata result
@@ -710,7 +734,7 @@ public class IndexEngineFileBaseIdTest {
   @Test
   public void newerConfigurationLayoutIsRejectedAsDisagreement() throws Exception {
     final var dbName = "fbiGateNew";
-    createDbWithTamperedVersion(dbName, 31);
+    createDbWithTamperedVersion(dbName, 32);
 
     try {
       ytdb.open(dbName, ADMIN, PWD);
@@ -718,7 +742,7 @@ public class IndexEngineFileBaseIdTest {
     } catch (final Exception e) {
       assertLayoutVersionInconsistency(e);
       assertMessageChainContains(e, "The storage configuration reports storage layout version "
-          + 31);
+          + 32);
       assertMessageChainContains(e,
           "The bootstrap authority record reports storage layout version 29");
       assertMessageChainContains(e, "The stored storage layout versions disagree.");

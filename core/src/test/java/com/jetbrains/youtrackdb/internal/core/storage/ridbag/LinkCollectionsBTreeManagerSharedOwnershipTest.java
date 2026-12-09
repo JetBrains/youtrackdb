@@ -216,10 +216,10 @@ public class LinkCollectionsBTreeManagerSharedOwnershipTest {
   }
 
   // Reload discards partial loaded maps, creation captures and an earlier image's high counter.
-  // Both layouts restore only the counters persisted in trees found by their discovery rules.
+  // Each layout restores only the counters persisted in trees found by their discovery rules.
   @Test
   public void reloadDiscardsLeftoverStateAndRestoresPersistedCounter() throws Exception {
-    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30}) {
+    for (var format : StorageFormat.values()) {
       withStorage(format, session -> {
         var storage = session.getStorage();
         int collectionId = session.addCollection("reloadowner");

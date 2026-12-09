@@ -96,8 +96,10 @@ public class GenerationStampedYqlExecutionPlanCacheTest extends BaseMemoryIntern
     for (var sql : List.of(scan, indexed, nested)) {
       assertThat(plans.containsKey(sql)).as("resident plan for %s", sql).isTrue();
     }
+    // Shared lookup entries store a binder instead of a plan.
     var residentSteps = plans.values().stream()
         .map(YqlExecutionPlanCache.StampedPlan.class::cast)
+        .filter(entry -> entry.plan() != null)
         .flatMap(entry -> entry.plan().getSteps().stream()).toList();
     assertThat(residentSteps).anyMatch(step -> step instanceof FetchFromIndexStep indexStep
         && indexStep.getIndexName().equals("CacheVertex.id"));

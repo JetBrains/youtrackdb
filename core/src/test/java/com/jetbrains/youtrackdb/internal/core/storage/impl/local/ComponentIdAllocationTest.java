@@ -741,6 +741,21 @@ public class ComponentIdAllocationTest {
     }
   }
 
+  // Memory keeps positive aliases, so malformed reserved-prefix evidence reaches seeding itself.
+  // Seeding must reject it with the offending name without a disk reopen.
+  @Test
+  public void memorySeedRejectsMalformedPositiveLayout30Name() throws Exception {
+    create(StorageFormat.LAYOUT_30, DatabaseType.MEMORY);
+    try (var session = open()) {
+      var storage = session.getStorage();
+      var file = "ytdb-p28-index-9000-unknown.cbt";
+      storage.getWriteCache().addFile(file,
+          new PageFileIdentity(PageFileRole.INDEX_DATA, 9000).internalId());
+      assertTrue(storage.getWriteCache().files().containsKey(file));
+      assertStorageFailureNames(assertThrows(StorageException.class, () -> seed(storage)), file);
+    }
+  }
+
   // The hook also works in memory and an index name cannot raise collection or configuration ids.
   @Test
   public void memorySeedIsKindIsolatedAndNeverLowersLiveMarks() throws Exception {
@@ -915,6 +930,56 @@ public class ComponentIdAllocationTest {
     ytdb.close();
     ytdb = (YouTrackDBImpl) YourTracks.instance(directory);
     assertStorageFailureNames(assertThrows(DatabaseException.class, this::open), "oversized-entry");
+  }
+
+  // A clean layout 29 reopen seeds from the live legacy name, not the deleted maximum.
+  @Test
+  public void layout29ColdOpenSeedsFromLiveLegacyNameButIgnoresDeletedMaximum() throws Exception {
+    create(StorageFormat.LAYOUT_29, DatabaseType.DISK);
+    var deletedName = "ie_2147483647.cbt";
+    var liveName = "ie_33554432.cbt";
+    final int floor;
+    final int deletedInternalId;
+    final Path deletedPath;
+    try (var session = open()) {
+      var storage = session.getStorage();
+      var cls = session.getMetadata().getSchema().createClass("LegacyEvidence", 1);
+      cls.createProperty("value", PropertyType.STRING);
+      floor = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
+          op -> config(storage).getIndexEngineFileBaseIdFloor(op));
+      assertTrue(floor < 33_554_432);
+      assertTrue(storage.indexEngineFileBaseIdHwmForTesting() < 33_554_432);
+      var cache = storage.getWriteCache();
+      var fileId = cache.addFile(deletedName);
+      deletedInternalId = cache.internalFileId(fileId);
+      assertTrue(deletedInternalId > 0);
+      deletedPath = Path.of(directory, "counters", cache.nativeFileNameById(fileId));
+      storage.getReadCache().deleteFile(fileId, cache);
+      var liveId = cache.addFile(liveName);
+      assertTrue(Files.isRegularFile(deletedPath.resolveSibling(cache.nativeFileNameById(liveId))));
+    }
+    ytdb.close();
+    ytdb = (YouTrackDBImpl) YourTracks.instance(directory);
+    try (var session = open()) {
+      var storage = session.getStorage();
+      var cache = storage.getWriteCache();
+      assertEquals(29, storage.getStorageFormat().layoutVersion());
+      assertEquals(Integer.valueOf(-deletedInternalId), cache.registeredFileId(deletedName));
+      assertTrue(cache.deletedFiles().contains(deletedName));
+      assertFalse(cache.exists(deletedName));
+      assertFalse(Files.exists(deletedPath));
+      assertTrue(cache.files().containsKey(liveName));
+      assertEquals(33_554_432, storage.indexEngineFileBaseIdHwmForTesting());
+      var ops = storage.getAtomicOperationsManager();
+      assertEquals(floor, (int) ops.calculateInsideAtomicOperation(
+          op -> config(storage).getIndexEngineFileBaseIdFloor(op)));
+      session.getMetadata().getSchema().getClass("LegacyEvidence")
+          .createIndex("LegacyEvidence.value", SchemaClass.INDEX_TYPE.NOTUNIQUE, "value");
+      assertEquals(33_554_433, indexFileBaseId(storage, "LegacyEvidence.value"));
+      assertEquals(33_554_433, (int) ops.calculateInsideAtomicOperation(
+          op -> config(storage).getIndexEngineFileBaseIdFloor(op)));
+      assertTrue(cache.exists("ie_33554433.cbt"));
+    }
   }
 
   // Overflow-shaped names remain nonmatches in layout 29, even after a real cold reopen.

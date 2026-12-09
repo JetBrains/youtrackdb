@@ -129,6 +129,50 @@ public class EntityImplZeroCopyIntegrationTest {
     }
   }
 
+  @Test
+  public void scalarFrameReadChangeAndFallbackEachCheckOnce() {
+    var rid = createRecord("FrameChecks", "key", "before");
+    flushToReadCache(rid);
+    var db = org.mockito.Mockito.spy(session);
+    var checks = new int[1];
+    org.mockito.Mockito.doAnswer(call -> {
+      checks[0]++;
+      return call.callRealMethod();
+    }).when(db).checkCommitOutcomeListenerAccess();
+    var counts = new ArrayList<Integer>();
+    for (var mode : java.util.List.of("read", "change", "fallback")) {
+      db.begin();
+      try {
+        var entity = (EntityImpl) db.load(rid);
+        var frame = entity.getPageFrame();
+        assertNotNull(frame);
+        if (mode.equals("fallback")) {
+          frame.releaseExclusiveLock(frame.acquireExclusiveLock());
+        }
+        checks[0] = 0;
+        if (mode.equals("change")) {
+          entity.setProperty("key", "after");
+          counts.add(checks[0]);
+          assertEquals("after", entity.getProperty("key"));
+        } else {
+          assertEquals("before", entity.getProperty("key"));
+          counts.add(checks[0]);
+          if (mode.equals("read")) {
+            checks[0] = 0;
+            assertEquals("before", entity.getProperty("key"));
+            counts.add(checks[0]);
+          } else {
+            assertNull(entity.getPageFrame());
+          }
+        }
+      } finally {
+        db.rollback();
+      }
+    }
+    assertEquals("first read, later read, change, fallback", java.util.List.of(1, 1, 1, 1),
+        counts);
+  }
+
   // --- End-to-end zero-copy property access ---
 
   /**

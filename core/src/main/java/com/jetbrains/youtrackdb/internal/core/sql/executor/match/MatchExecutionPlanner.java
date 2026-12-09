@@ -577,6 +577,12 @@ public class MatchExecutionPlanner {
       if (!pattern.aliasToNode.containsKey(start.alias())) {
         throw new RuntimeRidStartPlanningException("Runtime RID start alias is not in the pattern");
       }
+      if (start.listLength() > 0 && (pattern.numOfEdges != 0 || inputs.hasChecks())) {
+        // The list shape uses a direct root and ordinary sorting. The ordered-edge planner
+        // treats a runtime slot as a singleton and detached checks can open another source.
+        throw new RuntimeRidStartPlanningException(
+            "Runtime RID list start requires an isolated alias without detached checks");
+      }
       if (!start.aliasClass().equals(inputs.aliasClasses().get(start.alias()))) {
         throw new RuntimeRidStartPlanningException(
             "Runtime RID start class differs from alias class");
@@ -7961,8 +7967,9 @@ public class MatchExecutionPlanner {
 
     Map<String, Long> result = new LinkedHashMap<>();
     for (var alias : allAliases) {
-      if (runtimeStarts.containsKey(alias)) {
-        result.put(alias, 1L);
+      var runtimeStart = runtimeStarts.get(alias);
+      if (runtimeStart != null) {
+        result.put(alias, Math.max(1L, runtimeStart.listLength()));
         continue;
       }
       var ridList = aliasPinnedRids.get(alias);
