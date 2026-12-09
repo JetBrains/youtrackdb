@@ -9,6 +9,7 @@ import com.jetbrains.youtrackdb.internal.DbTestBase;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.exception.IndexEngineReplacedException;
+import com.jetbrains.youtrackdb.internal.core.exception.InvalidIndexEngineIdException;
 import com.jetbrains.youtrackdb.internal.core.exception.StaleIndexEngineException;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
@@ -424,7 +425,7 @@ public class AbstractStorageCommitPrimitivesTest {
     }
   }
 
-  /** A stale engine identifier reloads without re-entering either held state-lock mode. */
+  /** A missing registration fails without dropping either held state-lock mode. */
   @Test(timeout = 30_000)
   public void staleIndexLockResolutionRetainsCallerStateLock() throws Exception {
     db.activateOnCurrentThread();
@@ -438,13 +439,15 @@ public class AbstractStorageCommitPrimitivesTest {
     db.begin();
     var operation = db.getActiveTransaction().getAtomicOperation();
 
+    var engines = indexEngines(storage);
+    var slot = index.engineSnapshot().engineReference().slot();
+    var engine = engines.get(slot);
     storage.stateLock.readLock().lock();
+    engines.set(slot, null);
     try {
-      IndexEngineTestSupport.setEngineIdentifier(index, Integer.MAX_VALUE);
-      var locked = index.acquireAtomicExclusiveLock(operation);
-      assertThat(index.getIndexId()).isNotEqualTo(Integer.MAX_VALUE);
-      assertThat(locked).isSameAs(storage.getIndexEngineWithStateLock(
-          index.engineSnapshot().engineIdentifier(), index.engineSnapshot().engineReference()));
+      assertThatThrownBy(() -> index.acquireAtomicExclusiveLock(operation))
+          .isExactlyInstanceOf(StaleIndexEngineException.class)
+          .hasCauseInstanceOf(InvalidIndexEngineIdException.class);
       assertThat(storage.stateLock.isReadLockedByCurrentThread()).isTrue();
       try (var executor = Executors.newSingleThreadExecutor()) {
         var writerEntered = executor.submit(() -> {
@@ -458,10 +461,11 @@ public class AbstractStorageCommitPrimitivesTest {
           }
         });
         assertThat(writerEntered.get(10, TimeUnit.SECONDS))
-            .as("stale-id reload must retain the outer state read lock")
+            .as("stale rejection must retain the outer state read lock")
             .isFalse();
       }
     } finally {
+      engines.set(slot, engine);
       storage.stateLock.readLock().unlock();
     }
 
@@ -469,16 +473,16 @@ public class AbstractStorageCommitPrimitivesTest {
     try {
       storage.enterCommitWindow();
       try {
-        IndexEngineTestSupport.setEngineIdentifier(index, Integer.MAX_VALUE);
-        var locked = index.acquireAtomicExclusiveLock(operation);
-        assertThat(index.getIndexId()).isNotEqualTo(Integer.MAX_VALUE);
-        assertThat(locked).isSameAs(storage.getIndexEngineWithStateLock(
-            index.engineSnapshot().engineIdentifier(), index.engineSnapshot().engineReference()));
+        engines.set(slot, null);
+        assertThatThrownBy(() -> index.acquireAtomicExclusiveLock(operation))
+            .isExactlyInstanceOf(StaleIndexEngineException.class)
+            .hasCauseInstanceOf(InvalidIndexEngineIdException.class);
         assertThat(storage.stateLock.isWriteLockedByCurrentThread()).isTrue();
       } finally {
         storage.exitCommitWindow();
       }
     } finally {
+      engines.set(slot, engine);
       storage.stateLock.writeLock().unlock();
       db.rollback();
     }
@@ -1244,6 +1248,119 @@ public class AbstractStorageCommitPrimitivesTest {
           .hasMessageContaining("Multiple registered index engines");
     } finally {
       engines.remove(engines.size() - 1);
+    }
+  }
+
+  /** The fresh-work scan returns the packed identifier and reference in all three lock modes. */
+  @Test
+  public void freshWorkLookupFindsOwnerWithAcquiredOrCallerHeldStateProtection() throws Exception {
+    var cls = db.createVertexClass("FreshWorkOwner");
+    cls.createProperty("value", PropertyType.STRING);
+    var indexName = "FreshWorkOwner.value";
+    cls.createIndex(indexName, SchemaClass.INDEX_TYPE.UNIQUE, "value");
+
+    var storage = (AbstractStorage) db.getStorage();
+    var owner = db.getSharedContext().getIndexManager().getIndex(indexName).getIdentity();
+    var original = findEngineByName(storage, indexName);
+    var expected = new AbstractStorage.ResolvedIndexEngine(externalIdOf(original),
+        original.getEngineReference());
+    var engines = indexEngines(storage);
+    var probe = Mockito.spy(original);
+    Mockito.doAnswer(invocation -> {
+      assertThat(storage.callerOwnsStateProtection()).isTrue();
+      return invocation.callRealMethod();
+    }).when(probe).getEngineReference();
+
+    engines.set(original.getId(), probe);
+    try {
+      assertThat(storage.callerOwnsStateProtection()).isFalse();
+      assertThat(storage.findIndexEngineForFreshWork(owner)).isEqualTo(expected);
+      assertThat(storage.callerOwnsStateProtection()).isFalse();
+
+      storage.stateLock.readLock().lock();
+      try {
+        assertThat(
+            withoutStateReadAcquire(storage, () -> storage.findIndexEngineForFreshWork(owner)))
+            .isEqualTo(expected);
+        assertThat(storage.stateLock.isReadLockedByCurrentThread()).isTrue();
+      } finally {
+        storage.stateLock.readLock().unlock();
+      }
+
+      storage.stateLock.writeLock().lock();
+      try {
+        storage.enterCommitWindow();
+        try {
+          assertThat(
+              withoutStateReadAcquire(storage, () -> storage.findIndexEngineForFreshWork(owner)))
+              .isEqualTo(expected);
+          assertThat(storage.stateLock.isWriteLockedByCurrentThread()).isTrue();
+        } finally {
+          storage.exitCommitWindow();
+        }
+      } finally {
+        storage.stateLock.writeLock().unlock();
+      }
+    } finally {
+      engines.set(original.getId(), original);
+    }
+  }
+
+  @Test
+  public void freshWorkLookupReturnsNoResultForMissingOwnerWithoutStoragePoisoning() {
+    var storage = (AbstractStorage) db.getStorage();
+
+    assertThat(storage.findIndexEngineForFreshWork(new RecordId(91, 17))).isNull();
+    assertThat(storage.callerOwnsStateProtection()).isFalse();
+    assertThat(storage.getStatus().name()).isEqualTo("OPEN");
+  }
+
+  @Test
+  public void freshWorkLookupReturnsNoResultForAmbiguousOwnerWithoutStoragePoisoning()
+      throws Exception {
+    var cls = db.createVertexClass("FreshWorkDuplicate");
+    cls.createProperty("value", PropertyType.STRING);
+    var indexName = "FreshWorkDuplicate.value";
+    cls.createIndex(indexName, SchemaClass.INDEX_TYPE.UNIQUE, "value");
+
+    var storage = (AbstractStorage) db.getStorage();
+    var owner = db.getSharedContext().getIndexManager().getIndex(indexName).getIdentity();
+    var original = (BTreeSingleValueIndexEngine) findEngineByName(storage, indexName);
+    var engines = indexEngines(storage);
+    var duplicate = new BTreeSingleValueIndexEngine(
+        engines.size(), original.getFileBaseId() + 10_000, "fresh-work-duplicate", storage, 4);
+    duplicate.getEngineReference().bindOwner(owner);
+
+    engines.add(duplicate);
+    try {
+      assertThat(storage.findIndexEngineForFreshWork(owner)).isNull();
+      assertThat(storage.callerOwnsStateProtection()).isFalse();
+      assertThat(storage.getStatus().name()).isEqualTo("OPEN");
+    } finally {
+      engines.removeLast();
+    }
+
+    assertThat(storage.findIndexEngineForFreshWork(owner))
+        .isEqualTo(new AbstractStorage.ResolvedIndexEngine(externalIdOf(original),
+            original.getEngineReference()));
+  }
+
+  @Test
+  public void freshWorkLookupPropagatesUnexpectedScanFailureAndReleasesReadLock() throws Exception {
+    var storage = (AbstractStorage) db.getStorage();
+    var engines = indexEngines(storage);
+    var failure = new IllegalStateException("unexpected owner scan failure");
+    var engine = Mockito.mock(BaseIndexEngine.class);
+    Mockito.when(engine.getEngineReference()).thenThrow(failure);
+
+    engines.add(engine);
+    try {
+      assertThatThrownBy(() -> storage.findIndexEngineForFreshWork(new RecordId(91, 17)))
+          .isSameAs(failure);
+      assertThat(storage.callerOwnsStateProtection()).isFalse();
+      assertThat(storage.getStatus().name()).isEqualTo("OPEN");
+    } finally {
+      engines.removeLast();
     }
   }
 

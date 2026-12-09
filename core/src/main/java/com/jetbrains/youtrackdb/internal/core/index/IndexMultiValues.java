@@ -158,6 +158,13 @@ public abstract class IndexMultiValues extends IndexAbstract {
   @Override
   public IndexMultiValues put(FrontendTransaction transaction, Object key,
       final Identifiable singleValue) {
+    refreshForFreshWork(transaction);
+    stagePut(transaction, key, singleValue);
+    return this;
+  }
+
+  @Override
+  public void stagePut(FrontendTransaction transaction, Object key, Identifiable singleValue) {
     final var rid = (RecordIdInternal) singleValue.getIdentity();
 
     if (!rid.isValidPosition()) {
@@ -169,9 +176,8 @@ public abstract class IndexMultiValues extends IndexAbstract {
 
     key = getCollatingValue(key);
 
-    transaction.addIndexEntry(
+    transaction.stageIndexEntry(
         this, super.getName(), FrontendTransactionIndexChanges.OPERATION.PUT, key, singleValue);
-    return this;
   }
 
   @Override

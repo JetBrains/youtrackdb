@@ -600,7 +600,10 @@ public abstract class IndexAbstract implements Index {
   }
 
   private IndexHandleState resolveOwnedEngine(boolean stateLockHeld) {
-    final var expected = state();
+    return resolveOwnedEngine(state(), stateLockHeld);
+  }
+
+  private IndexHandleState resolveOwnedEngine(IndexHandleState expected, boolean stateLockHeld) {
     final var descriptorIdentity = expected.descriptorIdentity();
     if (descriptorIdentity == null || !descriptorIdentity.isPersistent()) {
       throw new StaleIndexEngineException(
@@ -622,9 +625,14 @@ public abstract class IndexAbstract implements Index {
       throw stale;
     }
 
+    return publishResolvedEngine(expected, resolved);
+  }
+
+  private IndexHandleState publishResolvedEngine(IndexHandleState expected,
+      AbstractStorage.ResolvedIndexEngine resolved) {
     final var latest = state();
     final var replacement = new IndexHandleState(
-        resolved.engineIdentifier(), resolved.engineReference(), descriptorIdentity,
+        resolved.engineIdentifier(), resolved.engineReference(), expected.descriptorIdentity(),
         latest.lifecycleCell());
     if (handleState.compareAndSet(expected, replacement)) {
       return replacement;
@@ -716,30 +724,29 @@ public abstract class IndexAbstract implements Index {
     throw new AssertionError("Unreachable index engine retry state");
   }
 
-  private <T> T withOwnedEngineAndStateLock(StateOperation<T> operation) {
-    assert storage.callerOwnsStateProtection();
-    var current = state();
-    for (var attempt = 0; attempt < 3; attempt++) {
-      if (!current.hasEngine()) {
-        if (isNeverBuilt(current)) {
-          throw new StaleIndexEngineException(
-              storage.getName(), "Index '" + getName() + "' has not built its engine yet");
-        }
-      }
-      try {
-        return operation.apply(current);
-      } catch (InvalidIndexEngineIdException exception) {
-        if (attempt == 2) {
-          throw staleAfterOwnerRecovery(current);
-        }
-        final var resolved = resolveOwnedEngineWithStateLock();
-        if (resolved == current) {
-          throw staleAfterOwnerRecovery(current);
-        }
-        current = resolved;
-      }
+  @Override
+  public final void refreshForFreshWork(FrontendTransaction transaction) {
+    // Do not refresh a handle after this transaction has staged work for its name.
+    if (transaction.getIndexChanges(getName()) != null) {
+      return;
     }
-    throw new AssertionError("Unreachable index engine retry state");
+    final var current = state();
+    final var reference = current.engineReference();
+    if (reference == null || !current.isDurablyIdentified()
+        || !current.descriptorIdentity().equals(reference.ownerDescriptorIdentity())) {
+      return;
+    }
+    try {
+      storage.getIndexEngine(current.engineIdentifier(), reference);
+    } catch (InvalidIndexEngineIdException exception) {
+      // Use the checked descriptor even if another thread has since published a new state.
+      final var resolved = storage.findIndexEngineForFreshWork(current.descriptorIdentity());
+      if (resolved == null) {
+        // Commit rejects a stale handle only if this transaction stages work for it.
+        return;
+      }
+      publishResolvedEngine(current, resolved);
+    }
   }
 
   private void publishEngine(int engineIdentifier) {
@@ -1253,17 +1260,19 @@ public abstract class IndexAbstract implements Index {
 
   @Override
   public boolean remove(FrontendTransaction transaction, Object key, final Identifiable rid) {
-    key = getCollatingValue(key);
-    transaction.addIndexEntry(this, getName(), OPERATION.REMOVE, key, rid);
+    refreshForFreshWork(transaction);
+    stageRemove(transaction, key, rid);
     return true;
   }
 
   @Override
   public boolean remove(FrontendTransaction transaction, Object key) {
-    key = getCollatingValue(key);
+    return remove(transaction, key, null);
+  }
 
-    transaction.addIndexEntry(this, getName(), OPERATION.REMOVE, key, null);
-    return true;
+  @Override
+  public final void stageRemove(FrontendTransaction transaction, Object key, Identifiable rid) {
+    transaction.stageIndexEntry(this, getName(), OPERATION.REMOVE, getCollatingValue(key), rid);
   }
 
   @Override
@@ -1394,7 +1403,7 @@ public abstract class IndexAbstract implements Index {
 
           for (var i = 0; i < batchSize && indexIterator.hasNext(); i++) {
             indexEntry = indexIterator.next();
-            remove(deletionTx, indexEntry.first(), indexEntry.second());
+            stageRemove(deletionTx, indexEntry.first(), indexEntry.second());
           }
 
           if (indexIterator.hasNext()) {
@@ -1414,7 +1423,7 @@ public abstract class IndexAbstract implements Index {
             RawPair<Object, RID> indexEntry = null;
             for (var i = 0; i < batchSize && indexIterator.hasNext(); i++) {
               indexEntry = indexIterator.next();
-              remove(deletionTx, indexEntry.first(), indexEntry.second());
+              stageRemove(deletionTx, indexEntry.first(), indexEntry.second());
             }
 
             if (indexIterator.hasNext()) {
@@ -1760,9 +1769,21 @@ public abstract class IndexAbstract implements Index {
   @Override
   public BaseIndexEngine acquireAtomicExclusiveLock(AtomicOperation atomicOperation) {
     assert storage.callerOwnsStateProtection();
-    final var engine = withOwnedEngineAndStateLock(current -> storage
-        .getIndexEngineWithStateLock(current.engineIdentifier(), current.engineReference()));
-    assert storage.callerOwnsStateProtection();
+    final var current = state();
+    final BaseIndexEngine engine;
+    try {
+      if (current.engineReference() == null) {
+        throw new InvalidIndexEngineIdException("The handle has no engine reference");
+      }
+      engine = storage.getIndexEngineWithStateLock(
+          current.engineIdentifier(), current.engineReference());
+    } catch (InvalidIndexEngineIdException exception) {
+      final var stale = new StaleIndexEngineException(storage.getName(),
+          "Cannot lock stale engine for index '" + getName() + "' and descriptor "
+              + current.descriptorIdentity());
+      stale.initCause(exception);
+      throw stale;
+    }
     engine.acquireAtomicExclusiveLock(atomicOperation);
     return engine;
   }

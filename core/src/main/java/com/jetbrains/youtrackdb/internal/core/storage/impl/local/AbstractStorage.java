@@ -5565,6 +5565,36 @@ public abstract class AbstractStorage
               + " window");
     }
 
+    return scanIndexEngineOwnerWithStateLock(descriptorIdentity, true);
+  }
+
+  /**
+   * Looks up an engine for fresh work. Returns null if no engine or more than one engine has the
+   * requested owner.
+   */
+  @Nullable public ResolvedIndexEngine findIndexEngineForFreshWork(final RID descriptorIdentity) {
+    try {
+      if (isCommitWindowActive() || stateLock.isReadLockedByCurrentThread()) {
+        return scanIndexEngineOwnerWithStateLock(descriptorIdentity, false);
+      }
+
+      stateLock.readLock().lock();
+      try {
+        return scanIndexEngineOwnerWithStateLock(descriptorIdentity, false);
+      } finally {
+        stateLock.readLock().unlock();
+      }
+    } catch (final RuntimeException exception) {
+      throw logAndPrepareForRethrow(exception);
+    } catch (final Error error) {
+      throw logAndPrepareForRethrow(error, false);
+    } catch (final Throwable throwable) {
+      throw logAndPrepareForRethrow(throwable, false);
+    }
+  }
+
+  @Nullable private ResolvedIndexEngine scanIndexEngineOwnerWithStateLock(
+      final RID descriptorIdentity, final boolean requireUniqueOwner) {
     checkOpennessAndMigration();
     int resolvedIdentifier = -1;
     for (var slot = 0; slot < indexEngines.size(); slot++) {
@@ -5582,6 +5612,9 @@ public abstract class AbstractStorage
 
       if (descriptorIdentity.equals(reference.ownerDescriptorIdentity())) {
         if (resolvedIdentifier >= 0) {
+          if (!requireUniqueOwner) {
+            return null;
+          }
           throw new StorageException(
               name,
               "Multiple registered index engines are owned by descriptor "
@@ -5592,6 +5625,9 @@ public abstract class AbstractStorage
     }
 
     if (resolvedIdentifier < 0) {
+      if (!requireUniqueOwner) {
+        return null;
+      }
       throw new StaleIndexEngineException(
           name,
           "Cannot resolve index engine for descriptor " + descriptorIdentity

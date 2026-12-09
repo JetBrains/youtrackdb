@@ -7,14 +7,20 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.spy;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.api.exception.HighLevelException;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
 import com.jetbrains.youtrackdb.internal.common.concur.NeedRetryException;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.DBRecord;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RecordHookAbstract;
+import com.jetbrains.youtrackdb.internal.core.exception.IndexEngineReplacedException;
 import com.jetbrains.youtrackdb.internal.core.exception.StaleIndexEngineException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.index.ClassIndexManager;
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
 import com.jetbrains.youtrackdb.internal.core.index.IndexAbstract;
 import com.jetbrains.youtrackdb.internal.core.index.engine.BaseIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.engine.IndexEngineReference;
@@ -24,6 +30,7 @@ import com.jetbrains.youtrackdb.internal.core.index.engine.V1IndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexLifecycleCell;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.RawBuffer;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionIndexChanges.OPERATION;
 import java.lang.reflect.InvocationTargetException;
@@ -68,11 +75,15 @@ public class IndexCommitValidationTest {
   }
 
   private void indexes(SchemaClass.INDEX_TYPE type) {
+    indexes(type, type);
+  }
+
+  private void indexes(SchemaClass.INDEX_TYPE typeA, SchemaClass.INDEX_TYPE typeB) {
     var cls = db.createClass("Writer");
     cls.createProperty("a", PropertyType.STRING);
     cls.createProperty("b", PropertyType.STRING);
-    cls.createIndex("A", type, "a");
-    cls.createIndex("B", type, "b");
+    cls.createIndex("A", typeA, "a");
+    cls.createIndex("B", typeB, "b");
     a = (IndexAbstract) db.getSharedContext().getIndexManager().getIndex("A");
     b = (IndexAbstract) db.getSharedContext().getIndexManager().getIndex("B");
   }
@@ -112,16 +123,16 @@ public class IndexCommitValidationTest {
     var first = new RecordId(7, 10);
     var second = new RecordId(7, 11);
     db.begin();
-    stage(a, OPERATION.PUT, "shared", first);
-    stage(a, OPERATION.PUT, "shared", second);
-    stage(a, OPERATION.REMOVE, "new", first);
-    stage(a, OPERATION.REMOVE, null, first);
+    stageWithRefresh(a, OPERATION.PUT, "shared", first);
+    stageWithRefresh(a, OPERATION.PUT, "shared", second);
+    stageWithRefresh(a, OPERATION.REMOVE, "new", first);
+    stageWithRefresh(a, OPERATION.REMOVE, null, first);
     db.commit();
     assertThat(rids(a, "shared")).containsExactlyInAnyOrder(first, second);
     assertThat(rids(a, "new")).isEmpty();
     assertThat(rids(a, null)).isEmpty();
     db.begin();
-    stage(a, OPERATION.REMOVE, "shared", first);
+    stageWithRefresh(a, OPERATION.REMOVE, "shared", first);
     db.commit();
     assertThat(rids(a, "shared")).containsExactly(second);
   }
@@ -130,18 +141,18 @@ public class IndexCommitValidationTest {
     indexes(type);
     var first = new RecordId(7, 10);
     db.begin();
-    stage(a, OPERATION.PUT, "old", first);
-    stage(a, OPERATION.PUT, null, first);
-    stage(b, OPERATION.PUT, "neighbor", first);
-    stage(b, OPERATION.PUT, null, first);
+    stageWithRefresh(a, OPERATION.PUT, "old", first);
+    stageWithRefresh(a, OPERATION.PUT, null, first);
+    stageWithRefresh(b, OPERATION.PUT, "neighbor", first);
+    stageWithRefresh(b, OPERATION.PUT, null, first);
     db.commit();
     var reference = a.engineSnapshot().engineReference();
     assertThat(reference.slot()).isGreaterThan(0);
     assertThat(reference.apiVersion()).isEqualTo(1);
     db.begin();
-    stage(a, OPERATION.CLEAR, null, null);
-    stage(a, OPERATION.PUT, "new", first);
-    stage(a, OPERATION.PUT, null, first);
+    stageWithRefresh(a, OPERATION.CLEAR, null, null);
+    stageWithRefresh(a, OPERATION.PUT, "new", first);
+    stageWithRefresh(a, OPERATION.PUT, null, first);
     db.commit();
     assertThat(rids(a, "old")).isEmpty();
     assertThat(rids(a, "new")).containsExactly(first);
@@ -149,18 +160,18 @@ public class IndexCommitValidationTest {
     assertThat(rids(b, "neighbor")).containsExactly(first);
     assertThat(rids(b, null)).containsExactly(first);
     db.begin();
-    stage(a, OPERATION.REMOVE, "new", null);
+    stageWithRefresh(a, OPERATION.REMOVE, "new", null);
     if (type == SchemaClass.INDEX_TYPE.NOTUNIQUE) {
       // Key-only removal is not a multi-value operation. Use the RID-specific path instead.
       db.rollback();
       db.begin();
-      stage(a, OPERATION.REMOVE, "new", first);
+      stageWithRefresh(a, OPERATION.REMOVE, "new", first);
     }
     db.commit();
     assertThat(rids(a, "new")).isEmpty();
   }
 
-  /** After lock-time recovery, B becomes stale again. Admission preserves A and reader history. */
+  /** B becomes stale after locking. Admission preserves A and reader history. */
   @Test
   public void staleSecondIndexRejectsBeforeFirstClearAndRollsBackRecords() throws Exception {
     indexes(SchemaClass.INDEX_TYPE.UNIQUE);
@@ -187,18 +198,16 @@ public class IndexCommitValidationTest {
       reference.bindOwner(b.getIdentity());
       Mockito.doReturn(reference).when(replacement).getEngineReference();
       db.begin();
-      stage(a, OPERATION.CLEAR, null, null);
+      stageWithRefresh(a, OPERATION.CLEAR, null, null);
       var row = db.getActiveTransaction().loadEntity(rid);
       row.setProperty("b", "rejected-write");
-      // Selection must recover this carrier before the boundary makes its new binding stale.
-      publish(b, Integer.MAX_VALUE, null, b.getIdentity());
       txBoundary(() -> {
         assertThat(b.engineSnapshot().engineReference()).isSameAs(originalReference);
         engines.set(slot, replacement);
       });
-      assertThatThrownBy(db::commit).isExactlyInstanceOf(StaleIndexEngineException.class)
-          .isInstanceOf(NeedRetryException.class);
       try {
+        assertThatThrownBy(db::commit).isExactlyInstanceOf(StaleIndexEngineException.class)
+            .isInstanceOf(NeedRetryException.class);
         assertThat(snapshotMap("sharedIndexesSnapshot")).containsAllEntriesOf(history);
         assertThat(snapshotMap("indexesSnapshotVisibilityIndex")).containsAllEntriesOf(visibility);
         assertThat(db.getTransactionInternal().isActive()).isFalse();
@@ -229,31 +238,458 @@ public class IndexCommitValidationTest {
     assertThat(storage.getStatus().name()).isEqualTo("OPEN");
   }
 
-  /** A missing engine fails retryably after owner lookup, without publication or CLEAR. */
   @Test
-  public void missingEngineAtLockSelectionFailsRetryablyAfterOwnerLookup() throws Exception {
+  public void plainCommitRejectsStaleSelectionWithoutResolvingAvailableOwnerOrReplaying()
+      throws Exception {
     indexes(SchemaClass.INDEX_TYPE.UNIQUE);
-    var engines = engines();
-    var oldCarrier = carrier(a).get();
-    var slot = a.engineSnapshot().engineReference().slot();
-    var original = engines.get(slot);
-    var recovering = spy(a);
+    var guarded = withoutOwnerRecovery(a);
+    var observedStorage = spy(storage);
+    // Observe direct storage calls as well as calls through the index recovery helper.
+    var storageField = IndexAbstract.class.getDeclaredField("storage");
+    storageField.setAccessible(true);
+    storageField.set(guarded, observedStorage);
+    var snapshot = a.engineSnapshot();
+    var rid = db.computeInTx(tx -> {
+      var row = tx.newEntity("Writer");
+      row.setProperty("a", "old");
+      return row.getIdentity();
+    });
     db.begin();
-    stage(recovering, OPERATION.CLEAR, null, null);
-    engines.set(slot, null);
-    try {
-      assertThatThrownBy(db::commit).isExactlyInstanceOf(StaleIndexEngineException.class)
-          .isInstanceOf(NeedRetryException.class)
-          .hasCauseInstanceOf(StaleIndexEngineException.class);
-      assertThat(carrier(a).get()).isSameAs(oldCarrier);
-      assertThat(Mockito.mockingDetails(recovering).getInvocations()).anyMatch(
-          invocation -> invocation.getMethod().getName().equals("resolveOwnedEngineWithStateLock"));
-    } finally {
-      engines.set(slot, original);
-    }
+    stageWithRefresh(guarded, OPERATION.CLEAR, null, null);
+    db.getActiveTransaction().loadEntity(rid).setProperty("a", "rejected");
+    makeReferenceStale(a, a.getIdentity());
+    var staleCarrier = carrier(a).get();
+    assertThat(storage.resolveIndexEngineByOwner(a.getIdentity()).engineReference())
+        .isSameAs(snapshot.engineReference());
+
+    assertThatThrownBy(db::commit).isExactlyInstanceOf(StaleIndexEngineException.class)
+        .isInstanceOf(NeedRetryException.class)
+        .hasCauseInstanceOf(IndexEngineReplacedException.class)
+        .satisfies(error -> assertThat(((StaleIndexEngineException) error).getDbName())
+            .isEqualTo(dbName));
+    assertThat(carrier(a).get()).isSameAs(staleCarrier);
+    assertNoOwnerRecovery(guarded);
+    Mockito.verify(observedStorage, Mockito.never()).resolveIndexEngineByOwner(any());
+    Mockito.verify(observedStorage, Mockito.never()).resolveIndexEngineByOwnerWithStateLock(any());
+    Mockito.verify(observedStorage, Mockito.never()).findIndexEngineForFreshWork(any());
+    assertThat(db.getTransactionInternal().isActive()).isFalse();
     assertThat(storage.getStatus().name()).isEqualTo("OPEN");
-    db.executeInTx(tx -> tx.newEntity("Writer").setProperty("a", "later"));
-    assertThat(rids(a, "later")).hasSize(1);
+
+    db.executeInTx(tx -> {
+      var row = tx.loadEntity(rid);
+      assertThat(row.<String>getProperty("a")).isEqualTo("old");
+      row.setProperty("a", "later");
+    });
+    assertThat(rids(a, "old")).isEmpty();
+    assertThat(rids(a, "rejected")).isEmpty();
+    assertThat(rids(a, "later")).containsExactly(rid);
+  }
+
+  @Test
+  public void recordCreateUpdateAndDeleteRefreshBeforeDerivingIndexWork() {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE);
+    var reference = a.engineSnapshot().engineReference();
+    makeReferenceStale(a, a.getIdentity());
+    var rid = db.computeInTx(tx -> {
+      var row = tx.newEntity("Writer");
+      row.setProperty("a", "old");
+      return row.getIdentity();
+    });
+    assertThat(a.engineSnapshot().engineReference()).isSameAs(reference);
+    makeReferenceStale(a, a.getIdentity());
+    db.executeInTx(tx -> tx.loadEntity(rid).setProperty("a", "new"));
+    assertThat(rids(a, "old")).isEmpty();
+    assertThat(rids(a, "new")).containsExactly(rid);
+    makeReferenceStale(a, a.getIdentity());
+    db.executeInTx(tx -> tx.loadEntity(rid).delete());
+    assertThat(a.engineSnapshot().engineReference()).isSameAs(reference);
+    assertThat(rids(a, "new")).isEmpty();
+  }
+
+  @Test
+  public void staleCompositeIndexRefreshesDuringRecordUpdate() {
+    var cls = db.createClass("Writer");
+    cls.createProperty("a", PropertyType.STRING);
+    cls.createProperty("b", PropertyType.STRING);
+    cls.createIndex("A", SchemaClass.INDEX_TYPE.UNIQUE, "a", "b");
+    a = (IndexAbstract) db.getSharedContext().getIndexManager().getIndex("A");
+    var reference = a.engineSnapshot().engineReference();
+    var rid = db.computeInTx(tx -> {
+      var row = tx.newEntity("Writer");
+      row.setProperty("a", "old");
+      row.setProperty("b", "same");
+      return row.getIdentity();
+    });
+
+    makeReferenceStale(a, a.getIdentity());
+    db.executeInTx(tx -> tx.loadEntity(rid).setProperty("a", "new"));
+
+    assertThat(a.engineSnapshot().engineReference()).isSameAs(reference);
+    assertThat(rids(a, new CompositeKey("old", "same"))).isEmpty();
+    assertThat(rids(a, new CompositeKey("new", "same"))).containsExactly(rid);
+  }
+
+  @Test
+  public void recordCreateWithValidReferenceSkipsAmbiguousOwnerLookup() throws Exception {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE);
+    var reference = a.engineSnapshot().engineReference();
+    var engines = engines();
+    var duplicate = spy(engines.get(reference.slot()));
+    // An owner scan would consult this second registration and find the same owner twice.
+    engines.add(duplicate);
+    RID rid;
+    try {
+      rid = db.computeInTx(tx -> {
+        var row = tx.newEntity("Writer");
+        row.setProperty("a", "created");
+        return row.getIdentity();
+      });
+      Mockito.verify(duplicate, Mockito.never()).getEngineReference();
+    } finally {
+      engines.removeLast();
+    }
+    assertThat(a.engineSnapshot().engineReference()).isSameAs(reference);
+    assertThat(rids(a, "created")).containsExactly(rid);
+  }
+
+  @Test
+  public void explicitPutWithValidReferenceSkipsAmbiguousOwnerLookup() throws Exception {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE, SchemaClass.INDEX_TYPE.NOTUNIQUE);
+    var rid = new RecordId(7, 21);
+    var reference = a.engineSnapshot().engineReference();
+    var valid = carrier(a).get();
+    var engines = engines();
+    // A valid reference check must succeed even when an owner lookup would be ambiguous.
+    engines.add(engines.get(reference.slot()));
+    db.begin();
+    try {
+      a.put(db.getActiveTransaction(), "key", rid);
+    } finally {
+      engines.removeLast();
+    }
+    assertThat(carrier(a).get()).isSameAs(valid);
+    db.rollback();
+  }
+
+  @Test
+  public void explicitClearDoesNotRefreshAfterPutHasStagedWork() {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE);
+    db.begin();
+    a.put(db.getActiveTransaction(), "key", new RecordId(7, 21));
+    makeReferenceStale(a, a.getIdentity());
+    var stale = carrier(a).get();
+    stageWithRefresh(a, OPERATION.CLEAR, null, null);
+    assertThat(carrier(a).get()).isSameAs(stale);
+    db.rollback();
+  }
+
+  @Test
+  public void freshExplicitPutRefreshes() {
+    assertExplicitOperationRefreshes(OPERATION.PUT);
+  }
+
+  @Test
+  public void freshExplicitRemoveRefreshes() {
+    assertExplicitOperationRefreshes(OPERATION.REMOVE);
+  }
+
+  @Test
+  public void freshExplicitClearRefreshes() {
+    assertExplicitOperationRefreshes(OPERATION.CLEAR);
+  }
+
+  private void assertExplicitOperationRefreshes(OPERATION operation) {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE, SchemaClass.INDEX_TYPE.NOTUNIQUE);
+    var rid = new RecordId(7, 21);
+    for (var index : List.of(a, b)) {
+      var expected = index.engineSnapshot().engineReference();
+      makeReferenceStale(index, index.getIdentity());
+      db.begin();
+      var tx = db.getActiveTransaction();
+      switch (operation) {
+        case PUT -> index.put(tx, "key", rid);
+        case REMOVE -> index.remove(tx, "key", rid);
+        case CLEAR -> stageWithRefresh(index, operation, null, null);
+      }
+      assertThat(index.engineSnapshot().engineReference()).isSameAs(expected);
+      db.rollback();
+    }
+  }
+
+  @Test
+  public void explicitClearCannotAdoptSameNameEngineOwnedByAnotherDescriptor() {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE);
+    var valid = carrier(a).get();
+    var rid = new RecordId(7, 21);
+    db.executeInTx(tx -> stageWithRefresh(a, OPERATION.PUT, "preserved", rid));
+    makeReferenceStale(a, new RecordId(9, 99));
+    var stale = carrier(a).get();
+    try {
+      db.begin();
+      stageWithRefresh(a, OPERATION.CLEAR, null, null);
+      assertThat(carrier(a).get()).isSameAs(stale);
+      assertThatThrownBy(db::commit).isExactlyInstanceOf(StaleIndexEngineException.class)
+          .hasCauseInstanceOf(IndexEngineReplacedException.class);
+      assertThat(carrier(a).get()).isSameAs(stale);
+    } finally {
+      carrier(a).set(valid);
+    }
+    assertThat(rids(a, "preserved")).containsExactly(rid);
+  }
+
+  @Test
+  public void deferredAndUnattachedHandlesSkipRefresh() {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE);
+    var rid = db.computeInTx(tx -> {
+      var row = tx.newEntity("Writer");
+      row.setProperty("a", "key");
+      return row.getIdentity();
+    });
+    var snapshot = a.engineSnapshot();
+    var owner = a.getIdentity();
+    var valid = carrier(a).get();
+    for (var id : List.of(-1, snapshot.engineIdentifier())) {
+      var unattached = id < 0 ? null : new IndexEngineReference(snapshot.engineReference().slot(),
+          snapshot.engineReference().apiVersion(), snapshot.engineReference().generation() + 1);
+      publish(a, id, unattached, id < 0 ? null : owner);
+      var state = carrier(a).get();
+      db.begin();
+      var tx = db.getActiveTransaction();
+      a.put(tx, "key", rid);
+      assertThat(carrier(a).get()).isSameAs(state);
+      db.rollback();
+      db.begin();
+      var recordTx = db.getActiveTransaction();
+      ClassIndexManager.checkIndexesAfterCreate((EntityImpl) recordTx.loadEntity(rid), recordTx);
+      assertThat(carrier(a).get()).isSameAs(state);
+      db.rollback();
+    }
+    carrier(a).set(valid);
+  }
+
+  @Test
+  public void rebuildPutStagingDoesNotRefresh() {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE);
+    var rid = db.computeInTx(tx -> {
+      var row = tx.newEntity("Writer");
+      row.setProperty("a", "key");
+      return row.getIdentity();
+    });
+    makeReferenceStale(a, a.getIdentity());
+    var stale = carrier(a).get();
+    db.begin();
+    var tx = db.getActiveTransaction();
+    ClassIndexManager.reIndex(tx, (EntityImpl) tx.loadEntity(rid), a);
+    assertThat(tx.getIndexChanges("A")).isNotNull();
+    assertThat(carrier(a).get()).isSameAs(stale);
+    assertThatThrownBy(db::commit).isExactlyInstanceOf(StaleIndexEngineException.class)
+        .hasCauseInstanceOf(IndexEngineReplacedException.class);
+  }
+
+  @Test
+  public void populatedRebuildStagesBothCleanupBatchesWithoutRefreshing() {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE, SchemaClass.INDEX_TYPE.NOTUNIQUE);
+    db.getConfiguration().setValue(GlobalConfiguration.TX_BATCH_SIZE, 1);
+    db.executeInTx(tx -> {
+      tx.newEntity("Writer").setProperty("a", "first");
+      tx.newEntity("Writer").setProperty("a", "second");
+    });
+    var rebuilt = spy(a);
+    assertThat(rebuilt.rebuild(db)).isEqualTo(2);
+    // One entry per batch exercises both the initial and continuation loops.
+    Mockito.verify(rebuilt).stageRemove(any(), Mockito.eq("first"), any());
+    Mockito.verify(rebuilt).stageRemove(any(), Mockito.eq("second"), any());
+    Mockito.verify(rebuilt, Mockito.never()).refreshForFreshWork(any());
+    assertThat(rids(rebuilt, "first")).hasSize(1);
+    assertThat(rids(rebuilt, "second")).hasSize(1);
+  }
+
+  @Test
+  public void constantQuerySucceedsWithPendingRecordAndMissingIndexOwner() {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE);
+    var valid = carrier(a).get();
+    makeReferenceStale(a, new RecordId(9, 99));
+    var stale = carrier(a).get();
+    try {
+      db.begin();
+      db.newEntity("Writer").setProperty("a", "pending");
+      try (var result = db.query("SELECT 1 AS answer")) {
+        assertThat(result.toList()).singleElement()
+            .satisfies(row -> assertThat(row.<Integer>getProperty("answer")).isEqualTo(1));
+      }
+      assertThat(db.getActiveTransaction().getIndexChanges("A")).isNotNull();
+      assertThat(carrier(a).get()).isSameAs(stale);
+      assertThatThrownBy(db::commit).isExactlyInstanceOf(StaleIndexEngineException.class);
+    } finally {
+      carrier(a).set(valid);
+    }
+    assertThat(rids(a, "pending")).isEmpty();
+  }
+
+  @Test
+  public void commitSucceedsWhenStaleIndexIgnoresTheNullKey() {
+    var cls = db.createClass("Writer");
+    cls.createProperty("a", PropertyType.LINK);
+    db.execute("CREATE INDEX A ON Writer (a) UNIQUE METADATA {ignoreNullValues: true}").close();
+    a = (IndexAbstract) db.getSharedContext().getIndexManager().getIndex("A");
+    var valid = carrier(a).get();
+    makeReferenceStale(a, new RecordId(9, 99));
+    var stale = carrier(a).get();
+    try {
+      var rid = db.computeInTx(tx -> tx.newEntity("Writer").getIdentity());
+      assertThat(carrier(a).get()).isSameAs(stale);
+      db.executeInTx(tx -> assertThat(tx.loadEntity(rid).<Object>getProperty("a")).isNull());
+    } finally {
+      carrier(a).set(valid);
+    }
+    assertThat(rids(a, null)).isEmpty();
+  }
+
+  @Test
+  public void deletePreprocessesPendingUpdateButCommitRejectsItsStaleIndexWork() {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE);
+    db.createClass("Other");
+    var rid = db.computeInTx(tx -> {
+      var row = tx.newEntity("Writer");
+      row.setProperty("a", "old");
+      return row.getIdentity();
+    });
+    var otherRid = db.computeInTx(tx -> tx.newEntity("Other").getIdentity());
+    var valid = carrier(a).get();
+    makeReferenceStale(a, new RecordId(9, 99));
+    var stale = carrier(a).get();
+    try {
+      db.begin();
+      var tx = db.getActiveTransaction();
+      tx.loadEntity(rid).setProperty("a", "rejected");
+      tx.loadEntity(otherRid).delete();
+      assertThat(tx.getIndexChanges("A")).isNotNull();
+      assertThat(carrier(a).get()).isSameAs(stale);
+      assertThatThrownBy(db::commit).isExactlyInstanceOf(StaleIndexEngineException.class);
+    } finally {
+      carrier(a).set(valid);
+    }
+    db.executeInTx(tx -> {
+      assertThat(tx.loadEntity(rid).<String>getProperty("a")).isEqualTo("old");
+      assertThat(tx.loadEntity(otherRid)).isNotNull();
+    });
+    assertThat(rids(a, "old")).containsExactly(rid);
+    assertThat(rids(a, "rejected")).isEmpty();
+    db.executeInTx(tx -> tx.loadEntity(rid).setProperty("a", "later"));
+    assertThat(rids(a, "later")).containsExactly(rid);
+  }
+
+  @Test
+  public void deletePreprocessesPendingUpdateDespiteAmbiguousOwnerButCommitRejectsIndexWork()
+      throws Exception {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE);
+    db.createClass("Other");
+    var rid = db.computeInTx(tx -> {
+      var row = tx.newEntity("Writer");
+      row.setProperty("a", "old");
+      return row.getIdentity();
+    });
+    var otherRid = db.computeInTx(tx -> tx.newEntity("Other").getIdentity());
+    withAmbiguousOwnerForStaleIndex(() -> {
+      var stale = carrier(a).get();
+      db.begin();
+      var tx = db.getActiveTransaction();
+      tx.loadEntity(rid).setProperty("a", "rejected");
+      tx.loadEntity(otherRid).delete();
+      assertThat(tx.getIndexChanges("A")).isNotNull();
+      assertThat(carrier(a).get()).isSameAs(stale);
+      assertThatThrownBy(db::commit).isExactlyInstanceOf(StaleIndexEngineException.class)
+          .isInstanceOf(NeedRetryException.class);
+    });
+    db.executeInTx(tx -> {
+      assertThat(tx.loadEntity(rid).<String>getProperty("a")).isEqualTo("old");
+      assertThat(tx.loadEntity(otherRid)).isNotNull();
+    });
+    assertThat(rids(a, "old")).containsExactly(rid);
+    assertThat(rids(a, "rejected")).isEmpty();
+    db.executeInTx(tx -> tx.loadEntity(rid).setProperty("a", "later"));
+    assertThat(rids(a, "old")).isEmpty();
+    assertThat(rids(a, "later")).containsExactly(rid);
+  }
+
+  @Test
+  public void constantQuerySucceedsWithPendingRecordAndAmbiguousIndexOwner() throws Exception {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE);
+    withAmbiguousOwnerForStaleIndex(() -> {
+      var stale = carrier(a).get();
+      db.begin();
+      db.newEntity("Writer").setProperty("a", "pending");
+      try (var result = db.query("SELECT 1 AS answer")) {
+        assertThat(result.toList()).singleElement()
+            .satisfies(row -> assertThat(row.<Integer>getProperty("answer")).isEqualTo(1));
+      }
+      assertThat(db.getActiveTransaction().getIndexChanges("A")).isNotNull();
+      assertThat(carrier(a).get()).isSameAs(stale);
+      db.rollback();
+    });
+    assertThat(rids(a, "pending")).isEmpty();
+  }
+
+  private void withAmbiguousOwnerForStaleIndex(Runnable exercise) throws Exception {
+    var valid = carrier(a).get();
+    var engines = engines();
+    var duplicate = spy(engines.get(a.engineSnapshot().engineReference().slot()));
+    engines.add(duplicate);
+    try {
+      makeReferenceStale(a, a.getIdentity());
+      exercise.run();
+    } finally {
+      engines.removeLast();
+      carrier(a).set(valid);
+    }
+  }
+
+  @Test
+  public void sqlRetryRerunsFreshBodyAfterAStaleFirstCommit() {
+    indexes(SchemaClass.INDEX_TYPE.UNIQUE);
+    var attempts = new AtomicInteger();
+    var original = a.engineSnapshot().engineReference();
+    var hook = new RecordHookAbstract() {
+      @Override
+      public void onBeforeRecordCreate(DBRecord record) {
+        assertThat(db.getActiveTransaction().getIndexChanges("A")).isNotNull();
+        if (attempts.incrementAndGet() == 1) {
+          makeReferenceStale(a, a.getIdentity());
+        } else {
+          assertThat(a.engineSnapshot().engineReference()).isSameAs(original);
+        }
+      }
+    };
+    db.registerHook(hook);
+    try (var result = db.computeScript("SQL", """
+        LET $attempt = 0;
+        BEGIN;
+        LET $attempt = $attempt + 1;
+        INSERT INTO Writer SET a = $attempt.asString();
+        COMMIT RETRY 2;
+        """)) {
+      result.toList();
+    } finally {
+      db.unregisterHook(hook);
+    }
+    assertThat(attempts).hasValue(2);
+    assertThat(rids(a, "1")).isEmpty();
+    assertThat(rids(a, "2")).hasSize(1);
+    db.executeInTx(tx -> {
+      try (var rows = db.query("SELECT FROM Writer")) {
+        assertThat(rows.toList()).singleElement()
+            .satisfies(row -> assertThat(row.<String>getProperty("a")).isEqualTo("2"));
+      }
+    });
+  }
+
+  private static void makeReferenceStale(IndexAbstract index, RID owner) {
+    var snapshot = index.engineSnapshot();
+    var reference = snapshot.engineReference();
+    var stale = new IndexEngineReference(reference.slot(), reference.apiVersion(),
+        reference.generation() + 1);
+    stale.bindOwner(owner);
+    publish(index, snapshot.engineIdentifier(), stale, owner);
   }
 
   /** A different registered object with the same reference cannot apply work locked on the old one. */
@@ -265,7 +701,7 @@ public class IndexCommitValidationTest {
     var locked = engines.get(slot);
     var other = spy(locked);
     db.begin();
-    stage(a, OPERATION.CLEAR, null, null);
+    stageWithRefresh(a, OPERATION.CLEAR, null, null);
     txBoundary(() -> engines.set(slot, other));
     try {
       assertThatThrownBy(db::commit).isExactlyInstanceOf(StaleIndexEngineException.class)
@@ -288,8 +724,8 @@ public class IndexCommitValidationTest {
     var guarded = withoutOwnerRecovery(a);
     var rid = new RecordId(7, 21);
     db.begin();
-    stage(a, OPERATION.PUT, "preserved", rid);
-    stage(a, OPERATION.PUT, null, rid);
+    stageWithRefresh(a, OPERATION.PUT, "preserved", rid);
+    stageWithRefresh(a, OPERATION.PUT, null, rid);
     db.commit();
     var sameOwner = new IndexEngineReference(engine.getId(), 1,
         snapshot.engineReference().generation() + 1);
@@ -310,7 +746,7 @@ public class IndexCommitValidationTest {
         () -> publish(a, snapshot.engineIdentifier(), sameOwner, a.getIdentity()));
     for (var mutation : mutations) {
       db.begin();
-      stage(guarded, OPERATION.CLEAR, null, null);
+      stageWithRefresh(guarded, OPERATION.CLEAR, null, null);
       txBoundary(mutation);
       try {
         assertThatThrownBy(db::commit).isExactlyInstanceOf(StaleIndexEngineException.class);
@@ -349,9 +785,9 @@ public class IndexCommitValidationTest {
     var rid = new RecordId(7, 10);
     try {
       db.begin();
-      stage(guarded, OPERATION.CLEAR, null, null);
-      stage(guarded, OPERATION.PUT, "kept", rid);
-      stage(guarded, OPERATION.PUT, null, rid);
+      stageWithRefresh(guarded, OPERATION.CLEAR, null, null);
+      stageWithRefresh(guarded, OPERATION.PUT, "kept", rid);
+      stageWithRefresh(guarded, OPERATION.PUT, null, rid);
       db.commit();
       assertThat(a.getIndexId()).isEqualTo(destination.engineIdentifier());
     } finally {
@@ -370,9 +806,9 @@ public class IndexCommitValidationTest {
     engines.set(slot, observed);
     try {
       db.begin();
-      stage(guarded, OPERATION.PUT, "0-trigger", rid);
-      stage(guarded, OPERATION.REMOVE, "kept", rid);
-      stage(guarded, OPERATION.REMOVE, null, null);
+      stageWithRefresh(guarded, OPERATION.PUT, "0-trigger", rid);
+      stageWithRefresh(guarded, OPERATION.REMOVE, "kept", rid);
+      stageWithRefresh(guarded, OPERATION.REMOVE, null, null);
       db.commit();
     } finally {
       carrier(a).set(oldCarrier);
@@ -414,12 +850,12 @@ public class IndexCommitValidationTest {
     var first = new RecordId(7, 10);
     var second = new RecordId(7, 11);
     db.begin();
-    stage(a, OPERATION.PUT, key, second);
-    stage(b, OPERATION.PUT, key, second);
+    stageWithRefresh(a, OPERATION.PUT, key, second);
+    stageWithRefresh(b, OPERATION.PUT, key, second);
     if (operation == OPERATION.REMOVE) {
       // Both indexes contain the selected RID, so a redirected remove mutates B observably.
-      stage(a, OPERATION.PUT, key, first);
-      stage(b, OPERATION.PUT, key, first);
+      stageWithRefresh(a, OPERATION.PUT, key, first);
+      stageWithRefresh(b, OPERATION.PUT, key, first);
     }
     db.commit();
     var engines = engines();
@@ -441,8 +877,8 @@ public class IndexCommitValidationTest {
     try {
       db.begin();
       // Non-null keys are sorted and null keys run last, so publication precedes the tested path.
-      stage(guarded, OPERATION.PUT, "0-trigger", first);
-      stage(guarded, operation, key, first);
+      stageWithRefresh(guarded, OPERATION.PUT, "0-trigger", first);
+      stageWithRefresh(guarded, operation, key, first);
       db.commit();
       assertThat(publications.get()).isEqualTo(1);
       assertThat(a.getIndexId()).isEqualTo(destination.engineIdentifier());
@@ -498,9 +934,9 @@ public class IndexCommitValidationTest {
     engines.set(slot, observed);
     try {
       db.begin();
-      stage(a, OPERATION.CLEAR, null, null);
-      stage(a, OPERATION.PUT, "new", new RecordId(7, 10));
-      stage(a, OPERATION.PUT, null, new RecordId(7, 11));
+      stageWithRefresh(a, OPERATION.CLEAR, null, null);
+      stageWithRefresh(a, OPERATION.PUT, "new", new RecordId(7, 10));
+      stageWithRefresh(a, OPERATION.PUT, null, new RecordId(7, 11));
       txBoundary(() -> {
         writer.start();
         var deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
@@ -550,7 +986,7 @@ public class IndexCommitValidationTest {
     var row = db.newEntity("Provisional");
     row.setProperty("name", "undurable");
     var state = db.getTxSchemaState();
-    stage(a, OPERATION.CLEAR, null, null);
+    stageWithRefresh(a, OPERATION.CLEAR, null, null);
     txBoundary(() -> {
       assertThat(storage.stateLock.isWriteLockedByCurrentThread()).isTrue();
       assertThat(a.getCollections()).doesNotContain(memberName);
@@ -607,7 +1043,7 @@ public class IndexCommitValidationTest {
         invocation -> invocation.getMethod().getName().startsWith("resolveOwnedEngine"));
   }
 
-  private void stage(IndexAbstract index, OPERATION operation, Object key, RID rid) {
+  private void stageWithRefresh(IndexAbstract index, OPERATION operation, Object key, RID rid) {
     db.getActiveTransaction().addIndexEntry(index, index.getName(), operation, key, rid);
   }
 

@@ -24,17 +24,24 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.jetbrains.youtrackdb.api.exception.ConcurrentModificationException;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
+import com.jetbrains.youtrackdb.internal.common.concur.NeedRetryException;
 import com.jetbrains.youtrackdb.internal.common.util.CallableFunction;
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
+import com.jetbrains.youtrackdb.internal.core.exception.StaleIndexEngineException;
+import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
 import org.junit.Test;
 
 /**
@@ -367,6 +374,55 @@ public class FunctionRecordRoundTripTest extends DbTestBase {
     @SuppressWarnings("deprecation")
     var result = f.execute(session, new LinkedHashMap<>(Map.of("k", "v")));
     assertEquals(4242, result);
+    session.rollback();
+  }
+
+  @Test
+  public void executeRethrowsTenthStaleIndexFailure() {
+    assertRetryLimit(attempt -> new StaleIndexEngineException("stale attempt " + attempt));
+  }
+
+  @Test
+  public void executeRethrowsTenthConcurrentModificationFailure() {
+    assertRetryLimit(attempt -> new ConcurrentModificationException(
+        session.getDatabaseName(), new RecordId(7, 1), attempt, 1, 1));
+  }
+
+  @SuppressWarnings("deprecation")
+  private void assertRetryLimit(IntFunction<NeedRetryException> failureForAttempt) {
+    session.begin();
+    var function = new Function(session);
+    var attempts = new AtomicInteger();
+    var lastFailure = failureForAttempt.apply(10);
+    function.setCallback(args -> {
+      var attempt = attempts.incrementAndGet();
+      if (attempt > 10) {
+        throw new AssertionError("Exceeded the attempt limit");
+      }
+      throw attempt == 10 ? lastFailure : failureForAttempt.apply(attempt);
+    });
+
+    assertSame(lastFailure, assertThrows(lastFailure.getClass(),
+        () -> function.execute(session, Map.of())));
+    assertEquals(10, attempts.get());
+    session.rollback();
+  }
+
+  @Test
+  @SuppressWarnings("deprecation")
+  public void executeReturnsSuccessOnTenthAttempt() {
+    session.begin();
+    var function = new Function(session);
+    var attempts = new AtomicInteger();
+    function.setCallback(args -> {
+      if (attempts.incrementAndGet() < 10) {
+        throw new StaleIndexEngineException("Try a new transaction");
+      }
+      return "done";
+    });
+
+    assertEquals("done", function.execute(session, Map.of()));
+    assertEquals(10, attempts.get());
     session.rollback();
   }
 

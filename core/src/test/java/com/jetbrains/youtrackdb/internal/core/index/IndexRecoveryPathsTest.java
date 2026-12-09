@@ -162,20 +162,18 @@ public class IndexRecoveryPathsTest {
             fixture -> fixture.index.descStream(fixture.session).close()));
   }
 
-  /** The state-lock form also exhausts after three persistent stale resolutions. */
-  @Test(timeout = 10_000)
-  public void stateLockRecoveryFailsAfterBoundedOwnerRecovery() {
-    var fixture = fixture(IndexNotUnique::new, "getIndexEngineWithStateLock", true);
+  /** Selection rejects a missing reference without attempting owner or slot lookup. */
+  @Test
+  public void lockSelectionRejectsMissingReferenceWithoutRecovery() {
+    var fixture = fixture(IndexNotUnique::new, "getIndexEngineWithStateLock");
 
     var exception = assertThrows(
         StaleIndexEngineException.class,
         () -> fixture.index.acquireAtomicExclusiveLock(fixture.atomicOperation));
 
-    assertTrue(exception.getMessage().contains("remained stale after owner-bound recovery"));
-    assertEquals(2,
-        invocationCount(fixture.storage, "resolveIndexEngineByOwnerWithStateLock"));
-    assertEquals(3,
-        invocationCount(fixture.storage, "getIndexEngineWithStateLock"));
+    assertTrue(exception.getCause() instanceof InvalidIndexEngineIdException);
+    assertEquals(0, invocationCount(fixture.storage, "resolveIndexEngineByOwnerWithStateLock"));
+    assertEquals(0, invocationCount(fixture.storage, "getIndexEngineWithStateLock"));
   }
 
   @Test
@@ -205,8 +203,6 @@ public class IndexRecoveryPathsTest {
             fixture -> fixture.index.doDelete(fixture.transaction)),
         path("keyStream", "getIndexKeyStream",
             fixture -> fixture.index.keyStream(fixture.atomicOperation).close()),
-        path("acquireAtomicExclusiveLock", "getIndexEngineWithStateLock",
-            fixture -> fixture.index.acquireAtomicExclusiveLock(fixture.atomicOperation)),
         path("getStatistics", "getIndexEngine",
             fixture -> fixture.index.getStatistics(fixture.session)),
         path("getHistogram", "getIndexEngine",

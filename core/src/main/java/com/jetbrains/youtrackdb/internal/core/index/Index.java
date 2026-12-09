@@ -83,6 +83,20 @@ public interface Index extends Comparable<Index> {
   Index put(FrontendTransaction transaction, Object key, Identifiable value);
 
   /**
+   * Checks the engine before deriving or explicitly staging fresh work. Skips lookup when the
+   * transaction already has work for this index name or the handle lacks a reference bound to its
+   * durable owner. If the reference is stale and the lookup finds no unique owner, leaves the
+   * handle unchanged. A normal return does not prove that the engine is valid.
+   */
+  void refreshForFreshWork(FrontendTransaction transaction);
+
+  /** Stages a put without refreshing the engine. */
+  void stagePut(FrontendTransaction transaction, Object key, Identifiable value);
+
+  /** Stages a removal without refreshing the engine. */
+  void stageRemove(FrontendTransaction transaction, Object key, Identifiable rid);
+
+  /**
    * Removes an entry by its key.
    *
    * @param transaction the current transaction
@@ -233,8 +247,9 @@ public interface Index extends Comparable<Index> {
 
   /**
    * Acquires exclusive lock in the active atomic operation running on the current thread for this
-   * index. The caller holds storage state protection. Returns the exact locked engine after any
-   * owner-bound recovery. Unresolved stale ownership raises a retryable error.
+   * index. The caller holds storage state protection. Returns the exact engine selected by the
+   * handle's current reference. A missing or stale reference raises a retryable error without
+   * attempting owner recovery.
    */
   BaseIndexEngine acquireAtomicExclusiveLock(AtomicOperation atomicOperation);
 
