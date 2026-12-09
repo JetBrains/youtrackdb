@@ -12,6 +12,9 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStr
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphCountStrategy;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphMatchStepStrategy;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphStepStrategy;
+import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBOrderCollationStrategy;
+import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBOrderNullsStrategy;
+import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBStandardOrderSemanticsStrategy;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ViewIdentity;
 import com.jetbrains.youtrackdb.internal.core.sql.ResolvedOrderByNullsPlacement;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
@@ -31,9 +34,11 @@ import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.step.branch.UnionStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.decoration.OptionsStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.strategy.verification.LambdaRestrictionStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -439,6 +444,11 @@ public final class GremlinToMatchStrategy
     // decline — re-applies must stay outside attempts. Fresh edge / non-vertex starts are product
     // gaps and count as declines; kill-switch / missing session already returned above.
     if (!hasVertexGraphStart(traversal)) {
+      if (traversal.getStartStep() instanceof UnionStep<?, ?> union
+          && applyRootRidUnion(traversal, union, session)) {
+        GremlinTranslationMetrics.of(session).recordSuccess();
+        return;
+      }
       if (containsBoundaryStep(traversal)) {
         return;
       }
@@ -650,6 +660,75 @@ public final class GremlinToMatchStrategy
       }
     }
 
+  }
+
+  private boolean applyRootRidUnion(Traversal.Admin<?, ?> traversal,
+      UnionStep<?, ?> union,
+      DatabaseSessionEmbedded session) {
+    var shape = RootRidUnionRecogniser.recognise(traversal, union);
+    if (shape == null || RepeatDeclineStrategy.isVetoed(traversal)) {
+      return false;
+    }
+    var strategies = traversal.getStrategies();
+    // Leave the original order step in place for lambda verification.
+    // The plans copy native label, missing key, null placement, and collation rules.
+    if (strategies.getStrategy(LambdaRestrictionStrategy.class).isPresent()
+        || strategies.getStrategy(YTDBGraphStepStrategy.class).isEmpty()
+        || strategies.getStrategy(YTDBStandardOrderSemanticsStrategy.class).isEmpty()
+        || strategies.getStrategy(YTDBOrderNullsStrategy.class).isEmpty()
+        || strategies.getStrategy(YTDBOrderCollationStrategy.class).isEmpty()) {
+      return false;
+    }
+    var environment = TranslationEnvironment.resolve(traversal, session);
+    var refs = environment.references();
+    if (refs.requirements != null || refs.sack != null || !traversal.getSideEffects().isEmpty()) {
+      return false;
+    }
+    var cache = GremlinPlanCache.instance(session);
+    cache.prepare(session);
+    if (!cache.isRuntimeRidStartEnabled() || session.getTxSchemaState() != null) {
+      return false;
+    }
+    var scope = new CacheScope(cache.getInvalidationCounter(), true, session);
+    var settings = YTDBStrategyUtil.translationSettings(refs.options, refs.standard, session);
+    if (settings == null) {
+      return false;
+    }
+    var translation = shape.translate(traversal, environment, settings);
+    if (translation == null || !cache.canUse(session, scope)) {
+      return false;
+    }
+
+    List<InternalExecutionPlan> plans = null;
+    try {
+      plans = buildChildPlans(session, translation, scope);
+      if (!cache.canUse(session, scope)) {
+        var failure = new IllegalStateException("Could not release plans from a stale schema view");
+        closePlans(plans, failure);
+        plans = null;
+        if (failure.getSuppressed().length != 0) {
+          throw failure;
+        }
+        return false;
+      }
+      replaceAllStepsWithBoundary(traversal, plans, translation);
+      return true;
+    } catch (RuntimeRidStartPlanningException refusal) {
+      // The union stays native as a whole when either branch cannot use a bound start.
+      if (plans != null) {
+        closePlans(plans, refusal);
+      }
+      if (refusal.getSuppressed().length != 0) {
+        throw new IllegalStateException("Could not release plans after a bound start refusal",
+            refusal);
+      }
+      return false;
+    } catch (RuntimeException | Error failure) {
+      if (plans != null) {
+        closePlans(plans, failure);
+      }
+      throw failure;
+    }
   }
 
   private static GremlinShapeExtractor.Extraction extractShape(Traversal.Admin<?, ?> traversal,

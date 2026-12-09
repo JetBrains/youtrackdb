@@ -300,12 +300,12 @@ final class RuntimeRidStartEligibility {
   }
 
   /** Descriptive fields cannot stand in for overridden native predicate or container behavior. */
-  private static boolean plainContainer(HasContainer container) {
+  static boolean plainContainer(HasContainer container) {
     return container.getClass() == HasContainer.class && container.getPredicate() != null
         && container.getPredicate().getClass() == P.class;
   }
 
-  private static boolean labelEquality(HasContainer container) {
+  static boolean labelEquality(HasContainer container) {
     return container.getPredicate().getBiPredicate() == Compare.eq
         && container.getPredicate().getValue() instanceof String label && !label.isBlank();
   }
@@ -377,7 +377,7 @@ final class RuntimeRidStartEligibility {
         && children.getLast().next() == null;
   }
 
-  private static boolean allowedOrder(Traversal.Admin<?, ?> root, OrderGlobalStep<?, ?> order) {
+  static boolean allowedOrder(Traversal.Admin<?, ?> root, OrderGlobalStep<?, ?> order) {
     // The translator resolves dropping missing keys from the strategy, not the step flag.
     if (order.isFilteringUnproductiveTraversers()
         != YTDBStrategyUtil.hasStandardOrderSemanticsStrategy(root)) {
