@@ -1293,7 +1293,7 @@ public class AtomicOperationSnapshotProxyTest {
     when(writeCache.getStorageName()).thenReturn("test-storage");
     // addNewFile returns a composed fileId with storageId in upper 32 bits
     long composedFileId = (1L << 32) | 99;
-    when(writeCache.addFile(anyString())).thenReturn(composedFileId);
+    when(writeCache.bookFileId(anyString())).thenReturn(composedFileId);
 
     var op = new AtomicOperationBinaryTracking(
         readCache, writeCache, null, 1,
@@ -1351,7 +1351,7 @@ public class AtomicOperationSnapshotProxyTest {
     var writeCache = mock(WriteCache.class);
     when(writeCache.getStorageName()).thenReturn("test-storage");
     long composedFileId = (1L << 32) | 99;
-    when(writeCache.addFile(anyString())).thenReturn(composedFileId);
+    when(writeCache.bookFileId(anyString())).thenReturn(composedFileId);
 
     var op = new AtomicOperationBinaryTracking(
         readCache, writeCache, null, 1,

@@ -73,7 +73,7 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
     fileIdBTreeMap.clear();
     createdOwners.clear();
     ridBagIdCounter.set(0);
-    if (storage.getStorageFormat() == StorageFormat.LAYOUT_30) {
+    if (StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       for (final var entry : storage.readCollectionOwners(atomicOperation)) {
         if (entry.getComponentId() == null) {
           throw new StorageException(storage.getName(),
@@ -175,7 +175,7 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
 
   public CollectionOwner captureOwner(int collectionId, Integer componentId,
       AtomicOperation operation) {
-    final var name = storage.getStorageFormat() == StorageFormat.LAYOUT_30
+    final var name = StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())
         ? PageFileNames.layout28(treeFileIdentity(componentId)) : generateLockName(collectionId);
     final var fileId = operation == null
         ? storage.getWriteCache().fileIdByName(name) : operation.fileIdByName(name);
@@ -265,8 +265,8 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
    * every link-bag access resolves through the map with no reload branch, so the restored
    * collection's first link-bag operation would fail until a reopen rebuilds the map. No-op when
    * the component file is absent (a collection that never allocated a link bag). Layout 29 can
-   * replace a loaded entry left by slot-reuse cleanup. Layout 30 cleanup removes the failed
-   * owner's loaded entry before restoration. Layout 29 restoration loads a fresh tree handle.
+   * replace a loaded entry left by slot-reuse cleanup. On layouts 30 and 31, cleanup removes the
+   * failed owner's loaded entry before restoration. Layout 29 loads a fresh tree handle.
    */
   public void restoreComponentByCollectionId(
       final AtomicOperation atomicOperation, final int collectionId) {
@@ -307,9 +307,9 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
 
   private IsolatedLinkBagBTreeImpl doCreateRidBag(AtomicOperation atomicOperation,
       int collectionId) {
-    // Layout 30 requires its configured tree and never lazily creates a replacement.
+    // Layouts 30 and 31 require the configured tree and never lazily create a replacement.
     // Layout 29 retains collection-id lookup and lazy creation below.
-    final var owner = storage.getStorageFormat() == StorageFormat.LAYOUT_30
+    final var owner = StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())
         ? resolveOwner(collectionId, atomicOperation) : null;
     if (owner != null) {
       final var tree = requireComponent(owner, atomicOperation);
@@ -371,7 +371,7 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
       LinkBagPointer collectionPointer) {
     final var intFileId = AbstractWriteCache.extractFileId(collectionPointer.fileId());
     final var bTree = fileIdBTreeMap.get(intFileId);
-    if (bTree == null && storage.getStorageFormat() == StorageFormat.LAYOUT_30) {
+    if (bTree == null && StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       throw new StorageException(storage.getName(),
           "Missing loaded link-bag tree for pointer " + collectionPointer);
     }

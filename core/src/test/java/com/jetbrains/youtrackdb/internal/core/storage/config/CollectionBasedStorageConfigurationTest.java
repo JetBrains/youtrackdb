@@ -140,7 +140,7 @@ public class CollectionBasedStorageConfigurationTest {
     }
   }
 
-  /** Deleting a real configuration removes all six live registrations and disk backing files. */
+  /** Deleting a real configuration removes all six registrations and their disk files. */
   @Test
   public void configurationDeleteRemovesAllSixFixedIdentities() throws Exception {
     for (var type : DatabaseType.values()) {
@@ -171,6 +171,7 @@ public class CollectionBasedStorageConfigurationTest {
             assertEquals(name, -1L, cache.fileIdByName(name));
             assertFalse(name, cache.files().containsKey(name));
             assertFalse(name, cache.exists(name));
+            assertFalse(name, cache.exists(cache.externalFileId(identity.internalId())));
             if (type == DatabaseType.DISK) {
               assertFalse(name, java.nio.file.Files.exists(
                   root.resolve("selected").resolve(PageFileNames.layout28DiskName(identity))));
@@ -255,12 +256,12 @@ public class CollectionBasedStorageConfigurationTest {
         continue;
       }
       var identity = new PageFileIdentity(role, PageFileIdentity.CONFIGURATION_COMPONENT_ID);
-      var name = format == StorageFormat.LAYOUT_30
+      var name = format != StorageFormat.LAYOUT_29
           ? PageFileNames.layout28(identity) : "config" + role.layout27Extension();
       long id = cache.fileIdByName(name);
       assertTrue(name, id > 0);
       assertTrue(name, ids.add(id));
-      if (format == StorageFormat.LAYOUT_30) {
+      if (format != StorageFormat.LAYOUT_29) {
         assertEquals(name, identity.internalId(), cache.internalFileId(id));
         assertFalse(cache.exists("config" + role.layout27Extension()));
       }

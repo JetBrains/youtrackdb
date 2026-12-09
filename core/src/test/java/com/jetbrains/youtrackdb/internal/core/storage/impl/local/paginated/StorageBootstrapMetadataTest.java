@@ -1857,6 +1857,12 @@ public class StorageBootstrapMetadataTest {
     assertPublicationLayout(StorageFormat.LAYOUT_30, 30);
   }
 
+  /** Every authority publication and repair keeps the persisted layout 31. */
+  @Test
+  public void publicationsAndRepairKeepLayout31() throws IOException {
+    assertPublicationLayout(StorageFormat.LAYOUT_31, 31);
+  }
+
   private void assertPublicationLayout(final StorageFormat format, final int literal)
       throws IOException {
     final var creator = metadata();
@@ -2042,7 +2048,7 @@ public class StorageBootstrapMetadataTest {
     final var root = directory;
     try {
       for (var supported : List.of(29, 30)) {
-        for (var unsupported : List.of(Integer.MIN_VALUE, -1, 0, 24, 25, 26, 27, 28, 31, 99,
+        for (var unsupported : List.of(Integer.MIN_VALUE, -1, 0, 24, 25, 26, 27, 28, 32, 99,
             Integer.MAX_VALUE)) {
           directory =
               Files.createDirectory(root.resolve("unsupported-" + supported + "-" + unsupported));
