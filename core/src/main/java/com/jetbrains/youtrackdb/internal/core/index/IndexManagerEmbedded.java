@@ -431,6 +431,40 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
   }
 
   /**
+   * Checks point-in-time membership by identity under the given owner. A match requires a
+   * single-property definition type that reports exactly one property. False means membership is
+   * not proven, including when the session has transaction-local schema state.
+   */
+  public boolean isRegisteredForProperty(DatabaseSessionEmbedded session, String className,
+      String propertyName, Index index) {
+    if (session.getTxSchemaState() != null) {
+      return false;
+    }
+
+    var propertyIndexes = getIndexOnProperty(className);
+    if (propertyIndexes == null) {
+      return false;
+    }
+
+    // The single-property key takes fixed-size work, and only its bucket needs scanning.
+    var bucket = propertyIndexes.get(new MultiKey(List.of(propertyName)));
+    if (bucket == null) {
+      return false;
+    }
+
+    for (var registered : bucket) {
+      if (registered == index) {
+        // Reject composite prefixes before reading the properties. The involved-index lookup
+        // uses the reported property count to decide whether this is an exact match.
+        var definition = registered.getDefinition();
+        return definition instanceof PropertyIndexDefinition
+            && definition.getProperties().size() == 1;
+      }
+    }
+    return false;
+  }
+
+  /**
    * The transaction-aware involved-indexes lookup. Two overlay categories apply. (1) Tx-dropped
    * names are hidden: an index dropped inside the open transaction keeps its live engine and its
    * committed-registry entry until commit, but {@code ClassIndexManager} stops maintaining it the
