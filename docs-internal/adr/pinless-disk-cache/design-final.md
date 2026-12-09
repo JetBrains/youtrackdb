@@ -469,6 +469,10 @@ adding zero overhead to the existing code paths.
 
 ## Cursor/Iterator Exemption
 
+**Current status:** Eligible index B-tree cursor refills try one optimistic read.
+See [Index B-tree cursor refills](../../storage/page-set-lock.md#index-b-tree-cursor-refills)
+for the current rules.
+
 Cursor fetch methods (`fetchForwardCachePortionInner`,
 `fetchBackwardCachePortionInner` in `BTree`) mutate spliterator state on each
 call. The optimistic retry pattern would corrupt this state on retry (the

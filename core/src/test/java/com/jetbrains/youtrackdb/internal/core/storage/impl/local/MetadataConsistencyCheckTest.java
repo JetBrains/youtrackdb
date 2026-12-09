@@ -19,6 +19,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStor
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBootstrapMetadata;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -164,32 +165,31 @@ public class MetadataConsistencyCheckTest {
     }
   }
 
-  /** A disk birth with layout 30 keeps that layout on reopen, regardless of selection. */
+  /** A disk birth with layout 30 or 31 keeps that layout on reopen, regardless of selection. */
   @Test
   public void selectedDiskBirthReopensWithoutSelectionAndIgnoresSelectionOnOpen() throws Exception {
-    assertTrue("the new layout must differ from the production layout",
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_30
-            .layoutVersion() != 29);
-    var name = "selectedDisk";
-    try (var scope = StorageBirthTestSupport.selectBirthFormat(youTrackDB, name,
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_30)) {
-      youTrackDB.create(name, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
-    }
-    assertLayout(name, DatabaseType.DISK, 30);
-    reopenContext();
-    assertLayout(name, DatabaseType.DISK, 30);
-    reopenContext();
-    try (var scope = StorageBirthTestSupport.selectBirthFormat(youTrackDB, name,
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29)) {
-      assertLayout(name, DatabaseType.DISK, 30);
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_30, StorageFormat.LAYOUT_31}) {
+      assertTrue("the selected layout must differ from the production layout",
+          format.layoutVersion() != 29);
+      var name = "selectedDisk" + format.layoutVersion();
+      try (var scope = StorageBirthTestSupport.selectBirthFormat(youTrackDB, name, format)) {
+        youTrackDB.create(name, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
+      }
+      assertLayout(name, DatabaseType.DISK, format.layoutVersion());
+      reopenContext();
+      assertLayout(name, DatabaseType.DISK, format.layoutVersion());
+      reopenContext();
+      try (var scope =
+          StorageBirthTestSupport.selectBirthFormat(youTrackDB, name, StorageFormat.LAYOUT_29)) {
+        assertLayout(name, DatabaseType.DISK, format.layoutVersion());
+      }
     }
   }
 
   /** Selection is one-shot, manager/name targeted, thread confined, and removed on scope close. */
   @Test
   public void birthSelectionIsBoundedAndIsolated() throws Exception {
-    var format =
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_30;
+    var format = StorageFormat.LAYOUT_30;
     assertTrue("the selected value must differ from 29", format.layoutVersion() != 29);
     var name = "selectedMemory";
     try (var scope = StorageBirthTestSupport.selectBirthFormat(youTrackDB, name, format)) {
@@ -226,11 +226,12 @@ public class MetadataConsistencyCheckTest {
   /** Supported and unsupported disagreements and missing versions fail without repairing values. */
   @Test
   public void allMismatchesAndMissingConfigurationVersionRemainInvalid() throws Exception {
-    var formats =
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.values();
-    for (var format : formats) {
-      Integer[] versions = {24, 25, 26, 27, 28, 31, format.layoutVersion() == 29 ? 30 : 29, null};
+    for (var format : StorageFormat.values()) {
+      Integer[] versions = {24, 25, 26, 27, 28, 29, 30, 31, 32, null};
       for (var version : versions) {
+        if (version != null && version == format.layoutVersion()) {
+          continue;
+        }
         var name = "mismatch" + format.layoutVersion() + "_" + version;
         try (var scope = StorageBirthTestSupport.selectBirthFormat(youTrackDB, name, format)) {
           youTrackDB.create(name, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);

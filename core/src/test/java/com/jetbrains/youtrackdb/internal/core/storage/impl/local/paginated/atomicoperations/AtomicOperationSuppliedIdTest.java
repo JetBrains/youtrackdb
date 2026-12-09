@@ -5,6 +5,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -15,6 +16,7 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -37,6 +39,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogNoOP;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
@@ -52,6 +55,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
@@ -105,6 +109,95 @@ public class AtomicOperationSuppliedIdTest {
         new ConcurrentSkipListMap<>(), new ConcurrentSkipListMap<>(), new AtomicLong());
     op.startToApplyOperations(42);
     return op;
+  }
+
+  /** Release failure wins in each phase without changing the real table or blocking freezer exit. */
+  @Test
+  public void componentReleaseFailureDrainsLocksAfterRollbackFailedApplyAndSuccessfulApply()
+      throws Exception {
+    for (var result : AtomicOperation.CommitResult.values()) {
+      var currentTable = spy(new AtomicOperationsTable(100, 0));
+      currentTable.startOperation(42, 7);
+      assertEquals(AtomicOperationStatus.IN_PROGRESS, tableStatus(currentTable, 42));
+      var manager = new AtomicOperationsManager(storage, currentTable);
+      var first = mock(StorageComponent.class);
+      var later = mock(StorageComponent.class);
+      when(first.getLockName()).thenReturn("first");
+      when(later.getLockName()).thenReturn("later");
+      when(first.isExclusiveOwner()).thenReturn(true);
+      when(later.isExclusiveOwner()).thenReturn(true);
+      var releaseFailure = new IllegalMonitorStateException("component release failed");
+      doThrow(releaseFailure).when(first).unlockExclusive();
+      var op = spy(operation(cache, cache));
+      manager.acquireExclusiveLockTillOperationComplete(op, first);
+      manager.acquireExclusiveLockTillOperationComplete(op, later);
+      var applyFailure = new IOException("apply failed");
+      if (result == AtomicOperation.CommitResult.IN_DOUBT) {
+        doThrow(applyFailure).when(op).commitChanges(42, wal);
+      }
+      var freezer = AtomicOperationsManager.class.getDeclaredField("writeOperationsFreezer");
+      freezer.setAccessible(true);
+      var freezerInstance = freezer.get(manager);
+      var count = freezerInstance.getClass().getDeclaredField("operationsCount");
+      count.setAccessible(true);
+      var active = (LongAdder) count.get(freezerInstance);
+      primeFreezer(manager);
+      assertEquals(1, active.sum());
+      Throwable inbound = result == AtomicOperation.CommitResult.ROLLED_BACK
+          ? new IOException("rollback") : null;
+      try {
+        assertSame(releaseFailure, assertThrows(IllegalMonitorStateException.class,
+            () -> manager.endAtomicOperation(op, inbound)));
+        assertEquals(0, releaseFailure.getSuppressed().length);
+        var expectedStatus = switch (result) {
+          case ROLLED_BACK -> AtomicOperationStatus.ROLLED_BACK;
+          case IN_DOUBT -> AtomicOperationStatus.IN_PROGRESS;
+          case APPLIED -> AtomicOperationStatus.PERSISTED;
+        };
+        assertEquals(result.name(), expectedStatus, tableStatus(currentTable, 42));
+        assertEquals(result == AtomicOperation.CommitResult.IN_DOUBT ? 7 : -1,
+            currentTable.getSegmentEarliestNotPersistedOperation());
+        var order = inOrder(op, currentTable, first, later);
+        if (result == AtomicOperation.CommitResult.ROLLED_BACK) {
+          verify(op, never()).commitChanges(42, wal);
+          order.verify(currentTable).rollbackOperation(42);
+        } else {
+          order.verify(op).commitChanges(42, wal);
+        }
+        order.verify(op).publishCommitResult(result);
+        if (result == AtomicOperation.CommitResult.APPLIED) {
+          order.verify(currentTable).commitOperation(42);
+          order.verify(currentTable).persistOperation(42);
+        } else {
+          verify(currentTable, never()).commitOperation(42);
+          verify(currentTable, never()).persistOperation(42);
+        }
+        order.verify(first).unlockExclusive();
+        order.verify(later).unlockExclusive();
+        assertFalse(op.lockedComponents().iterator().hasNext());
+        assertFalse(op.lockedObjects().iterator().hasNext());
+        verify(op, never()).deactivate();
+        assertEquals(0, active.sum());
+      } finally {
+        op.deactivate();
+      }
+    }
+  }
+
+  // Query the exact entry without attempting another state transition on it.
+  private static AtomicOperationStatus tableStatus(AtomicOperationsTable table, long timestamp)
+      throws ReflectiveOperationException {
+    var findRange = AtomicOperationsTable.class.getDeclaredMethod("findRange", long.class);
+    findRange.setAccessible(true);
+    var range = findRange.invoke(table, timestamp);
+    var indexOf = range.getClass().getDeclaredMethod("indexOf", long.class);
+    indexOf.setAccessible(true);
+    var get = range.getClass().getDeclaredMethod("get", int.class);
+    get.setAccessible(true);
+    var information = get.invoke(range, indexOf.invoke(range, timestamp));
+    var status = information.getClass().getDeclaredMethod("status");
+    status.setAccessible(true);
+    return (AtomicOperationStatus) status.invoke(information);
   }
 
   private void end(AtomicOperation op) throws IOException {
@@ -225,6 +318,24 @@ public class AtomicOperationSuppliedIdTest {
     assertTrue(cache.exists("committed"));
     verify(table).commitOperation(42);
     verifyNoInteractions(wal);
+  }
+
+  @Test
+  public void fileLifecycleQueryTracksOnlyChangedFileIds() throws IOException {
+    long replaced = cache.addFile("replaced", 7);
+    long untouched = cache.addFile("untouched", 8);
+    var op = operation(cache, cache);
+    assertFalse(op.hasFileLifecycleChange(replaced));
+    assertFalse(op.hasFileLifecycleChange(untouched));
+    long added = op.addFile("added", 9, false, false);
+    assertTrue(op.hasFileLifecycleChange(added));
+    assertFalse(op.hasFileLifecycleChange(replaced));
+    op.deleteFile(replaced);
+    assertTrue(op.hasFileLifecycleChange(replaced));
+    assertEquals(replaced, op.addFile("replaced", 7, false, false));
+    assertTrue(op.hasFileLifecycleChange(replaced));
+    assertTrue(op.hasFileLifecycleChange(added));
+    assertFalse(op.hasFileLifecycleChange(untouched));
   }
 
   @Test

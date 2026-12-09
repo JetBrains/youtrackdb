@@ -11,7 +11,10 @@ import static org.junit.Assert.fail;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
+import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
+import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.BackupUnitFiles;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
@@ -93,19 +96,20 @@ public class BackupAdmissionRestoreTest {
       assertThrows(IllegalArgumentException.class,
           () -> absent.restoreFromBackup(source.names(), source.streams(), null));
       assertNoTargetExists(manager);
-      manager.create(TARGET, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
+      manager.create(TARGET, DatabaseType.DISK, quietLiveTargetConfig(), ADMIN, PASSWORD, ADMIN);
       var disk = (DiskStorage) internal.getStorage(TARGET);
-      disk.synch();
-      var before = targetBytes(disk);
-      assertThrows(IllegalArgumentException.class,
-          () -> disk.restoreFromBackup(syntheticBackupPath, null));
-      assertEquals(before, targetBytes(disk));
-      assertThrows(IllegalArgumentException.class,
-          () -> disk.restoreFromBackup(source.names(), source.streams(), null));
-      assertEquals(before, targetBytes(disk));
+      try (var resumeFlush = pauseLiveTargetMaintenance(disk)) {
+        var before = targetBytes(disk);
+        assertThrows(IllegalArgumentException.class,
+            () -> disk.restoreFromBackup(syntheticBackupPath, null));
+        assertEquals(before, targetBytes(disk));
+        assertThrows(IllegalArgumentException.class,
+            () -> disk.restoreFromBackup(source.names(), source.streams(), null));
+        assertEquals(before, targetBytes(disk));
+      }
       manager.drop(TARGET);
       interruptRestoreOfTarget(manager);
-      before = targetBytes();
+      var before = targetBytes();
       assertThrows(IllegalArgumentException.class,
           () -> internal.restartInterruptedRestore(TARGET, syntheticBackupPath.toString(),
               null, null));
@@ -193,17 +197,18 @@ public class BackupAdmissionRestoreTest {
       assertNoTargetExists(manager);
       assertThrows(error, () -> absent.restoreFromBackup(source.names(), source.streams(), null));
       assertNoTargetExists(manager);
-      manager.create(TARGET, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
+      manager.create(TARGET, DatabaseType.DISK, quietLiveTargetConfig(), ADMIN, PASSWORD, ADMIN);
       var disk = (DiskStorage) internal.getStorage(TARGET);
-      disk.synch();
-      var before = targetBytes(disk);
-      assertThrows(error, () -> disk.restoreFromBackup(backupPath, null));
-      assertEquals(before, targetBytes(disk));
-      assertThrows(error, () -> disk.restoreFromBackup(source.names(), source.streams(), null));
-      assertEquals(before, targetBytes(disk));
+      try (var resumeFlush = pauseLiveTargetMaintenance(disk)) {
+        var before = targetBytes(disk);
+        assertThrows(error, () -> disk.restoreFromBackup(backupPath, null));
+        assertEquals(before, targetBytes(disk));
+        assertThrows(error, () -> disk.restoreFromBackup(source.names(), source.streams(), null));
+        assertEquals(before, targetBytes(disk));
+      }
       manager.drop(TARGET);
       interruptRestoreOfTarget(manager);
-      before = targetBytes();
+      var before = targetBytes();
       assertThrows(error,
           () -> internal.restartInterruptedRestore(TARGET, backupPath.toString(), null, null));
       assertEquals(before, targetBytes());
@@ -247,74 +252,77 @@ public class BackupAdmissionRestoreTest {
       }
       source.afterEachClose(() -> {
       });
-      manager.create(TARGET, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
+      manager.create(TARGET, DatabaseType.DISK, quietLiveTargetConfig(), ADMIN, PASSWORD, ADMIN);
       var disk = (DiskStorage) internal.getStorage(TARGET);
-      disk.synch();
-      var before = targetBytes(disk);
-      // A per-storage override must fail even while the process setting remains unchanged.
-      var field = com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage.class
-          .getDeclaredField("configuration");
-      field.setAccessible(true);
-      var context =
-          ((com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration) field.get(disk))
-              .getContextConfiguration();
-      var previous = context.setValue(setting, different);
-      try {
-        assertThrows(IllegalArgumentException.class,
-            () -> disk.restoreFromBackup(backupPath, null));
-        assertEquals(before, targetBytes(disk));
-        assertThrows(IllegalArgumentException.class,
-            () -> disk.restoreFromBackup(source.names(), source.streams(), null));
-        assertEquals(before, targetBytes(disk));
-        assertThrows(IllegalArgumentException.class,
-            () -> disk.restoreFromPreparedBackupChain(prepared));
-        assertEquals(before, targetBytes(disk));
-      } finally {
-        context.setValue(setting, previous);
-      }
-      manager.create("memory", DatabaseType.MEMORY, ADMIN, PASSWORD, ADMIN);
-      try (var session = manager.open("memory", ADMIN, PASSWORD)) {
-        session.getMetadata().getSchema().createClass("Preserved");
-      }
-      var existingMemory = internal.getStorage("memory");
-      var memoryContext =
-          ((com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration) field
-              .get(existingMemory)).getContextConfiguration();
-      var memoryPrevious = memoryContext.setValue(setting, different);
-      try {
-        assertThrows(IllegalArgumentException.class,
-            () -> existingMemory.restoreFromPreparedBackupChain(prepared));
-        assertEquals(before, targetBytes(disk));
-      } finally {
-        memoryContext.setValue(setting, memoryPrevious);
-      }
-      setting.setValue(different);
-      try {
-        assertThrows(IllegalArgumentException.class,
-            () -> disk.restoreFromPreparedBackupChain(prepared));
-        assertEquals(before, targetBytes(disk));
-        var absent = new com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage(
-            "absent", databasesPath.resolve("absent").toString(), 902, null, null, 0, 0, internal);
-        assertThrows(IllegalArgumentException.class,
-            () -> absent.restoreFromPreparedBackupChain(prepared));
-        assertFalse(Files.exists(databasesPath.resolve("absent")));
-        assertThrows(IllegalArgumentException.class,
-            () -> existingMemory.restoreFromPreparedBackupChain(prepared));
-        assertEquals(before, targetBytes(disk));
-        var memory = new com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryStorage(
-            "absentMemory", databasesPath.resolve("absentMemory").toString(), 903, internal);
-        assertThrows(IllegalArgumentException.class,
-            () -> memory.restoreFromPreparedBackupChain(prepared));
-        assertFalse(Files.exists(databasesPath.resolve("absentMemory")));
-      } finally {
-        setting.setValue(size);
-      }
-      try (var session = manager.open("memory", ADMIN, PASSWORD)) {
-        assertTrue(session.getMetadata().getSchema().existsClass("Preserved"));
+      try (var resumeFlush = pauseLiveTargetMaintenance(disk)) {
+        var before = targetBytes(disk);
+        // A per-storage override must fail even while the process setting remains unchanged.
+        var field = com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage.class
+            .getDeclaredField("configuration");
+        field.setAccessible(true);
+        var context =
+            ((com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration) field.get(disk))
+                .getContextConfiguration();
+        var previous = context.setValue(setting, different);
+        try {
+          assertThrows(IllegalArgumentException.class,
+              () -> disk.restoreFromBackup(backupPath, null));
+          assertEquals(before, targetBytes(disk));
+          assertThrows(IllegalArgumentException.class,
+              () -> disk.restoreFromBackup(source.names(), source.streams(), null));
+          assertEquals(before, targetBytes(disk));
+          assertThrows(IllegalArgumentException.class,
+              () -> disk.restoreFromPreparedBackupChain(prepared));
+          assertEquals(before, targetBytes(disk));
+        } finally {
+          context.setValue(setting, previous);
+        }
+        manager.create("memory", DatabaseType.MEMORY, ADMIN, PASSWORD, ADMIN);
+        try (var session = manager.open("memory", ADMIN, PASSWORD)) {
+          session.getMetadata().getSchema().createClass("Preserved");
+        }
+        var existingMemory = internal.getStorage("memory");
+        var memoryContext =
+            ((com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration) field
+                .get(existingMemory)).getContextConfiguration();
+        var memoryPrevious = memoryContext.setValue(setting, different);
+        try {
+          assertThrows(IllegalArgumentException.class,
+              () -> existingMemory.restoreFromPreparedBackupChain(prepared));
+          assertEquals(before, targetBytes(disk));
+        } finally {
+          memoryContext.setValue(setting, memoryPrevious);
+        }
+        setting.setValue(different);
+        try {
+          assertThrows(IllegalArgumentException.class,
+              () -> disk.restoreFromPreparedBackupChain(prepared));
+          assertEquals(before, targetBytes(disk));
+          var absent = new com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage(
+              "absent", databasesPath.resolve("absent").toString(), 902, null, null, 0, 0,
+              internal);
+          assertThrows(IllegalArgumentException.class,
+              () -> absent.restoreFromPreparedBackupChain(prepared));
+          assertFalse(Files.exists(databasesPath.resolve("absent")));
+          assertThrows(IllegalArgumentException.class,
+              () -> existingMemory.restoreFromPreparedBackupChain(prepared));
+          assertEquals(before, targetBytes(disk));
+          var memory =
+              new com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryStorage(
+                  "absentMemory", databasesPath.resolve("absentMemory").toString(), 903, internal);
+          assertThrows(IllegalArgumentException.class,
+              () -> memory.restoreFromPreparedBackupChain(prepared));
+          assertFalse(Files.exists(databasesPath.resolve("absentMemory")));
+        } finally {
+          setting.setValue(size);
+        }
+        try (var session = manager.open("memory", ADMIN, PASSWORD)) {
+          assertTrue(session.getMetadata().getSchema().existsClass("Preserved"));
+        }
       }
       manager.drop(TARGET);
       interruptRestoreOfTarget(manager);
-      before = targetBytes();
+      var before = targetBytes();
       assertThrows(IllegalArgumentException.class,
           () -> internal.restartInterruptedRestore(TARGET, backupPath.toString(), null, config));
       assertEquals(before, targetBytes());
@@ -330,6 +338,38 @@ public class BackupAdmissionRestoreTest {
         assertEquals(before, targetBytes());
       } finally {
         setting.setValue(size);
+      }
+    }
+  }
+
+  private static YouTrackDBConfig quietLiveTargetConfig() {
+    // Postpone periodic maintenance and stop WAL rotation from requesting a vacuum.
+    return YouTrackDBConfig.builder()
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL,
+            Integer.MAX_VALUE)
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_COLLECTION_GC_PAUSE_INTERVAL,
+            Integer.MAX_VALUE)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT, false)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_MAX_SIZE, -1)
+        .build();
+  }
+
+  private static AutoCloseable pauseLiveTargetMaintenance(DiskStorage disk) throws Exception {
+    disk.synch();
+    // Drain any checkpoint request already queued before taking the first snapshot.
+    YouTrackDBEnginesManager.instance().getFuzzyCheckpointExecutor().submit(() -> {
+    }).get();
+    var cache = disk.getWriteCache();
+    // Create the cleanup handle before pausing. The pause can throw after setting its flag.
+    AutoCloseable resumeFlush = cache::resumeBackgroundFlush;
+    boolean paused = false;
+    try {
+      cache.pauseBackgroundFlush();
+      paused = true;
+      return resumeFlush;
+    } finally {
+      if (!paused) {
+        resumeFlush.close();
       }
     }
   }
@@ -665,33 +705,65 @@ public class BackupAdmissionRestoreTest {
     }
   }
 
-  /**
-   * One path restore refuses a chain of unsupported storage layout 31.
-   *
-   * <p>A storage layout version names the on-disk layout of one database. The expected outcome has
-   * two parts. The restore names the foreign layout version and gives newer-version guidance.
-   * No database and no directory of the target name exist.
-   */
+  /** A metadata-valid v7 layout-31 source is refused before a fresh target exists. */
   @Test
   public void pathRestoreRefusesAnIncompatibleStorageLayoutChain() throws Exception {
-    writeSyntheticUnit(0, true, BackupUnitFiles.CURRENT_BACKUP_FORMAT_VERSION,
-        BackupUnitFiles.supportedFeatureFormat(), 31,
-        BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
+    writeLayout31FullUnit();
 
     try (var youTrackDB = openManager()) {
-      var refusal =
-          assertThrows(
-              UnsupportedBackupException.class,
-              () -> internalOf(youTrackDB)
-                  .restore(TARGET, syntheticBackupPath.toString(), null, null));
+      var refusal = assertThrows(UnsupportedBackupException.class,
+          () -> internalOf(youTrackDB).restore(TARGET, syntheticBackupPath.toString(),
+              syntheticDatabaseId.toString(), null));
 
-      assertTrue(
-          "the refusal must name the foreign layout version, saw: " + refusal.getMessage(),
-          refusal.getMessage().contains("storage layout version: 31"));
-      assertTrue(refusal.getMessage(), refusal.getMessage().contains(
-          "A newer YouTrackDB version created this database. Open it with that version."));
+      assertLayout31Refusal(refusal);
       assertNoTargetExists(youTrackDB);
     }
+  }
+
+  /** The same inadmissible source cannot discard an eligible interrupted layout-29 target. */
+  @Test
+  public void restartRefusesLayout31AndKeepsInterruptedTargetEntriesAndBytes() throws Exception {
+    writeLayout31FullUnit();
+
+    try (var youTrackDB = openManager()) {
+      interruptRestoreOfTarget(youTrackDB);
+      var target = databasesPath.resolve(TARGET);
+      DiskStorage.requireInterruptedRestoreTarget(target);
+      var entries = entryNames(target);
+      var before = targetBytes();
+      var startupMetadata = before.get("dirty.fl");
+      assertNotNull("the interrupted target must contain startup metadata", startupMetadata);
+      assertFalse(startupMetadata.isEmpty());
+
+      var internal = internalOf(youTrackDB);
+      var deletions = new AtomicInteger();
+      internal.setRestartAfterDeletionForTesting(deletions::incrementAndGet);
+      try {
+        var refusal = assertThrows(UnsupportedBackupException.class,
+            () -> internal.restartInterruptedRestore(TARGET, syntheticBackupPath.toString(),
+                syntheticDatabaseId.toString(), null));
+
+        assertLayout31Refusal(refusal);
+        assertEquals("layout admission must precede target deletion", 0, deletions.get());
+        assertEquals(entries, entryNames(target));
+        assertEquals(before, targetBytes());
+        assertEquals(StorageAdmissionException.Reason.INTERRUPTED_RESTORE,
+            admissionReasonOf(TARGET));
+      } finally {
+        internal.setRestartAfterDeletionForTesting(null);
+      }
+    }
+  }
+
+  private void writeLayout31FullUnit() throws IOException {
+    writeSyntheticUnit(0, true, 7, BackupUnitFiles.supportedFeatureFormat(), 31,
+        BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
+  }
+
+  private static void assertLayout31Refusal(UnsupportedBackupException refusal) {
+    assertTrue(refusal.getMessage(), refusal.getMessage().contains(
+        "Unsupported storage layout version: 31."
+            + " This build supports storage layout versions 29 and 30 only."));
   }
 
   /** Old-layout units give export/import guidance, keep their bytes and create no target. */

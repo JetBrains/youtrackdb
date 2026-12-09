@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.disk;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -8,9 +9,12 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
+import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Handler;
 import java.util.logging.Level;
@@ -36,7 +40,7 @@ public class PreparedBackupChainTest {
   /** The source descriptor is unavailable before admission and after cleanup for either layout. */
   @Test
   public void sourceDescriptorHasThePreparedRequestLifetime() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       var directory = Files.createDirectory(root.resolve(format.name()));
       var chain = new PreparedBackupChain(DATABASE, directory);
       assertThrows(IllegalStateException.class, chain::sourceFormat);
@@ -97,6 +101,46 @@ public class PreparedBackupChainTest {
           com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException.class,
           () -> DiskStorage.prepareBackupChain(DATABASE, root, id.toString()));
       org.junit.Assert.assertArrayEquals(damaged, Files.readAllBytes(path));
+    }
+  }
+
+  /** Both ordinary v7 layouts prepare exact copies. Damaged content admits no chain. */
+  @Test
+  public void prepareVersionSevenLayoutsAndCleanUpOnCloseAndContentRefusal() throws Exception {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
+      var id = UUID.randomUUID();
+      var requestName = DATABASE + "-" + id;
+      var sourceDirectory = Files.createDirectory(root.resolve(format.name()));
+      var name = BackupUnitFiles.writeUnit(sourceDirectory, id, DATABASE, 0, true, 7,
+          BackupUnitFiles.supportedFeatureFormat(), format.layoutVersion(),
+          BackupUnitFiles.COMPLETED_CREATION_EVIDENCE, true);
+      var source = sourceDirectory.resolve(name);
+      var sound = Files.readAllBytes(source);
+      Path copies;
+      try (
+          var chain = DiskStorage.prepareBackupChain(requestName, sourceDirectory, id.toString())) {
+        assertSame(format, chain.sourceFormat());
+        assertEquals(1, chain.units().size());
+        assertTrue(chain.units().getFirst().rightBoolean());
+        assertArrayEquals(sound, Files.readAllBytes(chain.units().getFirst().left()));
+        copies = chain.temporaryDirectory();
+      }
+      assertFalse(Files.exists(copies));
+      assertArrayEquals(sound, Files.readAllBytes(source));
+
+      var damaged = sound.clone();
+      // Mutate the payload without changing the identifiable header.
+      damaged[0] ^= 1;
+      Files.write(source, damaged);
+      var refusal = assertThrows(UnsupportedBackupException.class,
+          () -> DiskStorage.prepareBackupChain(requestName, sourceDirectory, id.toString()));
+      assertTrue(refusal.getMessage(), refusal.getMessage().contains("contains invalid content"));
+      try (var paths = Files.list(copies.getParent())) {
+        assertFalse("a refused request must leave no prepared copies",
+            paths.anyMatch(path -> path.getFileName().toString()
+                .startsWith(requestName + "-ytdb-backup")));
+      }
+      assertArrayEquals(damaged, Files.readAllBytes(source));
     }
   }
 

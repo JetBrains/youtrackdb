@@ -4,6 +4,7 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.anyLong;
@@ -149,6 +150,36 @@ public class WOWCacheFlushErrorTest {
       pendingWrite.countDown();
       executor.shutdownNow();
     }
+  }
+
+  /** Failure acquiring the next handle still drains and releases the already submitted write. */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void failedSecondAcquisitionDrainsStartedWrite() throws Exception {
+    var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
+    var files = mock(ClosableLinkedContainer.class);
+    setField(cache, "files", files);
+    var buffers = pageBuffers(1L, 2L);
+    var ids = buffers.long2ObjectEntrySet().iterator();
+    long firstId = ids.next().getLongKey();
+    long secondId = ids.next().getLongKey();
+    var file = mock(File.class);
+    var entry = new ClosableEntry<Long, File>(file);
+    var failure = new IllegalStateException("second acquisition failed");
+    var drained = new java.util.concurrent.atomic.AtomicBoolean();
+    when(files.tryAcquire(firstId)).thenReturn(entry);
+    when(files.tryAcquire(secondId)).thenThrow(failure);
+    when(file.write(Mockito.anyList())).thenReturn((IOResult) () -> drained.set(true));
+    Mockito.doAnswer(call -> {
+      assertTrue(drained.get());
+      return null;
+    }).when(files).release(entry);
+
+    assertSame(failure, invokePageWrites(cache, buffers));
+
+    assertTrue(drained.get());
+    verify(files).release(entry);
+    assertNull(readFlushError(cache));
   }
 
   /** Release errors do not replace the first write error or prevent releasing the next file. */
@@ -812,6 +843,34 @@ public class WOWCacheFlushErrorTest {
 
     // Pass null latches to avoid NPE in the mock — the guard clause returns before using them
     cache.executeFlush(null, null);
+  }
+
+  /** Ordinary flush notifies before recording the failure, and the next flush does no work. */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void ordinaryFlushNotifiesBeforeRecordingFirstFailure() throws Exception {
+    var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
+    var pages = mock(ConcurrentHashMap.class);
+    var first = new IllegalStateException("first flush failed");
+    when(pages.isEmpty()).thenThrow(first, new IllegalStateException("later flush failed"));
+    setField(cache, "writeCachePages", pages);
+    var notifications = new ArrayList<Throwable>();
+    BackgroundExceptionListener listener = failure -> {
+      try {
+        assertNull(readFlushError(cache));
+      } catch (Exception reflectionFailure) {
+        throw new AssertionError(reflectionFailure);
+      }
+      notifications.add(failure);
+    };
+    setField(cache, "backgroundExceptionListeners", List.of(new WeakReference<>(listener)));
+
+    cache.executeFlush(null, null);
+    cache.executeFlush(null, null);
+
+    assertEquals(List.of(first), notifications);
+    assertSame(first, readFlushError(cache));
+    verify(pages).isEmpty();
   }
 
   /** A flush-to-segment request reports a latched write failure instead of claiming progress. */

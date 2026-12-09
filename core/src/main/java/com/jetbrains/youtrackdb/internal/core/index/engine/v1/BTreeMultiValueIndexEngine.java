@@ -63,7 +63,7 @@ public final class BTreeMultiValueIndexEngine
 
   /**
    * The engine's stable, never-reused file base id. All storage-component names derive from it
-   * through role identities on layout 30 and {@code ie_<fileBaseId>} stems on layout 29.
+   * through role identities on layouts 30 and 31 and {@code ie_<fileBaseId>} stems on layout 29.
    * The logical index name ({@link #name}) never touches a file.
    * A drop-and-recreate of a same-named index gets fresh
    * files, and a rename never moves any.
@@ -109,7 +109,8 @@ public final class BTreeMultiValueIndexEngine
     } else if (version == IMPLICIT_VERSION || version == LAZY_PAGES_VERSION) {
       final var formatPolicy = version == LAZY_PAGES_VERSION
           ? BTree.FormatPolicy.LAZY_PAGES : BTree.FormatPolicy.EAGER_PAGES;
-      final boolean roleAware = storage.getStorageFormat() == StorageFormat.LAYOUT_30;
+      final boolean roleAware =
+          StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat());
       svTree = roleAware
           ? new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
               storage.getComponentsFactory().binarySerializerFactory,
@@ -218,9 +219,9 @@ public final class BTreeMultiValueIndexEngine
 
   private void doClearTree(CellBTreeSingleValue<CompositeKey> tree,
       @Nonnull AtomicOperation atomicOperation) {
-    // A single iterate-and-remove pass may miss entries when the B-tree
-    // spliterator's LSN-based cursor terminates prematurely after page
-    // modifications from remove(). Retry until the tree is empty.
+    // Each removal changes a leaf in the same transaction. A refill resumes after the last
+    // returned key. Run another pass if entries remain. The check below requires each completed
+    // pass to reduce the tree size.
     int pass = 0;
     long sizeBeforePass;
     while ((sizeBeforePass = tree.size(atomicOperation)) > 0) {
@@ -681,7 +682,7 @@ public final class BTreeMultiValueIndexEngine
     if (firstKey == null) {
       return Stream.empty();
     }
-    return svTree.iterateEntriesMajor(firstKey, true, true, atomicOperation)
+    return svTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation)
         .filter(pair -> !(pair.second() instanceof TombstoneRID))
         .map(pair -> extractKey(pair.first()))
         .filter(Objects::nonNull);
@@ -719,7 +720,7 @@ public final class BTreeMultiValueIndexEngine
     } else {
       try (var nullStream = nullIndexesSnapshot.visibilityFilterValues(
           atomicOperation,
-          nullTree.iterateEntriesMajor(nullFirstKey, true, true, atomicOperation))) {
+          nullTree.iterateEntriesMajorLockedForHistogram(nullFirstKey, true, atomicOperation))) {
         exactNullCount = nullStream.count();
       }
     }

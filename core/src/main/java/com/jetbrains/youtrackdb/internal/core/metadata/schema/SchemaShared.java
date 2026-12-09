@@ -1724,8 +1724,7 @@ public abstract class SchemaShared implements CloseableInStorage {
     do {
       candidate = COLLECTION_NAME_PREFIX + nextCollectionIndex();
     } while (session.getCollectionIdByName(candidate) != -1
-        || (session.getStorage().getStorageFormat()
-            == StorageFormat.LAYOUT_30
+        || (StorageFormat.usesIdentityOwnedPageFiles(session.getStorage().getStorageFormat())
             && session.getStorage().isCollectionNameStored(candidate,
                 session.isTxActive() ? session.getActiveTransaction().getAtomicOperation()
                     : null)));

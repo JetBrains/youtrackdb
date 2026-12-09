@@ -19,6 +19,7 @@
  */
 package com.jetbrains.youtrackdb.internal.core.storage.config;
 
+import static com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters.count;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -31,7 +32,9 @@ import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YouTrackDB.LocalUserCredential;
 import com.jetbrains.youtrackdb.api.YouTrackDB.PredefinedLocalRole;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
+import com.jetbrains.youtrackdb.internal.common.concur.resource.SharedResourceAbstract;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.util.RawPairObjectInteger;
 import com.jetbrains.youtrackdb.internal.core.config.StorageCollectionConfiguration;
@@ -41,6 +44,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters.Outcome;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
@@ -59,7 +63,11 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.TimeZone;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -132,7 +140,7 @@ public class CollectionBasedStorageConfigurationTest {
     }
   }
 
-  /** Deleting a real configuration removes all six live registrations and disk backing files. */
+  /** Deleting a real configuration removes all six registrations and their disk files. */
   @Test
   public void configurationDeleteRemovesAllSixFixedIdentities() throws Exception {
     for (var type : DatabaseType.values()) {
@@ -163,6 +171,7 @@ public class CollectionBasedStorageConfigurationTest {
             assertEquals(name, -1L, cache.fileIdByName(name));
             assertFalse(name, cache.files().containsKey(name));
             assertFalse(name, cache.exists(name));
+            assertFalse(name, cache.exists(cache.externalFileId(identity.internalId())));
             if (type == DatabaseType.DISK) {
               assertFalse(name, java.nio.file.Files.exists(
                   root.resolve("selected").resolve(PageFileNames.layout28DiskName(identity))));
@@ -247,12 +256,12 @@ public class CollectionBasedStorageConfigurationTest {
         continue;
       }
       var identity = new PageFileIdentity(role, PageFileIdentity.CONFIGURATION_COMPONENT_ID);
-      var name = format == StorageFormat.LAYOUT_30
+      var name = format != StorageFormat.LAYOUT_29
           ? PageFileNames.layout28(identity) : "config" + role.layout27Extension();
       long id = cache.fileIdByName(name);
       assertTrue(name, id > 0);
       assertTrue(name, ids.add(id));
-      if (format == StorageFormat.LAYOUT_30) {
+      if (format != StorageFormat.LAYOUT_29) {
         assertEquals(name, identity.internalId(), cache.internalFileId(id));
         assertFalse(cache.exists("config" + role.layout27Extension()));
       }
@@ -712,6 +721,108 @@ public class CollectionBasedStorageConfigurationTest {
 
     assertNull(config.getProperty("clearA"));
     assertNull(config.getProperty("clearB"));
+  }
+
+  @Test
+  public void clearPropertiesWaitsForEarlierWriterThenClearsLiveAndPersistedViews()
+      throws Exception {
+    var root = configurationFolder.newFolder("clear-concurrent").toPath();
+    var configurationField = AbstractStorage.class.getDeclaredField("configuration");
+    configurationField.setAccessible(true);
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
+      manager.create("selected", DatabaseType.DISK, "admin", DbTestBase.ADMIN_PASSWORD, "admin");
+      try (var opened = (DatabaseSessionEmbedded) manager.open(
+          "selected", "admin", DbTestBase.ADMIN_PASSWORD)) {
+        var storage = opened.getStorage();
+        var config = (CollectionBasedStorageConfiguration) configurationField.get(storage);
+        var operations = storage.getAtomicOperationsManager();
+        operations.executeInsideAtomicOperation(config::clearProperties);
+        var treeField = CollectionBasedStorageConfiguration.class.getDeclaredField("btree");
+        treeField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        var tree = (BTree<String>) treeField.get(config);
+        var lockField = SharedResourceAbstract.class.getDeclaredField("rwLock");
+        lockField.setAccessible(true);
+        var treeLock = (ReentrantReadWriteLock) lockField.get(tree);
+
+        int batch = GlobalConfiguration.INDEX_CURSOR_PREFETCH_SIZE.getValueAsInteger();
+        operations.executeInsideAtomicOperation(op -> {
+          for (int i = 0; i < batch + 1; i++) {
+            config.setProperty(op, "existing" + i, "value");
+          }
+        });
+        long scannedBeforeWriter = operations.calculateInsideAtomicOperation(op -> {
+          try (var entries = tree.iterateEntriesMajor("property_", false, true, op)) {
+            return entries.count();
+          }
+        });
+        // Include the pending property and the final empty refill.
+        long expectedRefills = Math.ceilDiv(scannedBeforeWriter + 1, batch) + 1;
+
+        var staged = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var writer = new FutureTask<Void>(() -> {
+          operations.executeInsideAtomicOperation(op -> {
+            config.setProperty(op, "pending", "written");
+            staged.countDown();
+            try {
+              assertTrue(release.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError(e);
+            }
+          });
+          return null;
+        });
+        var clear = new FutureTask<Void>(() -> {
+          var policy = Outcome.LOCKED_SCAN_POLICY;
+          var success = Outcome.SUCCESS;
+          long lockedBefore = count(policy);
+          long successBefore = count(success);
+          long totalBefore = java.util.Arrays.stream(Outcome.values())
+              .mapToLong(
+                  com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters::count)
+              .sum();
+          operations.executeInsideAtomicOperation(config::clearProperties);
+          assertEquals(expectedRefills, count(policy) - lockedBefore);
+          assertEquals(expectedRefills, java.util.Arrays.stream(Outcome.values())
+              .mapToLong(
+                  com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters::count)
+              .sum() - totalBefore);
+          assertEquals(successBefore, count(success));
+          return null;
+        });
+        var clearer = Thread.ofPlatform().daemon().unstarted(clear);
+        Thread.ofPlatform().daemon().start(writer);
+        try {
+          assertTrue(staged.await(10, TimeUnit.SECONDS));
+          clearer.start();
+          long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+          while (!treeLock.hasQueuedThread(clearer) && !clear.isDone()
+              && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+          }
+          assertTrue("Clear must wait at the tree refill lock", treeLock.hasQueuedThread(clearer));
+        } finally {
+          release.countDown();
+        }
+        writer.get(10, TimeUnit.SECONDS);
+        clear.get(10, TimeUnit.SECONDS);
+        assertNull(config.getProperty("pending"));
+        assertTrue(config.getProperties().isEmpty());
+
+        // Read committed entries directly without running database admission.
+        operations.executeInsideAtomicOperation(op -> {
+          long lockedBefore = count(Outcome.LOCKED_SCAN_POLICY);
+          long successBefore = count(Outcome.SUCCESS);
+          try (var entries = tree.iterateEntriesMajor("property_", true, true, op)) {
+            assertTrue(entries.noneMatch(entry -> entry.first().startsWith("property_")));
+          }
+          assertTrue(count(Outcome.LOCKED_SCAN_POLICY) > lockedBefore);
+          assertEquals(successBefore, count(Outcome.SUCCESS));
+        });
+      }
+    }
   }
 
   // --- getProperties (list) ---

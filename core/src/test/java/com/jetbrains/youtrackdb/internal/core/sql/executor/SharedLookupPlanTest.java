@@ -8,11 +8,13 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 
@@ -145,6 +147,131 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
       }
     }
     session.rollback();
+  }
+
+  @Test
+  public void coldSharedAndOrdinaryCachePlansReportIndexFetchEvenForMissingRows() {
+    session.begin();
+    var cache = YqlExecutionPlanCache.instance(session);
+    for (var limit : List.of(1, 2)) {
+      var sql = "SELECT FROM LookupRow WHERE code = :code LIMIT " + limit;
+      var statement = parse(sql);
+      var cold = statement.createExecutionPlan(context(session, "a", limit), false);
+      assertEquals(SelectExecutionPlan.class, cold.getClass());
+      assertTopLevelIndexFetch(true, cold);
+      for (var key : List.of("a", "missing")) {
+        var hits = cache.getHits();
+        var warm = statement.createExecutionPlan(context(session, key, limit), false);
+        assertEquals(hits + 1, cache.getHits());
+        assertEquals(SharedLookupPlan.class, warm.getClass());
+        assertTopLevelIndexFetch(true, warm);
+        try (var rows = new LocalResultSet(session, warm)) {
+          assertEquals(key.equals("a") ? List.of("a") : List.of(), read(rows));
+        }
+      }
+      cache.putInternal(sql, cold, session, cache.getGeneration(), null);
+      cold.close();
+      for (var key : List.of("a", "missing")) {
+        var hits = cache.getHits();
+        var ordinary = statement.createExecutionPlan(context(session, key, limit), false);
+        assertEquals(hits + 1, cache.getHits());
+        assertEquals(SelectExecutionPlan.class, ordinary.getClass());
+        assertTopLevelIndexFetch(true, ordinary);
+        try (var rows = new LocalResultSet(session, ordinary)) {
+          assertEquals(key.equals("a") ? List.of("a") : List.of(), read(rows));
+        }
+      }
+    }
+    session.rollback();
+  }
+
+  @Test
+  public void classScansRemainOrdinaryAndReportNoIndexFetchOnColdAndWarmPaths() {
+    session.begin();
+    var cache = YqlExecutionPlanCache.instance(session);
+    var statement = parse("SELECT FROM LookupRow");
+    var hits = cache.getHits();
+    for (int i = 0; i < 2; i++) {
+      var plan = statement.createExecutionPlan(context(session, "a", 1), false);
+      assertEquals(hits + i, cache.getHits());
+      assertEquals(SelectExecutionPlan.class, plan.getClass());
+      assertTopLevelIndexFetch(false, plan);
+      try (var rows = new LocalResultSet(session, plan)) {
+        assertEquals(2, read(rows).size());
+      }
+    }
+    session.rollback();
+  }
+
+  @Test
+  public void indexFetchSubclassCountsButNestedOnlyAndEmptyPlansDoNot() {
+    session.begin();
+    var ctx = context(session, "a", 1);
+    var sorted = parse("SELECT FROM LookupRow ORDER BY code ASC")
+        .createExecutionPlanNoCache(ctx, false);
+    assertTrue(sorted.getSteps().stream().anyMatch(FetchFromIndexValuesStep.class::isInstance));
+    assertTopLevelIndexFetch(true, sorted);
+    sorted.close();
+
+    var nested = parse("SELECT FROM (SELECT FROM LookupRow WHERE code = :code)")
+        .createExecutionPlanNoCache(ctx, false);
+    var subquery = (SubQueryStep) nested.getSteps().getFirst();
+    assertTopLevelIndexFetch(true, subquery.subExecutionPlan);
+    assertTopLevelIndexFetch(false, nested);
+    nested.close();
+
+    assertTopLevelIndexFetch(false, new SelectExecutionPlan(ctx));
+    session.rollback();
+  }
+
+  @Test
+  public void indexFetchAfterGlobalLetStillCountsAsTopLevel() {
+    session.begin();
+    var ctx = context(session, "a", 1);
+    var plan = parse("SELECT $constant FROM LookupRow LET $constant = 1 WHERE code = :code")
+        .createExecutionPlanNoCache(ctx, false);
+    var steps = plan.getSteps();
+    assertTrue(steps.getFirst() instanceof GlobalLetExpressionStep);
+    assertTrue(steps.stream().skip(1).anyMatch(FetchFromIndexStep.class::isInstance));
+    assertTopLevelIndexFetch(true, plan);
+    plan.close();
+    session.rollback();
+  }
+
+  @Test
+  public void warmSharedPredicateDoesNotInspectDiagnosticStepsCopyOrStart()
+      throws ReflectiveOperationException {
+    session.begin();
+    var cache = YqlExecutionPlanCache.instance(session);
+    var statement = parse("SELECT FROM LookupRow WHERE code = :code LIMIT 1");
+    statement.createExecutionPlan(context(session, "a", 1), false).close();
+    var hits = cache.getHits();
+    var warm = statement.createExecutionPlan(context(session, "a", 1), false);
+    assertEquals(hits + 1, cache.getHits());
+    assertEquals(SharedLookupPlan.class, warm.getClass());
+
+    var guarded = spy((SharedLookupPlan) warm);
+    doThrow(new AssertionError("Unexpected getSteps()")).when(guarded).getSteps();
+    doThrow(new AssertionError("Unexpected copy()")).when(guarded).copy(any());
+    doThrow(new AssertionError("Unexpected start()")).when(guarded).start();
+
+    // Guard direct calls to the template without changing the template in the cache.
+    var field = templateField();
+    var guardedTemplate = spy((SelectExecutionPlan) field.get(guarded));
+    doThrow(new AssertionError("Unexpected template.copy()")).when(guardedTemplate).copy(any());
+    doThrow(new AssertionError("Unexpected template.start()")).when(guardedTemplate).start();
+    doThrow(new AssertionError("Unexpected template.startWithContext()"))
+        .when(guardedTemplate).startWithContext(any());
+    field.set(guarded, guardedTemplate);
+
+    assertTrue(guarded.hasTopLevelIndexFetch());
+    session.rollback();
+  }
+
+  private static void assertTopLevelIndexFetch(boolean expected, InternalExecutionPlan plan) {
+    var legacy = plan.getSteps().stream().anyMatch(step -> step instanceof FetchFromIndexStep);
+    assertEquals(expected, legacy);
+    assertEquals(legacy, plan.hasTopLevelIndexFetch());
   }
 
   @Test
@@ -727,9 +854,13 @@ public class SharedLookupPlanTest extends BaseMemoryInternalDatabase {
   }
 
   private static Object templateOf(InternalExecutionPlan run) throws ReflectiveOperationException {
+    return templateField().get(run);
+  }
+
+  private static Field templateField() throws NoSuchFieldException {
     var field = SharedLookupPlan.class.getDeclaredField("template");
     field.setAccessible(true);
-    return field.get(run);
+    return field;
   }
 
   @Test

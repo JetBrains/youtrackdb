@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
@@ -29,6 +30,7 @@ import java.util.function.Function;
 import java.util.stream.Stream;
 import org.junit.Before;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 
 /**
  * Unit tests for {@link IndexesSnapshot} verifying snapshot isolation
@@ -1549,7 +1551,9 @@ public class IndexesSnapshotVisibilityFilterTest {
    *       is empty.</li>
    * </ol>
    */
+  // Run this CPU-bound stress test without competing test classes in the same JVM.
   @Test(timeout = 30_000)
+  @Category(SequentialTest.class)
   public void concurrent_clear_vs_addSnapshotPair_counterNeverNegative() throws Throwable {
     int writerCount = 4;
     // Bounded iteration count per writer. Total entries: writerCount * iterationsPerWriter * 2.
