@@ -34,6 +34,15 @@ final class PageWriteTracker {
     return new PageWriteAttempt(pointer, requirement.generation);
   }
 
+  /** Returns the retained requirement for a copy that cannot yet be published. */
+  @Nullable LogSequenceNumber requiredLsn(@Nullable final PageWriteAttempt attempt) {
+    if (attempt == null) {
+      return null;
+    }
+    final var requirement = requirements.get(attempt.pointer);
+    return requirement == null ? null : requirement.lsn;
+  }
+
   /** Releases the requirement only when this attempt is the newest copy of the page. */
   void pageWriteCompleted(@Nullable final PageWriteAttempt attempt) {
     if (attempt == null) {

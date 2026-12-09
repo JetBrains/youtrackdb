@@ -8,6 +8,13 @@ import org.junit.Test;
 
 public class StorageFormatTest {
 
+  @Test
+  public void onlyLayout31SelectsLogicalPageFiles() {
+    assertThat(StorageFormat.LAYOUT_29.usesLogicalPageFiles()).isFalse();
+    assertThat(StorageFormat.LAYOUT_30.usesLogicalPageFiles()).isFalse();
+    assertThat(StorageFormat.LAYOUT_31.usesLogicalPageFiles()).isTrue();
+  }
+
   /** Exactly layouts 29, 30 and 31 describe admitted images. */
   @Test
   public void supportedStoredLayoutsResolveExactly() {

@@ -28,6 +28,11 @@ public enum StorageFormat {
     return format == LAYOUT_30 || format == LAYOUT_31;
   }
 
+  /** Returns whether a standalone disk cache uses logical page-file registration. */
+  public boolean usesLogicalPageFiles() {
+    return this == LAYOUT_31;
+  }
+
   /** Returns the layout for ordinary new databases. */
   public static StorageFormat productionDefault() {
     return LAYOUT_29;
