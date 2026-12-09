@@ -137,8 +137,9 @@ public class RuntimeFixedEndCacheTest extends GraphBaseTest {
             BoundaryOutputType.ELEMENT, Vertex.class, ResultShaping.NONE, 1, List.of(),
             PlainPlanDecision.rejected(PlainPlanDecision.Reason.BOOLEAN_PROBE, null), SLOT,
             request(SLOT), null);
-        assertThat(GremlinPlanCache.putTranslation(shape, template, db,
-            new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true, db)))
+        var scope = new GremlinToMatchStrategy.CacheScope(resident.generation, true, db);
+        assertThat(scope.view).isSameAs(resident.view);
+        assertThat(GremlinPlanCache.putTranslation(shape, template, db, scope))
             .isSameAs(template);
         var ids = new ArrayList<>(invocationKeys.keySet());
         ids.remove(first);

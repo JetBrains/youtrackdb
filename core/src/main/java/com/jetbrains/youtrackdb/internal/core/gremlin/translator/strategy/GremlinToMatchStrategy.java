@@ -506,10 +506,13 @@ public final class GremlinToMatchStrategy
         ? RuntimeRidStartEligibility.evaluate(traversal, true) : null;
     var eligible = session.getTxSchemaState() == null && cache.isEnabled();
     var cacheScope = new CacheScope(generation, eligible, session);
-    int idCount = ((GraphStep<?, ?>) traversal.getStartStep()).getIds().length;
-    if (runtimeStartEnabled && eligible && idCount >= 2 && idCount <= 128) {
-      runtimeStart = RuntimeRidStartEligibility.evaluateList(
-          traversal, () -> session.getMetadata().getImmutableSchemaSnapshot());
+    // A children exclusion cannot be a RID list shape. Its recognizer checks for null IDs.
+    if (!possibleChildrenExclusion) {
+      int idCount = ((GraphStep<?, ?>) traversal.getStartStep()).getIds().length;
+      if (runtimeStartEnabled && eligible && idCount >= 2 && idCount <= 128) {
+        runtimeStart = RuntimeRidStartEligibility.evaluateList(
+            traversal, () -> session.getMetadata().getImmutableSchemaSnapshot());
+      }
     }
     boolean listStart = runtimeStart != null && runtimeStart.list() != null;
     // Resolve all order settings once for this compilation. The shape key below and the walk

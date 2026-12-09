@@ -53,6 +53,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSo
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.RangeGlobalStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.FoldStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.OrderGlobalStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.AggregateStep;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy;
@@ -952,6 +953,27 @@ public class ChildrenExclusionTranslationTest extends GraphBaseTest {
             .as("$reserved"));
     assertThat(catchThrowable(() -> actual.asAdmin().applyStrategies()))
         .isExactlyInstanceOf(ReservedAliasException.class);
+  }
+
+  @Test
+  public void nullStartIdsLeaveTheChildrenExclusionNativeAndCountOneDecline() {
+    var traversal = query(source(true), parent.id()).asAdmin();
+    var start = (GraphStep<?, ?>) traversal.getStartStep();
+    start.clearIds();
+    start.addIds(List.of());
+    assertThat(start.getIds()).isNull();
+    assertThat(ChildrenExclusion.couldMatch(traversal)).isTrue();
+    var nativeSteps = List.copyOf(traversal.getSteps());
+    var metrics = GremlinTranslationMetrics.of(database());
+    var declines = metrics.getDeclines();
+    var errors = metrics.getErrors();
+
+    // Apply only to the root so the candidate traversal does not add a second decline.
+    GremlinToMatchStrategy.instance().apply(traversal);
+
+    assertThat(traversal.getSteps()).containsExactlyElementsOf(nativeSteps);
+    assertThat(metrics.getErrors()).as("translator errors").isEqualTo(errors);
+    assertThat(metrics.getDeclines()).as("translator declines").isEqualTo(declines + 1);
   }
 
   @Test
