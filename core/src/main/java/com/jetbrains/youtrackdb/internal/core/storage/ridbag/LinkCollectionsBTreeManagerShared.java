@@ -70,8 +70,7 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
   }
 
   public void load(AtomicOperation atomicOperation) {
-    fileIdBTreeMap.clear();
-    createdOwners.clear();
+    clearLoadedTrees();
     ridBagIdCounter.set(0);
     if (StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       for (final var entry : storage.readCollectionOwners(atomicOperation)) {
@@ -104,13 +103,7 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
                 fileName.substring(0, fileName.length() - FILE_EXTENSION.length()),
                 FILE_EXTENSION);
         bTree.load(atomicOperation);
-        fileIdBTreeMap.put(AbstractWriteCache.extractFileId(entry.getValue()), bTree);
-        final var persistedCounter = bTree.getRidBagIdCounter(atomicOperation);
-        if (persistedCounter < 0) {
-          throw new StorageException(
-              storage.getName(), "Negative link-bag identifier counter in " + fileName);
-        }
-        ridBagIdCounter.accumulateAndGet(persistedCounter, Math::max);
+        rememberTree(atomicOperation, bTree);
       }
     }
   }
@@ -135,7 +128,8 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
   private void rememberTree(AtomicOperation operation, SharedLinkBagBTree tree) {
     final var counter = tree.getRidBagIdCounter(operation);
     if (counter < 0) {
-      throw new StorageException(storage.getName(), "Negative link-bag identifier counter");
+      throw new StorageException(
+          storage.getName(), "Negative link-bag identifier counter in " + tree.getFullName());
     }
     fileIdBTreeMap.put(AbstractWriteCache.extractFileId(tree.getFileId()), tree);
     ridBagIdCounter.accumulateAndGet(counter, Math::max);
@@ -389,6 +383,16 @@ public final class LinkCollectionsBTreeManagerShared implements LinkCollectionsB
   }
 
   public void close() {
+    clearLoadedTrees();
+  }
+
+  private void clearLoadedTrees() {
+    fileIdBTreeMap.values().forEach(SharedLinkBagBTree::clearPageKnowledge);
+    for (var owner : createdOwners.values()) {
+      if (owner.tree() != null) {
+        owner.tree().clearPageKnowledge();
+      }
+    }
     fileIdBTreeMap.clear();
     createdOwners.clear();
   }
