@@ -3,6 +3,7 @@ package com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.function.TxConsumer;
 import com.jetbrains.youtrackdb.internal.common.function.TxFunction;
+import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
@@ -11,6 +12,9 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailedException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.PageView;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
@@ -23,6 +27,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
@@ -32,6 +37,7 @@ import java.util.Optional;
 import java.util.Spliterator;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
+import java.util.zip.CRC32;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
@@ -49,6 +55,11 @@ public final class SharedLinkBagBTree extends StorageComponent {
   // Bucket header: free pointer, size, leaf flag, and two sibling pointers.
   private static final int CURSOR_BUCKET_HEADER_SIZE =
       DurablePage.NEXT_FREE_POSITION + 2 * Integer.BYTES + 1 + 2 * Long.BYTES;
+
+  // The disk cache keeps these two stamp values private.
+  private static final long MAGIC_NUMBER_WITHOUT_CHECKSUM = 0xEF30BCAFL;
+  private static final long MAGIC_NUMBER_WITHOUT_CHECKSUM_ENCRYPTED = 0x2L;
+  private static final long ENCRYPTED_MAGIC_MASK = 0xffL;
 
   private volatile long fileId;
   private volatile boolean pagesInitialized;
@@ -145,7 +156,7 @@ public final class SharedLinkBagBTree extends StorageComponent {
     }
   }
 
-  /** Clears transient knowledge when the manager discards this handle. */
+  /** Clears transient knowledge when the manager discards this handle or recovery removes its pages. */
   public void clearPageKnowledge() {
     pagesInitialized = false;
     initializingCommitTs = -1;
@@ -232,6 +243,77 @@ public final class SharedLinkBagBTree extends StorageComponent {
       final var entryPoint = new EntryPoint(entryPointCacheEntry);
       return entryPoint.getPagesSize();
     }
+  }
+
+  @Override
+  protected boolean truncateUninitializedFile(AtomicOperation operation, ReadCache readCache,
+      WriteCache writeCache, long physicalPages) throws IOException {
+    if (!(storage instanceof DiskStorage) || physicalPages <= ENTRY_POINT_INDEX
+        || !isBlankPage(operation, ENTRY_POINT_INDEX)
+        || (physicalPages > ROOT_INDEX && !isBlankPage(operation, ROOT_INDEX))) {
+      return false;
+    }
+
+    // An interrupted first write can allocate pages beyond the root. Drop the entire extent.
+    // The reads above release their pins before the cache evicts the removed pages.
+    try {
+      readCache.shrinkFile(fileId, 0, writeCache);
+    } finally {
+      // The reported file size can change even when shrinking throws.
+      clearPageKnowledge();
+    }
+    LogManager.instance().warn(this, "Removed %d pages from uninitialized link bag tree '%s'.",
+        physicalPages, getFullName());
+    return true;
+  }
+
+  private boolean isBlankPage(AtomicOperation operation, int index) throws IOException {
+    try (var entry = loadPageForRead(operation, fileId, index)) {
+      if (entry == null) {
+        throw new IOException("Could not read page " + index + " of " + getFullName());
+      }
+      var bytes = entry.getCachePointer().getBuffer();
+      long magic = bytes.getLong(DurablePage.MAGIC_NUMBER_OFFSET);
+      if (magic == 0) {
+        // The open path still has status CLOSED here. Restore runs with status OPEN.
+        return storage.getStatus() == AbstractStorage.STATUS.CLOSED && allZero(bytes, 0);
+      }
+
+      // Verified encrypted pages already have decoded bytes here.
+      // The Off and Store modes return encoded bytes for encrypted storage, so this test
+      // keeps the file.
+      var lsn = DurablePage.getLogSequenceNumberFromPage(bytes);
+      if (lsn.getSegment() != -1 || lsn.getPosition() != -1
+          || !allZero(bytes, DurablePage.NEXT_FREE_POSITION)) {
+        return false;
+      }
+
+      // A page read can return damaged bytes. Check the stamp as well as the empty content.
+      long encryptedMagic = magic & ENCRYPTED_MAGIC_MASK;
+      boolean hasUpdateCounter = (magic & ~ENCRYPTED_MAGIC_MASK) != 0;
+      if (magic == MAGIC_NUMBER_WITHOUT_CHECKSUM
+          || (hasUpdateCounter && encryptedMagic == MAGIC_NUMBER_WITHOUT_CHECKSUM_ENCRYPTED)) {
+        return bytes.getInt(WOWCache.CHECKSUM_OFFSET) == 0;
+      }
+      if (magic == WOWCache.MAGIC_NUMBER_WITH_CHECKSUM
+          || (hasUpdateCounter
+              && encryptedMagic == WOWCache.MAGIC_NUMBER_WITH_CHECKSUM_ENCRYPTED)) {
+        var crc = new CRC32();
+        // Read a duplicate so the checksum does not change the pinned buffer's position.
+        crc.update(bytes.duplicate().position(DurablePage.WAL_SEGMENT_OFFSET));
+        return (int) crc.getValue() == bytes.getInt(WOWCache.CHECKSUM_OFFSET);
+      }
+      return false;
+    }
+  }
+
+  private static boolean allZero(ByteBuffer bytes, int from) {
+    for (int i = from; i < bytes.capacity(); i++) {
+      if (bytes.get(i) != 0) {
+        return false;
+      }
+    }
+    return true;
   }
 
   public long getRidBagIdCounter(AtomicOperation atomicOperation) {

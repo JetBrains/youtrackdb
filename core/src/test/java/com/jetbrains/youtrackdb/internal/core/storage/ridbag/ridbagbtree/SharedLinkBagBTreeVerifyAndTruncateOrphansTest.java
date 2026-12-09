@@ -8,6 +8,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -41,8 +42,8 @@ import org.junit.Test;
  * expected physical file size as {@code max(pageSize, (pagesSize + 1) * pageSize)}, and
  * dispatches to {@link ReadCache#shrinkFile(long, long, WriteCache)}. The SLBB EP's
  * {@code init()} sets pagesSize = 1 (root + EP), so a healthy SLBB carries
- * {@code pagesSize >= 1} — making {@code pagesSize == 0} an anomalous corruption signal
- * (paired with {@code physical > 1 page}) that the helper logs and skips.
+ * {@code pagesSize >= 1}. A zero count in a multi-page file with a nonblank first page
+ * triggers a warning and leaves the file size unchanged.
  */
 public class SharedLinkBagBTreeVerifyAndTruncateOrphansTest {
 
@@ -134,7 +135,9 @@ public class SharedLinkBagBTreeVerifyAndTruncateOrphansTest {
 
     tree.verifyAndTruncateOrphans(atomicOperation, mockReadCache, mockWriteCache);
 
-    verify(atomicOperation).loadPageForRead(FILE_ID, 0);
+    // Recovery reads the page count and checks that this page is not blank.
+    verify(atomicOperation, times(2)).loadPageForRead(FILE_ID, 0);
+    verify(atomicOperation, never()).loadPageForRead(FILE_ID, 1);
     verify(mockReadCache).shrinkFile(FILE_ID, PAGE_SIZE_BYTES, mockWriteCache);
   }
 

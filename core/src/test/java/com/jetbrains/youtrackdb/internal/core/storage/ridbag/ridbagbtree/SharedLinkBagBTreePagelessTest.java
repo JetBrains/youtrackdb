@@ -84,7 +84,7 @@ public class SharedLinkBagBTreePagelessTest {
   @Test
   public void readsAndWritesThatStoreNothingDoNotRequestPages() throws Exception {
     assertThat(fileBytes()).isZero();
-    var probe = new AccessProbe(tree);
+    var probe = new AccessProbe(storage, tree);
     operations.executeInsideAtomicOperation(operation -> {
       var op = probe.observe(operation);
       assertThat(tree.getRidBagIdCounter(op)).isZero();
@@ -111,7 +111,7 @@ public class SharedLinkBagBTreePagelessTest {
   @Test
   public void firstPutIsVisibleToItsWriterAndToACursorCreatedBeforeInitialization()
       throws Exception {
-    var probe = new AccessProbe(tree);
+    var probe = new AccessProbe(storage, tree);
     operations.executeInsideAtomicOperation(operation -> {
       var op = probe.observe(operation);
       try (var cursor = tree.streamEntriesBetween(KEY, true, KEY, true, true, op);
@@ -201,7 +201,7 @@ public class SharedLinkBagBTreePagelessTest {
     });
     assertThat(fileBytes()).isZero();
 
-    var probe = new AccessProbe(tree);
+    var probe = new AccessProbe(storage, tree);
     operations.executeInsideAtomicOperation(
         op -> assertThat(tree.getRidBagIdCounter(probe.observe(op))).isZero());
     assertThat(probe.pages).isEmpty();
@@ -280,7 +280,12 @@ public class SharedLinkBagBTreePagelessTest {
 
   @Test
   public void reusingTheSlotInTheDeletionOperationInitializesBothPages() throws Exception {
-    operations.executeInsideAtomicOperation(op -> tree.put(op, KEY, VALUE));
+    operations.executeInsideAtomicOperation(op -> {
+      tree.put(op, KEY, VALUE);
+      manager().createBTree(SLOT, op, null);
+      assertThat(tree.getRidBagIdCounter(op)).isEqualTo(1);
+    });
+    assertBothPagesOnDisk();
     var oldId = tree.getFileId();
     tree = operations.calculateInsideAtomicOperation(op -> {
       var manager = manager();
@@ -294,6 +299,10 @@ public class SharedLinkBagBTreePagelessTest {
       return replacement;
     });
     assertBothPagesOnDisk();
+    operations.executeInsideAtomicOperation(op -> {
+      assertThat(tree.get(KEY, op)).isNull();
+      assertThat(tree.getRidBagIdCounter(op)).isZero();
+    });
   }
 
   @Test
@@ -499,7 +508,7 @@ public class SharedLinkBagBTreePagelessTest {
   public void initializedOperationsKeepTheSingleLeafAccessCounts() throws Exception {
     operations.executeInsideAtomicOperation(op -> tree.put(op, KEY, VALUE));
     operations.executeInsideAtomicOperation(op -> assertThat(tree.getRidBagIdCounter(op)).isZero());
-    var probe = new AccessProbe(tree);
+    var probe = new AccessProbe(storage, tree);
     operations.executeInsideAtomicOperation(operation -> {
       var op = probe.observe(operation);
       assertThat(tree.get(KEY, op)).isEqualTo(VALUE);
@@ -573,7 +582,7 @@ public class SharedLinkBagBTreePagelessTest {
     return Files.size(directory.getRoot().toPath().resolve(targetStorage.getName()).resolve(name));
   }
 
-  private static boolean hasPublishedPages(SharedLinkBagBTree target) throws Exception {
+  static boolean hasPublishedPages(SharedLinkBagBTree target) throws Exception {
     return field(SharedLinkBagBTree.class, "pagesInitialized").getBoolean(target);
   }
 
@@ -584,11 +593,11 @@ public class SharedLinkBagBTreePagelessTest {
     return field;
   }
 
-  private final class AccessProbe {
+  static final class AccessProbe {
     private final List<String> pages = new ArrayList<>();
     private int extents;
 
-    AccessProbe(SharedLinkBagBTree target) throws Exception {
+    AccessProbe(AbstractStorage storage, SharedLinkBagBTree target) throws Exception {
       var cache = storage.getReadCache();
       var observer = mock(ReadCache.class, delegatesTo(cache));
       doAnswer(call -> {
@@ -614,9 +623,14 @@ public class SharedLinkBagBTreePagelessTest {
     }
 
     void assertPages(String... expected) {
-      assertThat(pages).containsExactly(expected);
-      assertThat(extents).isZero();
+      assertAccess(0, expected);
+    }
+
+    void assertAccess(int expectedExtents, String... expectedPages) {
+      assertThat(pages).containsExactly(expectedPages);
+      assertThat(extents).isEqualTo(expectedExtents);
       pages.clear();
+      extents = 0;
     }
   }
 }

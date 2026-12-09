@@ -472,34 +472,20 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * runs only the sibling hook. The corruption check reuses a positive extent. The logical
    * count and page size determine the truncate target.
    *
-   * <p>The {@code max(pageSize, ...)} floor preserves the EP page itself on the fresh-component
-   * branch ({@code logicalPages == 0}): a healthy CPMV2 or PCV2 computes a target of
-   * {@code 1 * pageSize}, which keeps the EP / state page and is a no-op against current
-   * physical state. For BTree / SLBB whose {@code init()} sets the counter to {@code 1}, the
-   * floor only matters defensively against the corruption shape ruled out by the guard below.
+   * <p>When the logical page count is zero and the file has pages, this pass first calls
+   * {@link #truncateUninitializedFile}. Only the link bag tree ({@code SharedLinkBagBTree})
+   * overrides this hook, and it uses it only for disk storage. The tree removes all pages if
+   * its metadata page (page 0) is blank and its root bucket (the first tree node, on page 1)
+   * is absent or blank. The tree then clears its in-memory knowledge of the file's pages.
    *
-   * <p>Corruption guard: if {@code logicalPages == 0} AND physical bytes exceed one EP page,
-   * the pass skips the truncate with a WARN log rather than mask the inconsistency. The
-   * combination covers two distinct shapes:
+   * <p>If the hook does not remove the pages, this pass logs a warning and keeps the file
+   * unchanged when the logical page count is zero and the file has more than one page.
+   * An interrupted first write can leave pages that the counter does not include. The next
+   * allocation raises an error if it finds one of those pages.
    *
-   * <ul>
-   *   <li>(a) a true {@code logical < physical} corruption shape that WAL replay is supposed
-   *       to prevent — operators handle this through the storage-corruption runbook;</li>
-   *   <li>(b) a bootstrap with a partial-flush orphan: an allocation extended the
-   *       physical file before a crash, but the EP counter is still its initial
-   *       0 while physical now holds the partial-flushed orphan tail. The escape valve is
-   *       the allocator-only {@code op.loadOrAddPageForWrite} contract — the next allocation
-   *       observes the physical orphan via the {@code op.filledUpTo > knownIndex} check and
-   *       throws {@code IllegalStateException} loudly, surfacing the issue at first write
-   *       rather than silently absorbing it.</li>
-   * </ul>
-   *
-   * <p>Both shapes are handled identically here: skip-with-WARN, leaving the truncate for
-   * operator review. Asymmetry note: BTree / SLBB EPs {@code init()} their counter to
-   * {@code 1}, so {@code logicalPages == 0} is itself anomalous; CPMV2 / PCV2 EPs
-   * initialize their counters to {@code 0}. An opted-in component with zero extent needs
-   * no entry-point read or shrink. The second clause distinguishes an initialized empty
-   * collection file (one EP page) from a file with a zero counter and an orphan tail.
+   * <p>The {@code max(pageSize, ...)} floor keeps the entry-point (EP) page, which holds the
+   * logical page count. An initialized empty collection has a count of zero and one page,
+   * so this pass leaves its size unchanged.
    *
    * <p>EP-read failures (e.g., a corrupted EP page surfaced by
    * {@code checksumMode=StoreAndThrow}) propagate the {@link IOException} through this
@@ -536,6 +522,10 @@ public abstract class StorageComponent extends SharedResourceAbstract {
       logicalPages = readLogicalPageCountFromEntryPoint(atomicOperation);
       physicalPages = physicalSize(atomicOperation, fileId, PhysicalReadIntent.RECOVERY_REBUILD);
     }
+    if (logicalPages == 0 && physicalPages > 0
+        && truncateUninitializedFile(atomicOperation, readCache, writeCache, physicalPages)) {
+      return;
+    }
     final int pageSize = writeCache.pageSize();
     final long physicalBytes = physicalPages * (long) pageSize;
 
@@ -557,6 +547,12 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     // Hook for components with embedded sibling files (PCV2's embedded CPM is the only
     // current case). Default no-op; overridden where needed.
     verifyAndTruncateOrphansSiblings(atomicOperation, readCache, writeCache);
+  }
+
+  /** Lets a component remove an uninitialized file before applying the logical size rule. */
+  protected boolean truncateUninitializedFile(AtomicOperation operation, ReadCache readCache,
+      WriteCache writeCache, long physicalPages) throws IOException {
+    return false;
   }
 
   /** Whether zero extent permits skipping the entry-point read while still checking siblings. */
