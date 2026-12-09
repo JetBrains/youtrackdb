@@ -822,7 +822,8 @@ public class OrderedRidListPlanReuseTest extends GraphBaseTest {
             var replacement = new GremlinTranslationTemplate.Translate(
                 mock(InternalExecutionPlan.class), seed.boundaryAlias(), seed.outputType(),
                 seed.returnClass(), seed.shaping(), seed.bindingCount(), seed.hasContributions(),
-                seed.decision(), seed.runtimeRidSlot(), seed.fixedEndRequest(), seed.runtimeRidList());
+                seed.decision(), seed.runtimeRidSlot(), seed.fixedEndRequest(),
+                seed.runtimeRidList());
             assertThat(small.putTranslationInternal("seed", replacement, db, scope))
                 .isSameAs(replacement);
             assertThat(updates.get()).as("resident list replacement updates").isOne();
@@ -1019,7 +1020,8 @@ public class OrderedRidListPlanReuseTest extends GraphBaseTest {
     assertThat(List.of(template.getClass().getRecordComponents())
         .stream().map(java.lang.reflect.RecordComponent::getName).toList())
         .containsExactly("planTemplate", "boundaryAlias", "outputType", "returnClass", "shaping",
-            "bindingCount", "hasContributions", "decision", "runtimeRidSlot", "fixedEndRequest", "runtimeRidList");
+            "bindingCount", "hasContributions", "decision", "runtimeRidSlot", "fixedEndRequest",
+            "runtimeRidList");
     assertThat(plan.prettyPrint(0, 2)).doesNotContain(a.toString(), b.toString());
     var parameters = plan.getContext().getInputParameters();
     assertThat(parameters == null || !parameters.containsKey(template.runtimeRidSlot())).isTrue();

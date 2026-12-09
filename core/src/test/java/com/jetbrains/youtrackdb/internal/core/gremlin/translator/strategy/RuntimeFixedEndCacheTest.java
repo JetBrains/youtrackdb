@@ -138,7 +138,7 @@ public class RuntimeFixedEndCacheTest extends GraphBaseTest {
             PlainPlanDecision.rejected(PlainPlanDecision.Reason.BOOLEAN_PROBE, null), SLOT,
             request(SLOT), null);
         assertThat(GremlinPlanCache.putTranslation(shape, template, db,
-                new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true, db)))
+            new GremlinToMatchStrategy.CacheScope(cache.getGeneration(), true, db)))
             .isSameAs(template);
         var ids = new ArrayList<>(invocationKeys.keySet());
         ids.remove(first);
