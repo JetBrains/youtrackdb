@@ -6498,7 +6498,18 @@ public abstract class AbstractStorage
 
     checkOpennessAndMigration();
     final var internalId = extractInternalId(indexId);
-    return engineForDereference(internalId, expectedReference);
+    checkIndexId(internalId);
+    final var engine = indexEngines.get(internalId);
+    // Admission treats a slot mismatch as stale. Do not use the asserting lookup here.
+    if (engine.getId() != internalId) {
+      throw new InvalidIndexEngineIdException(
+          "Engine registered at slot " + internalId + " reports a different slot");
+    }
+    if (engine.getEngineReference() != expectedReference) {
+      throw new IndexEngineReplacedException(
+          "Engine at slot " + internalId + " no longer matches the index handle");
+    }
+    return engine;
   }
 
   private BaseIndexEngine engineByIdentifier(final int internalId)
