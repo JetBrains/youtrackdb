@@ -7,11 +7,15 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedException;
+import com.jetbrains.youtrackdb.internal.common.thread.ScheduledThreadPoolExecutorWithLogging;
+import com.jetbrains.youtrackdb.internal.core.exception.WriteCacheException;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -24,6 +28,94 @@ public class FileLifecycleStepTest {
 
   @Rule
   public final Timeout timeout = Timeout.seconds(30);
+
+  @Test
+  public void callerGuardsRejectWorkOnlyOnTheCommitExecutor() throws Exception {
+    try (var executor = new ScheduledThreadPoolExecutorWithLogging(
+        1, Executors.defaultThreadFactory())) {
+      FileLifecycleStep.requireCaller(executor);
+      FileLifecycleStep.requireRegistrationCaller(executor);
+      executor.submit(() -> {
+        var lifecycle = assertThrows(IllegalStateException.class,
+            () -> FileLifecycleStep.requireCaller(executor));
+        assertTrue(lifecycle.getMessage().contains("commitExecutor()"));
+        var registration = assertThrows(IOException.class,
+            () -> FileLifecycleStep.requireRegistrationCaller(executor));
+        assertTrue(registration.getMessage().contains("commitExecutor()"));
+      }).get(10, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  public void awaitPreservesIoAndUncheckedFailuresButWrapsOtherCheckedFailures() {
+    try (var step = new FileLifecycleStep("storage", "File shrink")) {
+      var io = new IOException("I/O failure");
+      assertSame(io, assertThrows(IOException.class,
+          () -> step.await(CompletableFuture.failedFuture(io))));
+      var runtime = new IllegalStateException("shrink failed");
+      assertSame(runtime, assertThrows(IllegalStateException.class,
+          () -> step.await(CompletableFuture.failedFuture(runtime))));
+      var fatal = new AssertionError("shrink error");
+      assertSame(fatal, assertThrows(AssertionError.class,
+          () -> step.await(CompletableFuture.failedFuture(fatal))));
+      var checked = new Exception("checked failure");
+      var wrapped = assertThrows(WriteCacheException.class,
+          () -> step.await(CompletableFuture.failedFuture(checked)));
+      assertSame(checked, wrapped.getCause());
+      assertTrue(wrapped.getMessage().contains("File shrink failed"));
+    }
+  }
+
+  @Test
+  public void awaitClosePreservesUncheckedFailuresAndWrapsCancellationAndIoFailures() {
+    try (var step = new FileLifecycleStep("storage", "File close")) {
+      var cancelled = new CompletableFuture<Void>();
+      cancelled.cancel(false);
+      assertTrue(assertThrows(WriteCacheException.class, () -> step.awaitClose(cancelled))
+          .getCause() instanceof CancellationException);
+
+      var io = new IOException("close I/O failure");
+      var wrapped = assertThrows(WriteCacheException.class,
+          () -> step.awaitClose(CompletableFuture.failedFuture(io)));
+      assertTrue(wrapped.getCause() instanceof ExecutionException);
+      assertSame(io, wrapped.getCause().getCause());
+      assertTrue(wrapped.getMessage().contains("File close was abnormally terminated"));
+      var runtime = new IllegalStateException("close failed");
+      assertSame(runtime, assertThrows(IllegalStateException.class,
+          () -> step.awaitClose(CompletableFuture.failedFuture(runtime))));
+      var fatal = new AssertionError("close error");
+      assertSame(fatal, assertThrows(AssertionError.class,
+          () -> step.awaitClose(CompletableFuture.failedFuture(fatal))));
+    }
+  }
+
+  @Test
+  public void successfulRegistrationReportsDeferredInterruptAndRestoresFlag() {
+    Thread.currentThread().interrupt();
+    try {
+      var failure = assertThrows(IOException.class, () -> FileLifecycleStep
+          .awaitRegistration("storage", () -> CompletableFuture.completedFuture(42)));
+      assertTrue(failure.getCause() instanceof InterruptedException);
+      assertEquals(0, failure.getSuppressed().length);
+      assertTrue(Thread.currentThread().isInterrupted());
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  @Test
+  public void closeReportsInterruptReceivedAfterSuccessfulAwait() throws Exception {
+    var step = new FileLifecycleStep("storage", "File shrink");
+    assertEquals(Integer.valueOf(42), step.await(CompletableFuture.completedFuture(42)));
+    Thread.currentThread().interrupt();
+    try {
+      var failure = assertThrows(ThreadInterruptedException.class, step::close);
+      assertTrue(failure.getCause() instanceof InterruptedException);
+      assertTrue(Thread.currentThread().isInterrupted());
+    } finally {
+      Thread.interrupted();
+    }
+  }
 
   @Test
   public void registrationReportsCancellationAndNewCheckedStepFailure() {
