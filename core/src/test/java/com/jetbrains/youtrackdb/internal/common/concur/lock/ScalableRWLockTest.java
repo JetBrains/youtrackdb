@@ -3,6 +3,7 @@ package com.jetbrains.youtrackdb.internal.common.concur.lock;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
@@ -10,10 +11,12 @@ import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.StampedLock;
 import java.util.function.BooleanSupplier;
 import org.junit.Test;
 
@@ -235,6 +238,129 @@ public class ScalableRWLockTest {
       assertFalse(lock.isWriteLocked());
     } finally {
       lock.sharedUnlock();
+    }
+  }
+
+  @Test
+  public void overflowRejectsAllReadModesWithoutLosingOuterHold() throws Exception {
+    var lock = new ScalableRWLock();
+    var holdCount = ScalableRWLock.ReadersEntry.class.getDeclaredField("readHolds");
+    holdCount.setAccessible(true);
+    lock.sharedLock();
+    var entry = readerEntries(lock).get();
+    try {
+      holdCount.setInt(entry, Integer.MAX_VALUE);
+      for (Runnable acquire : new Runnable[] {
+          lock::sharedLock, lock::sharedTryLock, () -> lock.sharedTryLockNanos(0)}) {
+        var failure = assertThrows(IllegalMonitorStateException.class, acquire::run);
+        assertEquals("Read hold count overflow", failure.getMessage());
+        assertEquals(Integer.MAX_VALUE, holdCount.getInt(entry));
+        assertTrue(lock.isReadLockedByCurrentThread());
+      }
+    } finally {
+      holdCount.setInt(entry, 1);
+      lock.sharedUnlock();
+    }
+  }
+
+  private static ThreadLocal<?> readerEntries(ScalableRWLock lock) throws Exception {
+    var field = ScalableRWLock.class.getDeclaredField("entry");
+    field.setAccessible(true);
+    return (ThreadLocal<?>) field.get(lock);
+  }
+
+  /** Observes the reader's signal at each write-bit check without faking write ownership. */
+  private static final class WriteBitProbe extends StampedLock {
+
+    private final transient ThreadLocal<?> entries;
+    private final AtomicInteger attempts = new AtomicInteger();
+    private final CountDownLatch sawAttempt = new CountDownLatch(1);
+    private final CountDownLatch sawBackedOffPolls = new CountDownLatch(3);
+
+    private WriteBitProbe(ScalableRWLock lock) throws Exception {
+      entries = readerEntries(lock);
+      var field = ScalableRWLock.class.getDeclaredField("stampedLock");
+      field.setAccessible(true);
+      field.set(lock, this);
+    }
+
+    private int signal() {
+      return ((ScalableRWLock.ReadersEntry) entries.get()).state.get();
+    }
+
+    @Override
+    public boolean isWriteLocked() {
+      var held = super.isWriteLocked();
+      if (held && entries.get() != null) {
+        if (signal() != 0) {
+          attempts.incrementAndGet();
+          sawAttempt.countDown();
+        } else {
+          sawBackedOffPolls.countDown();
+        }
+      }
+      return held;
+    }
+  }
+
+  @Test(timeout = 10_000)
+  public void immediateAndNonPositiveTimeoutMakeOneAttemptAndClearSignal() throws Exception {
+    var lock = new ScalableRWLock();
+    var probe = new WriteBitProbe(lock);
+    lock.exclusiveLock();
+    try {
+      var read = new FutureTask<Void>(() -> {
+        assertFalse(lock.sharedTryLock());
+        assertEquals(1, probe.attempts.get());
+        assertEquals(0, probe.signal());
+        assertFalse(lock.sharedTryLockNanos(0));
+        assertEquals(2, probe.attempts.get());
+        assertEquals(0, probe.signal());
+        assertFalse(lock.sharedTryLockNanos(-1));
+        assertEquals(3, probe.attempts.get());
+        assertEquals(0, probe.signal());
+        return null;
+      });
+      Thread.ofVirtual().start(read);
+      read.get(5, TimeUnit.SECONDS);
+    } finally {
+      lock.exclusiveUnlock();
+    }
+  }
+
+  @Test(timeout = 15_000)
+  public void waitingReadsBackOffForWriterAndAcquireAfterRelease() throws Exception {
+    for (boolean timed : new boolean[] {false, true}) {
+      var lock = new ScalableRWLock();
+      var probe = new WriteBitProbe(lock);
+      var read = new FutureTask<Void>(() -> {
+        if (timed) {
+          assertTrue(lock.sharedTryLockNanos(TimeUnit.SECONDS.toNanos(5)));
+        } else {
+          lock.sharedLock();
+        }
+        try {
+          assertTrue(lock.isReadLockedByCurrentThread());
+        } finally {
+          lock.sharedUnlock();
+        }
+        return null;
+      });
+
+      lock.exclusiveLock();
+      try {
+        Thread.ofVirtual().start(read);
+        assertTrue(probe.sawAttempt.await(3, TimeUnit.SECONDS));
+        if (!timed) {
+          // Blocking readers poll the write bit with the signal clear until the writer leaves.
+          assertTrue(probe.sawBackedOffPolls.await(3, TimeUnit.SECONDS));
+          assertEquals(1, probe.attempts.get());
+        }
+        assertFalse(read.isDone());
+      } finally {
+        lock.exclusiveUnlock();
+      }
+      read.get(5, TimeUnit.SECONDS);
     }
   }
 

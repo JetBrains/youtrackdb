@@ -341,44 +341,43 @@ public class ScalableRWLock implements ReadWriteLock, java.io.Serializable {
    * while that writer drains prior readers, and retries until it acquires read mode.
    */
   public void sharedLock() {
-    var localEntry = entry.get();
-    // Initialize a new Reader-state for this thread if needed
-    if (localEntry == null) {
-      localEntry = addState();
+    final var localEntry = readerEntry();
+    while (!tryAcquireRead(localEntry)) {
+      // Wait without republishing the reader signal while the writer holds the bit.
+      while (stampedLock.isWriteLocked()) {
+        Thread.yield();
+      }
     }
+  }
 
-    // Existing readers must not back off for a writer that is draining their outer hold.
+  private ReadersEntry readerEntry() {
+    final var localEntry = entry.get();
+    return localEntry != null ? localEntry : addState();
+  }
+
+  private boolean tryAcquireRead(ReadersEntry localEntry) {
+    // readHolds counts this thread's nested acquisitions. A writer may already be
+    // draining the outer hold, so keep its reader signal set until the final release.
     if (localEntry.readHolds > 0) {
       if (localEntry.readHolds == Integer.MAX_VALUE) {
         throw new IllegalMonitorStateException("Read hold count overflow");
       }
       localEntry.readHolds++;
-      return;
+      return true;
     }
 
     final var currentReadersState = localEntry.state;
-    // The "optimistic" code path takes only two synchronized calls:
-    // a set() on a cache line that should be held in exclusive mode
-    // by the current thread, and a get() on a cache line that is shared.
-    while (true) {
-      // Full volatile write (StoreLoad barrier) is required here: this is a Dekker-style
-      // pattern — the writer must observe READING before the reader checks isWriteLocked(),
-      // otherwise both could proceed concurrently.
-      currentReadersState.set(SRWL_STATE_READING);
-      if (!stampedLock.isWriteLocked() || isWriteLockedByCurrentThread()) {
-        localEntry.readHolds = 1;
-        return;
-      } else {
-        // Back off to NOT_READING to unblock a waiting writer. lazySet (release/StoreStore)
-        // is sufficient: we are not protecting a critical section, just signalling that we
-        // gave up. The writer will eventually see NOT_READING.
-        currentReadersState.lazySet(SRWL_STATE_NOT_READING);
-        // Some (other) thread is holding the write-lock, we must wait
-        while (stampedLock.isWriteLocked()) {
-          Thread.yield();
-        }
-      }
+    // Use a full volatile set (StoreLoad barrier) for the Dekker-style handshake.
+    // Publish READING before checking the write bit so neither side misses the other.
+    currentReadersState.set(SRWL_STATE_READING);
+    if (!stampedLock.isWriteLocked() || isWriteLockedByCurrentThread()) {
+      localEntry.readHolds = 1;
+      return true;
     }
+
+    // Release is sufficient here. This only withdraws a failed attempt.
+    currentReadersState.lazySet(SRWL_STATE_NOT_READING);
+    return false;
   }
 
   /**
@@ -461,32 +460,7 @@ public class ScalableRWLock implements ReadWriteLock, java.io.Serializable {
    * @return {@code true} if the read lock was acquired
    */
   public boolean sharedTryLock() {
-    var localEntry = entry.get();
-    // Initialize a new Reader-state for this thread if needed
-    if (localEntry == null) {
-      localEntry = addState();
-    }
-
-    // Existing readers must not back off for a writer that is draining their outer hold.
-    if (localEntry.readHolds > 0) {
-      if (localEntry.readHolds == Integer.MAX_VALUE) {
-        throw new IllegalMonitorStateException("Read hold count overflow");
-      }
-      localEntry.readHolds++;
-      return true;
-    }
-
-    final var currentReadersState = localEntry.state;
-    // Full volatile write required (Dekker pattern) — see sharedLock() for reasoning.
-    currentReadersState.set(SRWL_STATE_READING);
-    if (!stampedLock.isWriteLocked() || isWriteLockedByCurrentThread()) {
-      localEntry.readHolds = 1;
-      return true;
-    } else {
-      // Back off — lazySet sufficient (see sharedLock() backoff for reasoning).
-      currentReadersState.lazySet(SRWL_STATE_NOT_READING);
-      return false;
-    }
+    return tryAcquireRead(readerEntry());
   }
 
   /**
@@ -506,42 +480,14 @@ public class ScalableRWLock implements ReadWriteLock, java.io.Serializable {
    */
   public boolean sharedTryLockNanos(long nanosTimeout) {
     final var lastTime = System.nanoTime();
-    var localEntry = entry.get();
-    // Initialize a new Reader-state for this thread if needed
-    if (localEntry == null) {
-      localEntry = addState();
-    }
-
-    // Existing readers must not back off for a writer that is draining their outer hold.
-    if (localEntry.readHolds > 0) {
-      if (localEntry.readHolds == Integer.MAX_VALUE) {
-        throw new IllegalMonitorStateException("Read hold count overflow");
+    final var localEntry = readerEntry();
+    while (!tryAcquireRead(localEntry)) {
+      if (nanosTimeout <= 0 || System.nanoTime() - lastTime >= nanosTimeout) {
+        return false;
       }
-      localEntry.readHolds++;
-      return true;
+      Thread.yield();
     }
-
-    final var currentReadersState = localEntry.state;
-    while (true) {
-      // Full volatile write required (Dekker pattern) — see sharedLock() for reasoning.
-      currentReadersState.set(SRWL_STATE_READING);
-      if (!stampedLock.isWriteLocked() || isWriteLockedByCurrentThread()) {
-        localEntry.readHolds = 1;
-        return true;
-      } else {
-        // Back off — lazySet sufficient (see sharedLock() backoff for reasoning).
-        currentReadersState.lazySet(SRWL_STATE_NOT_READING);
-
-        if (nanosTimeout <= 0) {
-          return false;
-        }
-        if (System.nanoTime() - lastTime < nanosTimeout) {
-          Thread.yield();
-        } else {
-          return false;
-        }
-      }
-    }
+    return true;
   }
 
   /**

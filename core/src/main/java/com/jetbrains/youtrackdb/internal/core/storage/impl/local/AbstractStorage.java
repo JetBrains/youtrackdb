@@ -7600,7 +7600,9 @@ public abstract class AbstractStorage
 
   @Override
   public final void freeze(DatabaseSessionEmbedded db, final boolean throwException) {
-    assert !stateLock.isWriteLockedByCurrentThread();
+    if (stateLock.isWriteLockedByCurrentThread()) {
+      throw new IllegalStateException("Cannot freeze storage while holding its state write lock");
+    }
     try {
       stateLock.readLock().lock();
       try {
@@ -7627,8 +7629,8 @@ public abstract class AbstractStorage
         // restoreReconciledDroppedIndexEngines) enter the freezer UNARMED while holding
         // stateLock.writeLock, and are safe precisely because no operator freeze can arm while
         // they hold the write lock — registering one here would first need this readLock, which
-        // the writeLock excludes across threads. Same-thread write ownership is excluded by
-        // contract and checked only by the entry assertion. No production caller holds write mode.
+        // the writeLock excludes across threads. The entry check rejects same-thread write
+        // ownership before taking the read lock or registering a freeze.
         // A future operator-freeze registration on a path that does NOT hold stateLock.readLock
         // would break both belts (see those helpers' notes).
         final long freezeId;
