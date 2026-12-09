@@ -1306,8 +1306,11 @@ flow through it.
   must distinguish one cached plan from another, and they are
   low-cardinality, so keeping them in the key costs little.
 
-RID (record ID) arguments from `g.V(id)` and `hasId(...)` stay inline in the query text.
-A RID-bearing traversal skips the plan cache and builds a fresh plan each time.
+A traversal with a literal record ID (RID) skips the plan cache. An eligible root lookup
+binds its RID as a runtime start. A single root `where` or `filter` on an outgoing
+vertex hop can bind one persistent target RID as `@rid IN [?]`. The hop must have one
+or more nonblank labels, and the traversal must have no other literal RID. Bound RIDs
+do not enter the cache keys.
 
 `SQLPositionalParameter.toGenericStatement` renders a bound value as a
 placeholder. `GremlinPlanFingerprint` builds the `GremlinPlanCache` key from

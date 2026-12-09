@@ -102,6 +102,7 @@ final class GremlinShapeExtractor {
     extractor.appendStrategyFlags(
         environment, orderIncludesMissingKey, polymorphic);
     extractor.visit(traversal, null);
+    encoder.finishLinkTarget();
     int bulkingCapacity = PropertyMapBulkingAdmission.capacity(traversal, environment);
     if (bulkingCapacity > 0) {
       extractor.encoder.appendToken("pmb", Integer.toString(bulkingCapacity));

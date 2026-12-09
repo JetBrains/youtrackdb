@@ -167,7 +167,8 @@ import org.slf4j.LoggerFactory;
  * a hit skips the walker entirely (splice from the stored template, or return immediately on a
  * cached decline). An extraction that cannot prove completeness never reads or writes that map.
  * Successful literal RID plans bypass both caches. Approved root walks bind a runtime RID start
- * and may use both caches. Declined RID walks may still cache their structural decline.
+ * and may use both caches. An approved link filter binds its target and may also use both caches.
+ * Declined RID walks may still cache their structural decline.
  * RID-free union siblings retain independent physical reuse. Schema transactions bypass both maps.
  * Generated type guards can be shared because the keys distinguish literal comparability blocks.
  * Per-walk predicate values bind as positional parameters and are installed on the boundary step
@@ -237,9 +238,10 @@ public final class GremlinToMatchStrategy
         Traversal.Admin<?, ?> traversal, @Nullable Boolean missing,
         ResolvedOrderByNullsPlacement nulls, @Nullable Boolean polymorphic,
         TranslationEnvironment environment,
-        @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart) {
+        @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart,
+        @Nullable GremlinShapeEncoder.LinkTarget linkTarget) {
       return GremlinStepWalker.production().walk(traversal, GremlinStepWalker.NO_CHILD_SCOPE,
-          missing, nulls, polymorphic, true, runtimeStart, environment);
+          missing, nulls, polymorphic, true, runtimeStart, environment, linkTarget);
     }
 
     @Nullable @Override
@@ -543,6 +545,7 @@ public final class GremlinToMatchStrategy
       cache.prepare(session);
     }
     var lease = populateTranslationCache && eligible ? GremlinShapeBuffer.acquire() : null;
+    var admitLinkTarget = eligible && translator == PRODUCTION_TRANSLATOR;
     try {
       GremlinShapeExtractor.Extraction extraction = null;
       GremlinShapeEncoder emitted = null;
@@ -551,8 +554,8 @@ public final class GremlinToMatchStrategy
             : new GremlinShapeEncoder(session.getSchema(), lease, null);
         emitted.appendChildrenExclusion(exclusion, orderIncludesMissingKey);
       } else if (lease == null) {
-        extraction = GremlinStepWalker.extractShape(traversal, session, orderIncludesMissingKey,
-            orderByNullsPlacements, polymorphic, environment, runtimeStart);
+        extraction = extractShape(traversal, session, orderIncludesMissingKey,
+            orderByNullsPlacements, polymorphic, environment, runtimeStart, admitLinkTarget);
       } else {
         try {
           GremlinShapeBuffer.count(counters -> counters.emissions++);
@@ -565,8 +568,8 @@ public final class GremlinToMatchStrategy
           if (runtimeStartEnabled && !evaluateRuntimeStart) {
             runtimeStart = RuntimeRidStartEligibility.evaluate(traversal, true);
           }
-          extraction = GremlinStepWalker.extractShape(traversal, session, orderIncludesMissingKey,
-              orderByNullsPlacements, polymorphic, environment, runtimeStart);
+          extraction = extractShape(traversal, session, orderIncludesMissingKey,
+              orderByNullsPlacements, polymorphic, environment, runtimeStart, admitLinkTarget);
         }
       }
       var metrics = GremlinTranslationMetrics.of(session);
@@ -652,7 +655,7 @@ public final class GremlinToMatchStrategy
           ? GremlinToMatchTranslator.TranslationResult.fixedEnd(
               exclusion.request(), exclusion.parent())
           : translator.translate(traversal, orderIncludesMissingKey, orderByNullsPlacements,
-              polymorphic, environment, runtimeStart);
+              polymorphic, environment, runtimeStart, extraction.encoder().linkTarget());
       if (translation == null) {
         if (request == null && !listStart && populateTranslationCache && eligible
             && extraction.complete()) {
@@ -709,6 +712,18 @@ public final class GremlinToMatchStrategy
       }
     }
 
+  }
+
+  private static GremlinShapeExtractor.Extraction extractShape(Traversal.Admin<?, ?> traversal,
+      DatabaseSessionEmbedded session, @Nullable Boolean missing,
+      ResolvedOrderByNullsPlacement nulls, @Nullable Boolean polymorphic,
+      TranslationEnvironment environment, @Nullable RuntimeRidStartEligibility.EligibleStart start,
+      boolean eligible) {
+    var encoder = new GremlinShapeEncoder(session.getSchema(), null, start);
+    encoder.admitLinkTarget = eligible;
+    return GremlinShapeExtractor.extract(GremlinStepWalker.PRODUCTION_RECOGNISERS,
+        GremlinStepWalker.TRANSPARENT_STEPS, traversal, missing, nulls, polymorphic, environment,
+        encoder);
   }
 
   private static boolean matchingListStart(RuntimeRidStartEligibility.EligibleStart admitted,
@@ -1381,6 +1396,16 @@ public final class GremlinToMatchStrategy
       return translate(traversal, orderIncludesMissingKey, nulls, polymorphic);
     }
 
+    @Nullable default GremlinToMatchTranslator.TranslationResult translate(
+        Traversal.Admin<?, ?> traversal, @Nullable Boolean missing,
+        ResolvedOrderByNullsPlacement nulls, @Nullable Boolean polymorphic,
+        TranslationEnvironment environment,
+        @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart,
+        @Nullable GremlinShapeEncoder.LinkTarget linkTarget) {
+      return translate(traversal, missing, nulls, polymorphic, environment, runtimeStart);
+    }
+
+    // Fixture translators can inspect the runtime start without handling link-target admission.
     @Nullable default GremlinToMatchTranslator.TranslationResult translate(
         Traversal.Admin<?, ?> traversal, @Nullable Boolean missing,
         ResolvedOrderByNullsPlacement nulls, @Nullable Boolean polymorphic,

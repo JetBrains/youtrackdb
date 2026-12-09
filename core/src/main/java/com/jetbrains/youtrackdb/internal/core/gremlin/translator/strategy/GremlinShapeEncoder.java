@@ -1,5 +1,8 @@
 package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
+import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
+import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndMatchRequest;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLPositionalParameter;
@@ -11,12 +14,18 @@ import java.util.List;
 import java.util.Map;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
+import org.apache.tinkerpop.gremlin.process.traversal.Compare;
 import org.apache.tinkerpop.gremlin.process.traversal.NotP;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.Text;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.HasStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.TraversalFilterStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.VertexStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer;
 import org.apache.tinkerpop.gremlin.process.traversal.util.AndP;
 import org.apache.tinkerpop.gremlin.process.traversal.util.OrP;
+import org.apache.tinkerpop.gremlin.structure.Direction;
 
 /**
  * Structural token writer with deferred positional-parameter harvest for the translation-cache
@@ -212,6 +221,82 @@ class GremlinShapeEncoder {
 
   private int runtimeRidSlot = -1;
   @Nullable GraphStep<?, ?> runtimeListOwner;
+
+  record LinkTarget(HasContainer container, RecordId rid) {
+  }
+
+  boolean admitLinkTarget;
+  private boolean sawId;
+  private boolean anotherId;
+  @Nullable private LinkTarget linkTarget;
+  private int linkTargetToken;
+
+  void noteId() {
+    anotherId |= sawId;
+    sawId = true;
+  }
+
+  /** Inspects a candidate only at its ID container during the existing emission pass. */
+  boolean appendLinkTarget(HasStep<?> step, HasContainer container, int containerCount) {
+    if (!admitLinkTarget) {
+      return false;
+    }
+    noteId();
+    var child = step.getTraversal();
+    if (anotherId || runtimeRidStart != null || containerCount != 1
+        || !(child.getParent() instanceof TraversalFilterStep<?> filter)
+        || !filter.getTraversal().isRoot() || child.getSteps().size() != 2
+        || child.getSteps().getLast() != step
+        || !(child.getSteps().getFirst() instanceof VertexStep<?> hop)
+        || !hop.returnsVertex() || hop.getDirection() != Direction.OUT) {
+      return false;
+    }
+    var labels = hop.getEdgeLabels();
+    if (labels.length == 0) {
+      return false;
+    }
+    // Preserve the walker's literal decline key if any label makes the hop invalid.
+    for (var label : labels) {
+      if (label == null || label.isBlank()) {
+        return false;
+      }
+    }
+    var predicate = container.getPredicate();
+    if (container.getClass() != HasContainer.class || predicate == null
+        || predicate.getClass() != P.class || predicate.getBiPredicate() != Compare.eq
+        || !(predicate.getValue() instanceof RecordIdInternal rid)) {
+      return false;
+    }
+    var snapshot = new RecordId(rid instanceof ChangeableRecordId ? rid.copy() : rid);
+    if (!snapshot.isPersistent()) {
+      return false;
+    }
+    linkTarget = new LinkTarget(container, snapshot);
+    linkTargetToken = tokens.size();
+    appendRaw("boundLinkTarget");
+    return true;
+  }
+
+  void finishLinkTarget() {
+    if (linkTarget != null && anotherId) {
+      // Recover the exact literal key without revisiting the traversal or replaying its harvest.
+      var literal = new GremlinShapeEncoder(null);
+      literal.appendPredicate(linkTarget.container().getPredicate(), true);
+      tokens.remove(linkTargetToken);
+      tokens.addAll(linkTargetToken, literal.tokens);
+      linkTarget = null;
+    }
+  }
+
+  @Nullable LinkTarget linkTarget() {
+    return linkTarget;
+  }
+
+  void bindLinkTarget(int containerIndex) {
+    recordHasSlot(new HasBindingContext.Slot(containerIndex,
+        GremlinPredicateAdapter.SlotRole.LINK_TARGET));
+    bindParam(linkTarget.rid());
+  }
 
   @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart() {
     return runtimeRidStart;
