@@ -1119,8 +1119,9 @@ public final class GremlinToMatchStrategy
     }
     var plan = buildPlanUncached(session, translation);
     if (cache.getInvalidationCounter() == generation) {
-      var listStart = inputs.runtimeRidStarts().values().stream()
-          .anyMatch(start -> start.listLength() > 0);
+      // Fixed-end requests have no MatchPlanInputs or runtime RID list start.
+      var listStart = request == null && requireInputs(translation).runtimeRidStarts().values()
+          .stream().anyMatch(start -> start.listLength() > 0);
       cache.putInternal(fingerprint, plan, session, cacheScope, listStart);
     }
     // A refused publication can still use a valid template another query stored for this key.
