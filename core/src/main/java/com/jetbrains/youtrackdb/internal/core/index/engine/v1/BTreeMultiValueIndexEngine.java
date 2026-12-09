@@ -218,9 +218,9 @@ public final class BTreeMultiValueIndexEngine
 
   private void doClearTree(CellBTreeSingleValue<CompositeKey> tree,
       @Nonnull AtomicOperation atomicOperation) {
-    // A single iterate-and-remove pass may miss entries when the B-tree
-    // spliterator's LSN-based cursor terminates prematurely after page
-    // modifications from remove(). Retry until the tree is empty.
+    // Each removal changes a leaf in the same transaction. A refill resumes after the last
+    // returned key. Run another pass if entries remain. The check below requires each completed
+    // pass to reduce the tree size.
     int pass = 0;
     long sizeBeforePass;
     while ((sizeBeforePass = tree.size(atomicOperation)) > 0) {
@@ -681,7 +681,7 @@ public final class BTreeMultiValueIndexEngine
     if (firstKey == null) {
       return Stream.empty();
     }
-    return svTree.iterateEntriesMajor(firstKey, true, true, atomicOperation)
+    return svTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation)
         .filter(pair -> !(pair.second() instanceof TombstoneRID))
         .map(pair -> extractKey(pair.first()))
         .filter(Objects::nonNull);
@@ -719,7 +719,7 @@ public final class BTreeMultiValueIndexEngine
     } else {
       try (var nullStream = nullIndexesSnapshot.visibilityFilterValues(
           atomicOperation,
-          nullTree.iterateEntriesMajor(nullFirstKey, true, true, atomicOperation))) {
+          nullTree.iterateEntriesMajorLockedForHistogram(nullFirstKey, true, atomicOperation))) {
         exactNullCount = nullStream.count();
       }
     }

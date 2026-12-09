@@ -59,6 +59,8 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeIntern
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.impl.index.IndexMultiValuKeySerializer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters.Outcome;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
@@ -369,6 +371,7 @@ public class BTreeFileStatesTest {
     var start = new CompositeKey("row", 0L);
     var end = new CompositeKey("row", (long) batch);
     operations.executeInsideAtomicOperation(op -> assertThat(tree.firstKey(op)).isEqualTo(KEY));
+    doReturn(false).when(reads).supportsOptimisticReads();
     var realToken = binding(tree).data();
     var token = observeDataToken(tree);
     doAnswer(call -> {
@@ -393,9 +396,12 @@ public class BTreeFileStatesTest {
             return op.loadPageForRead(call.getArgument(0), call.getArgument(1));
           }).when(observed).loadPageForRead(eq(tree.getFileId()), anyLong());
           int expected = ascending ? batch : 0;
+          long before = RefillOutcomeCounters.count(Outcome.LOCKED_UNSUPPORTED_CACHE);
           assertThat(cursor
               .tryAdvance(entry -> assertThat(entry.second()).isEqualTo(new RecordId(7, expected))))
               .isTrue();
+          assertThat(RefillOutcomeCounters.count(Outcome.LOCKED_UNSUPPORTED_CACHE) - before)
+              .isEqualTo(1L);
           verify(token).snapshot();
           verify(observed, atLeastOnce())
               .loadPageForRead(eq(tree.getFileId()), anyLong());

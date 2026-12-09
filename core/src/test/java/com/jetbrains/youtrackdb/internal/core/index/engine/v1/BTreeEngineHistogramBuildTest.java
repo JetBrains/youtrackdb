@@ -52,7 +52,7 @@ import org.junit.Test;
  */
 public class BTreeEngineHistogramBuildTest {
 
-  /** The Mockito trees verify calls but do not take real component locks. */
+  /** Mockito records lock calls on the mock trees without taking real component locks. */
   private static final String CLEAR_CONCURRENCY_CONTRACT_NOTE =
       "These fixtures do not exercise lock contention between threads.";
 
@@ -66,7 +66,7 @@ public class BTreeEngineHistogramBuildTest {
     var mainClosed = mock(Runnable.class);
     var key = new CompositeKey("a", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(key);
-    when(f.sbTree.iterateEntriesMajor(key, true, true, f.op)).thenAnswer(
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(key, true, f.op)).thenAnswer(
         inv -> Stream.of(new RawPair<>(key, new RecordId(2, 1))).onClose(mainClosed));
     var prepared = prepareByScanning(f.manager, f.op);
 
@@ -75,7 +75,7 @@ public class BTreeEngineHistogramBuildTest {
     var order = inOrder(f.manager, mainClosed, f.sbTree);
     order.verify(f.sbTree).getVisible(eq(CompositeKey.asCompositeKey(null)), any(), eq(f.op));
     order.verify(f.sbTree).firstKey(f.op);
-    order.verify(f.sbTree).iterateEntriesMajor(key, true, true, f.op);
+    order.verify(f.sbTree).iterateEntriesMajorLockedForHistogram(key, true, f.op);
     order.verify(f.manager).getKeyFieldCount();
     order.verify(f.manager).prepareHistogram(any(), anyLong(), anyLong(), anyInt());
     order.verify(mainClosed).run();
@@ -96,10 +96,10 @@ public class BTreeEngineHistogramBuildTest {
     var key = new CompositeKey("a", rid, 0L);
     var nullKey = new CompositeKey(rid, 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(key);
-    when(f.svTree.iterateEntriesMajor(key, true, true, f.op)).thenAnswer(
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(key, true, f.op)).thenAnswer(
         inv -> Stream.of(new RawPair<>(key, rid)).onClose(mainClosed));
     when(f.nullTree.firstKey(f.op)).thenReturn(nullKey);
-    when(f.nullTree.iterateEntriesMajor(nullKey, true, true, f.op)).thenAnswer(
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(nullKey, true, f.op)).thenAnswer(
         inv -> Stream.of(new RawPair<>(nullKey, rid)).onClose(nullClosed));
     var prepared = prepareByScanning(f.manager, f.op);
 
@@ -107,12 +107,12 @@ public class BTreeEngineHistogramBuildTest {
 
     var order = inOrder(f.manager, mainClosed, nullClosed, f.svTree, f.nullTree);
     order.verify(f.svTree).firstKey(f.op);
-    order.verify(f.svTree).iterateEntriesMajor(key, true, true, f.op);
+    order.verify(f.svTree).iterateEntriesMajorLockedForHistogram(key, true, f.op);
     order.verify(f.manager).getKeyFieldCount();
     order.verify(f.manager).prepareHistogram(any(), anyLong(), anyLong(), anyInt());
     order.verify(mainClosed).run();
     order.verify(f.nullTree).firstKey(f.op);
-    order.verify(f.nullTree).iterateEntriesMajor(nullKey, true, true, f.op);
+    order.verify(f.nullTree).iterateEntriesMajorLockedForHistogram(nullKey, true, f.op);
     order.verify(nullClosed).run();
     order.verify(f.svTree).acquireAtomicExclusiveLock(f.op);
     order.verify(f.nullTree).acquireAtomicExclusiveLock(f.op);
@@ -190,7 +190,7 @@ public class BTreeEngineHistogramBuildTest {
     var rid = new RecordId(1, 1);
     var nullKey = new CompositeKey(rid, 0L);
     when(f.nullTree.firstKey(f.op)).thenReturn(nullKey);
-    when(f.nullTree.iterateEntriesMajor(nullKey, true, true, f.op))
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(nullKey, true, f.op))
         .thenAnswer(inv -> Stream.of(new RawPair<>(nullKey, rid)));
 
     f.engine.buildInitialHistogram(f.op);
@@ -303,7 +303,7 @@ public class BTreeEngineHistogramBuildTest {
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(nullRid);
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(null, 0L), nullRid),
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
@@ -352,7 +352,7 @@ public class BTreeEngineHistogramBuildTest {
         .thenAnswer(inv -> Stream.empty());
     var firstKey = new CompositeKey("a", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
             new RawPair<>(new CompositeKey("b", 0L), new RecordId(2, 2))));
@@ -382,7 +382,7 @@ public class BTreeEngineHistogramBuildTest {
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(new RecordId(1, 1));
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(null, 0L), new RecordId(1, 1)),
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
@@ -430,7 +430,7 @@ public class BTreeEngineHistogramBuildTest {
     f.engine.addToApproximateNullCount(5);
     var firstKey = new CompositeKey("a", new RecordId(2, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", new RecordId(2, 1), 0L), new RecordId(2, 1)),
             new RawPair<>(new CompositeKey("b", new RecordId(2, 2), 0L), new RecordId(2, 2)),
@@ -438,7 +438,7 @@ public class BTreeEngineHistogramBuildTest {
     // Null tree has 2 visible entries (recalibrated from approx 5)
     var nullFirstKey = new CompositeKey(new RecordId(3, 1), 0L);
     when(f.nullTree.firstKey(f.op)).thenReturn(nullFirstKey);
-    when(f.nullTree.iterateEntriesMajor(eq(nullFirstKey), eq(true), eq(true), any()))
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(eq(nullFirstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(new RecordId(3, 1), 0L), new RecordId(3, 1)),
             new RawPair<>(new CompositeKey(new RecordId(3, 2), 0L), new RecordId(3, 2))));
@@ -484,10 +484,10 @@ public class BTreeEngineHistogramBuildTest {
     var nullRid = new RecordId(1, 1);
     // countNulls calls get(null) which uses getVisible() (direct leaf-page lookup).
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(nullRid);
-    // firstKey returns null-key entry; iterateEntriesMajor returns only the null
+    // firstKey finds the null entry. iterateEntriesMajorLockedForHistogram returns only it.
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(null, 0L), nullRid)));
     when(f.manager.getKeyFieldCount()).thenReturn(1);
@@ -533,12 +533,12 @@ public class BTreeEngineHistogramBuildTest {
     // visibility filtering (all entries are phantoms or tombstones)
     var firstKey = new CompositeKey("a", new RecordId(1, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.empty());
     // Null tree has 3 visible entries
     var nullFirstKey = new CompositeKey(new RecordId(4, 1), 0L);
     when(f.nullTree.firstKey(f.op)).thenReturn(nullFirstKey);
-    when(f.nullTree.iterateEntriesMajor(eq(nullFirstKey), eq(true), eq(true), any()))
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(eq(nullFirstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(new RecordId(4, 1), 0L), new RecordId(4, 1)),
             new RawPair<>(new CompositeKey(new RecordId(4, 2), 0L), new RecordId(4, 2)),
@@ -596,7 +596,7 @@ public class BTreeEngineHistogramBuildTest {
         .thenAnswer(inv -> Stream.empty());
     var firstKey = new CompositeKey("a", "x", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", "x", 0L), new RecordId(1, 1)),
             new RawPair<>(new CompositeKey("b", "y", 0L), new RecordId(1, 2))));
@@ -631,7 +631,7 @@ public class BTreeEngineHistogramBuildTest {
         .thenAnswer(inv -> Stream.empty());
     var firstKey = new CompositeKey("a", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
             new RawPair<>(new CompositeKey("b", 0L),
@@ -686,7 +686,7 @@ public class BTreeEngineHistogramBuildTest {
         .thenAnswer(inv -> Stream.empty());
     var firstKey = new CompositeKey("a", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
             new RawPair<>(new CompositeKey("b", 0L),
@@ -781,7 +781,7 @@ public class BTreeEngineHistogramBuildTest {
         .thenAnswer(inv -> Stream.empty());
     var firstKey = new CompositeKey("a", 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", 0L),
                 new TombstoneRID(new RecordId(2, 1))),
@@ -837,7 +837,7 @@ public class BTreeEngineHistogramBuildTest {
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(nullRid);
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(null, 0L), nullRid),
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1)),
@@ -895,7 +895,7 @@ public class BTreeEngineHistogramBuildTest {
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(nullRid);
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> {
           var entries = new java.util.ArrayList<RawPair<Object, RID>>();
           entries.add(new RawPair<>(new CompositeKey(null, 0L), nullRid));
@@ -958,7 +958,7 @@ public class BTreeEngineHistogramBuildTest {
     when(f.sbTree.getVisible(any(), any(), any())).thenReturn(nullRid);
     var firstKey = new CompositeKey(null, 0L);
     when(f.sbTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.sbTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.sbTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(null, 0L), nullRid),
             new RawPair<>(new CompositeKey("a", 0L), new RecordId(2, 1))));
@@ -1044,14 +1044,14 @@ public class BTreeEngineHistogramBuildTest {
     f.engine.addToApproximateNullCount(2);
     var firstKey = new CompositeKey("a", new RecordId(2, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", new RecordId(2, 1), 0L), new RecordId(2, 1)),
             new RawPair<>(new CompositeKey("b", new RecordId(2, 2), 0L), new RecordId(2, 2))));
     // Null tree has 1 visible entry
     var nullFirstKey = new CompositeKey(new RecordId(3, 1), 0L);
     when(f.nullTree.firstKey(f.op)).thenReturn(nullFirstKey);
-    when(f.nullTree.iterateEntriesMajor(eq(nullFirstKey), eq(true), eq(true), any()))
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(eq(nullFirstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(new RecordId(3, 1), 0L), new RecordId(3, 1))));
     when(f.manager.getKeyFieldCount()).thenReturn(1);
@@ -1093,7 +1093,7 @@ public class BTreeEngineHistogramBuildTest {
     f.engine.addToApproximateEntriesCount(2);
     var firstKey = new CompositeKey("x", new RecordId(1, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("x", new RecordId(1, 1), 0L), new RecordId(1, 1)),
             new RawPair<>(new CompositeKey("y", new RecordId(1, 2), 0L), new RecordId(1, 2))));
@@ -1122,7 +1122,7 @@ public class BTreeEngineHistogramBuildTest {
     f.engine.addToApproximateEntriesCount(3);
     var firstKey = new CompositeKey("a", new RecordId(2, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", new RecordId(2, 1), 0L),
                 new RecordId(2, 1)),
@@ -1197,7 +1197,7 @@ public class BTreeEngineHistogramBuildTest {
     // Null tree has exactly 1 visible entry.
     var nullFirstKey = new CompositeKey(new RecordId(3, 1), 0L);
     when(f.nullTree.firstKey(f.op)).thenReturn(nullFirstKey);
-    when(f.nullTree.iterateEntriesMajor(eq(nullFirstKey), eq(true), eq(true), any()))
+    when(f.nullTree.iterateEntriesMajorLockedForHistogram(eq(nullFirstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey(new RecordId(3, 1), 0L), new RecordId(3, 1))));
     when(f.manager.getKeyFieldCount()).thenReturn(1);
@@ -1251,7 +1251,7 @@ public class BTreeEngineHistogramBuildTest {
     // fires after both scans complete and the in-mem counters are read.
     var firstKey = new CompositeKey("a", new RecordId(2, 1), 0L);
     when(f.svTree.firstKey(f.op)).thenReturn(firstKey);
-    when(f.svTree.iterateEntriesMajor(eq(firstKey), eq(true), eq(true), any()))
+    when(f.svTree.iterateEntriesMajorLockedForHistogram(eq(firstKey), eq(true), any()))
         .thenAnswer(inv -> Stream.of(
             new RawPair<>(new CompositeKey("a", new RecordId(2, 1), 0L),
                 new RecordId(2, 1))));
@@ -1591,18 +1591,13 @@ public class BTreeEngineHistogramBuildTest {
   }
 
   /**
-   * Mixed-mode contract for the single-value engine's clear(): the snapshot
-   * read of the in-memory counters happens after doClearTree() acquires the
-   * per-tree exclusive lock; the persisted side gets one inline absolute zero
-   * write on the single tree, WAL-tracked through the AOM lifecycle; the
-   * in-memory side gets an inMemAdjust delta on the atomic op consumed by
-   * Hook B's applyIndexCountDeltas post-commit. The in-memory AtomicLong
-   * counters do NOT move inside clear() itself — they advance later in the
-   * apply hook, before lock release.
+   * The single-value engine reads the in-memory counter snapshot under the exclusive tree lock.
+   * It writes an absolute zero to the tree in the atomic operation. WAL tracks that write.
+   * The engine records an {@code inMemAdjust} delta in the atomic operation.
+   * Hook B applies the delta to the counters after commit and before lock release.
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree
-   * exclusive lock cited in the production comment is NOT acquired during
-   * this test because the Mockito fixture short-circuits doClearTree().
+   * <p>{@code doClearTree()} calls {@code acquireAtomicExclusiveLock()} on the mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void singleValue_clear_recordsNegativeInMemAdjustWithoutInMemoryMutation()
@@ -1637,12 +1632,7 @@ public class BTreeEngineHistogramBuildTest {
     // mutator and trip the assertion below.
     verify(f.sbTree).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    // Acknowledge the two read-side interactions the production clear()
-    // performs before the inline absolute write: doClearTree's while-loop
-    // guard (sbTree.size(op) returns 0 on the Mockito fixture, so the loop
-    // body is skipped) and the firstKey(op) read inside the post-doClearTree
-    // assert. verifyNoMoreInteractions below then locks the full interaction
-    // set on the sbTree mock, including the lock for an empty tree.
+    // Verify the tree lock, the empty size check, and the postcondition read.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
     verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
@@ -1657,9 +1647,8 @@ public class BTreeEngineHistogramBuildTest {
    * write — the persisted-side absolute write is unconditional under the
    * mixed-mode encoding.
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree
-   * exclusive lock cited in the production comment is NOT acquired during
-   * this test because the Mockito fixture short-circuits doClearTree().
+   * <p>{@code doClearTree()} calls {@code acquireAtomicExclusiveLock()} on the mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void singleValue_clear_onEmptyEngine_recordsZeroInMemAdjustAndAbsoluteWrite()
@@ -1683,12 +1672,7 @@ public class BTreeEngineHistogramBuildTest {
     // untouched.
     verify(f.sbTree).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    // Acknowledge the two read-side interactions the production clear()
-    // performs before the inline absolute write: doClearTree's while-loop
-    // guard (sbTree.size(op) returns 0 on the Mockito fixture, so the loop
-    // body is skipped) and the firstKey(op) read inside the post-doClearTree
-    // assert. verifyNoMoreInteractions below then locks the full interaction
-    // set on the sbTree mock, including the lock for an empty tree.
+    // Verify the tree lock, the empty size check, and the postcondition read.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
     verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
@@ -1702,9 +1686,8 @@ public class BTreeEngineHistogramBuildTest {
    * method imposes no precondition, but the snapshot invariant
    * currentNull <= currentTotal still holds).
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree
-   * exclusive lock cited in the production comment is NOT acquired during
-   * this test because the Mockito fixture short-circuits doClearTree().
+   * <p>{@code doClearTree()} calls {@code acquireAtomicExclusiveLock()} on the mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void singleValue_clear_nullOnlyEngine_recordsEqualInMemAdjustOnBothAxes()
@@ -1731,12 +1714,7 @@ public class BTreeEngineHistogramBuildTest {
     // clear() seam.
     verify(f.sbTree).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    // Acknowledge the two read-side interactions the production clear()
-    // performs before the inline absolute write: doClearTree's while-loop
-    // guard (sbTree.size(op) returns 0 on the Mockito fixture, so the loop
-    // body is skipped) and the firstKey(op) read inside the post-doClearTree
-    // assert. verifyNoMoreInteractions below then locks the full interaction
-    // set on the sbTree mock, including the lock for an empty tree.
+    // Verify the tree lock, the empty size check, and the postcondition read.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
     verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
@@ -1748,9 +1726,8 @@ public class BTreeEngineHistogramBuildTest {
    * when no entry is a null key, only the total-axis in-mem-side delta is
    * non-zero.
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree
-   * exclusive lock cited in the production comment is NOT acquired during
-   * this test because the Mockito fixture short-circuits doClearTree().
+   * <p>{@code doClearTree()} calls {@code acquireAtomicExclusiveLock()} on the mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void singleValue_clear_nonNullOnlyEngine_recordsZeroInMemAdjustNull()
@@ -1775,12 +1752,7 @@ public class BTreeEngineHistogramBuildTest {
     // mixed-mode regardless of null/non-null distribution.
     verify(f.sbTree).setApproximateEntriesCount(f.op, 0L);
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    // Acknowledge the two read-side interactions the production clear()
-    // performs before the inline absolute write: doClearTree's while-loop
-    // guard (sbTree.size(op) returns 0 on the Mockito fixture, so the loop
-    // body is skipped) and the firstKey(op) read inside the post-doClearTree
-    // assert. verifyNoMoreInteractions below then locks the full interaction
-    // set on the sbTree mock, including the lock for an empty tree.
+    // Verify the tree lock, the empty size check, and the postcondition read.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
     verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
@@ -1795,9 +1767,8 @@ public class BTreeEngineHistogramBuildTest {
    * inMemAdjust axes. The two axis pairs are independent on the holder and
    * Hook B sums them at apply time.
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree
-   * exclusive lock cited in the production comment is NOT acquired during
-   * this test because the Mockito fixture short-circuits doClearTree().
+   * <p>{@code doClearTree()} calls {@code acquireAtomicExclusiveLock()} on the mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void singleValue_clear_keepsPriorPutDeltasOnTheirOwnAxis()
@@ -1830,12 +1801,7 @@ public class BTreeEngineHistogramBuildTest {
     // The sibling delta-path mutator stays untouched on the clear() seam
     // under mixed-mode.
     verify(f.sbTree, never()).addToApproximateEntriesCount(any(), anyLong());
-    // Acknowledge the two read-side interactions the production clear()
-    // performs before the inline absolute write: doClearTree's while-loop
-    // guard (sbTree.size(op) returns 0 on the Mockito fixture, so the loop
-    // body is skipped) and the firstKey(op) read inside the post-doClearTree
-    // assert. verifyNoMoreInteractions below then locks the full interaction
-    // set on the sbTree mock, including the lock for an empty tree.
+    // Verify the tree lock, the empty size check, and the postcondition read.
     verify(f.sbTree).size(any());
     verify(f.sbTree).firstKey(any());
     verify(f.sbTree).acquireAtomicExclusiveLock(f.op);
@@ -1854,13 +1820,11 @@ public class BTreeEngineHistogramBuildTest {
    * contract. The order-agnostic plain verify calls in the sibling tests
    * would not catch the swap, hence this pin.
    *
-   * <p>Cross-thread visibility ordering is enforced separately by the
-   * atomic-op lifecycle and the per-engine commit-path lock that
-   * lockIndexes acquires, not by this test.
-   *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree exclusive
-   * lock cited in the production comment is NOT acquired during this test
-   * because the Mockito fixture short-circuits doClearTree().
+   * <p>The production clear holds the exclusive tree lock through the apply hook on both paths.
+   * The commit path already holds the lock from {@code lockIndexes}.
+   * The direct path acquires the lock in {@code doClearTree()}.
+   * This test checks statement order, not cross-thread visibility.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void singleValue_clear_persistedWriteFiresBeforeInMemAccumulator()
@@ -1916,20 +1880,14 @@ public class BTreeEngineHistogramBuildTest {
   }
 
   /**
-   * Pins the single-value persistCountDelta one-tree-only mechanics directly:
-   * a (-10, -3) delta on the persist-side holder fields produces exactly one
-   * persisted-side write — addToApproximateEntriesCount(op, -10) on the
-   * single tree — and nullDelta is silently dropped because the SV engine
-   * holds nulls and non-nulls in the same tree. clear() under the mixed-mode
-   * encoding no longer feeds these fields (the persisted side runs via
-   * inline setApproximateEntriesCount); persistCountDelta remains the
-   * delta-path for put/remove deltas, and the one-tree-only mechanics still
-   * matter for that path. A future refactor that accidentally honoured
-   * nullDelta by issuing a second addToApproximateEntriesCount(op, nullDelta)
-   * write on the single tree would fail this test (the SV engine has no
-   * sibling tree, so the precision pin below is the only catch-mechanism for
-   * that mutation — plain verify is at-least-once and would not preclude
-   * additional matching calls).
+   * A (-10, -3) persisted delta produces exactly one write on the single tree:
+   * {@code addToApproximateEntriesCount(op, -10)}. The tree holds null and non-null
+   * entries, so {@code persistCountDelta} ignores {@code nullDelta}.
+   * {@code clear()} writes the persisted count with {@code setApproximateEntriesCount}.
+   * {@code persistCountDelta} applies put and remove deltas.
+   * Plain verify requires exactly one call with the expected arguments.
+   * The broader {@code times(1)} check counts calls with any arguments, so a second
+   * write for {@code nullDelta} fails the test.
    */
   @Test
   public void singleValue_persistCountDelta_dropsNullDeltaOnSingleTree()
@@ -1944,12 +1902,8 @@ public class BTreeEngineHistogramBuildTest {
     f.engine.persistCountDelta(f.op, -10L, -3L);
 
     verify(f.sbTree).addToApproximateEntriesCount(f.op, -10L);
-    // Pin "exactly one delta-path write" — nullDelta must not produce a
-    // second addToApproximateEntriesCount call on the single tree. Without
-    // this, a regression that issued addToApproximateEntriesCount(op,
-    // nullDelta) as a second write would slip past the contract verify
-    // above (Mockito's at-least-once matching does not preclude additional
-    // matching calls).
+    // Plain verify requires exactly one call with the expected arguments.
+    // This times(1) check matches any arguments and rejects a second write for nullDelta.
     verify(f.sbTree, times(1)).addToApproximateEntriesCount(any(), anyLong());
     // No setApproximateEntriesCount call from persistCountDelta — that
     // mutator is the buildInitialHistogram / clear() inline path, not the
@@ -1974,9 +1928,8 @@ public class BTreeEngineHistogramBuildTest {
    * snapshot-invariant violation falls through silently to the accumulator,
    * which has its own runtime check.
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree
-   * exclusive lock cited in the production comment is NOT acquired during
-   * this test because the Mockito fixture short-circuits doClearTree().
+   * <p>{@code doClearTree()} calls {@code acquireAtomicExclusiveLock()} on the mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void singleValue_clear_assertsSnapshotInvariant_currentNullExceedsTotal()
@@ -2007,18 +1960,13 @@ public class BTreeEngineHistogramBuildTest {
   }
 
   /**
-   * Mixed-mode contract for the multi-value engine's clear(): the snapshot
-   * read of the in-memory counters happens after clearSVTree() acquires the
-   * per-tree exclusive lock; the persisted side gets two inline absolute
-   * zero writes (one per tree) WAL-tracked through the AOM lifecycle; the
-   * in-memory side gets an inMemAdjust delta on the atomic op consumed by
-   * Hook B's applyIndexCountDeltas post-commit. The in-memory AtomicLong
-   * counters do NOT move inside clear() itself — they advance later in the
-   * apply hook, before lock release.
+   * The multi-value engine reads the in-memory counter snapshot under both exclusive tree locks.
+   * It writes an absolute zero to each tree in the atomic operation. WAL tracks both writes.
+   * The engine records an {@code inMemAdjust} delta in the atomic operation.
+   * Hook B applies the delta to the counters after commit and before lock release.
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree exclusive
-   * lock cited in the production comment is NOT acquired during this test
-   * because the Mockito fixture short-circuits clearSVTree().
+   * <p>{@code clearSVTree()} calls {@code acquireAtomicExclusiveLock()} on each mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void multiValue_clear_recordsNegativeInMemAdjustWithoutInMemoryMutation()
@@ -2065,9 +2013,8 @@ public class BTreeEngineHistogramBuildTest {
    * writes — the persisted-side absolute writes are unconditional under the
    * mixed-mode encoding.
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree exclusive
-   * lock cited in the production comment is NOT acquired during this test
-   * because the Mockito fixture short-circuits clearSVTree().
+   * <p>{@code clearSVTree()} calls {@code acquireAtomicExclusiveLock()} on each mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void multiValue_clear_onEmptyEngine_recordsZeroInMemAdjustAndAbsoluteWrites()
@@ -2111,9 +2058,8 @@ public class BTreeEngineHistogramBuildTest {
    * both axes (the accumulateInMemRecalibration method imposes no precondition,
    * but the snapshot invariant currentNull <= currentTotal still holds).
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree exclusive
-   * lock cited in the production comment is NOT acquired during this test
-   * because the Mockito fixture short-circuits clearSVTree().
+   * <p>{@code clearSVTree()} calls {@code acquireAtomicExclusiveLock()} on each mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void multiValue_clear_nullOnlyEngine_recordsEqualInMemAdjustOnBothAxes()
@@ -2160,9 +2106,8 @@ public class BTreeEngineHistogramBuildTest {
    * Pins the inMemAdjustNull == 0 configuration: when no entry is a null key,
    * only the total-axis in-mem-side delta is non-zero.
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree exclusive
-   * lock cited in the production comment is NOT acquired during this test
-   * because the Mockito fixture short-circuits clearSVTree().
+   * <p>{@code clearSVTree()} calls {@code acquireAtomicExclusiveLock()} on each mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void multiValue_clear_nonNullOnlyEngine_recordsZeroInMemAdjustNull()
@@ -2210,9 +2155,8 @@ public class BTreeEngineHistogramBuildTest {
    * engine advances only the inMemAdjust axes. The two axis pairs are
    * independent on the holder and Hook B sums them at apply time.
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree exclusive
-   * lock cited in the production comment is NOT acquired during this test
-   * because the Mockito fixture short-circuits clearSVTree().
+   * <p>{@code clearSVTree()} calls {@code acquireAtomicExclusiveLock()} on each mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void multiValue_clear_keepsPriorPutDeltasOnTheirOwnAxis()
@@ -2283,11 +2227,10 @@ public class BTreeEngineHistogramBuildTest {
 
     verify(f.svTree).addToApproximateEntriesCount(f.op, -7L);
     verify(f.nullTree).addToApproximateEntriesCount(f.op, -3L);
-    // Precision pin symmetric with the SV sibling at
-    // singleValue_persistCountDelta_dropsNullDeltaOnSingleTree. Without
-    // times(1), a regression that issued a second addToApproximateEntriesCount
-    // call on either tree (say, double-applying the split) would slip past
-    // the at-least-once verify above.
+    // As in singleValue_persistCountDelta_dropsNullDeltaOnSingleTree, plain verify
+    // requires exactly one call with the expected arguments. These times(1) checks
+    // count calls with any arguments, so they also reject a second write with a
+    // different delta on either tree.
     verify(f.svTree, times(1)).addToApproximateEntriesCount(any(), anyLong());
     verify(f.nullTree, times(1)).addToApproximateEntriesCount(any(), anyLong());
     // No setApproximateEntriesCount call on either tree from
@@ -2314,9 +2257,8 @@ public class BTreeEngineHistogramBuildTest {
    * snapshot-invariant violation falls through silently to the accumulator,
    * which has its own runtime check.
    *
-   * <p>See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE} — the per-tree exclusive
-   * lock cited in the production comment is NOT acquired during this test
-   * because the Mockito fixture short-circuits clearSVTree().
+   * <p>{@code clearSVTree()} calls {@code acquireAtomicExclusiveLock()} on each mock tree.
+   * See {@link #CLEAR_CONCURRENCY_CONTRACT_NOTE}.
    */
   @Test
   public void multiValue_clear_assertsSnapshotInvariant_currentNullExceedsTotal()

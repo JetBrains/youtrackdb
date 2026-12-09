@@ -45,6 +45,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.CacheEntryChanges;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -713,6 +714,28 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     return new PageView(frame.getBuffer(), frame, stamp, entry);
   }
 
+  /** Records an unpinned page and returns its buffer. The caller checks local page changes. */
+  protected ByteBuffer recordOptimisticPage(
+      OptimisticReadScope scope, long fileId, long pageIndex) {
+    scope.checkFailed();
+    final var entry = readCache.getCacheEntryOptimistic(fileId, pageIndex);
+    final var pointer = entry == null ? null : entry.getCachePointer();
+    final PageFrame frame = pointer == null ? null : pointer.getPageFrame();
+    if (frame == null) {
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.LOOKUP_MISS);
+    }
+
+    final long stamp = frame.tryOptimisticRead();
+    if (stamp == 0) {
+      // Exclusive lock is held — cannot read optimistically
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.STAMP);
+    }
+
+    checkPageCoordinates(frame, fileId, pageIndex);
+    scope.record(frame, stamp, entry);
+    return frame.getBuffer();
+  }
+
   private PageView loadMissingPageOptimistic(
       AtomicOperation operation, OptimisticReadScope scope, long fileId, long pageIndex) {
     final CacheEntry entry;
@@ -1094,7 +1117,7 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * Records accesses for the cache entries that the outermost attempt validated.
    * The pinned read path already records accesses for pinned pages.
    */
-  private void recordOptimisticAccesses(final OptimisticReadScope scope) {
+  protected final void recordOptimisticAccesses(final OptimisticReadScope scope) {
     if (!scope.isOutermostAttempt()) {
       return;
     }

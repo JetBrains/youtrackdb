@@ -175,9 +175,12 @@ public final class BTreeSingleValueIndexEngine
   }
 
   private void doClearTree(@Nonnull AtomicOperation atomicOperation) {
-    // A single iterate-and-remove pass may miss entries when the B-tree
-    // spliterator's LSN-based cursor terminates prematurely after page
-    // modifications from remove(). Retry until the tree is empty.
+    // Take the tree lock before the first size read and before any statistics manager lock,
+    // even for an empty tree. The atomic operation retains the tree lock until it ends.
+    acquireAtomicExclusiveLock(atomicOperation);
+    // Each removal changes a leaf in the same transaction. A refill resumes after the last
+    // returned key. Run another pass if entries remain. The check below requires each completed
+    // pass to reduce the tree size.
     int pass = 0;
     long sizeBeforePass;
     while ((sizeBeforePass = sbTree.size(atomicOperation)) > 0) {
@@ -294,18 +297,14 @@ public final class BTreeSingleValueIndexEngine
   @Override
   public void clear(Storage storage, @Nonnull AtomicOperation atomicOperation) {
     try {
-      // Take the tree lock before the statistics manager lock, even for an empty tree.
-      acquireAtomicExclusiveLock(atomicOperation);
       doClearTree(atomicOperation);
-      // Postcondition: doClearTree must remove every entry from the B-tree.
-      // If entries remain, the iterate-and-remove loop missed them (e.g., due
-      // to cursor invalidation during page rebalancing). This assert fires
-      // BEFORE the snapshot read, so the CI stack trace distinguishes
-      // "doClearTree left entries" from "entries appeared later."
+      // Check that the removal passes emptied the tree before reading the counter snapshot.
+      // The assertion fails if firstKey still finds a key after doClearTree returns.
       assert sbTree.firstKey(atomicOperation) == null
           : "doClearTree() left entries in engine=" + name + " id=" + id
               + " treeSize=" + sbTree.size(atomicOperation);
       // Read the counts while the tree lock excludes other commits.
+      // The operation retains the lock through the post-commit count apply hook.
       final long currentTotal = approximateIndexEntriesCount.get();
       final long currentNull = approximateNullCount.get();
       assert currentTotal >= 0 && currentNull >= 0 && currentNull <= currentTotal
@@ -352,7 +351,6 @@ public final class BTreeSingleValueIndexEngine
       // of the null-counter delta on this engine — Hook A's persistCountDelta
       // still ignores nullDelta for SV, but Hook A is a no-op for this seam
       // because clear() no longer writes to getTotalDelta()/getNullDelta().
-      //
       IndexCountDelta.accumulateInMemRecalibration(
           atomicOperation, id, -currentTotal, -currentNull);
       // mgr.resetOnClear() must remain LAST in this sequence. An IOException
@@ -686,7 +684,7 @@ public final class BTreeSingleValueIndexEngine
     if (firstKey == null) {
       return Stream.empty();
     }
-    return sbTree.iterateEntriesMajor(firstKey, true, true, atomicOperation)
+    return sbTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation)
         .filter(pair -> !(pair.second() instanceof TombstoneRID))
         .map(pair -> extractKey(pair.first()))
         .filter(Objects::nonNull);
