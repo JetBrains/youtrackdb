@@ -72,6 +72,7 @@
       --add-opens=java.base/java.net=ALL-UNNAMED
     </argLine>
     <guice.version>6.0.0</guice.version>
+    <youtrackdb.test.core.classThreads>4</youtrackdb.test.core.classThreads>
   </properties>
 
   <profiles>
@@ -443,7 +444,7 @@
             <configuration>
               <parallel>classes</parallel>
               <perCoreThreadCount>false</perCoreThreadCount>
-              <threadCountClasses>4</threadCountClasses>
+              <threadCountClasses>${youtrackdb.test.core.classThreads}</threadCountClasses>
               <excludedGroups>com.jetbrains.youtrackdb.internal.SequentialTest</excludedGroups>
               <excludes>
                 <exclude>**/gremlintest/**</exclude>
