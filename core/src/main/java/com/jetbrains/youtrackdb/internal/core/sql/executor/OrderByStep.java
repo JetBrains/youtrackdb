@@ -7,6 +7,7 @@ import com.jetbrains.youtrackdb.internal.core.exception.CommandExecutionExceptio
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionStep;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.sql.OrderByNullsUtil;
+import com.jetbrains.youtrackdb.internal.core.sql.ResolvedOrderByNullsPlacement;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLimit;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLOrderBy;
@@ -14,9 +15,11 @@ import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLOrderByItem;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLSkip;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.PriorityQueue;
+import java.util.TreeSet;
 import javax.annotation.Nullable;
 
 /**
@@ -36,6 +39,10 @@ import javax.annotation.Nullable;
  *
  * <p>This reduces memory from O(|all results|) to O(N) and time from
  * O(|results| &times; log(|results|)) to O(|results| &times; log(N)).
+ *
+ * <h2>Bounded custom MATCH DISTINCT</h2>
+ * For a finite slice, select the best ordered representative of each retained visible result.
+ * The ordered set and equality map share at most {@code SKIP + LIMIT} representatives.
  *
  * <h2>Parameterized bounds</h2>
  * The bound may come from a parameterized {@code SKIP}/{@code LIMIT} (e.g. {@code LIMIT :n}).
@@ -81,11 +88,9 @@ public class OrderByStep extends AbstractExecutionStep {
   @Nullable private final SQLLimit limitClause;
 
   /**
-   * When non-null, the input stream is known to be sorted by this ORDER BY
-   * item (typically the first field). In the bounded heap path, the heap
-   * can stop reading when this item's value is strictly "worse" (sorts
-   * later) than the worst element in the heap — because all subsequent
-   * items will also be worse.
+   * When non-null, identifies the first ORDER BY item by position. The input stream is known
+   * to be sorted by that item. The bounded heap can stop reading when the first key sorts
+   * strictly later than the worst retained row's first key.
    *
    * <p>Set by the MATCH planner when IndexOrderedEdgeStep produces results
    * sorted by the primary ORDER BY field, enabling early termination for
@@ -101,6 +106,13 @@ public class OrderByStep extends AbstractExecutionStep {
    * Otherwise it falls back to normal bounded-heap or unbounded sort.
    */
   private final boolean indexOrderedUpstream;
+
+  enum SliceMode {
+    ROWS, MATCH_DISTINCT_DEFERRED, MATCH_DISTINCT_MATERIALIZED
+  }
+
+  private final SliceMode sliceMode;
+  private final List<String> scalarColumns;
 
   /**
    * @param orderBy          the ORDER BY clause defining sort keys and directions
@@ -136,11 +148,29 @@ public class OrderByStep extends AbstractExecutionStep {
       CommandContext ctx,
       long timeoutMillis,
       boolean profilingEnabled) {
+    this(orderBy, skipClause, limitClause, primaryKeySortedInput, indexOrderedUpstream, ctx,
+        timeoutMillis, profilingEnabled, SliceMode.ROWS, List.of());
+  }
+
+  OrderByStep(
+      SQLOrderBy orderBy,
+      @Nullable SQLSkip skipClause,
+      @Nullable SQLLimit limitClause,
+      @Nullable SQLOrderByItem primaryKeySortedInput,
+      boolean indexOrderedUpstream,
+      CommandContext ctx,
+      long timeoutMillis,
+      boolean profilingEnabled,
+      SliceMode sliceMode, List<String> scalarColumns) {
     super(ctx, profilingEnabled);
     this.orderBy = orderBy;
+    this.sliceMode = sliceMode;
+    this.scalarColumns = scalarColumns;
     this.fixedMaxResults = null;
     this.skipClause = skipClause;
     this.limitClause = limitClause;
+    assert primaryKeySortedInput == null
+        || primaryKeySortedInput.equals(orderBy.getItems().getFirst());
     this.primaryKeySortedInput = primaryKeySortedInput;
     this.indexOrderedUpstream = indexOrderedUpstream;
     this.timeoutMillis = timeoutMillis;
@@ -148,8 +178,8 @@ public class OrderByStep extends AbstractExecutionStep {
 
   /**
    * @param primaryKeySortedInput when non-null, enables early termination in
-   *        the bounded heap: stop reading when this item's value is strictly
-   *        worse than the worst in the heap.
+   *        the bounded heap: stop reading when item zero is strictly
+   *        worse than the worst retained row's first key.
    * @param indexOrderedUpstream when true, check runtime context for pre-sorted
    *        signal from IndexOrderedEdgeStep; if sorted, pass through without sorting
    */
@@ -163,9 +193,13 @@ public class OrderByStep extends AbstractExecutionStep {
       boolean profilingEnabled) {
     super(ctx, profilingEnabled);
     this.orderBy = orderBy;
+    this.sliceMode = SliceMode.ROWS;
+    this.scalarColumns = List.of();
     this.fixedMaxResults = maxResults != null && maxResults >= 0 ? maxResults : null;
     this.skipClause = null;
     this.limitClause = null;
+    assert primaryKeySortedInput == null
+        || primaryKeySortedInput.equals(orderBy.getItems().getFirst());
     this.primaryKeySortedInput = primaryKeySortedInput;
     this.indexOrderedUpstream = indexOrderedUpstream;
     this.timeoutMillis = timeoutMillis;
@@ -177,21 +211,26 @@ public class OrderByStep extends AbstractExecutionStep {
    *
    * @return the maximum number of rows this execution needs, or {@code null} when unbounded
    */
-  @Nullable private Integer resolveMaxResults(CommandContext ctx) {
+  @Nullable private Long resolveMaxResults(CommandContext ctx) {
     if (limitClause == null) {
-      return fixedMaxResults;
+      return fixedMaxResults == null ? null : fixedMaxResults.longValue();
     }
     var limitSize = limitClause.getValue(ctx);
     if (limitSize < 0) {
       return null;
     }
     var skipSize = skipClause == null ? 0 : skipClause.getValue(ctx);
-    // Summed in long, because two large ints overflow: SKIP 2000000000 LIMIT 2000000000 wrapped
-    // to a negative bound, which is neither null nor zero nor above the element cap, so it
-    // reached PriorityQueue and raised an argument error. A bound past what any heap may hold
-    // is the same thing as no bound, so it falls back to the unbounded sort.
+    // SKIP probes its input even with LIMIT 0, and can probe one past the skipped prefix.
+    // Leave that path unbounded so the usual downstream steps still decide what to evaluate.
+    if (sliceMode != SliceMode.ROWS && limitSize == 0 && skipClause != null) {
+      return null;
+    }
     var total = (long) limitSize + Math.max(skipSize, 0);
-    return total > Integer.MAX_VALUE ? null : (int) total;
+    if (sliceMode == SliceMode.MATCH_DISTINCT_MATERIALIZED || total <= 1) {
+      return total;
+    }
+    // A raw top-K heap can discard distinct values, except when only the first row is needed.
+    return sliceMode == SliceMode.ROWS && total <= Integer.MAX_VALUE ? total : null;
   }
 
   @Override
@@ -200,7 +239,10 @@ public class OrderByStep extends AbstractExecutionStep {
       return ExecutionStream.empty();
     }
 
-    // Start the upstream pipeline FIRST. IndexOrderedEdgeStep sets the
+    // Resolve the MATCH bound before opening the upstream so a bad binding cannot leak it.
+    var bound = sliceMode == SliceMode.ROWS ? null : resolveMaxResults(ctx);
+
+    // Start the upstream before checking the order flag. IndexOrderedEdgeStep sets the
     // VAR_INDEX_ORDERED_PRE_SORTED context variable inside its
     // internalStart(), which runs when we call prev.start(). Checking the
     // flag before starting upstream would always see null (unset) because
@@ -220,8 +262,17 @@ public class OrderByStep extends AbstractExecutionStep {
       return upstream;
     }
 
-    var results = init(upstream, ctx, resolveMaxResults(ctx));
+    if (sliceMode == SliceMode.ROWS) {
+      bound = resolveMaxResults(ctx);
+    }
+    var results = usesDistinctBuffer(bound)
+        ? initBoundedDistinct(upstream, ctx, bound)
+        : init(upstream, ctx, bound == null ? null : bound.intValue());
     return ExecutionStream.resultIterator(results.iterator());
+  }
+
+  private boolean usesDistinctBuffer(@Nullable Long bound) {
+    return sliceMode == SliceMode.MATCH_DISTINCT_MATERIALIZED && bound != null && bound > 1;
   }
 
   /**
@@ -235,6 +286,10 @@ public class OrderByStep extends AbstractExecutionStep {
    * from O(|all results|) to O(maxResults) and avoids repeated full sorts.
    *
    * <p>When {@code maxResults} is not set, all rows are collected and sorted once.
+   *
+   * <p>The heap also handles a one-row bound. Some pairs of sort values have no guaranteed order.
+   * For those values, LIMIT or SKIP may return different rows than the same part of the full sort.
+   * The query author must use comparable values in each sort field to rely on the order.
    *
    * @param upstream   the already-started upstream stream to pull from
    * @param ctx        the command context
@@ -252,9 +307,139 @@ public class OrderByStep extends AbstractExecutionStep {
         upstream.close(ctx);
         return Collections.emptyList();
       }
-      return initBoundedHeap(upstream, ctx, timeoutBegin, maxResults);
+      int workItems = orderBy.storedKeyCount();
+      return workItems == 0 ? initDirectBoundedHeap(upstream, ctx, timeoutBegin, maxResults)
+          : initBoundedHeap(upstream, ctx, timeoutBegin, maxResults, workItems);
     }
-    return initUnbounded(upstream, ctx, timeoutBegin);
+    int workItems = orderBy.storedKeyCount();
+    return workItems == 0 ? initDirectUnbounded(upstream, ctx, timeoutBegin)
+        : initUnbounded(upstream, ctx, timeoutBegin, workItems);
+  }
+
+  private static final class SortRow {
+    private Result row;
+    private final SQLOrderByItem.SortKey[] keys;
+
+    private SortRow(Result row, int items) {
+      this.row = row;
+      keys = new SQLOrderByItem.SortKey[items];
+    }
+
+    private SQLOrderByItem.SortKey key(int index) {
+      if (keys[index] == null) {
+        keys[index] = new SQLOrderByItem.SortKey();
+      }
+      return keys[index];
+    }
+
+    private void reset(Result row) {
+      this.row = row;
+      for (var key : keys) {
+        if (key != null) {
+          key.reset();
+        }
+      }
+    }
+  }
+
+  private int compare(SortRow a, SortRow b, CommandContext ctx,
+      ResolvedOrderByNullsPlacement nullsDefault) {
+    return orderBy.compareKeys(a.row, a.keys, b.row, b.keys, ctx, nullsDefault);
+  }
+
+  private record DistinctSortRow(SortRow input, Object key, long ordinal) {
+  }
+
+  private List<Result> initBoundedDistinct(
+      ExecutionStream upstream, CommandContext ctx, long bound) {
+    var timeoutBegin = System.currentTimeMillis();
+    try {
+      var cap = GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getValueAsLong();
+      var nullsDefault = OrderByNullsUtil.resolvePlacementsForSort(ctx);
+      var workItems = orderBy.storedKeyCount();
+      // The tree can compare pairs in a different order from the full sort.
+      // If a sort field has values that the comparator cannot order, LIMIT or SKIP may change
+      // which distinct rows the query returns. Use comparable values in each sort field.
+      var retained = new TreeSet<DistinctSortRow>((a, b) -> {
+        // TreeSet can compare a candidate to itself on insertion or removal.
+        if (a == b) {
+          return 0;
+        }
+        var order = compare(a.input(), b.input(), ctx, nullsDefault);
+        return order == 0 ? Long.compare(a.ordinal(), b.ordinal()) : order;
+      });
+      var byKey = new HashMap<Object, DistinctSortRow>();
+      long ordinal = 0;
+      while (upstream.hasNext(ctx)) {
+        if (timeoutMillis > 0 && timeoutBegin + timeoutMillis < System.currentTimeMillis()) {
+          sendTimeout();
+        }
+        var candidate = new SortRow(upstream.next(ctx), workItems);
+        var worst = retained.size() == bound ? retained.last() : null;
+        // A later candidate equal to the worst row also loses on input order.
+        if (worst != null && compare(candidate, worst.input(), ctx, nullsDefault) >= 0) {
+          continue;
+        }
+        var key = distinctKey(candidate.row);
+        var existing = byKey.get(key);
+        if (existing != null) {
+          if (compare(candidate, existing.input(), ctx, nullsDefault) >= 0) {
+            continue;
+          }
+          retained.remove(existing);
+          byKey.remove(existing.key());
+        } else if (worst != null) {
+          // Evicted keys need no history. The threshold only improves, so any later
+          // occurrence must beat it on its own merits.
+          retained.pollLast();
+          byKey.remove(worst.key());
+        }
+        if (cap >= 0 && retained.size() >= cap) {
+          throw heapLimitExceeded(cap, ctx);
+        }
+        var row = new DistinctSortRow(candidate, key, ordinal++);
+        retained.add(row);
+        byKey.put(key, row);
+      }
+
+      var results = new ArrayList<Result>(retained.size());
+      for (var row : retained) {
+        results.add(row.input().row);
+      }
+      return results;
+    } finally {
+      upstream.close(ctx);
+    }
+  }
+
+  private Object distinctKey(Result row) {
+    if (!scalarColumns.isEmpty()) {
+      // All rows have the same named columns. Tuple equality in this fixed order is
+      // projected-result equality without the synthetic sort columns. Nulls are valid.
+      var values = new ArrayList<>(scalarColumns.size());
+      for (var name : scalarColumns) {
+        values.add(row.getProperty(name));
+      }
+      return values;
+    }
+    var rid = DistinctExecutionStep.distinctIdentity(row);
+    return rid == null ? row : rid;
+  }
+
+  private static void checkBound(long bound, CommandContext ctx) {
+    var maxElementsAllowed =
+        GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getValueAsLong();
+    if (maxElementsAllowed >= 0 && bound > maxElementsAllowed) {
+      throw heapLimitExceeded(maxElementsAllowed, ctx);
+    }
+  }
+
+  private static CommandExecutionException heapLimitExceeded(long cap, CommandContext ctx) {
+    return new CommandExecutionException(ctx.getDatabaseSession(),
+        "Limit of allowed entities for in-heap ORDER BY in a single query exceeded ("
+            + cap + ") . You can set " + GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP
+                .getKey()
+            + " to increase this limit");
   }
 
   /**
@@ -264,26 +449,20 @@ public class OrderByStep extends AbstractExecutionStep {
    * worst kept element, enabling O(1) comparison for each incoming row.
    */
   private List<Result> initBoundedHeap(
-      ExecutionStream upstream, CommandContext ctx, long timeoutBegin, int maxResults) {
-    var maxElementsAllowed =
-        GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getValueAsLong();
+      ExecutionStream upstream, CommandContext ctx, long timeoutBegin, int maxResults,
+      int workItems) {
     try {
-      if (maxElementsAllowed >= 0 && maxResults > maxElementsAllowed) {
-        throw new CommandExecutionException(ctx.getDatabaseSession(),
-            "Limit of allowed entities for in-heap ORDER BY in a single query exceeded ("
-                + maxElementsAllowed
-                + ") . You can set "
-                + GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey()
-                + " to increase this limit");
-      }
+      checkBound(maxResults, ctx);
       // Null placement is fixed for the whole scan, exactly like the early-termination flag below.
       // Resolving per comparison would take a storage read lock on every null-involved compare. A
       // configuration change mid-sort would also break the comparator contract.
       var nullsDefault = OrderByNullsUtil.resolvePlacementsForSort(ctx);
 
       // Reversed comparator: peek() returns the element that sorts LAST (worst in top-N).
-      var heap = new PriorityQueue<Result>(
-          maxResults, (a, b) -> orderBy.compare(b, a, ctx, nullsDefault));
+      var heap = new PriorityQueue<SortRow>(
+          maxResults, (a, b) -> compare(b, a, ctx, nullsDefault));
+      // A rejected candidate reuses its storage. Only rows admitted to the heap retain keys.
+      SortRow candidate = null;
 
       // Early-termination eligibility is fixed for the whole scan:
       // IndexOrderedEdgeStep sets VAR_INDEX_ORDERED_PRE_SORTED before this step
@@ -301,6 +480,11 @@ public class OrderByStep extends AbstractExecutionStep {
           sendTimeout();
         }
         var item = upstream.next(ctx);
+        if (candidate == null) {
+          candidate = new SortRow(item, workItems);
+        } else {
+          candidate.reset(item);
+        }
 
         // Early termination: when the input is sorted by the primary ORDER BY
         // field and the heap is full, stop reading as soon as the primary key
@@ -310,21 +494,25 @@ public class OrderByStep extends AbstractExecutionStep {
         // when the fallback (unsorted) path was taken, cutoff is unsafe.
         if (earlyTerminationEnabled
             && heap.size() >= maxResults
-            && primaryKeySortedInput.compare(item, heap.peek(), ctx, nullsDefault) > 0) {
+            && orderBy.getItems().getFirst().compareKeys(
+                candidate.row, primarySlot(candidate), heap.peek().row, primarySlot(heap.peek()),
+                ctx, nullsDefault) > 0) {
           break;
         }
 
         if (heap.size() < maxResults) {
-          heap.offer(item);
-        } else if (orderBy.compare(item, heap.peek(), ctx, nullsDefault) < 0) {
-          heap.poll();
-          heap.offer(item);
+          heap.offer(candidate);
+          candidate = null;
+        } else if (compare(candidate, heap.peek(), ctx, nullsDefault) < 0) {
+          var evicted = heap.poll();
+          heap.offer(candidate);
+          candidate = evicted;
         }
       }
 
       var result = new LinkedList<Result>();
       while (!heap.isEmpty()) {
-        result.addFirst(heap.poll());
+        result.addFirst(heap.poll().row);
       }
       return result;
     } finally {
@@ -337,10 +525,10 @@ public class OrderByStep extends AbstractExecutionStep {
    * Enforces {@code QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP}.
    */
   private List<Result> initUnbounded(
-      ExecutionStream upstream, CommandContext ctx, long timeoutBegin) {
+      ExecutionStream upstream, CommandContext ctx, long timeoutBegin, int workItems) {
     var maxElementsAllowed =
         GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getValueAsLong();
-    List<Result> cachedResult = new ArrayList<>();
+    List<SortRow> cachedResult = new ArrayList<>();
     // Fix placement when the sort starts, before a potentially long upstream drain.
     var nullsDefault = OrderByNullsUtil.resolvePlacementsForSort(ctx);
     try {
@@ -349,12 +537,85 @@ public class OrderByStep extends AbstractExecutionStep {
           sendTimeout();
         }
         var item = upstream.next(ctx);
-        cachedResult.add(item);
+        cachedResult.add(new SortRow(item, workItems));
         if (maxElementsAllowed >= 0 && maxElementsAllowed < cachedResult.size()) {
           throw new CommandExecutionException(ctx.getDatabaseSession(),
               "Limit of allowed entities for in-heap ORDER BY in a single query exceeded ("
                   + maxElementsAllowed
                   + ") . You can set "
+                  + GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey()
+                  + " to increase this limit");
+        }
+      }
+      cachedResult.sort((a, b) -> compare(a, b, ctx, nullsDefault));
+      // The returned stream owns rows only, so no key remains reachable downstream.
+      var result = new ArrayList<Result>(cachedResult.size());
+      for (var item : cachedResult) {
+        result.add(item.row);
+      }
+      return result;
+    } finally {
+      upstream.close(ctx);
+    }
+  }
+
+  private SQLOrderByItem.SortKey primarySlot(SortRow row) {
+    return orderBy.getItems().getFirst().needsStoredKey() ? row.key(0) : null;
+  }
+
+  // All-cheap sorts use row-only selection and output algorithms, without key wrappers.
+  private List<Result> initDirectBoundedHeap(
+      ExecutionStream upstream, CommandContext ctx, long timeoutBegin, int maxResults) {
+    try {
+      checkBound(maxResults, ctx);
+      var nullsDefault = OrderByNullsUtil.resolvePlacementsForSort(ctx);
+      var heap = new PriorityQueue<Result>(
+          maxResults, (a, b) -> orderBy.compare(b, a, ctx, nullsDefault));
+      boolean earlyTerminationEnabled = primaryKeySortedInput != null && indexOrderedUpstream
+          && Boolean.TRUE.equals(ctx.getSystemVariable(
+              CommandContext.VAR_INDEX_ORDERED_PRE_SORTED));
+      while (upstream.hasNext(ctx)) {
+        if (timeoutMillis > 0 && timeoutBegin + timeoutMillis < System.currentTimeMillis()) {
+          sendTimeout();
+        }
+        var item = upstream.next(ctx);
+        if (earlyTerminationEnabled && heap.size() >= maxResults
+            && orderBy.getItems().getFirst().compare(item, heap.peek(), ctx, nullsDefault) > 0) {
+          break;
+        }
+        if (heap.size() < maxResults) {
+          heap.offer(item);
+        } else if (orderBy.compare(item, heap.peek(), ctx, nullsDefault) < 0) {
+          heap.poll();
+          heap.offer(item);
+        }
+      }
+      var result = new LinkedList<Result>();
+      while (!heap.isEmpty()) {
+        result.addFirst(heap.poll());
+      }
+      return result;
+    } finally {
+      upstream.close(ctx);
+    }
+  }
+
+  private List<Result> initDirectUnbounded(
+      ExecutionStream upstream, CommandContext ctx, long timeoutBegin) {
+    var maxElementsAllowed =
+        GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getValueAsLong();
+    List<Result> cachedResult = new ArrayList<>();
+    var nullsDefault = OrderByNullsUtil.resolvePlacementsForSort(ctx);
+    try {
+      while (upstream.hasNext(ctx)) {
+        if (timeoutMillis > 0 && timeoutBegin + timeoutMillis < System.currentTimeMillis()) {
+          sendTimeout();
+        }
+        cachedResult.add(upstream.next(ctx));
+        if (maxElementsAllowed >= 0 && maxElementsAllowed < cachedResult.size()) {
+          throw new CommandExecutionException(ctx.getDatabaseSession(),
+              "Limit of allowed entities for in-heap ORDER BY in a single query exceeded ("
+                  + maxElementsAllowed + ") . You can set "
                   + GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP.getKey()
                   + " to increase this limit");
         }
@@ -375,7 +636,10 @@ public class OrderByStep extends AbstractExecutionStep {
     // Printed with the step's own context, so a parameterized bound shows the value that
     // context carries rather than a value frozen into the step.
     var printedMaxResults = resolveMaxResults(this.ctx);
-    result += (printedMaxResults != null ? "\n  (buffer size: " + printedMaxResults + ")" : "");
+    if (printedMaxResults != null) {
+      var buffer = usesDistinctBuffer(printedMaxResults) ? "distinct buffer" : "buffer";
+      result += "\n  (" + buffer + " size: " + printedMaxResults + ")";
+    }
     return result;
   }
 
@@ -391,25 +655,13 @@ public class OrderByStep extends AbstractExecutionStep {
   @Override
   public ExecutionStep copy(CommandContext ctx) {
     var copiedOrderBy = orderBy.copy();
-    // Derive hint from copied orderBy: find the same item by index position
-    // to avoid stale reference to the original AST node.
-    SQLOrderByItem copiedHint = null;
-    if (primaryKeySortedInput != null) {
-      int idx = orderBy.getItems().indexOf(primaryKeySortedInput);
-      // Enforced unconditionally (not via assert, which is off in production):
-      // primaryKeySortedInput is always one of orderBy's items, so a negative
-      // index signals a construction bug and must fail loudly rather than
-      // producing an obscure IndexOutOfBounds from get(-1) below.
-      if (idx < 0) {
-        throw new IllegalStateException(
-            "primaryKeySortedInput not found in orderBy items");
-      }
-      copiedHint = copiedOrderBy.getItems().get(idx);
-    }
+    // The cutoff always uses item zero, including after a cached plan is copied.
+    var copiedHint = primaryKeySortedInput == null ? null : copiedOrderBy.getItems().getFirst();
     if (limitClause != null) {
       return new OrderByStep(
           copiedOrderBy, skipClause == null ? null : skipClause.copy(), limitClause.copy(),
-          copiedHint, indexOrderedUpstream, ctx, timeoutMillis, profilingEnabled);
+          copiedHint, indexOrderedUpstream, ctx, timeoutMillis, profilingEnabled, sliceMode,
+          scalarColumns);
     }
     return new OrderByStep(
         copiedOrderBy, fixedMaxResults, copiedHint,

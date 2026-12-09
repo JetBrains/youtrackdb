@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.sql.parser;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.doAnswer;
@@ -9,15 +10,19 @@ import static org.mockito.Mockito.spy;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.BaseMemoryInternalDatabase;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.core.CachedPlanReachability;
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
+import com.jetbrains.youtrackdb.internal.core.db.AbstractMetadataUpdateCache;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.exception.CommandExecutionException;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import com.jetbrains.youtrackdb.internal.core.sql.SQLEngine;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.CartesianProductStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.CountFromClassStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.CreateEdgesStep;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.FetchFromIndexStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.GlobalLetQueryStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InsertExecutionPlan;
@@ -55,6 +60,92 @@ public class GenerationStampedYqlExecutionPlanCacheTest extends BaseMemoryIntern
     to = second.getIdentity();
     session.commit();
     cache().invalidate();
+  }
+
+  /** Scan, index, and nested plans release the publisher and still serve warm query results. */
+  @Test
+  public void residentTemplatesDoNotRetainClosedPublisher() throws Exception {
+    session.getMetadata().getSchema().getClass("CacheVertex")
+        .createIndex("CacheVertex.id", SchemaClass.INDEX_TYPE.UNIQUE, "id");
+    var cache = cache();
+    cache.invalidate();
+    var scan = "SELECT FROM CacheVertex";
+    var indexed = "SELECT FROM CacheVertex WHERE id = 1";
+    var nested = "MATCH {class:CacheVertex, as:a}, {class:CacheVertex, as:b}"
+        + " RETURN $patterns";
+    var publisher = openDatabase();
+    try (publisher) {
+      assertThat(publisher).isNotSameAs(session);
+      publisher.begin();
+      for (var sql : List.of(scan, indexed, nested)) {
+        var plan = SQLEngine.parse(sql, publisher).createExecutionPlan(context(publisher), false);
+        try {
+          if (sql.equals(indexed)) {
+            assertThat(plan.prettyPrint(0, 2)).contains("CacheVertex.id");
+          } else if (sql.equals(nested)) {
+            assertThat(plan.getSteps()).anyMatch(CartesianProductStep.class::isInstance);
+          }
+        } finally {
+          plan.close();
+        }
+      }
+      publisher.rollback();
+    }
+
+    var plans = CachedPlanReachability.residents(cache, AbstractMetadataUpdateCache.class, "cache");
+    for (var sql : List.of(scan, indexed, nested)) {
+      assertThat(plans.containsKey(sql)).as("resident plan for %s", sql).isTrue();
+    }
+    // Shared lookup entries store a binder instead of a plan.
+    var residentSteps = plans.values().stream()
+        .map(YqlExecutionPlanCache.StampedPlan.class::cast)
+        .filter(entry -> entry.plan() != null)
+        .flatMap(entry -> entry.plan().getSteps().stream()).toList();
+    assertThat(residentSteps).anyMatch(step -> step instanceof FetchFromIndexStep indexStep
+        && indexStep.getIndexName().equals("CacheVertex.id"));
+    var product = residentSteps.stream().filter(CartesianProductStep.class::isInstance)
+        .findFirst().orElseThrow();
+    var subPlans = CartesianProductStep.class.getDeclaredField("subPlans");
+    subPlans.setAccessible(true);
+    assertThat((List<?>) subPlans.get(product)).hasSize(2).allSatisfy(
+        child -> assertThat(((InternalExecutionPlan) child).getSteps()).isNotEmpty());
+
+    // The walk covers only the plan shapes published by this fixture.
+    CachedPlanReachability.assertDetached(publisher, Map.of("YQL plan cache", plans));
+
+    session.activateOnCurrentThread();
+    session.begin();
+    var hits = cache.getHits();
+    assertThat(executePlan(parse(indexed).createExecutionPlan(context(session), false)))
+        .containsExactly(from);
+    assertThat(cache.getHits()).isEqualTo(hits + 1);
+    session.rollback();
+  }
+
+  /** Inspection of a resident per-record LET leaves its preview unbuilt. */
+  @Test
+  public void residentPerRecordLetOmitsUnbuiltPreview() throws Exception {
+    var sql = "SELECT id, $rows FROM CacheVertex"
+        + " LET $rows = (SELECT FROM CacheVertex WHERE id = $parent.$current.id)";
+    session.begin();
+    parse(sql).createExecutionPlan(context(session), false).close();
+
+    var plans = CachedPlanReachability.residents(
+        cache(), AbstractMetadataUpdateCache.class, "cache");
+    var entry = plans.get(sql + "\0letHostedCorrelatedRidFetch");
+    assertThat(entry).isInstanceOf(YqlExecutionPlanCache.StampedPlan.class);
+    var resident = ((YqlExecutionPlanCache.StampedPlan) entry).plan();
+    var let = resident.getSteps().stream()
+        .filter(LetQueryStep.class::isInstance).map(LetQueryStep.class::cast)
+        .findFirst().orElseThrow();
+    var preview = LetQueryStep.class.getDeclaredField("previewPlan");
+    preview.setAccessible(true);
+    assertThat(preview.get(let)).isNull();
+
+    assertThat(resident.prettyPrint(0, 2)).contains("+ LET (for each record): $rows");
+    assertThat(let.getSubExecutionPlans()).isEmpty();
+    assertThat(preview.get(let)).isNull();
+    session.rollback();
   }
 
   /** All four families publish eligible cold builds and return distinct private copies on hits. */

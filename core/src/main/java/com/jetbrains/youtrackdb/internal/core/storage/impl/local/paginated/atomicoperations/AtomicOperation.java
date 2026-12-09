@@ -7,11 +7,14 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPositionMapBucket.PositionEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.SnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.VisibilityKey;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.PureAdditionRanges;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeSnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeVisibilityKey;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.LinkBagValue;
@@ -27,6 +30,12 @@ public interface AtomicOperation {
   AtomicOperationsSnapshot getAtomicOperationsSnapshot();
 
   void deactivate();
+
+  /**
+   * Validates commit prerequisites before persist hooks or commit WAL can run.
+   * A validation failure may set the operation's rollback flag.
+   */
+  void validateCommit();
 
   long getCommitTs();
 
@@ -164,6 +173,20 @@ public interface AtomicOperation {
     return addFile(fileName, false);
   }
 
+  /**
+   * Creates a file with a supplied identity. The caller must hold the storage state write
+   * lock through booking and commit. Reconstruction permission requires a rebuildable
+   * auxiliary role of an established live owner. Any rejection makes the operation rollback-only.
+   */
+  long addFile(String fileName, long expectedId, boolean nonDurable,
+      boolean reconstructAuxiliary) throws IOException;
+
+  /** Opens only a matching registered identity, including this operation's pending state. */
+  long loadFile(String fileName, long expectedId) throws IOException;
+
+  /** Checks actual presence after validating the registered and operation-local identity. */
+  boolean isFileExists(String fileName, long expectedId);
+
   long loadFile(String fileName) throws IOException;
 
   void deleteFile(long fileId) throws IOException;
@@ -259,6 +282,10 @@ public interface AtomicOperation {
   @Nonnull
   HistogramDeltaHolder getOrCreateHistogramDeltas();
 
+  void stagePureAddition(PureAdditionRanges.Addition addition);
+
+  void publishPureAdditions(AbstractStorage storage);
+
   /**
    * Returns the index count delta holder for this transaction, or
    * {@code null} if no index count operations have occurred yet.
@@ -272,6 +299,41 @@ public interface AtomicOperation {
    */
   @Nonnull
   IndexCountDeltaHolder getOrCreateIndexCountDeltas();
+
+  /** The outcome of applying an atomic operation, independent of later table publication. */
+  enum CommitResult {
+    APPLIED,
+    /** The operation ended without a commit step or page apply. Table rollback may fail. */
+    ROLLED_BACK, IN_DOUBT
+  }
+
+  @FunctionalInterface
+  interface CommitResultCallback {
+    /** Receives one result before component unlock. Do not use the ended operation or throw. */
+    void accept(long fileId, CommitResult result);
+  }
+
+  /**
+   * Registers one callback for a file after admission as a writer and before the operation ends.
+   * Rejects a second registration for the same normalized file ID. The callback receives the
+   * storage-qualified ID if the storage has its own ID, as for page access.
+   */
+  void registerCommitResult(long fileId, @Nonnull CommitResultCallback callback);
+
+  /** Ends callback registration and delivers the result. For use by the operation manager only. */
+  void publishCommitResult(CommitResult result);
+
+  /** Marks new files before the commit can expose them in the shared cache. */
+  default void beginBTreeFileLifecycle(BTreeFileStates.Registry registry) {
+  }
+
+  /** Reports the outcome of file creation, deletion and replacement to the state registry. */
+  default void finishBTreeFileLifecycle(BTreeFileStates.Registry registry, CommitResult result) {
+  }
+
+  /** Discards remembered state for files touched by an uncertain apply or a failed report. */
+  default void invalidateBTreeFileLifecycle(BTreeFileStates.Registry registry) {
+  }
 
   // --- Edge snapshot methods (parallel to collection snapshot methods above) ---
 
@@ -343,6 +405,9 @@ public interface AtomicOperation {
    * @return true if this operation has local changes for the page
    */
   boolean hasChangesForPage(long fileId, long pageIndex);
+
+  /** Returns whether this operation added, deleted, or reused the file. */
+  boolean hasFileLifecycleChange(long fileId);
 
   /**
    * Returns the optimistic read scope for accumulating page stamps during multi-page

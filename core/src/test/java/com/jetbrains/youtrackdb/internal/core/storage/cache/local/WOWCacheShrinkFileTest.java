@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
+import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
@@ -25,6 +26,7 @@ import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 
 /**
  * Regression tests for {@link WOWCache#shrinkFile(long, long)} and for the exclusive-write page
@@ -65,6 +67,7 @@ import org.junit.Test;
  * size). The no-op and real-truncate tests below assert the return so the read-cache orchestrator
  * can trust it to gate its purge.
  */
+@Category(SequentialTest.class)
 public class WOWCacheShrinkFileTest {
 
   private static final int pageSize = DurablePage.NEXT_FREE_POSITION + 8;
@@ -83,6 +86,9 @@ public class WOWCacheShrinkFileTest {
   private static final String FILE_NAME = "wowCacheShrinkFileTest.tst";
   private static final String STORAGE_NAME = "WOWCacheShrinkFileTest";
 
+  private static Object previousExclusiveFileAccess;
+  private static Object previousFileLock;
+
   private Path storagePath;
   private ByteBufferPool bufferPool;
   private CASDiskWriteAheadLog writeAheadLog;
@@ -91,14 +97,19 @@ public class WOWCacheShrinkFileTest {
 
   @BeforeClass
   public static void disableLockingForTest() {
+    previousExclusiveFileAccess = GlobalConfiguration.STORAGE_EXCLUSIVE_FILE_ACCESS.getValue();
+    previousFileLock = GlobalConfiguration.FILE_LOCK.getValue();
     GlobalConfiguration.STORAGE_EXCLUSIVE_FILE_ACCESS.setValue(false);
     GlobalConfiguration.FILE_LOCK.setValue(false);
   }
 
   @AfterClass
   public static void restoreLocking() {
-    GlobalConfiguration.STORAGE_EXCLUSIVE_FILE_ACCESS.setValue(true);
-    GlobalConfiguration.FILE_LOCK.setValue(true);
+    try {
+      GlobalConfiguration.STORAGE_EXCLUSIVE_FILE_ACCESS.setValue(previousExclusiveFileAccess);
+    } finally {
+      GlobalConfiguration.FILE_LOCK.setValue(previousFileLock);
+    }
   }
 
   @Before
@@ -508,15 +519,12 @@ public class WOWCacheShrinkFileTest {
     wowCache.flush();
     assertThat(wowCache.getFilledUpTo(fileId)).isEqualTo(0);
 
-    // Physical on-disk size — verifies the underlying file actually shrank, not just that
-    // the in-memory AsyncFile counter dropped to zero. AsyncFile prefixes every file with a
-    // {@link File#HEADER_SIZE}-byte header that {@link AsyncFile#shrink} never removes; after
-    // shrinkFile(0) the file is expected to be exactly the header.
+    // Verify that the physical file shrank, not just the in-memory counter.
     final var nativeFileName = wowCache.nativeFileNameById(fileId);
     final var underlyingPath = storagePath.resolve(nativeFileName);
     assertThat(Files.size(underlyingPath))
-        .as("on-disk file must shrink to exactly HEADER_SIZE bytes after shrinkFile(0)")
-        .isEqualTo((long) File.HEADER_SIZE);
+        .as("on-disk file must be empty after shrinkFile(0)")
+        .isZero();
   }
 
   /**

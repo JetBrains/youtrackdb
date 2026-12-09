@@ -8,9 +8,12 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -41,6 +44,15 @@ public class DirectMemoryOnlyDiskCacheTest {
   public void tearDown() {
     // delete() clears all MemoryFile instances and releases their direct-memory pages
     cache.delete();
+  }
+
+  /** The ReadCache default method uses the page limit declared in global configuration. */
+  @Test
+  public void defaultCommitPageLimitMatchesConfigurationDefault() {
+    assertEquals(
+        com.jetbrains.youtrackdb.api.config.GlobalConfiguration.DISK_CACHE_COMMIT_PAGE_LIMIT
+            .getDefValue(),
+        Integer.valueOf(cache.commitPageLimit()));
   }
 
   // ---------------------------------------------------------------------------
@@ -127,9 +139,7 @@ public class DirectMemoryOnlyDiskCacheTest {
 
   /**
    * Verifies that {@code flush(fileId)}, {@code close(fileId, flush)},
-   * {@code flush()}, {@code syncDataFiles()}, {@code flushTillSegment()},
-   * {@code changeMaximumAmountOfMemory()}, and {@code recordOptimisticAccess()} are
-   * no-ops that complete without throwing.
+   * {@code flush()}, {@code syncDataFiles()}, and {@code flushTillSegment()} do not throw.
    */
   @Test
   public void testFlushAndCloseNoOps() {
@@ -138,10 +148,8 @@ public class DirectMemoryOnlyDiskCacheTest {
     cache.flush(fileId);
     cache.close(fileId, true);
     cache.flush();
-    cache.syncDataFiles(0L);
+    cache.syncDataFiles();
     cache.flushTillSegment(0L);
-    cache.changeMaximumAmountOfMemory(Long.MAX_VALUE);
-    cache.recordOptimisticAccess(fileId, 0L);
   }
 
   // ---------------------------------------------------------------------------
@@ -676,14 +684,15 @@ public class DirectMemoryOnlyDiskCacheTest {
   // Optimistic-read and page-verification stubs
   // ---------------------------------------------------------------------------
 
-  /**
-   * Verifies that {@code getPageFrameOptimistic()} always returns {@code null} — the in-memory
-   * cache does not support lock-free optimistic reads.
-   */
   @Test
-  public void testGetPageFrameOptimisticAlwaysNull() {
+  public void testInMemoryCacheDoesNotSupportOrRecordOptimisticReads() {
     var fileId = cache.addFile("opt.cf");
-    assertNull(cache.getPageFrameOptimistic(fileId, 0));
+    assertFalse(cache.supportsOptimisticReads());
+    assertNull(cache.getCacheEntryOptimistic(fileId, 0));
+
+    var entry = mock(CacheEntry.class);
+    cache.recordOptimisticAccess(entry);
+    verifyNoInteractions(entry);
   }
 
   /**
@@ -701,14 +710,6 @@ public class DirectMemoryOnlyDiskCacheTest {
   // ---------------------------------------------------------------------------
   // Unsupported-operation stubs
   // ---------------------------------------------------------------------------
-
-  /**
-   * Verifies that {@code replaceFileId()} throws {@link UnsupportedOperationException}.
-   */
-  @Test(expected = UnsupportedOperationException.class)
-  public void testReplaceFileIdThrows() {
-    cache.replaceFileId(1L, 2L);
-  }
 
   /**
    * Verifies that {@code store()} throws {@link UnsupportedOperationException}.

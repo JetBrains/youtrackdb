@@ -376,18 +376,21 @@ public class EntityImpl extends RecordAbstract implements Entity {
   @SuppressWarnings("TypeParameterUnusedInFormals")
   @Override
   public <RET> RET getProperty(final @Nonnull String propertyName) {
+    session.checkCommitOutcomeListenerAccess();
     validatePropertyName(propertyName, true);
 
     if (!isPropertyAccessible(propertyName)) {
       return null;
     }
 
-    return getPropertyInternal(propertyName);
+    return getPropertyAndChooseReturnValue(propertyName, lazyLoad, true,
+        PropertyOperationReturnValue.propertyValue());
   }
 
   /// Retrieve a property value along with its type from the current entity. If the property does
   /// not exist or is not accessible, this method will return `null`.
   @Nullable public <RET> ValueAndType<RET> getPropertyAndType(final @Nonnull String propertyName) {
+    session.checkCommitOutcomeListenerAccess();
     validatePropertyName(propertyName, true);
 
     if (!isPropertyAccessible(propertyName)) {
@@ -395,7 +398,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
     }
 
     return getPropertyAndChooseReturnValue(
-        propertyName, isLazyLoad(),
+        propertyName, lazyLoad, false,
         PropertyOperationReturnValue.propertyValueAndType());
   }
 
@@ -457,25 +460,28 @@ public class EntityImpl extends RecordAbstract implements Entity {
 
   @SuppressWarnings("TypeParameterUnusedInFormals")
   public <RET> RET getPropertyInternal(String name) {
-    return getPropertyInternal(name, isLazyLoad());
+    session.checkCommitOutcomeListenerAccess();
+    return getPropertyAndChooseReturnValue(name, isLazyLoad(), false,
+        PropertyOperationReturnValue.propertyValue());
   }
 
   @Nullable @SuppressWarnings("TypeParameterUnusedInFormals")
   public <RET> RET getPropertyInternal(String name, boolean lazyLoad) {
-    return getPropertyAndChooseReturnValue(name, lazyLoad,
+    session.checkCommitOutcomeListenerAccess();
+    return getPropertyAndChooseReturnValue(name, lazyLoad, false,
         PropertyOperationReturnValue.propertyValue());
   }
 
   /// This method will return `null` if the property doesn't exist. If it exists, it'll return
   /// whatever is chosen by `returnValue`.
   @Nullable private <T> T getPropertyAndChooseReturnValue(
-      String name, boolean lazyLoad,
+      String name, boolean lazyLoad, boolean reuseFrameAdmission,
       PropertyOperationReturnValue<T> returnValue) {
     if (name == null) {
       return null;
     }
 
-    checkForBinding();
+    checkBindingState();
     if (!name.isEmpty() && name.charAt(0) == '@') {
       final var value = EntityHelper.getRecordAttribute(this, name);
       if (value != null) {
@@ -483,7 +489,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
       }
     }
 
-    checkForProperties(name);
+    checkPropertiesAfterBinding(reuseFrameAdmission, name);
 
     final var entry = properties.get(name);
     if (entry == null || !entry.exists()) {
@@ -1040,6 +1046,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
   @Nullable public RID getLink(@Nonnull String propertyName) {
     validatePropertyName(propertyName, true);
     if (!isPropertyAccessible(propertyName)) {
+      session.checkCommitOutcomeListenerAccess();
       return null;
     }
 
@@ -1723,7 +1730,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
       @Nullable PropertyTypeInternal linkedType,
       PropertyValidationMode validationMode,
       PropertyOperationReturnValue<T> returnValue) {
-
+    session.checkCommitOutcomeListenerAccess();
     if (name == null) {
       throw new IllegalArgumentException("Field is null");
     }
@@ -1736,7 +1743,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
       validatePropertyUpdate(name, value, validationMode == PropertyValidationMode.ALLOW_METADATA);
     }
 
-    checkForBinding();
+    checkBindingState();
 
     if (type == null && value instanceof EntityImpl entity && entity.isEmbedded()) {
       type = PropertyTypeInternal.EMBEDDED;
@@ -1772,7 +1779,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
       }
     }
 
-    checkForProperties();
+    checkPropertiesAfterBinding(true);
 
     var entry = properties.get(name);
     final boolean knownProperty;
@@ -1852,7 +1859,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
       entry.markChanged();
     }
 
-    setDirty();
+    markDirtyAfterAdmission();
     return returnValue.choose(propertyType, value);
   }
 
@@ -1959,6 +1966,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
   @Nullable @SuppressWarnings("TypeParameterUnusedInFormals")
   public <RET> RET removePropertyInternal(String name, PropertyValidationMode validationMode) {
 
+    session.checkCommitOutcomeListenerAccess();
     if (validationMode != PropertyValidationMode.SKIP) {
       validatePropertyName(name, validationMode == PropertyValidationMode.ALLOW_METADATA);
     }
@@ -3293,7 +3301,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
    * another one.
    */
   @Override
-  public void setDirty() {
+  protected void markDirtyAfterAdmission() {
     if (propertyConversionInProgress) {
       return;
     }
@@ -3305,9 +3313,10 @@ public class EntityImpl extends RecordAbstract implements Entity {
     // checkForProperties() and trigger full deserialization from the original
     // source bytes, overwriting the just-modified property with stale data.
     if (!deserializingProperties) {
-      checkForProperties();
+      checkBindingState();
+      checkPropertiesAfterBinding();
     }
-    super.setDirty();
+    super.markDirtyAfterAdmission();
 
     if (status != STATUS.UNMARSHALLING) {
       source = null;
@@ -3326,6 +3335,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
 
   @Override
   public void setDirtyNoChanged() {
+    session.checkCommitOutcomeListenerAccess();
     if (owner != null) {
       // PROPAGATES TO THE OWNER
       var ownerEntity = owner.get();
@@ -3506,7 +3516,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
   }
 
   public boolean isLazyLoad() {
-    checkForBinding();
+    checkBindingState();
 
     return lazyLoad;
   }
@@ -3570,6 +3580,11 @@ public class EntityImpl extends RecordAbstract implements Entity {
    * Initializes the object if has been unserialized
    */
   public boolean deserializeProperties(String... propertyNames) {
+    session.checkCommitOutcomeListenerAccess();
+    return deserializeAfterAdmission(false, propertyNames);
+  }
+
+  private boolean deserializeAfterAdmission(boolean reuseFrameAdmission, String... propertyNames) {
     if (status != STATUS.LOADED) {
       return false;
     }
@@ -3581,7 +3596,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
       return true;
     }
 
-    checkForBinding();
+    checkBindingState();
     if (propertyNames != null && propertyNames.length > 0) {
       // EXTRACT REAL FIELD NAMES
       for (final var f : propertyNames) {
@@ -3634,13 +3649,13 @@ public class EntityImpl extends RecordAbstract implements Entity {
 
     if (pageFrame != null && source == null) {
       // PageFrame zero-copy path: speculative deserialization with stamp validation
-      return deserializeFromPageFrame(propertyNames);
+      return deserializeFromPageFrame(reuseFrameAdmission, propertyNames);
     }
 
     deserializingProperties = true;
     status = RecordElement.STATUS.UNMARSHALLING;
     try {
-      checkForProperties();
+      checkPropertiesAfterBinding();
       recordSerializer.fromStream(session, source, this, propertyNames);
     } finally {
       status = RecordElement.STATUS.LOADED;
@@ -3666,11 +3681,13 @@ public class EntityImpl extends RecordAbstract implements Entity {
    * (page was modified concurrently) or deserialization throws (torn page), restores
    * the properties snapshot and falls back to a byte[] re-read from storage.
    *
+   * @param reuseFrameAdmission true when the property getter or setter checked access
+   *     before requesting this decode
    * @param propertyNames null/empty for full deserialization, or specific property names
    *     for partial deserialization
    * @return true if properties were successfully deserialized, false otherwise
    */
-  private boolean deserializeFromPageFrame(String[] propertyNames) {
+  private boolean deserializeFromPageFrame(boolean reuseFrameAdmission, String[] propertyNames) {
     assert pageFrame != null && source == null
         : "deserializeFromPageFrame called without active PageFrame";
 
@@ -3706,7 +3723,12 @@ public class EntityImpl extends RecordAbstract implements Entity {
       deserializingProperties = true;
       status = RecordElement.STATUS.UNMARSHALLING;
       try {
-        checkForProperties();
+        if (reuseFrameAdmission) {
+          checkBindingState();
+          checkPropertiesAfterBinding();
+        } else {
+          checkForProperties();
+        }
         recordSerializer.fromStream(
             session, serializerVersion, container, this, propertyNames);
       } finally {
@@ -3724,6 +3746,13 @@ public class EntityImpl extends RecordAbstract implements Entity {
     }
 
     if (speculativeSuccess) {
+      // Precondition: this RawPageBuffer came from a validated optimistic storage read.
+      // Its final scope check already verified cached-frame identity before the result
+      // reached fillFromPage. A cached frame changes only under its exclusive frame lock.
+      // A frame that left the cache gets new content only after the frame pool takes its
+      // exclusive lock on reuse. Either way, any earlier stamp becomes invalid.
+      // A valid stamp therefore proves that these bytes equal the bytes that passed the
+      // read's final identity check.
       // Validate stamp AFTER deserialization — optimistic read pattern.
       // Use localFrame/localStamp since the entity's fields may have been
       // cleared by the serializer's clearSource() call during deserialization.
@@ -3745,7 +3774,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
     // re-read the raw bytes from storage. We only populate the source field
     // WITHOUT calling fromStream() — fromStream() nulls `properties`, which
     // would destroy any in-memory modifications (e.g., LinkBag entries added
-    // during callback processing). The subsequent deserializeProperties() call
+    // during callback processing). The subsequent byte-array decode
     // goes through setDeserializedPropertyInternal(), which has a guard to
     // preserve modified properties.
     clearPageFrame();
@@ -3761,7 +3790,8 @@ public class EntityImpl extends RecordAbstract implements Entity {
     // Re-enter deserialization using the byte[] path (source is now set).
     // This goes through setDeserializedPropertyInternal() which preserves
     // properties that have been modified in-memory.
-    return deserializeProperties(propertyNames);
+    return reuseFrameAdmission ? deserializeAfterAdmission(true, propertyNames)
+        : deserializeProperties(propertyNames);
   }
 
   /**
@@ -3769,10 +3799,10 @@ public class EntityImpl extends RecordAbstract implements Entity {
    * WITHOUT calling {@link #fromStream(byte[])}. This preserves the in-memory
    * properties map (which may contain modifications not yet committed to storage).
    *
-   * <p>Used as the fallback in {@link #deserializeFromPageFrame(String[])} when
+   * <p>Used as the fallback in {@link #deserializeFromPageFrame(boolean, String[])} when
    * stamp validation fails but the entity may have in-memory modifications
    * (e.g., LinkBag entries added during callback processing). The caller
-   * then uses {@link #deserializeProperties(String...)} which goes through
+   * then decodes the bytes through
    * {@link #setDeserializedPropertyInternal} to safely merge storage data
    * with existing in-memory modifications.
    */
@@ -4029,7 +4059,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
   }
 
   @Override
-  public final RecordAbstract fill(
+  protected final RecordAbstract fillAfterAdmission(
       final long version, final byte[] buffer, final boolean dirty) {
     var session = getSession();
     if (this.dirty > 0) {
@@ -4040,7 +4070,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
     clearPageFrame();
     schema = null;
     fetchSchema();
-    return super.fill(version, buffer, dirty);
+    return super.fillAfterAdmission(version, buffer, dirty);
   }
 
   /**
@@ -4155,12 +4185,12 @@ public class EntityImpl extends RecordAbstract implements Entity {
   @Override
   public void clearSource() {
     clearPageFrame();
-    super.clearSource();
+    source = null;
     schema = null;
   }
 
   public GlobalProperty getGlobalPropertyById(int id) {
-    checkForBinding();
+    checkBindingState();
     if (schema == null) {
       var metadata = session.getMetadata();
       schema = metadata.getImmutableSchemaSnapshot();
@@ -4222,7 +4252,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
   }
 
   public boolean rawContainsProperty(final String iFiledName) {
-    checkForBinding();
+    checkBindingState();
     return properties != null && properties.containsKey(iFiledName);
   }
 
@@ -4266,6 +4296,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
   }
 
   public void removeOwner(final RecordElement iRecordElement) {
+    session.checkCommitOutcomeListenerAccess();
     if (owner != null && owner.get() == iRecordElement) {
       assert !recordId.isPersistent();
       owner = null;
@@ -4400,13 +4431,21 @@ public class EntityImpl extends RecordAbstract implements Entity {
 
   public boolean checkForProperties(final String... properties) {
     checkForBinding();
+    return checkPropertiesAfterBinding(properties);
+  }
+
+  private boolean checkPropertiesAfterBinding(String... properties) {
+    return checkPropertiesAfterBinding(false, properties);
+  }
+
+  private boolean checkPropertiesAfterBinding(boolean reuseFrameAdmission, String... properties) {
     if (status == RecordElement.STATUS.LOADED || status == RecordElement.STATUS.UNMARSHALLING) {
       if (this.properties == null) {
         this.properties = new HashMap<>();
       }
 
       if (source != null || pageFrame != null) {
-        return deserializeProperties(properties);
+        return deserializeAfterAdmission(reuseFrameAdmission, properties);
       }
 
       return true;
@@ -4635,7 +4674,7 @@ public class EntityImpl extends RecordAbstract implements Entity {
   }
 
   public void checkClass(DatabaseSessionEmbedded session) {
-    checkForBinding();
+    checkBindingState();
     if (className == null) {
       fetchClassName(session);
     }

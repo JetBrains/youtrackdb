@@ -22,6 +22,9 @@ import com.jetbrains.youtrackdb.internal.core.storage.Storage;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.CellBTreeSingleValue;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
@@ -60,8 +63,9 @@ public final class BTreeMultiValueIndexEngine
 
   /**
    * The engine's stable, never-reused file base id. All storage-component names derive from it
-   * ({@code ie_<fileBaseId>} and {@code ie_<fileBaseId>$null}), so the logical index name
-   * ({@link #name}) never touches a file: a drop-and-recreate of a same-named index gets fresh
+   * through role identities on layout 30 and {@code ie_<fileBaseId>} stems on layout 29.
+   * The logical index name ({@link #name}) never touches a file.
+   * A drop-and-recreate of a same-named index gets fresh
    * files, and a rename never moves any.
    */
   private final int fileBaseId;
@@ -96,30 +100,40 @@ public final class BTreeMultiValueIndexEngine
     this.name = name;
     this.storage = storage;
     this.engineReference = storage.allocateIndexEngineReference(id, API_VERSION);
-    // Both components (and therefore their files) are keyed by the stable file base id, not the
-    // index name — the single name domain for engine storage components.
+    // Both trees share the engine component id. Their roles distinguish files and lock domains.
     final var stem = AbstractStorage.indexEngineFileStem(fileBaseId);
     nullTreeName = stem + AbstractStorage.NULL_TREE_SUFFIX;
 
     if (version == 1 || version == 2 || version == 3) {
       throw new IllegalArgumentException("Unsupported version of index : " + version);
-    } else if (version == 4) {
-      svTree =
-          new BTree<>(
-              stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage);
-      svTree.setEngineId(id);
+    } else if (version == IMPLICIT_VERSION || version == LAZY_PAGES_VERSION) {
+      final var formatPolicy = version == LAZY_PAGES_VERSION
+          ? BTree.FormatPolicy.LAZY_PAGES : BTree.FormatPolicy.EAGER_PAGES;
+      final boolean roleAware = storage.getStorageFormat() == StorageFormat.LAYOUT_30;
+      svTree = roleAware
+          ? new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
+              storage.getComponentsFactory().binarySerializerFactory,
+              new PageFileIdentity(PageFileRole.INDEX_DATA, fileBaseId),
+              new PageFileIdentity(PageFileRole.INDEX_NULL_BUCKET, fileBaseId), formatPolicy)
+          : new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, formatPolicy,
+              storage);
+      svTree.setHistoryFileBaseId(this.fileBaseId);
       // User-facing diagnostics report the index's logical name, never the ie_<n> file stems.
       svTree.setDisplayName(name);
-      nullTree =
-          new BTree<>(
-              nullTreeName, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage);
-      nullTree.setEngineId(id);
+      nullTree = roleAware
+          ? new BTree<>(nullTreeName, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
+              storage.getComponentsFactory().binarySerializerFactory,
+              new PageFileIdentity(PageFileRole.NULL_KEY_DATA, fileBaseId),
+              new PageFileIdentity(PageFileRole.NULL_KEY_NULL_BUCKET, fileBaseId), formatPolicy)
+          : new BTree<>(nullTreeName, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION,
+              formatPolicy, storage);
+      nullTree.setHistoryFileBaseId(this.fileBaseId);
       nullTree.setDisplayName(name + AbstractStorage.NULL_TREE_SUFFIX);
       // Explicit null-tree identity for the tombstone-GC snapshot lookup — the component name
       // is a file key, not an identity carrier.
       nullTree.setNullTree(true);
-      indexesSnapshot = storage.subIndexSnapshot(id);
-      nullIndexesSnapshot = storage.subNullIndexSnapshot(id);
+      indexesSnapshot = storage.subIndexSnapshot(this.fileBaseId);
+      nullIndexesSnapshot = storage.subNullIndexSnapshot(this.fileBaseId);
     } else {
       throw new IllegalStateException("Invalid tree version " + version);
     }
@@ -157,6 +171,7 @@ public final class BTreeMultiValueIndexEngine
   public void create(@Nonnull AtomicOperation atomicOperation, IndexEngineData data) {
     try {
       final var sbTypes = calculateTypes(data.getKeyTypes());
+      ((BTree<?>) svTree).configureKeySizeMargin(data.getKeyTypes());
       svTree.create(
           atomicOperation,
           new IndexMultiValuKeySerializer(),
@@ -179,8 +194,8 @@ public final class BTreeMultiValueIndexEngine
   public void delete(@Nonnull AtomicOperation atomicOperation) {
     try {
       clearSVTree(atomicOperation);
-      indexesSnapshot.clear();
-      nullIndexesSnapshot.clear();
+      // Retain regular and null-key history for failed-DROP reconstruction under
+      // the same file base id. Low-water-mark eviction reclaims it after readers finish.
       svTree.delete(atomicOperation);
       nullTree.delete(atomicOperation);
       var mgr = histogramManager;
@@ -195,15 +210,17 @@ public final class BTreeMultiValueIndexEngine
   }
 
   private void clearSVTree(final @Nonnull AtomicOperation atomicOperation) {
+    // Clear and delete take both locks in the same order, even if either tree is empty.
+    acquireAtomicExclusiveLock(atomicOperation);
     doClearTree(svTree, atomicOperation);
     doClearTree(nullTree, atomicOperation);
   }
 
   private void doClearTree(CellBTreeSingleValue<CompositeKey> tree,
       @Nonnull AtomicOperation atomicOperation) {
-    // A single iterate-and-remove pass may miss entries when the B-tree
-    // spliterator's LSN-based cursor terminates prematurely after page
-    // modifications from remove(). Retry until the tree is empty.
+    // Each removal changes a leaf in the same transaction. A refill resumes after the last
+    // returned key. Run another pass if entries remain. The check below requires each completed
+    // pass to reduce the tree size.
     int pass = 0;
     long sizeBeforePass;
     while ((sizeBeforePass = tree.size(atomicOperation)) > 0) {
@@ -247,12 +264,23 @@ public final class BTreeMultiValueIndexEngine
 
   @Override
   public void load(IndexEngineData data, @Nonnull AtomicOperation atomicOperation) {
+    load(data, atomicOperation, false);
+  }
+
+  @Override
+  public void loadForDiskOpen(IndexEngineData data, AtomicOperation atomicOperation) {
+    load(data, atomicOperation, true);
+  }
+
+  private void load(IndexEngineData data, AtomicOperation atomicOperation,
+      boolean checkDataFiles) {
     assert data.getFileBaseId() == fileBaseId
         : "engine constructed for fileBaseId " + fileBaseId + " but loaded with "
             + data.getFileBaseId();
     var keySize = data.getKeySize();
     var keyTypes = data.getKeyTypes();
     final var sbTypes = calculateTypes(keyTypes);
+    ((BTree<?>) svTree).configureKeySizeMargin(keyTypes);
 
     // Load under the file-base-id stems the components were constructed with — never the index
     // name, which keys no file.
@@ -262,6 +290,10 @@ public final class BTreeMultiValueIndexEngine
         nullTreeName, 2,
         new PropertyTypeInternal[] {PropertyTypeInternal.LINK, PropertyTypeInternal.LONG},
         new IndexMultiValuKeySerializer(), atomicOperation);
+    if (checkDataFiles) {
+      ((BTree<?>) svTree).checkDataFileAtOpen(atomicOperation, name);
+      ((BTree<?>) nullTree).checkDataFileAtOpen(atomicOperation, name);
+    }
 
     // Read persisted visible counts from both trees' entry point pages — O(1)
     // instead of the previous O(n) visibility-filtered scans.
@@ -319,24 +351,6 @@ public final class BTreeMultiValueIndexEngine
 
   @Override
   public void clear(Storage storage, @Nonnull AtomicOperation atomicOperation) {
-    // Order is load-bearing for race-freedom on the clearIndex API path:
-    // when clearSVTree() enters doClearTree's while-loop body (the common case
-    // for any populated index), the per-tree exclusive lock is acquired
-    // transitively via tree.remove → executeInsideComponentOperation →
-    // acquireExclusiveLockTillOperationComplete and held for the remainder of
-    // this call. For the API path on a genuinely empty index (both svTree
-    // and nullTree empty), neither per-tree lock is taken because size()==0
-    // skips the while-loop in doClearTree; the snapshot reads then race
-    // against any concurrent commit's apply hook on the same engine, but
-    // currentTotal/currentNull are 0 in normal operation and the resulting
-    // (0, 0) delta is a no-op. If only one of the two trees is empty, only
-    // the populated tree's lock is acquired transitively; the snapshot of
-    // the engine-level AtomicLongs can capture a concurrent put against the
-    // empty side before the snapshot read. The resulting in-memory counter
-    // divergence is bounded and self-healed by buildInitialHistogram
-    // recalibration on the next touch. The commit path independently holds
-    // the per-engine lock at AbstractStorage.lockIndexes before clear()
-    // runs, so this race is clearIndex API-path-only.
     clearSVTree(atomicOperation);
     // Postcondition: doClearTree must remove every entry from both trees.
     assert svTree.firstKey(atomicOperation) == null
@@ -351,8 +365,8 @@ public final class BTreeMultiValueIndexEngine
     assert currentTotal >= 0 && currentNull >= 0 && currentNull <= currentTotal
         : "clear() snapshot invariant violated on engine=" + name + " id=" + id
             + ": currentTotal=" + currentTotal + " currentNull=" + currentNull;
-    indexesSnapshot.clear();
-    nullIndexesSnapshot.clear();
+    // Keep regular and null-key history for readers if this atomic operation rolls
+    // back. LWM eviction reclaims it once no running transaction needs it.
     // Mixed-mode encoding (replaces the prior pure-delta encoding that
     // wrote -currentTotal / -currentNull through the persist hook).
     // Persisted side: two inline per-tree absolute writes, WAL-tracked
@@ -387,15 +401,6 @@ public final class BTreeMultiValueIndexEngine
     // pre-clear() values; on success they advance to zero post-commit,
     // matching the persisted side.
     //
-    // Race posture vs the prior pure-delta encoding. Mixed-mode narrows
-    // the snapshot-read race the bifurcated-lock-posture comment block
-    // above documents: the persisted side is now an absolute zero write
-    // (immune to a wrong (currentTotal, currentNull) snapshot); only the
-    // in-mem side keeps the race window. The consequence is bounded the
-    // same way: the in-mem-side delta is additively composable, so
-    // concurrent recalibrations on the same engine compose via
-    // AtomicLong.addAndGet, and any residual drift self-heals on the next
-    // buildInitialHistogram() recalibration.
     IndexCountDelta.accumulateInMemRecalibration(
         atomicOperation, id, -currentTotal, -currentNull);
     // mgr.resetOnClear() must remain LAST in this sequence. An IOException
@@ -676,7 +681,7 @@ public final class BTreeMultiValueIndexEngine
     if (firstKey == null) {
       return Stream.empty();
     }
-    return svTree.iterateEntriesMajor(firstKey, true, true, atomicOperation)
+    return svTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation)
         .filter(pair -> !(pair.second() instanceof TombstoneRID))
         .map(pair -> extractKey(pair.first()))
         .filter(Objects::nonNull);
@@ -694,15 +699,13 @@ public final class BTreeMultiValueIndexEngine
     long approxTotal = approximateIndexEntriesCount.get();
     long approxNull = approximateNullCount.get();
 
-    long scannedNonNull;
+    IndexHistogramManager.PreparedHistogram prepared;
     // Use the raw (non-SI-filtered) key stream for histogram building.
     // SI filtering is unnecessary here because the histogram tolerates the
     // tiny error from uncommitted/phantom entries (< 0.01% of index size),
     // and skipping it avoids drift between scanned counts and scalar counters.
     try (var keyStream = rawKeyStreamForHistogram(atomicOperation)) {
-      scannedNonNull = mgr.buildHistogram(
-          atomicOperation, keyStream,
-          approxTotal, approxNull,
+      prepared = mgr.prepareHistogram(keyStream, approxTotal, approxNull,
           mgr.getKeyFieldCount());
     }
 
@@ -716,10 +719,17 @@ public final class BTreeMultiValueIndexEngine
     } else {
       try (var nullStream = nullIndexesSnapshot.visibilityFilterValues(
           atomicOperation,
-          nullTree.iterateEntriesMajor(nullFirstKey, true, true, atomicOperation))) {
+          nullTree.iterateEntriesMajorLockedForHistogram(nullFirstKey, true, atomicOperation))) {
         exactNullCount = nullStream.count();
       }
     }
+
+    // Finish all reads before locking the trees ahead of the statistics manager.
+    acquireAtomicExclusiveLock(atomicOperation);
+    if (!mgr.publishHistogramAfterFill(atomicOperation, prepared)) {
+      return;
+    }
+    long scannedNonNull = prepared.nonNullCount();
 
     // Recalibrate from exact counts using mixed-mode encoding.
     //
@@ -734,20 +744,8 @@ public final class BTreeMultiValueIndexEngine
     // delta (target - currentInMem) is recorded on the AtomicOperation via
     // IndexCountDelta.accumulateInMemRecalibration and applied by Hook B
     // (AbstractStorage.applyIndexCountDeltas) after commitChanges succeeds.
-    // On the only production path that reaches this method
-    // (IndexAbstract.buildHistogramAfterFill via executeInsideAtomicOperation),
-    // no per-index lock is held during Hook B's apply; concurrent commits on
-    // the same engine compose via AtomicLong.addAndGet's additive semantics.
-    // On rollback the holder is dropped and the in-mem counters stay at
-    // their pre-recalibration value, so the persisted-side WAL revert and
-    // the in-mem-side no-op stay in step. The structural divergence that
-    // produced the underflow cascade is unreachable on this path.
-    //
-    // Scope: the structural-impossibility claim covers only the count
-    // counters (approximateIndexEntriesCount, approximateNullCount). The
-    // IndexHistogramManager.cache snapshots installed by the preceding
-    // mgr.buildHistogram call are NOT reverted on rollback (a heap-only
-    // cache rebuilt on next storage open; out-of-scope follow-up).
+    // The tree locks stay held through Hook B. Rollback discards the count
+    // adjustment but does not revert the published histogram cache snapshot.
     svTree.setApproximateEntriesCount(atomicOperation, scannedNonNull);
     nullTree.setApproximateEntriesCount(atomicOperation, exactNullCount);
     long currentTotal = approximateIndexEntriesCount.get();

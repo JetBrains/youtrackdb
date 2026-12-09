@@ -14,6 +14,7 @@ import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLMatchStatement;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.YouTrackDBSql;
 import java.io.ByteArrayInputStream;
 import java.util.List;
+import java.util.Map;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer;
 import org.apache.tinkerpop.gremlin.structure.Direction;
@@ -27,6 +28,60 @@ import org.junit.Test;
  * cannot collide with today's empty/default shapes.
  */
 public class GremlinPlanFingerprintTest {
+
+  /** Identical executable presence checks with different origins cannot share a plan template. */
+  @Test
+  public void promotedPresence_copiesKeepDistinctFingerprint() {
+    var where =
+        new com.jetbrains.youtrackdb.internal.core.sql.executor.match.builder.MatchWhereBuilder();
+    var ordinary = where.wrap(where.and(where.isDefined("other"), where.isDefined("k")));
+    var promoted = ordinary.copy();
+    var plainInputs = MatchPlanInputs.builder(patternWithAlias("a"))
+        .aliasFilters(java.util.Map.of("a", ordinary)).build();
+    var markedInputs = MatchPlanInputs.builder(patternWithAlias("a"))
+        .aliasFilters(java.util.Map.of("a", promoted))
+        .promotedPresenceKeys(java.util.Map.of("a", java.util.Set.of("k"))).build();
+    var fingerprint = GremlinPlanFingerprint.fingerprint(markedInputs, ResultShaping.NONE);
+    assertThat(fingerprint).isNotEqualTo(
+        GremlinPlanFingerprint.fingerprint(plainInputs, ResultShaping.NONE));
+    assertThat(GremlinPlanFingerprint.fingerprint(MatchPlanInputs.builder(patternWithAlias("a"))
+        .aliasFilters(java.util.Map.of("a", promoted.copy()))
+        .promotedPresenceKeys(markedInputs.promotedPresenceKeys()).build(), ResultShaping.NONE))
+        .isEqualTo(fingerprint);
+  }
+
+  /** Map and key iteration order cannot split the single promotion-origin fingerprint token. */
+  @Test
+  public void promotedPresence_usesOneDeterministicToken() {
+    var left = new java.util.LinkedHashMap<String, java.util.Set<String>>();
+    left.put("b", new java.util.LinkedHashSet<>(List.of("x", "k")));
+    left.put("a", java.util.Set.of("q"));
+    var right = new java.util.LinkedHashMap<String, java.util.Set<String>>();
+    right.put("a", java.util.Set.of("q"));
+    right.put("b", new java.util.LinkedHashSet<>(List.of("k", "x")));
+    var inputs = MatchPlanInputs.builder(new Pattern()).promotedPresenceKeys(left).build();
+    left.clear();
+    var fingerprint = GremlinPlanFingerprint.fingerprint(inputs, ResultShaping.NONE);
+    assertThat(fingerprint.split("\\|promotedPresence=", -1)).hasSize(2);
+    assertThat(fingerprint).isEqualTo(GremlinPlanFingerprint.fingerprint(
+        MatchPlanInputs.builder(new Pattern()).promotedPresenceKeys(right).build(),
+        ResultShaping.NONE));
+  }
+
+  /** Alias and hierarchy iteration order cannot split equivalent comparison contracts. */
+  @Test
+  public void comparisonClasses_useDeterministicAliasAndClassOrder() {
+    var first = new java.util.LinkedHashMap<String, List<String>>();
+    first.put("b", List.of("Child", "Parent"));
+    first.put("a", List.of("Other"));
+    var second = new java.util.LinkedHashMap<String, List<String>>();
+    second.put("a", List.of("Other"));
+    second.put("b", List.of("Parent", "Child"));
+    var left = MatchPlanInputs.builder(new Pattern()).orderCollationClasses(first).build();
+    var right = MatchPlanInputs.builder(new Pattern()).orderCollationClasses(second).build();
+    assertThat(GremlinPlanFingerprint.fingerprint(left, ResultShaping.NONE))
+        .isEqualTo(GremlinPlanFingerprint.fingerprint(right, ResultShaping.NONE));
+  }
 
   /**
    * Nested projections are carried in {@link MatchPlanInputs#returnNestedProjections()} and affect
@@ -371,6 +426,113 @@ public class GremlinPlanFingerprintTest {
             .aliasClasses(java.util.Map.of("a", "Company"))
             .build();
     assertDistinct("aliasClasses", personClass, companyClass);
+  }
+
+  /** An empty input keeps develop's descriptor-free encoding, including the EXISTS marker. */
+  @Test
+  public void noRuntimeStart_keepsLegacyFingerprintBytes() {
+    assertThat(GremlinPlanFingerprint.fingerprint(
+        MatchPlanInputs.builder(new Pattern()).build(), ResultShaping.NONE))
+        .isEqualTo("P:;E:;F:|promotedPresence=;M:;N:;X:;R:;G:;O:;U:;L:;S:;D:false;RM:0000"
+            + ";BS:00000000;PK:;AP:;MO:;RI:;EK:;RD:;OS:;LS:");
+  }
+
+  /**
+   * A populated input without a runtime start has develop's pinned descriptor-free cache key.
+   * Alias classes and the return item populate planner-visible sections of the key.
+   */
+  @Test
+  public void populatedInputWithoutRuntimeStart_keepsLegacyFingerprintBytes() {
+    var statement = parse("MATCH {class: V, as: a} RETURN a");
+    var inputs = MatchPlanInputs.builder(patternWithAlias("a"))
+        .aliasClasses(Map.of("a", "Person"))
+        .returnItems(statement.getReturnItems())
+        .returnAliases(statement.getReturnAliases())
+        .returnNestedProjections(statement.getReturnNestedProjections())
+        .build();
+
+    assertThat(GremlinPlanFingerprint.fingerprint(inputs, ResultShaping.NONE))
+        .isEqualTo("P:1:a6:Person0;E:;F:|promotedPresence=;M:;N:;X:;R:1:a--;G:;O:;U:;L:;S:;D:false"
+            + ";RM:0000;BS:00000000;PK:;AP:;MO:;RI:;EK:;RD:;OS:;LS:");
+  }
+
+  /** The descriptor adds a collision-safe section and does not encode a bound RID value. */
+  @Test
+  public void runtimeStart_distinguishesPresenceSlotClassAndAlias() {
+    var pattern = new Pattern();
+    var base = MatchPlanInputs.builder(pattern).build();
+    var first = withStart(pattern, "a", "V", 0);
+    assertDistinct("descriptor presence", base, first);
+    assertDistinct("descriptor slot", first, withStart(pattern, "a", "V", 1));
+    assertDistinct("descriptor class", first, withStart(pattern, "a", "E", 0));
+    assertDistinct("descriptor alias", first, withStart(pattern, "b", "V", 0));
+    assertThat(GremlinPlanFingerprint.fingerprint(first, ResultShaping.NONE))
+        .endsWith(";RS:1:a1:V1:0");
+  }
+
+  /** Length prefixes prevent a delimiter embedded in a descriptor field forging another key. */
+  @Test
+  public void runtimeStart_embeddedDelimitersDoNotCollide() {
+    var pattern = new Pattern();
+    assertDistinct("descriptor token boundaries",
+        withStart(pattern, "a1:V", "x", 0),
+        withStart(pattern, "a", "1:V1:x", 0));
+  }
+
+  /** OC and RS remain independent, ordered, length-prefixed and enumeration invariant. */
+  @Test
+  public void comparisonClassesAndRuntimeStartsRetainIndependentFingerprintSections() {
+    var starts = new java.util.LinkedHashMap<String, RuntimeRidStart>();
+    starts.put("z;RS:", new RuntimeRidStart("z;RS:", "V:;", 7));
+    starts.put("a", new RuntimeRidStart("a", "Person", 3));
+    var classes = new java.util.LinkedHashMap<String, List<String>>();
+    classes.put("z;OC:", List.of("B;", "A:"));
+    classes.put("a", List.of("Person"));
+    var input = MatchPlanInputs.builder(new Pattern()).runtimeRidStarts(starts)
+        .orderCollationClasses(classes).build();
+    var key = GremlinPlanFingerprint.fingerprint(input, ResultShaping.NONE);
+    assertThat(key.indexOf(";OC:")).isLessThan(key.indexOf(";RS:"));
+    assertThat(key).contains(";OC:", ";RS:");
+    var reverseStarts = new java.util.LinkedHashMap<String, RuntimeRidStart>();
+    reverseStarts.put("a", starts.get("a"));
+    reverseStarts.put("z;RS:", starts.get("z;RS:"));
+    assertThat(GremlinPlanFingerprint.fingerprint(input.toBuilder()
+        .runtimeRidStarts(reverseStarts)
+        .orderCollationClasses(Map.of("a", List.of("Person"), "z;OC:", List.of("A:", "B;")))
+        .build(), ResultShaping.NONE)).isEqualTo(key);
+    for (var start : List.of(new RuntimeRidStart("b", "Person", 3),
+        new RuntimeRidStart("a", "Other", 3), new RuntimeRidStart("a", "Person", 4))) {
+      var changed = new java.util.LinkedHashMap<>(starts);
+      changed.remove("a");
+      changed.put(start.alias(), start);
+      assertDistinct("runtime descriptor with OC", input,
+          input.toBuilder().runtimeRidStarts(changed).build());
+    }
+    var changedClasses = new java.util.LinkedHashMap<>(classes);
+    changedClasses.put("a", List.of("Other"));
+    assertDistinct("comparison classes with RS", input,
+        input.toBuilder().orderCollationClasses(changedClasses).build());
+    assertDistinct("OC section presence", input,
+        input.toBuilder().orderCollationClasses(Map.of()).build());
+    assertDistinct("RS section presence", input,
+        input.toBuilder().runtimeRidStarts(Map.of()).build());
+  }
+
+  @Test
+  public void listLengthAndScalarBindingHaveDistinctFingerprints() {
+    var scalar = withStart(new Pattern(), "a", "V", 0);
+    var one = scalar.toBuilder().runtimeRidStarts(Map.of("a",
+        RuntimeRidStart.forList("a", "V", 0, 1))).build();
+    var two = scalar.toBuilder().runtimeRidStarts(Map.of("a",
+        RuntimeRidStart.forList("a", "V", 0, 2))).build();
+    assertDistinct("binding form", scalar, one);
+    assertDistinct("list length", one, two);
+  }
+
+  private static MatchPlanInputs withStart(Pattern pattern, String alias, String cls, int slot) {
+    return MatchPlanInputs.builder(pattern)
+        .runtimeRidStarts(Map.of(alias, new RuntimeRidStart(alias, cls, slot)))
+        .build();
   }
 
   private static void assertDistinct(String field, MatchPlanInputs left, MatchPlanInputs right) {

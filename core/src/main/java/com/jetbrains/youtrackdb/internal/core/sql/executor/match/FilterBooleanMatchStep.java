@@ -50,6 +50,26 @@ public final class FilterBooleanMatchStep extends AbstractExecutionStep {
     this.hash = hash;
   }
 
+  Kind getKind() {
+    return kind;
+  }
+
+  List<FilterBooleanMatchStep> getChildren() {
+    return children;
+  }
+
+  String getAlias() {
+    return alias;
+  }
+
+  SQLWhereClause getCondition() {
+    return condition;
+  }
+
+  boolean hasProbeWork() {
+    return !probeSteps.isEmpty() || hash != null;
+  }
+
   @Override
   public ExecutionStream internalStart(CommandContext ctx) {
     if (prev == null) {
@@ -167,7 +187,9 @@ public final class FilterBooleanMatchStep extends AbstractExecutionStep {
 
   @Override
   public boolean canBeCached() {
-    return (condition == null || condition.isCacheable(ctx.getDatabaseSession()))
+    // A detached template already passed the session-dependent admission check.
+    return (condition == null || ctx.isDetachedPlanTemplate()
+        || condition.isCacheable(ctx.getDatabaseSession()))
         && getSubSteps().stream().allMatch(step -> ((ExecutionStepInternal) step).canBeCached());
   }
 

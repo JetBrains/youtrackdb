@@ -34,11 +34,13 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AtomicOperationIdGen;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation.CommitResult;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.operationsfreezer.FreezeKind;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.operationsfreezer.OperationsFreezer;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -92,11 +94,46 @@ public class AtomicOperationsManager {
   @Nonnull
   private final WriteAheadLog writeAheadLog;
 
+  private final CommitProtocolCounters commitProtocolCounters = new CommitProtocolCounters();
+
+  /** Internal commit-apply statistics for this manager's storage lifetime. */
+  public CommitProtocolCounters getCommitProtocolCounters() {
+    return commitProtocolCounters;
+  }
+
   private final ReadCache readCache;
   private final WriteCache writeCache;
+  private final BTreeFileStates.Registry btreeFileStates;
+
+  public BTreeFileStates.Registry getBTreeFileStates() {
+    return btreeFileStates;
+  }
 
   private final AtomicOperationIdGen idGen;
   private final ScalableRWLock segmentLock = new ScalableRWLock();
+  private final RegistrationCutoffSource registrationCutoffSource = new RegistrationCutoffSource();
+
+  // Only the manager can create a cutoff source. It always samples the same lock and ID
+  // generator that the manager uses to allocate and register operations.
+  final class RegistrationCutoffSource {
+
+    private RegistrationCutoffSource() {
+    }
+
+    long sampleFor(AtomicOperationsTable destination) {
+      if (destination != atomicOperationsTable) {
+        throw new IllegalArgumentException("Cutoff source belongs to a different operation table");
+      }
+      // Once sampled, every allocated ID through this cutoff has registered or failed
+      // registration. Release the lock before the table scans so writers can register again.
+      segmentLock.sharedLock();
+      try {
+        return idGen.getLastId();
+      } finally {
+        segmentLock.sharedUnlock();
+      }
+    }
+  }
 
   private final OperationsFreezer writeOperationsFreezer = new OperationsFreezer();
   private final AtomicOperationsTable atomicOperationsTable;
@@ -122,34 +159,24 @@ public class AtomicOperationsManager {
     this.writeAheadLog = storage.getWALInstance();
     this.readCache = storage.getReadCache();
     this.writeCache = storage.getWriteCache();
+    this.btreeFileStates = new BTreeFileStates.Registry(writeCache);
 
     this.idGen = storage.getIdGen();
     this.atomicOperationsTable = atomicOperationsTable;
   }
 
   public AtomicOperation startAtomicOperation() {
-    // Read lastId under segmentLock to guarantee that all operations with
-    // commitTs <= lastId have already been registered in the operations table
-    // (via startOperation). Without this lock, a concurrent writer thread could
-    // have called idGen.nextId() (volatile write) but not yet called
-    // startOperation(), causing the snapshot scan to miss the in-progress
-    // operation. The reader would then treat the writer's commitTs as visible
-    // (below the snapshot boundary), violating snapshot isolation when the
-    // writer commits between two reads within the same transaction.
-    final long lastId;
-    segmentLock.sharedLock();
-    try {
-      lastId = idGen.getLastId();
-    } finally {
-      segmentLock.sharedUnlock();
-    }
-    var snapshot = atomicOperationsTable.snapshotAtomicOperationTableState(lastId);
-    return new AtomicOperationBinaryTracking(readCache, writeCache, writeAheadLog,
+    return new AtomicOperationBinaryTracking(storage, readCache, writeCache, writeAheadLog,
         storage.getId(),
-        snapshot, storage.getSharedSnapshotIndex(), storage.getVisibilityIndex(),
+        captureSnapshot(), storage.getSharedSnapshotIndex(), storage.getVisibilityIndex(),
         storage.getSnapshotIndexSize(),
         storage.getSharedEdgeSnapshotIndex(), storage.getEdgeVisibilityIndex(),
-        storage.getEdgeSnapshotIndexSize());
+        storage.getEdgeSnapshotIndexSize(), null, commitProtocolCounters);
+  }
+
+  /** Captures a snapshot using a cutoff at which all allocated operations are registered. */
+  public AtomicOperationsTable.AtomicOperationsSnapshot captureSnapshot() {
+    return atomicOperationsTable.snapshotWithRegistrationCutoff(registrationCutoffSource);
   }
 
   public void startToApplyOperations(AtomicOperation atomicOperation) {
@@ -409,95 +436,124 @@ public class AtomicOperationsManager {
    */
   public void endAtomicOperation(@Nonnull final AtomicOperation operation, final Throwable error)
       throws IOException {
-    // Local mutable copy of the inbound error: Hook A below may capture a
-    // persist failure into this slot and convert the commit into a rollback,
+    // Local mutable copy of the inbound error: validation or Hook A may capture a
+    // failure into this slot and convert the commit into a rollback,
     // so the parameter cannot stay final downstream.
     Throwable currentError = error;
     try {
-      storage.moveToErrorStateIfNeeded(currentError);
-
-      if (currentError != null) {
-        operation.rollbackInProgress();
+      try {
+        storage.moveToErrorStateIfNeeded(currentError);
+        if (currentError != null) {
+          operation.rollbackInProgress();
+        }
+      } catch (Throwable failure) {
+        publishOutcome(operation, CommitResult.ROLLED_BACK);
+        throw failure;
       }
 
       try {
-        // Hook A — persist accumulated index count deltas to BTree entry
-        // point pages before WAL commit. Runs only on the success path
-        // (no inbound error, not already rolling back). The isPersisted()
-        // latch is set at the end of AbstractStorage.persistIndexCountDeltas
-        // and serves as a defensive belt against any future re-entry into
-        // persist on the same atomic operation: the persist hook short-
-        // circuits when the holder is already latched, so a nested or
-        // mistakenly-replayed lifecycle pass cannot double-persist.
-        //
-        // Failure handling: capture RuntimeException | AssertionError into
-        // the local currentError slot, mark the storage in error mode
-        // (subject to the AssertionError skip-branch in
-        // AbstractStorage.setInError, which deliberately skips the
-        // error-state flip for asserts so a stray dev/test invariant
-        // violation does not poison the storage), and flip the operation to
-        // rollback so the
-        // subsequent commitChanges call is skipped. The captured throwable
-        // is re-raised after the inner releaseLocks below to keep the lock
-        // window correctness story intact (releaseLocks must run before the
-        // exception escapes). IOException is not caught here because
-        // AbstractStorage.persistIndexCountDeltas does not declare it — the
-        // underlying BTree.addToApproximateEntriesCount routes IO failures
-        // through executeInsideComponentOperation, which converts them into
-        // CommonStorageComponentException (a runtime) before the persist
-        // method returns.
-        //
-        // Bounded catch: LinkageError, OutOfMemoryError, StackOverflowError,
-        // and InternalError are deliberately NOT caught. They escape this
-        // method and reach AbstractStorage.commit's outer catch (Error) at
-        // the call site, which routes through logAndPrepareForRethrow(Error)
-        // and lands setInError — genuine VM errors still poison the
-        // storage, matching the precedent in the four
-        // executeInsideAtomicOperation wrapper catches.
-        if (currentError == null && !operation.isRollbackInProgress()) {
-          var holder = operation.getIndexCountDeltas();
-          if (holder != null && !holder.isPersisted()) {
+        final long commitTs;
+        final boolean rollBack;
+        try {
+          if (currentError == null && !operation.isRollbackInProgress()) {
             try {
-              storage.persistIndexCountDeltas(operation);
-            } catch (RuntimeException | AssertionError persistFailure) {
-              currentError = persistFailure;
-              storage.moveToErrorStateIfNeeded(persistFailure);
+              operation.validateCommit();
+            } catch (RuntimeException validationFailure) {
+              // This is before persist hooks and committing WAL, not a catch around commitChanges.
+              currentError = validationFailure;
               operation.rollbackInProgress();
             }
           }
+          // Hook A — persist accumulated index count deltas to BTree entry
+          // point pages before WAL commit. Runs only on the success path
+          // (no inbound error, not already rolling back). The holder tracks whether
+          // persistence already ran. See AbstractStorage.persistIndexCountDeltas.
+          //
+          // Failure handling: capture RuntimeException | AssertionError into
+          // the local currentError slot, mark the storage in error mode
+          // (subject to the AssertionError skip-branch in
+          // AbstractStorage.setInError, which deliberately skips the
+          // error-state flip for asserts so a stray dev/test invariant
+          // violation does not poison the storage), and flip the operation to
+          // rollback so the
+          // subsequent commitChanges call is skipped. The captured throwable
+          // is re-raised after the inner releaseLocks below to keep the lock
+          // window correctness story intact (releaseLocks must run before the
+          // exception escapes). IOException is not caught here because
+          // AbstractStorage.persistIndexCountDeltas does not declare it — the
+          // underlying BTree.addToApproximateEntriesCount routes IO failures
+          // through executeInsideComponentOperation, which converts them into
+          // CommonStorageComponentException (a runtime) before the persist
+          // method returns.
+          //
+          // Bounded catch: the persist hook's catch excludes LinkageError,
+          // OutOfMemoryError, StackOverflowError, and InternalError. The
+          // enclosing handler publishes ROLLED_BACK and rethrows without changing
+          // the table. These errors escape this method and reach AbstractStorage.commit's
+          // outer catch (Error) at the call site, which routes through
+          // logAndPrepareForRethrow(Error) and lands setInError — genuine VM errors
+          // still poison the storage, matching the precedent in the four
+          // executeInsideAtomicOperation wrapper catches.
+          if (currentError == null && !operation.isRollbackInProgress()) {
+            var holder = operation.getIndexCountDeltas();
+            if (holder != null && !holder.isPersisted()) {
+              try {
+                storage.persistIndexCountDeltas(operation);
+              } catch (RuntimeException | AssertionError persistFailure) {
+                currentError = persistFailure;
+                storage.moveToErrorStateIfNeeded(persistFailure);
+                operation.rollbackInProgress();
+              }
+            }
+          }
+
+          commitTs = operation.getCommitTs();
+          rollBack = currentError != null || operation.isRollbackInProgress();
+        } catch (Throwable failure) {
+          // No commit step ran. Preserve the existing table state and rethrow.
+          publishOutcome(operation, CommitResult.ROLLED_BACK);
+          throw failure;
         }
 
-        final LogSequenceNumber lsn;
-        var commitTs = operation.getCommitTs();
-        if (!operation.isRollbackInProgress()) {
-          // Load-bearing invariant behind the open-time orphan-pass gate in
-          // AbstractStorage.open (YTDB-1039): a rolled-back atomic operation
-          // must never reach commitChanges. commitChanges is the only path that
-          // performs a physical AsyncFile extend, installs a dirty cache page,
-          // or submits an EnsurePageIsValidInFileTask; if a rollback could
-          // reach it, a rolled-back transaction could leave a physical orphan on
-          // a cleanly-closed file, and the open-time gate (which skips the
-          // recovery orphan-truncation pass whenever the open replayed no WAL)
-          // would then skip a pass that was actually needed. The enclosing if
-          // already guards this, so the assert is structurally redundant today;
-          // it exists to pin the contract AT THE CALL SITE so a future refactor
-          // that merged the branches, moved this call, or weakened the rollback
-          // predicate trips a test (run under -ea) rather than silently breaking
-          // the gate's safety. The assert pins only the write-path half of the
-          // invariant (no physical write on rollback); the read-extend half (no
-          // correct production read extends a file outside crash recovery) is a
-          // separate component-correctness invariant and is not assertable here.
-          assert !operation.isRollbackInProgress()
-              : "commitChanges reached on a rolled-back operation:"
-                  + " a rollback must perform no physical write";
-          lsn = operation.commitChanges(commitTs, writeAheadLog);
+        if (rollBack) {
+          try {
+            atomicOperationsTable.rollbackOperation(commitTs);
+          } catch (Throwable failure) {
+            publishOutcome(operation, CommitResult.ROLLED_BACK);
+            throw failure;
+          }
+          publishOutcome(operation, CommitResult.ROLLED_BACK);
         } else {
-          lsn = null;
-        }
-
-        if (currentError != null) {
-          atomicOperationsTable.rollbackOperation(commitTs);
-        } else {
+          try {
+            // Only the commit path can apply physical writes. Recovery relies on rollback
+            // leaving no physical orphan when a clean shutdown skips WAL replay.
+            assert !operation.isRollbackInProgress()
+                : "commitChanges reached on a rolled-back operation:"
+                    + " a rollback must perform no physical write";
+          } catch (Throwable failure) {
+            publishOutcome(operation, CommitResult.ROLLED_BACK);
+            throw failure;
+          }
+          try {
+            operation.beginBTreeFileLifecycle(btreeFileStates);
+          } catch (Throwable failure) {
+            try {
+              atomicOperationsTable.rollbackOperation(commitTs);
+            } catch (Throwable rollbackFailure) {
+              suppressCleanupFailure(failure, rollbackFailure);
+            }
+            publishOutcome(operation, CommitResult.ROLLED_BACK);
+            throw failure;
+          }
+          final LogSequenceNumber lsn;
+          try {
+            lsn = operation.commitChanges(commitTs, writeAheadLog);
+          } catch (Throwable failure) {
+            // An apply failure leaves the table entry in progress.
+            publishOutcome(operation, CommitResult.IN_DOUBT);
+            throw failure;
+          }
+          publishOutcome(operation, CommitResult.APPLIED);
           atomicOperationsTable.commitOperation(commitTs);
           if (lsn != null) {
             writeAheadLog.addEventAt(
@@ -539,6 +595,12 @@ public class AtomicOperationsManager {
         // symmetric so a future intermediate mutator that flips rollback in
         // place cannot silently bypass the apply gate.
         if (currentError == null && !operation.isRollbackInProgress()) {
+          try {
+            operation.publishPureAdditions(storage);
+          } catch (RuntimeException | AssertionError failure) {
+            LogManager.instance().warn(this, "Pure addition publication failed after commit",
+                failure);
+          }
           var indexHolder = operation.getIndexCountDeltas();
           if (indexHolder != null && !indexHolder.isApplied()) {
             tryApply(() -> storage.applyIndexCountDeltas(operation),
@@ -556,7 +618,7 @@ public class AtomicOperationsManager {
         operation.deactivate();
       }
 
-      // Re-raise a persist failure captured by Hook A above. Must run after
+      // Re-raise a prerequisite or persist failure captured above. Must run after
       // the inner-finally releaseLocks so the per-index locks are released
       // before the exception escapes. The wrap is structurally required for
       // AssertionError: endAtomicOperation declares only throws IOException,
@@ -570,15 +632,11 @@ public class AtomicOperationsManager {
       // RuntimeException short-circuits as-is so existing error-type
       // contracts (e.g. ConcurrentModificationException) survive intact.
       if (currentError != null && currentError != error) {
-        // currentError != error is true only when Hook A's catch above
-        // overwrote the slot, since Hook A is the only mutator inside this
-        // method. The bounded catch above narrows persistFailure to
-        // RuntimeException | AssertionError, so currentError here must be
-        // one of those; a future broadening of Hook A's catch that did
-        // not update this dispatch would be caught by the assert below.
+        // Validation captures RuntimeException and Hook A captures RuntimeException or
+        // AssertionError. Keep this dispatch in sync with those bounded catches.
         assert currentError instanceof RuntimeException
             || currentError instanceof AssertionError
-            : "Hook A inner-catch must yield RuntimeException | AssertionError, got "
+            : "Validation or Hook A must yield RuntimeException | AssertionError, got "
                 + currentError.getClass().getName();
         if (currentError instanceof RuntimeException re) {
           throw re;
@@ -592,6 +650,35 @@ public class AtomicOperationsManager {
       }
     } finally {
       writeOperationsFreezer.endOperation();
+    }
+  }
+
+  private void publishOutcome(AtomicOperation operation, CommitResult result) {
+    operation.publishCommitResult(result);
+    try {
+      operation.finishBTreeFileLifecycle(btreeFileStates, result);
+    } catch (Throwable failure) {
+      try {
+        operation.invalidateBTreeFileLifecycle(btreeFileStates);
+      } catch (Throwable invalidationFailure) {
+        logLifecycleFailure(result, invalidationFailure);
+      }
+      logLifecycleFailure(result, failure);
+    }
+  }
+
+  @SuppressWarnings("SystemOut") // Report even if the logging backend fails.
+  private void logLifecycleFailure(CommitResult result, Throwable failure) {
+    try {
+      LogManager.instance().error(this, "B-tree file lifecycle report failed (%s)", failure,
+          result);
+    } catch (Throwable loggingFailure) {
+      try {
+        System.err.println("B-tree file lifecycle report failed (" + result
+            + "): " + failure.getClass().getName());
+      } catch (Throwable fallbackFailure) {
+        // Reporting must not interrupt commit completion or replace its error.
+      }
     }
   }
 

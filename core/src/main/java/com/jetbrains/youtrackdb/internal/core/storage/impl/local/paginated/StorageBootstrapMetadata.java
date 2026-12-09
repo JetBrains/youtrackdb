@@ -2,7 +2,6 @@ package com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated;
 
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
-import com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException.Reason;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -38,17 +37,8 @@ public final class StorageBootstrapMetadata {
           "storage-bootstrap-0.bsm", "storage-bootstrap-1.bsm", "storage-bootstrap-2.bsm");
 
   private static final long MAGIC = 0x5954444242534D31L;
-  private static final int ENCODING_VERSION = 1;
+  private static final int ENCODING_VERSION = 2;
   private static final int RECORD_SIZE = 80;
-
-  /**
-   * Names the single storage layout version that this build supports.
-   *
-   * <p>The storage layout version is the version of the on-disk storage layout. The record carries
-   * that version in the field that carried no meaning before. The record size therefore stays at
-   * {@link #RECORD_SIZE} bytes, and every field offset stays unchanged.
-   */
-  static final int SUPPORTED_STORAGE_LAYOUT_VERSION = StorageConfiguration.CURRENT_VERSION;
 
   private static final int CHECKSUM_OFFSET = RECORD_SIZE - Long.BYTES;
   private static final long XX_HASH_SEED = 0x648B7A2195D3L;
@@ -140,8 +130,17 @@ public final class StorageBootstrapMetadata {
   public Snapshot createBirth(
       final StorageIdentity storageIdentity, final StorageLineageIdentity lineageIdentity)
       throws IOException {
+    return createBirth(storageIdentity, lineageIdentity, StorageFormat.productionDefault());
+  }
+
+  /** Selects a supported layout for this birth only, without overriding existing authority. */
+  public Snapshot createBirth(
+      final StorageIdentity storageIdentity,
+      final StorageLineageIdentity lineageIdentity,
+      final StorageFormat storageFormat) throws IOException {
     Objects.requireNonNull(storageIdentity, "storageIdentity");
     Objects.requireNonNull(lineageIdentity, "lineageIdentity");
+    Objects.requireNonNull(storageFormat, "storageFormat");
 
     return withAuthorityLock(
         () -> {
@@ -150,7 +149,8 @@ public final class StorageBootstrapMetadata {
           }
 
           final var floor = new LogicalSequenceFloor(storageIdentity, lineageIdentity, 0);
-          final var birth = new Snapshot(expectedFormat, 1, State.BIRTH_IN_PROGRESS, floor);
+          final var birth =
+              new Snapshot(expectedFormat, storageFormat, 1, State.BIRTH_IN_PROGRESS, floor);
           publishTo(birth, authorityPaths.get(0), temporaryPaths.get(0));
           liveBirth = birth;
           locallyConfirmed = birth;
@@ -181,11 +181,19 @@ public final class StorageBootstrapMetadata {
    * @throws StorageAdmissionException when one named cause rejects this storage image
    */
   public Snapshot readActiveRequired() throws StorageAdmissionException {
+    return readActiveRequired(snapshot -> {
+    });
+  }
+
+  /** Checks the selected identity before any repair can republish an authority copy. */
+  public Snapshot readActiveRequired(java.util.function.Consumer<Snapshot> identityCheck)
+      throws StorageAdmissionException {
     try {
       return withAuthorityLock(
           false,
           () -> {
             final var admitted = admitLocked();
+            identityCheck.accept(admitted.snapshot());
             repairAfterAdmissionLocked(admitted);
             return admitted.snapshot();
           });
@@ -297,9 +305,10 @@ public final class StorageBootstrapMetadata {
           final var next =
               new Snapshot(
                   current.format(),
+                  current.storageFormat(),
                   nextGeneration(current.generation()),
                   State.ACTIVE,
-                  floor);
+                  floor, current.pageSizeKiB());
           publish(next);
           if (current.state() == State.BIRTH_IN_PROGRESS) {
             liveBirth = null;
@@ -339,9 +348,10 @@ public final class StorageBootstrapMetadata {
           final var next =
               new Snapshot(
                   current.format(),
+                  current.storageFormat(),
                   nextGeneration(current.generation()),
                   State.RESTORE_IN_PROGRESS,
-                  current.sequenceFloor());
+                  current.sequenceFloor(), current.pageSizeKiB());
           publish(next);
           // The birth ended with this publication, so no later call may continue that birth.
           liveBirth = null;
@@ -602,9 +612,10 @@ public final class StorageBootstrapMetadata {
           final var next =
               new Snapshot(
                   current.format(),
+                  current.storageFormat(),
                   nextGeneration(current.generation()),
                   State.RESTORE_IN_PROGRESS,
-                  targetFloor);
+                  targetFloor, current.pageSizeKiB());
           publish(next);
           return next;
         });
@@ -814,6 +825,31 @@ public final class StorageBootstrapMetadata {
       }
     }
 
+    // Layout is immutable even when missing generations prevent a successor check.
+    // Keep this after the complete storage-identity check so foreign copies retain precedence.
+    for (var record : records) {
+      if (record.snapshot().storageFormat() != first.storageFormat()) {
+        throw admissionFailure(
+            Reason.AUTHORITY_STORAGE_LAYOUT_CONFLICT,
+            "Bootstrap authority copies name different supported storage layouts");
+      }
+    }
+
+    for (var record : records) {
+      if (record.snapshot().pageSizeKiB() != first.pageSizeKiB()) {
+        throw StorageAdmissionException.pageSizeFailure(
+            directory,
+            "The storage identity record is inconsistent. Copies disagree on database page size: "
+                + (first.pageSizeKiB() == 0 ? "no recorded page size" : first.pageSizeKiB() + " KB")
+                + " and "
+                + (record.snapshot().pageSizeKiB() == 0 ? "no recorded page size"
+                    : record.snapshot().pageSizeKiB() + " KB")
+                + ". Configured page size is " + ProcessPageSize.kibibytes()
+                + " KB. Changing youtrackdb.storage.diskCache.pageSize does not help."
+                + " Restore the database from a backup.");
+      }
+    }
+
     final Map<Long, Snapshot> generations = new HashMap<>();
     for (var record : records) {
       final var prior = generations.putIfAbsent(record.snapshot().generation(), record.snapshot());
@@ -959,30 +995,39 @@ public final class StorageBootstrapMetadata {
           Reason.AUTHORITY_INVALID_CONTENT, "Invalid bootstrap authority magic: " + magic);
     }
     final var encodingVersion = buffer.getInt();
-    if (encodingVersion != ENCODING_VERSION) {
+    if (encodingVersion != 1 && encodingVersion != ENCODING_VERSION) {
       throw admissionFailure(
           Reason.UNSUPPORTED_ENCODING_VERSION,
           "Unsupported bootstrap encoding version: " + encodingVersion);
     }
-    final var formatVersion = buffer.getInt();
+    // Encoding two splits the feature word into unsigned page-size and feature halves.
+    final var featureWord = buffer.getInt();
+    final var formatVersion = encodingVersion == 1 ? featureWord : featureWord & 0xFFFF;
+    final var pageSizeKiB = encodingVersion == 1 ? 0 : featureWord >>> 16;
     if (formatVersion != expectedFormat.version()) {
       // A checksum-valid foreign format came from software this reader does not understand.
       throw admissionFailure(
           Reason.UNSUPPORTED_FEATURE_FORMAT_VERSION,
           "Unsupported feature format version: " + formatVersion);
     }
+    if (encodingVersion == 2 && !validPageSize(pageSizeKiB)) {
+      throw StorageAdmissionException.pageSizeFailure(
+          directory,
+          "Invalid database page size " + pageSizeKiB + " KB. Configured page size is "
+              + ProcessPageSize.kibibytes() + " KB. The storage identity record is invalid."
+              + " Changing youtrackdb.storage.diskCache.pageSize does not help."
+              + " Restore the database from a backup.");
+    }
     final var format = new FeatureFormatIdentity(formatVersion);
     final var generation = buffer.getLong();
     final var state = State.fromCode(buffer.getInt(), directory);
     final var storageLayoutVersion = buffer.getInt();
-    if (storageLayoutVersion != SUPPORTED_STORAGE_LAYOUT_VERSION) {
-      // The empty value zero comes from an earlier commit of this branch and is also unsupported.
+    final StorageFormat storageFormat;
+    try {
+      storageFormat = StorageFormat.resolve(storageLayoutVersion);
+    } catch (IllegalArgumentException unsupportedLayout) {
       throw admissionFailure(
-          Reason.UNSUPPORTED_STORAGE_LAYOUT_VERSION,
-          "Unsupported storage layout version: "
-              + storageLayoutVersion
-              + ", supported storage layout version: "
-              + SUPPORTED_STORAGE_LAYOUT_VERSION);
+          Reason.UNSUPPORTED_STORAGE_LAYOUT_VERSION, unsupportedLayout.getMessage());
     }
     final var storageIdentity = new StorageIdentity(readUuid(buffer));
     final var lineageIdentity = new StorageLineageIdentity(readUuid(buffer));
@@ -999,7 +1044,7 @@ public final class StorageBootstrapMetadata {
           "Invalid bootstrap authority highest issued value: " + highestIssued);
     }
     final var floor = new LogicalSequenceFloor(storageIdentity, lineageIdentity, highestIssued);
-    return new Snapshot(format, generation, state, floor);
+    return new Snapshot(format, storageFormat, generation, state, floor, pageSizeKiB);
   }
 
   private void publish(final Snapshot snapshot) throws IOException {
@@ -1147,7 +1192,9 @@ public final class StorageBootstrapMetadata {
   }
 
   private static boolean isLegalSuccessor(final Snapshot prior, final Snapshot next) {
-    if (!prior.storageIdentity().equals(next.storageIdentity())
+    if (prior.pageSizeKiB() != next.pageSizeKiB()
+        || prior.storageFormat() != next.storageFormat()
+        || !prior.storageIdentity().equals(next.storageIdentity())
         || next.sequenceFloor().highestIssued() < prior.sequenceFloor().highestIssued()) {
       return false;
     }
@@ -1166,12 +1213,12 @@ public final class StorageBootstrapMetadata {
   private static ByteBuffer encode(final Snapshot snapshot) {
     final var buffer = ByteBuffer.allocate(RECORD_SIZE).order(ByteOrder.BIG_ENDIAN);
     buffer.putLong(MAGIC);
-    buffer.putInt(ENCODING_VERSION);
-    buffer.putInt(snapshot.format().version());
+    buffer.putInt(snapshot.pageSizeKiB() == 0 ? 1 : ENCODING_VERSION);
+    buffer.putInt(snapshot.format().version() | (snapshot.pageSizeKiB() << 16));
     buffer.putLong(snapshot.generation());
     buffer.putInt(snapshot.state().code);
-    // The field of the former spare value now carries the supported storage layout version.
-    buffer.putInt(SUPPORTED_STORAGE_LAYOUT_VERSION);
+    // The selected image layout occupies offset 28 without changing the record encoding.
+    buffer.putInt(snapshot.storageFormat().layoutVersion());
     writeUuid(buffer, snapshot.storageIdentity().value());
     writeUuid(buffer, snapshot.lineageIdentity().value());
     buffer.putLong(snapshot.sequenceFloor().highestIssued());
@@ -1179,6 +1226,11 @@ public final class StorageBootstrapMetadata {
     buffer.putLong(XX_HASH_64.hash(bytes, 0, CHECKSUM_OFFSET, XX_HASH_SEED));
     buffer.flip();
     return buffer;
+  }
+
+  /** Recorded page sizes are positive powers of two that fit the identity record field. */
+  public static boolean validPageSize(int size) {
+    return size > 0 && size <= 0xFFFF && (size & (size - 1)) == 0;
   }
 
   private static long nextGeneration(final long generation) {
@@ -1292,14 +1344,37 @@ public final class StorageBootstrapMetadata {
 
   public record Snapshot(
       FeatureFormatIdentity format,
+      StorageFormat storageFormat,
       long generation,
       State state,
-      LogicalSequenceFloor sequenceFloor) {
+      LogicalSequenceFloor sequenceFloor,
+      int pageSizeKiB) {
+
+    public Snapshot(FeatureFormatIdentity format, StorageFormat storageFormat,
+        long generation, State state, LogicalSequenceFloor sequenceFloor) {
+      this(format, storageFormat, generation, state, sequenceFloor, ProcessPageSize.kibibytes());
+    }
+
+    /** Zero preserves encoding one. It is not a recorded page size. */
+    public int effectivePageSizeKiB() {
+      return pageSizeKiB == 0 ? 8 : pageSizeKiB;
+    }
+
+    public void checkPageSize() {
+      ProcessPageSize.requireDatabaseSize(effectivePageSizeKiB(), pageSizeKiB == 0);
+    }
 
     public Snapshot {
       Objects.requireNonNull(format, "format");
+      Objects.requireNonNull(storageFormat, "storageFormat");
       Objects.requireNonNull(state, "state");
       Objects.requireNonNull(sequenceFloor, "sequenceFloor");
+      if (pageSizeKiB != 0 && !validPageSize(pageSizeKiB)) {
+        throw new IllegalArgumentException("Invalid recorded page size: " + pageSizeKiB);
+      }
+      if (pageSizeKiB != 0 && format.version() > 0xFFFF) {
+        throw new IllegalArgumentException("Feature version does not fit encoding two");
+      }
       if (generation <= 0) {
         throw new IllegalArgumentException("Bootstrap generation must be positive");
       }
@@ -1314,7 +1389,7 @@ public final class StorageBootstrapMetadata {
     }
 
     private Snapshot withFloor(final LogicalSequenceFloor floor, final long nextGeneration) {
-      return new Snapshot(format, nextGeneration, state, floor);
+      return new Snapshot(format, storageFormat, nextGeneration, state, floor, pageSizeKiB);
     }
   }
 }

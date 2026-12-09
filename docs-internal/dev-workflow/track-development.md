@@ -6,8 +6,10 @@ This document carries YTDB-specific workflow rules. Draft pull request publishin
 ## Base branch
 
 The default development branch is `develop`, not `main`.
-The `main` branch delivers artifacts. It receives nightly automatic merges from `develop`
-after all unit and integration tests pass.
+The `main` branch delivers artifacts. A scheduled nightly run can advance `main` only to the
+commit that passed every test job in that run. A manual run can do the same only when the
+person starting it enables `merge_to_main`. The option is off by default.
+The merge job fails without updating `main` if current `develop` history lacks the tested commit.
 
 ## Branch, title, and template conventions
 
@@ -15,18 +17,150 @@ after all unit and integration tests pass.
   applicable prior answer. An issue number is optional. With an issue, start the branch name
   with `YTDB-<number>`, as in `YTDB-123-short-name`. CI adds the issue prefix to the PR title.
   Without an issue, CI leaves the title unchanged. Individual commit subjects need no issue number.
-- For multiple issues, list all issue IDs in the title, separated by commas and wrapped in
-  square brackets: `[YTDB-123, YTDB-456] <summary>`.
+- For a change tied to a sub-issue, use only that sub-issue's ID when you name the branch.
+  Use only that ID in the title of the pull request. Use only that ID in the merge commit title
+  and the first line of the commit body. Never include an ancestor's ID in any of them.
+  For a merge commit in GitHub's default format, the nightly build reads that line and can set
+  an issue named there to `Fixed`. This can close an ancestor without the goal check or the
+  user's confirmation.
+- Before starting implementation of a change with a YTDB issue, read the
+  [issue tracking rules](issue-tracking.md).
+- For other changes tied to multiple issues, list all issue IDs in the title. Separate them
+  with commas and wrap them in square brackets: `[YTDB-123, YTDB-456] <summary>`.
 - Pull requests merge into `develop` with a merge commit. Branches may contain merge commits,
   for example a merge of `develop`. No CI check rejects them.
 - Use `--force-with-lease`, never `--force`, for force pushes.
 - The PR description uses `.github/pull_request_template.md`.
 - Add `[no-test-number-check]` to the PR title only for intentional test refactorings that
-  restructure or consolidate tests without reducing coverage. This skips the test count gate.
+  restructure or consolidate tests without reducing coverage. The test count gate runs but bypasses
+  the count comparison.
+
+## Sub-issue split
+
+The orchestrator is the agent session that plans a change and delegates work to worker threads.
+A sub-issue is an issue with a `subtask of` link to its parent. The
+[issue tracking rules](issue-tracking.md#start-implementation) define an ancestor.
+
+### Assess the split
+
+Assess every change during initial design, after research. Assess it before you ask the user to
+approve the solution and before you name the branch. The solution is the short plan or the
+high-level design. Assess changes for issues at any level. A sub-issue from an earlier split
+can itself need a split. Assess it when its own change starts.
+
+A valid split has at least two sub-issues. Each sub-issue must be able to merge into `develop`
+on its own. It must pass all checks on its own.
+
+Estimate how many tracks you need for the whole change. The pinned version of Slate defines
+tracks and counted lines in
+[Track size and split](../../.pi/npm/node_modules/ytdb-slate/docs/track-workflow.md#track-size-and-split).
+Slate uses about 400 counted lines per track. Five tracks are about 2,000 counted lines.
+
+- If you need more than five tracks, a split is mandatory. Propose a valid split. If you cannot
+  find one, explain why to the user. Ask how to proceed. Record that decision.
+- If you need five tracks or fewer, use your judgment. Propose a split only if you judge it
+  beneficial.
+
+For every split, follow the steps in the next section.
+
+Record the result in the research log as a typed `decision` entry, even if you do not propose a
+split. Include your estimate. For five tracks or fewer, explain your judgment.
+See Slate's [Session handoff and the research log](../../.pi/npm/node_modules/ytdb-slate/docs/track-workflow.md#session-handoff-and-the-research-log).
+
+### Propose and create sub-issues
+
+Propose the sub-issues, their order, and their dependencies. If the change has no YouTrackDB
+(`YTDB`) issue, also propose a parent issue for the whole request. Ask the user to approve,
+change, or reject the proposal. Create no issues until the user approves the proposal.
+If the user rejects it, record the rejection in the research log. Continue without those sub-issues.
+
+After approval, a worker thread creates the issues under the [issue tracking rules](issue-tracking.md).
+Attach each sub-issue to the parent with `subtask of`. Link each earlier sub-issue to each sub-issue
+that depends on it with `is required for`. Each sub-issue needs a self-contained description.
+State its goal and scope in that description.
+
+The sub-issues must cover every goal of the parent. Do no implementation work on the parent itself.
+
+An approved split makes each sub-issue a separate Slate change. Each sub-issue is a complete
+user request. Each needs its own solution approval, one draft pull request, and final acceptance.
+
+Replace the current request only if the user approves the split as part of initial design.
+The split must have the user's approval before the solution does. For that split, the first
+sub-issue in dependency order replaces the original request for the current change.
+Record the user's approval of the split in the research log as the source of that request.
+The current change is complete when the first sub-issue is complete.
+
+For this initial split, keep the current worktree and its draft pull request for the first
+sub-issue. Follow the [rules above](#branch-title-and-template-conventions) for that sub-issue.
+Start each later sub-issue in its own worktree.
+
+If a goal check leads to new sub-issues, start each one as a separate later change.
+Do not reuse the current request or worktree for any of them. Do not reuse the current branch
+or pull request for them either.
+
+Follow Slate's
+[One draft pull request](../../.pi/npm/node_modules/ytdb-slate/docs/pr-publishing.md#one-draft-pull-request)
+rule for each change. The split does not replace any Slate gate.
+
+### Check parent goals
+
+For a change tied to a sub-issue, read every other sub-issue of the parent before you request
+final acceptance. Defer the goal check if any other sub-issue lacks a
+[resolved `State`](issue-tracking.md#close-ancestor-issues). Record the deferral in a typed
+`decision` entry in the research log. Name each unresolved sub-issue in that entry.
+
+If every other sub-issue has a resolved `State`, check whether the finished sub-issues and the
+current change meet every goal of the parent.
+
+If any goal remains unmet, use [Propose and create sub-issues](#propose-and-create-sub-issues)
+for the work that remains. For a check before final acceptance, report the result in the change
+package and record it in the research log. See Slate's
+[Delivery and termination](../../.pi/npm/node_modules/ytdb-slate/docs/track-workflow.md#delivery-and-termination)
+for the change package and final acceptance.
+
+Use [Close ancestor issues](issue-tracking.md#close-ancestor-issues) to report any check you
+run after the merge. Apply the same rules to each higher ancestor before you close it.
 
 ## Peer review
 
 The YTDB review charter lives in `docs-internal/agents/review-perspectives.md`.
+
+## Pre-existing problems
+
+Before creating or linking a YTDB issue for a pre-existing problem, read the
+[issue tracking rules](issue-tracking.md).
+
+A pre-existing problem is a defect, a failing or unreliable test, or another fault. It already
+exists in the base branch state for the change. The current change did not introduce it.
+The pinned Slate package calls this a pre-existing defect.
+
+A pre-existing problem is a show-stopper if the change cannot meet an approved goal or pass a
+required check while the problem remains. The required checks are the compile gate, the related
+unit tests, the coverage gate, and required review.
+
+Writing or updating tests for the change's new or changed behavior is work for the current
+change, not a pre-existing problem. See § Deferred test authorship. A fault that already exists
+in a related test in the base branch state still counts as a pre-existing problem.
+
+When anyone finds a pre-existing problem that is not a show-stopper, track it in a separate
+YouTrackDB (YTDB) issue by default. Do not fix it in the current change under this disposition.
+
+For a pre-existing problem that is not a show-stopper, the user's standing answer to the Slate
+escalation is “create a tracked issue.” Under Slate's rules for reusing answers, the orchestrator
+uses that answer without asking again and creates the issue through a worker thread.
+The orchestrator records the escalation and its disposition in the research log.
+If the user gives a different explicit answer for a specific problem, use that answer for
+that problem.
+
+For a show-stopper, the orchestrator asks the user before any fix enters the current change.
+The user chooses a fix, a waiver, or a tracked issue under Slate's escalation rules. Create a
+separate issue only if the user chooses a tracked issue. Slate's scope and review rules also
+apply. The orchestrator asks the user if it is unclear whether a problem is pre-existing or
+whether it is a show-stopper.
+
+Make each issue self-contained. State what the problem is, where it is, why it matters, and what
+a fix needs. The orchestrator lists every issue created under this section in the change
+package's summary.
 
 ## Merge and rebase conflict resolution
 
@@ -98,8 +232,10 @@ Do not add upstream or downstream modules to the test-gate set.
 This rule also excludes a downstream module whose tests exercise the changed behavior.
 The pull request build owns those tests.
 
-Continuous integration (CI) runs the full unit suite on GitHub runners for every pull request
-push with build-relevant changes, including drafts. This includes the full disk-mode suite.
+The continuous integration (CI) unit test pipeline runs the full disk-mode unit suite for
+every pull request push with build-relevant changes, including drafts. It runs unit tests only
+on Linux x86 with Java Development Kit (JDK) versions 21 and 25. These jobs use temporary
+self-hosted Hetzner servers.
 A new push cancels the older running pipeline for the same pull request.
 
 The ready-for-review flip starts a new run, including the full unit suite.
@@ -211,12 +347,24 @@ Maven resolves this order from the dependency graph, not from the module order i
 > → gremlin-test → tinkergraph-gremlin → gremlin-util → test-commons → gremlin-annotations
 > → gremlin-groovy → gremlin-socket-server → gremlin-driver → gremlin-server → gremlin-console
 > → core → driver → server → tests → embedded → examples → console → docker-tests → jmh-ldbc
+> → jmh-manual
 
 The copied modules add upstream dependencies to the graph. Maven places `gremlin-core`
 before `gremlin-annotations`, which supplies the processor for `gremlin-groovy`.
 Read the current Reactor Build Order from Maven when checking build dependencies.
 The compile gate builds all modules in that order. Reactor order does not select test-gate
 modules. Select them from the changed-file paths.
+
+### Workflow job time limits
+
+Jobs on Hetzner servers in the pull request workflow have a limit of at most 480 minutes.
+Other jobs covered by the runner migration contract test have a limit of at most 360 minutes.
+The contract test accepts a positive integer or the form
+`${{ github.event_name == 'push' && N || M }}` with positive integers for `N` and `M`.
+It checks both branches against the job limit.
+Each Linux x86 test job on a `develop` push has 480 minutes. Its unit and integration steps
+have 160 and 290 minutes, respectively. The other steps share the remaining job time.
+On other events, the job and the unit step each have a 360-minute limit.
 
 ### End-of-track gate
 
@@ -230,8 +378,9 @@ full verification runs:
    above still apply. The pipeline can miss integration-gate classes in dependent modules.
    The Failsafe report gate requires each expected module to execute at least one non-skipped
    test. Individual skipped tests are allowed when that module also executes tests.
+   The test failure gate lists failed tests in the job log and the job summary.
 
-   Develop runs the full suite after merge. A developer machine never runs an integration test.
+   A developer machine never runs an integration test.
    If the integration-gate set remains uncertain, record the searches and results in the thread report. The
    orchestrator then chooses the verification path.
 3. **The coverage gate** over the changed lines, at the thresholds owned by
@@ -250,22 +399,39 @@ with both a changed `.java` file and integration test sources. It does not add d
 
 A Java path outside the reactor selects no module. Other file types do not start the pull request
 integration job. If the changed-file list is unknown, the pull request runs the full suite.
-Manual runs stay full. Develop runs the full suite after merge.
+Manual runs run the full integration suite.
+
+After a build-relevant push to `develop`, the pull request workflow runs unit tests before
+integration tests. The integration phase runs the integration tests of all modules.
+Both phases run on Linux x86 with JDK 21 and 25 on Hetzner servers.
+The nightly build starts only from `develop`, on the schedule or on a manual start.
+It runs unit tests and integration tests on Linux x86, Linux Arm and Windows for both JDK versions.
+The deploy job publishes after every test job passes. It fails without publishing if current
+`develop` history lacks the tested commit.
+A scheduled run skips tests if an earlier scheduled run passed for the same commit.
+Every nightly test job uses disk storage.
+The runner migration contract pins the nightly workflow bytes with `NIGHTLY_SOURCE_SHA256`.
+On a step `uses:` line, the version token after the first `@` may change without updating the pin.
+The token must be nonempty and contain only printable ASCII with no spaces.
+The optional trailing ` # v...` version comment may also change without updating the pin.
 
 The Maven Failsafe plugin runs integration tests in Java virtual machines (JVMs).
 The Maven property `it.storage.callFsync` controls storage file synchronization (fsync) in
 these JVMs. It defaults to `true`, so local builds keep fsync enabled.
-GitHub integration test runs pass `-Dit.storage.callFsync=false` to disable it.
-The small-cache integration job uses the same flag. The WAL retention test enables fsync in
-its own database configuration. This property does not change unit tests or Docker-based tests.
-Production keeps fsync enabled by default.
+The nightly Linux x86 jobs, pull request integration runs, `develop` push integration phase
+and small-cache job pass `-Dit.storage.callFsync=false`. This flag only changes Failsafe
+processes. The nightly Linux Arm and Windows jobs pass `-Dyoutrackdb.storage.callFsync=false`
+to disable fsync by default for both unit tests and integration tests. The write-ahead log (WAL)
+retention test enables fsync in its own database configuration. Production keeps fsync enabled
+by default.
 
 Integration tests do not run for a draft pull request or when every changed file is a Markdown
 file. A merge queue orders approved pull requests for merging. A merge group temporarily
-combines changes GitHub tests before a merge queue writes them to the target branch. Merge groups
-do not rerun integration tests because the pull request ran them for its changed modules.
-Develop runs the full suite after merge. Draft CI provides full-unit feedback while worker
-threads implement the change.
+combines changes for GitHub to test before the queue writes them to the target branch.
+A merge group runs the Linux x86 unit tests when it has build-relevant changes. It measures no
+coverage and runs neither the coverage gate nor the test count gate. It does not rerun
+integration tests because the pull request ran them for its changed modules.
+Draft CI reports the full unit suite results while worker threads implement the change.
 
 The exact lowercase marker `[no-it-tests]` skips integration tests when it appears in the first
 line of the head commit message. The marker comparison respects letter case and works only for a
@@ -332,9 +498,24 @@ named red result. Any other observed red result still blocks the commit.
 ### After the flip
 
 Any post-flip commit that touches code runs the related tests from the test-gate set before
-being pushed. CI runs full unit tests and the coverage gate on pull request pushes when the build runs.
-This includes drafts. Integration tests also run on ready pull requests under the skip rules above.
+being pushed. CI runs the full unit suite on pull request pushes that build. This includes drafts.
+The coverage and test count gates run only after both Linux x86 unit test legs succeed.
+`CI Status` requires both gates to succeed and fails if either unit test leg fails. Integration tests also run on ready pull requests under the skip rules above.
 The local end-of-track gate and closing-event re-run remain independent of draft CI results.
+
+### CI build handling
+
+After any push, the orchestrator does not wait for the CI build or check its status.
+It starts no worker thread to do so.
+This rule covers every CI build on draft pull requests, pull requests ready for review,
+and later fix pushes.
+
+The user tells the orchestrator when a CI build fails.
+The orchestrator handles that report as a fix request under the existing rules.
+
+All local gates stay unchanged.
+Merging still requires a green pull request.
+The user confirms that the pull request is green before merging.
 
 ### Encouraged, never required
 

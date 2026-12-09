@@ -27,7 +27,9 @@ import com.jetbrains.youtrackdb.internal.core.config.StorageCollectionConfigurat
 import com.jetbrains.youtrackdb.internal.core.config.StoragePaginatedCollectionConfiguration;
 import com.jetbrains.youtrackdb.internal.core.conflict.RecordConflictStrategy;
 import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
+import com.jetbrains.youtrackdb.internal.core.exception.CollectionSizeLimitException;
 import com.jetbrains.youtrackdb.internal.core.exception.PaginatedCollectionException;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.metadata.MetadataInternal;
 import com.jetbrains.youtrackdb.internal.core.storage.PhysicalPosition;
@@ -50,10 +52,15 @@ import com.jetbrains.youtrackdb.internal.core.storage.collection.VisibilityKey;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.CollectionBrowseEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.CollectionBrowsePage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import it.unimi.dsi.fastutil.ints.Int2ObjectFunction;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
@@ -77,7 +84,7 @@ import javax.annotation.Nullable;
  *
  * <h2>Architecture Overview</h2>
  *
- * <p>A {@code PaginatedCollectionV2} is composed of three on-disk components, each stored as a
+ * <p>A {@code PaginatedCollectionV2} is composed of four on-disk components, each stored as a
  * separate file managed through the disk-cache layer ({@link
  * com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache ReadCache} /
  * {@link com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache WriteCache}):
@@ -95,9 +102,14 @@ import javax.annotation.Nullable;
  *  |       Each bucket holds up to MAX_ENTRIES position entries:
  *  |         [status: 1B][pageIndex: 8B][recordPosition: 4B][recordVersion: 8B]
  *  |
- *  |-- Free-space map  (.fsm)      -- FreeSpaceMap (two-level segment tree)
- *        page 0: first-level summary (max free space per second-level page)
- *        page 1..K: second-level leaves (max free space per data page)
+ *  |-- Free-space map  (.fsm)      -- FreeSpaceMap (three-level segment tree)
+ *  |     page 0: root summary (max free space per middle page)
+ *  |     middle pages: max free space per leaf page
+ *  |     leaf pages: max free space per data page, in depth-first file order
+ *  |
+ *  |-- Dirty page bit set  (.dpb)  -- CollectionDirtyPageBitSet
+ *        page 0..K: DirtyPageBitSetPage, one bit per data page
+ *        a set bit marks a data page that holds the start chunk of a stale record
  * }</pre>
  *
  * <h2>Record Storage Layout</h2>
@@ -217,8 +229,8 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
   private final CollectionPositionMapV2 collectionPositionMap;
 
   /**
-   * Two-level segment tree that tracks the maximum free space available on each data page,
-   * enabling O(log N) lookup for a page with enough room for a new record chunk.
+   * Three-level free-space map with root, middle, and leaf pages. It tracks the maximum free
+   * space on each data page for O(log N) lookup of room for a new record chunk.
    */
   private final FreeSpaceMap freeSpaceMap;
 
@@ -253,10 +265,49 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
    * "collection ID" part of a Record ID ({@code #id:collectionPosition}).
    */
   private volatile int id;
+
+  /** Stable layout 30 identity. Null for layout 29 and the configuration-owned collection. */
+  private Integer componentId;
+  private final @Nullable PageFileIdentity dataIdentity;
   private volatile long approximateRecordsCount;
 
   /** Internal file ID assigned by the disk cache when the data file (.pcl) is opened/created. */
   private volatile long fileId;
+
+  private static final int MAP_ROOT = 1;
+  private static final int DATA_ROOT = 2;
+  private static final int FREE_SPACE_ROOT = 4;
+  private static final int DIRTY_BITS_ROOT = 8;
+  private static final int ALL_ROOTS = MAP_ROOT | DATA_ROOT | FREE_SPACE_ROOT | DIRTY_BITS_ROOT;
+
+  // Presence only. The contents of the roots still require the usual page validation.
+  // The collection sets this fact only from committed state.
+  private volatile boolean rootsPresent;
+
+  // Operations with private root knowledge. Guarded by the collection writer lock.
+  // Only the thread that owns the writer lock reads or changes the list. A reader
+  // that publishes under the shared lock may reset it to null. Null when empty.
+  private ArrayList<RootView> rootViews;
+
+  /**
+   * Private root knowledge of one operation. The reference is weak so that the
+   * collection does not retain an operation after its commit or rollback.
+   */
+  private static final class RootView extends WeakReference<AtomicOperation> {
+
+    /** The thread that owned the collection writer lock at registration. */
+    private final long threadId = Thread.currentThread().threadId();
+
+    /** True if the operation can hold an uncommitted root or file binding. */
+    private boolean writer;
+
+    /** Roots that the operation sees in the current file binding. */
+    private int known;
+
+    private RootView(final AtomicOperation operation) {
+      super(operation);
+    }
+  }
 
   /** Strategy for resolving concurrent-modification conflicts on records in this collection. */
   private volatile RecordConflictStrategy recordConflictStrategy;
@@ -279,30 +330,76 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       final String fsmExtension,
       final String dpbExtension,
       final AbstractStorage storage) {
-    super(storage, name, dataExtension, name + dataExtension, true);
+    this(name, dataExtension, cpmExtension, fsmExtension, dpbExtension, storage, null);
+  }
 
+  /** Prepares an explicitly owned family without changing legacy construction. */
+  public PaginatedCollectionV2(
+      String name, String dataExtension, String cpmExtension, String fsmExtension,
+      String dpbExtension, AbstractStorage storage, PageFileIdentity dataIdentity) {
+    super(storage, name, dataExtension,
+        dataIdentity == null ? name + dataExtension : PageFileNames.layout28(dataIdentity), true);
+    validateIdentity(storage, dataExtension, dataIdentity,
+        PageFileRole.RECORD_DATA, PageFileRole.CONFIG_DATA);
+
+    this.dataIdentity = dataIdentity;
+    componentId = dataIdentity != null && dataIdentity.role() == PageFileRole.RECORD_DATA
+        ? dataIdentity.componentId() : null;
     systemCollection = MetadataInternal.SYSTEM_COLLECTION.contains(name);
-    collectionPositionMap = new CollectionPositionMapV2(storage, getName(), getFullName(),
-        cpmExtension);
-    freeSpaceMap = new FreeSpaceMap(storage, name, fsmExtension, getFullName());
+    collectionPositionMap = new CollectionPositionMapV2(storage, getName(), getLockName(),
+        cpmExtension, dataIdentity == null ? null : new PageFileIdentity(
+            PageFileRole.fromCode(dataIdentity.kind(), 1), dataIdentity.componentId()),
+        this);
+    freeSpaceMap = new FreeSpaceMap(storage, name, fsmExtension, getLockName(),
+        dataIdentity == null ? null : new PageFileIdentity(
+            PageFileRole.fromCode(dataIdentity.kind(), 2), dataIdentity.componentId()),
+        this);
     dirtyPageBitSet = new CollectionDirtyPageBitSet(
-        storage, name, dpbExtension, getFullName());
+        storage, name, dpbExtension, getLockName(),
+        dataIdentity == null ? null : new PageFileIdentity(
+            PageFileRole.fromCode(dataIdentity.kind(), 3), dataIdentity.componentId()),
+        this);
     storageName = storage.getName();
   }
 
   @Override
   public void configure(final int id, final String collectionName) throws IOException {
+    configure(id, collectionName, null);
+  }
+
+  @Override
+  public void configure(final int id, final String collectionName, final Integer componentId)
+      throws IOException {
     acquireExclusiveLock();
     try {
+      validateConfiguredIdentity(componentId);
       init(id, collectionName, null);
+      this.componentId = componentId;
     } finally {
       releaseExclusiveLock();
     }
   }
 
+  private void validateConfiguredIdentity(Integer componentId) {
+    if (dataIdentity != null) {
+      Integer expected = dataIdentity.role() == PageFileRole.RECORD_DATA
+          ? dataIdentity.componentId() : null;
+      if (!java.util.Objects.equals(expected, componentId)) {
+        throw new StorageException(
+            storage.getName(), "Cannot replace collection page-file owner");
+      }
+    } else if (storage.getStorageFormat()
+        == StorageFormat.LAYOUT_30
+        && this.componentId != null && !this.componentId.equals(componentId)) {
+      // Legacy construction receives its owner at registration. Never retarget that live object.
+      throw new StorageException(
+          storage.getName(), "Cannot replace collection page-file owner");
+    }
+  }
+
   @Override
   public boolean exists(@Nonnull AtomicOperation atomicOperation) {
-    return isFileExists(atomicOperation, getFullName());
+    return isFileExists(atomicOperation, getFullName(), dataIdentity);
   }
 
   @Override
@@ -320,7 +417,8 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
         Optional.ofNullable(recordConflictStrategy)
             .map(RecordConflictStrategy::getName)
             .orElse(null),
-        BINARY_VERSION);
+        BINARY_VERSION,
+        componentId);
   }
 
   @Override
@@ -328,10 +426,13 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       throws IOException {
     acquireExclusiveLock();
     try {
+      validateConfiguredIdentity(
+          ((StoragePaginatedCollectionConfiguration) config).getComponentId());
       init(
           config.id(),
           config.name(),
           ((StoragePaginatedCollectionConfiguration) config).conflictStrategy);
+      componentId = ((StoragePaginatedCollectionConfiguration) config).getComponentId();
     } finally {
       releaseExclusiveLock();
     }
@@ -344,8 +445,9 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
         operation -> {
           acquireExclusiveLock();
           try {
-            fileId = addFile(atomicOperation, getFullName());
-            initCollectionState(atomicOperation);
+            resetRootKnowledge(atomicOperation);
+            approximateRecordsCount = 0;
+            fileId = addFile(atomicOperation, getFullName(), dataIdentity);
             collectionPositionMap.create(atomicOperation);
             freeSpaceMap.create(atomicOperation);
             dirtyPageBitSet.create(atomicOperation);
@@ -362,7 +464,8 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
         operation -> {
           acquireExclusiveLock();
           try {
-            fileId = openFile(atomicOperation, getFullName());
+            resetRootKnowledge(null);
+            fileId = openFile(atomicOperation, getFullName(), dataIdentity);
             collectionPositionMap.open(atomicOperation);
 
             // Load the persistent approximate records count AND the logical data-page
@@ -372,12 +475,25 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
             // partial-flush orphans past the truncate target and keeps page 0 (the state
             // page) out of the FSM, which would otherwise be wrapped as a CollectionPage
             // and contribute a garbage maxRecordSize to the free-space map.
+            final boolean dataHasRoot = rootExtent(atomicOperation, fileId) > 0;
             final int dataPageCount;
-            try (final var stateCacheEntry =
-                loadPageForRead(atomicOperation, fileId, STATE_ENTRY_INDEX)) {
-              final var state = new PaginatedCollectionStateV2(stateCacheEntry);
-              approximateRecordsCount = state.getApproximateRecordsCount();
-              dataPageCount = state.getFileSize();
+            if (dataHasRoot) {
+              try (final var stateCacheEntry =
+                  loadPageForRead(atomicOperation, fileId, STATE_ENTRY_INDEX)) {
+                final var state = new PaginatedCollectionStateV2(stateCacheEntry);
+                approximateRecordsCount = state.getApproximateRecordsCount();
+                dataPageCount = state.getFileSize();
+              }
+            } else {
+              dataPageCount = 0;
+              approximateRecordsCount = 0;
+            }
+
+            if (dataPageCount < 0 || dataPageCount > FreeSpaceMap.MAX_DATA_PAGE_INDEX) {
+              throw new PaginatedCollectionException(storageName,
+                  "Invalid data page count " + dataPageCount + ". Maximum data page index is "
+                      + FreeSpaceMap.MAX_DATA_PAGE_INDEX + ".",
+                  this);
             }
 
             if (freeSpaceMap.exists(atomicOperation)) {
@@ -397,7 +513,12 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
                       "Scanning of free space for collection %s in storage %s started ...",
                       additionalArgs1);
 
-              freeSpaceMap.create(atomicOperation);
+              // Reconstruction creates the file. Record the writer before the binding changes.
+              markRootAllocation(atomicOperation);
+              freeSpaceMap.reconstruct(atomicOperation);
+              if (dataHasRoot) {
+                freeSpaceMap.initRoot(atomicOperation);
+              }
               // FSM-rebuild recovery scan bounded by the state page's logical fileSize.
               // Data pages live at indices 1..dataPageCount (page 0 is the state page).
               // Bounding by logical fileSize avoids reading partial-flush orphans past
@@ -405,13 +526,13 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
               // recovery-time orphan-truncation orchestrator
               // (AbstractStorage.truncateOrphansAfterRecovery), which runs after open()
               // and trims the file back to (fileSize + 1) * pageSize.
-              for (var pageIndex = 1; pageIndex <= dataPageCount; pageIndex++) {
+              for (long pageIndex = 1; pageIndex <= dataPageCount; pageIndex++) {
 
                 try (final var cacheEntry =
                     loadPageForRead(atomicOperation, fileId, pageIndex)) {
                   final var collectionPage = new CollectionPage(cacheEntry);
                   freeSpaceMap.updatePageFreeSpace(
-                      atomicOperation, pageIndex, collectionPage.getMaxRecordSize());
+                      atomicOperation, (int) pageIndex, collectionPage.getMaxRecordSize());
                 }
 
                 if (pageIndex > 0 && pageIndex % 1_000 == 0) {
@@ -435,7 +556,18 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
             if (dirtyPageBitSet.exists(atomicOperation)) {
               dirtyPageBitSet.open(atomicOperation);
             } else {
-              dirtyPageBitSet.create(atomicOperation);
+              // Reconstruction creates the file. Record the writer before the binding changes.
+              markRootAllocation(atomicOperation);
+              dirtyPageBitSet.reconstruct(atomicOperation);
+              if (dataHasRoot) {
+                dirtyPageBitSet.initRoot(atomicOperation);
+              }
+            }
+
+            if (dataPageCount > 0
+                && rootExtent(atomicOperation, collectionPositionMap.getFileId()) == 0) {
+              throw new PaginatedCollectionException(storageName,
+                  "The collection has data pages but the position map has no pages.", this);
             }
           } finally {
             releaseExclusiveLock();
@@ -452,6 +584,7 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
   public void close(final boolean flush) {
     acquireExclusiveLock();
     try {
+      resetRootKnowledge(null);
       if (flush) {
         synch();
       }
@@ -470,7 +603,8 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
         operation -> {
           acquireExclusiveLock();
           try {
-            deleteFile(atomicOperation, fileId);
+            resetRootKnowledge(atomicOperation);
+            deleteFile(atomicOperation, fileId, dataIdentity);
             collectionPositionMap.delete(atomicOperation);
             freeSpaceMap.delete(atomicOperation);
             dirtyPageBitSet.delete(atomicOperation);
@@ -478,6 +612,11 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
             releaseExclusiveLock();
           }
         });
+  }
+
+  @Override
+  protected boolean allowsPagelessOrphanCheck() {
+    return true;
   }
 
   @Override
@@ -497,9 +636,8 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
 
   @Override
   protected String getLogicalCountFieldName() {
-    // EP wrapper class PaginatedCollectionStateV2 stores the data-page count (NOT
-    // including the state page at STATE_ENTRY_INDEX = 0) as fileSize; initCollectionState()
-    // seeds it at 0.
+    // The state page stores the count of data pages, excluding the state page itself.
+    // ensureRoots initializes the count to zero.
     return "state page fileSize";
   }
 
@@ -537,6 +675,7 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
         operation -> {
           acquireExclusiveLock();
           try {
+            ensureRoots(atomicOperation);
             return createPhysicalPosition(
                 recordType, collectionPositionMap.allocate(atomicOperation), -1);
           } finally {
@@ -565,6 +704,7 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
         operation -> {
           acquireExclusiveLock();
           try {
+            ensureRoots(atomicOperation);
             return doCreateRecord(content, recordType, allocatedPosition,
                 atomicOperation);
           } finally {
@@ -898,14 +1038,15 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
     // path that used to exist here is unreachable and was removed.
 
     var chunkSize = calculateChunkSize(bytesToWrite);
-    var pageIndex = freeSpaceMap.findFreePage(chunkSize, atomicOperation);
+    final boolean knowsRoots = rootsPresent || knowsAllRoots(atomicOperation);
+    var pageIndex = freeSpaceMap.findFreePage(chunkSize, atomicOperation, knowsRoots);
 
     // Fallback: for large entries, try to find a page that can hold at least half.
     // This trades off more chunks for better page utilization.
     if (pageIndex < 0 && bytesToWrite > MAX_ENTRY_SIZE / 2) {
       final var halfChunkSize = calculateChunkSize(bytesToWrite / 2);
       if (halfChunkSize > 0) {
-        pageIndex = freeSpaceMap.findFreePage(halfChunkSize / 2, atomicOperation);
+        pageIndex = freeSpaceMap.findFreePage(halfChunkSize / 2, atomicOperation, knowsRoots);
       }
     }
 
@@ -928,10 +1069,55 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
   public StorageReadResult readRecord(final long collectionPosition,
       @Nonnull AtomicOperation atomicOperation)
       throws IOException {
-    return executeOptimisticStorageRead(
+    // Validate a pageless miss without treating it as an exception from speculative page bytes.
+    final var result = executeOptimisticStorageRead(
         atomicOperation,
-        () -> doReadRecordOptimistic(collectionPosition, atomicOperation),
+        () -> hasPositionMapRoot(atomicOperation)
+            ? doReadRecordOptimistic(collectionPosition, atomicOperation) : null,
         () -> doReadRecord(collectionPosition, atomicOperation));
+    if (result == null) {
+      throw new RecordNotFoundException(storageName, new RecordId(id, collectionPosition));
+    }
+    return result;
+  }
+
+  /**
+   * Reads current structural metadata through this operation's page changes, without history.
+   * The caller must hold storage state protection that excludes structural writers.
+   * Ordinary record reads retain their transaction snapshot visibility.
+   */
+  public RawBuffer readCurrentRecord(long collectionPosition, AtomicOperation atomicOperation)
+      throws IOException {
+    acquireSharedLock();
+    try {
+      var current = collectionPositionMap.getWithStatus(collectionPosition, atomicOperation);
+      if (current.status() != CollectionPositionMapBucket.FILLED) {
+        throw new RecordNotFoundException(storageName, new RecordId(id, collectionPosition));
+      }
+      var entry = current.entry();
+      return readRecordFromHistoricalEntry(collectionPosition, entry.getPageIndex(),
+          entry.getRecordPosition(), entry.getRecordVersion(), atomicOperation);
+    } finally {
+      releaseSharedLock();
+    }
+  }
+
+  /** Reads a known historical version without scanning the snapshot history. */
+  @Nullable public RawBuffer readHistoricalRecordVersion(long collectionPosition, long version,
+      AtomicOperation atomicOperation) throws IOException {
+    if (!atomicOperation.getAtomicOperationsSnapshot().isEntryVisible(version)) {
+      return null;
+    }
+    acquireSharedLock();
+    try {
+      var entry =
+          atomicOperation.getSnapshotEntry(new SnapshotKey(id, collectionPosition, version));
+      return entry == null ? null : readRecordFromHistoricalEntry(collectionPosition,
+          entry.getPageIndex(), entry.getRecordPosition(), entry.getRecordVersion(),
+          atomicOperation);
+    } finally {
+      releaseSharedLock();
+    }
   }
 
   /// Reads a record from the collection at the specified position, with tombstone awareness
@@ -1096,7 +1282,7 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
 
     return new RawPageBuffer(
         pageView.pageFrame(), pageView.stamp(),
-        contentOffset, contentLength, recordVersion, recordType);
+        contentOffset, contentLength, recordVersion, recordType, pageView.cacheEntry());
   }
 
   @Nonnull
@@ -1613,8 +1799,21 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> doGetPhysicalPosition(position, atomicOperation),
+        () -> doGetPhysicalPositionOptimistic(position.collectionPosition, atomicOperation),
         () -> doGetPhysicalPosition(position, atomicOperation));
+  }
+
+  @Nullable private PhysicalPosition doGetPhysicalPositionOptimistic(
+      long collectionPosition, AtomicOperation atomicOperation) {
+    requireActiveForOptimisticLookup(atomicOperation);
+    final var entry = collectionPositionMap.getFilledOptimistic(
+        collectionPosition, atomicOperation);
+    if (entry == null) {
+      return null;
+    }
+
+    final var page = loadPageOptimistic(atomicOperation, fileId, entry.getPageIndex());
+    return readPhysicalPosition(collectionPosition, entry, new CollectionPage(page));
   }
 
   @Nullable private PhysicalPosition doGetPhysicalPosition(
@@ -1628,34 +1827,35 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       return null;
     }
 
-    final var pageIndex = positionEntry.getPageIndex();
-    final var recordPosition = positionEntry.getRecordPosition();
-
-    try (final var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
-      final var localPage = new CollectionPage(cacheEntry);
-      if (localPage.isDeleted(recordPosition)) {
-        return null;
-      }
-
-      if (localPage.getRecordByteValue(
-          recordPosition, -LongSerializer.LONG_SIZE - ByteSerializer.BYTE_SIZE)
-          == 0) {
-        return null;
-      }
-
-      final var physicalPosition = new PhysicalPosition();
-      physicalPosition.recordSize = -1;
-
-      physicalPosition.recordType = localPage.getRecordByteValue(recordPosition, 0);
-      physicalPosition.recordVersion = positionEntry.getRecordVersion();
-      physicalPosition.collectionPosition = position.collectionPosition;
-
-      assert assertVersionConsistency(
-          physicalPosition.recordVersion,
-          localPage.getRecordVersion(recordPosition));
-
-      return physicalPosition;
+    try (final var cacheEntry =
+        loadPageForRead(atomicOperation, fileId, positionEntry.getPageIndex())) {
+      return readPhysicalPosition(collectionPosition, positionEntry,
+          new CollectionPage(cacheEntry));
     }
+  }
+
+  @Nullable private static PhysicalPosition readPhysicalPosition(long collectionPosition,
+      CollectionPositionMapBucket.PositionEntry entry, CollectionPage page) {
+    final var recordPosition = entry.getRecordPosition();
+    if (page.isDeleted(recordPosition)) {
+      return null;
+    }
+
+    if (page.getRecordByteValue(
+        recordPosition, -LongSerializer.LONG_SIZE - ByteSerializer.BYTE_SIZE) == 0) {
+      return null;
+    }
+
+    final var physicalPosition = new PhysicalPosition();
+    physicalPosition.recordSize = -1;
+    physicalPosition.recordType = page.getRecordByteValue(recordPosition, 0);
+    physicalPosition.recordVersion = entry.getRecordVersion();
+    physicalPosition.collectionPosition = collectionPosition;
+
+    assert assertVersionConsistency(
+        physicalPosition.recordVersion, page.getRecordVersion(recordPosition));
+
+    return physicalPosition;
   }
 
   @Override
@@ -1663,8 +1863,20 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> doExists(collectionPosition, atomicOperation),
+        () -> doExistsOptimistic(collectionPosition, atomicOperation),
         () -> doExists(collectionPosition, atomicOperation));
+  }
+
+  private boolean doExistsOptimistic(long collectionPosition, AtomicOperation atomicOperation) {
+    requireActiveForOptimisticLookup(atomicOperation);
+    final var entry = collectionPositionMap.getFilledOptimistic(
+        collectionPosition, atomicOperation);
+    if (entry == null) {
+      return false;
+    }
+
+    final var page = loadPageOptimistic(atomicOperation, fileId, entry.getPageIndex());
+    return !new CollectionPage(page).isDeleted(entry.getRecordPosition());
   }
 
   private boolean doExists(long collectionPosition, @Nonnull AtomicOperation atomicOperation)
@@ -2178,7 +2390,10 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
   public void setCollectionName(final String newName) {
     acquireExclusiveLock();
     try {
-      writeCache.renameFile(fileId, newName + getExtension());
+      // Explicit identities keep canonical file names independent of the collection name.
+      if (dataIdentity == null) {
+        writeCache.renameFile(fileId, newName + getExtension());
+      }
       collectionPositionMap.rename(newName);
       freeSpaceMap.rename(newName);
       dirtyPageBitSet.rename(newName);
@@ -2290,6 +2505,11 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
         loadPageForWrite(atomicOperation, fileId, STATE_ENTRY_INDEX, true)) {
       final var collectionState = new PaginatedCollectionStateV2(stateCacheEntry);
       final var fileSize = collectionState.getFileSize();
+      // Refuse before allocation or logical growth. The enclosing atomic operation rolls back
+      // any earlier record chunks and position bookings.
+      if (fileSize >= FreeSpaceMap.MAX_DATA_PAGE_INDEX) {
+        throw new CollectionSizeLimitException(storageName, this, FreeSpaceMap.MAX_DATA_PAGE_INDEX);
+      }
 
       // Per-component lock + state-page write lock + monotonic logical fileSize
       // bookkeeping keep fileSize + 1 at or above the in-progress allocation
@@ -2305,35 +2525,209 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
     return cacheEntry;
   }
 
-  /**
-   * Initializes page 0 of the data file as the collection state page. If the file is empty,
-   * a new page is appended; otherwise the existing page 0 is loaded. The file-size counter is
-   * reset to 0, meaning no data pages are currently allocated (page 0 itself is not counted).
-   */
-  private void initCollectionState(final AtomicOperation atomicOperation) throws IOException {
-    final CacheEntry stateEntry;
-    // Bootstrap emptiness check on the state page (chicken-and-egg): the page being
-    // inspected IS the collection-state page itself, so logical bookkeeping
-    // (PaginatedCollectionStateV2 fileSize) is not yet available -- physical extent
-    // is the only source of truth.
-    if (physicalSize(atomicOperation, fileId, PhysicalReadIntent.BOOTSTRAP_EMPTINESS_CHECK)
-        == 0) {
-      // Fresh file -- append the state page (statically known-new at STATE_ENTRY_INDEX).
-      stateEntry = allocatePageForWrite(atomicOperation, fileId, STATE_ENTRY_INDEX);
-    } else {
-      stateEntry = loadPageForWrite(atomicOperation, fileId, STATE_ENTRY_INDEX, false);
+  boolean hasPositionMapRoot(final AtomicOperation operation) {
+    if (rootsPresent) {
+      return true;
+    }
+    if (isExclusiveOwner()) {
+      // This thread owns the writer lock. The answer is exact without a retry.
+      return hasPositionMapRootAsLockOwner(operation);
+    }
+    if (operation.getOptimisticReadScope().isAttemptActive()) {
+      if (rootExtent(operation, collectionPositionMap.getFileId()) == 0) {
+        return false;
+      }
+      // Memory may expose another operation's new pages before commit. Retry
+      // with the collection lock before using positive extents for discovery.
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+    acquireSharedLock();
+    try {
+      return (discoverRootsAsReader(operation) & MAP_ROOT) != 0;
+    } finally {
+      releaseSharedLock();
+    }
+  }
+
+  private long rootExtent(final AtomicOperation operation, final long id) {
+    return physicalSize(operation, id, PhysicalReadIntent.DEFENSIVE_PRESENCE);
+  }
+
+  // Serialize discovery among pinned readers. The shared lock excludes every thread
+  // that owns the writer lock. Each operation that changed a root has ended.
+  private synchronized int discoverRootsAsReader(final AtomicOperation operation) {
+    assert isSharedOwner() && !isExclusiveOwner();
+    if (rootsPresent) {
+      return ALL_ROOTS;
+    }
+    return probeRoots(operation, false, true);
+  }
+
+  // Answers for an operation on the thread that owns the writer lock. Another
+  // operation on this thread can still hold uncommitted roots.
+  // While the root creator is live, another operation on its thread can repeat one map size read.
+  // That cost ends when the root creator ends.
+  private boolean hasPositionMapRootAsLockOwner(final AtomicOperation operation) {
+    final var view = rootView(operation);
+    if (view != null && (view.known & MAP_ROOT) != 0) {
+      return true;
+    }
+    if (!hasRootWriter()) {
+      return (probeRoots(operation, false, true) & MAP_ROOT) != 0;
+    }
+    // Do not publish. Answer from the view of this operation and remember the answer.
+    if (rootExtent(operation, collectionPositionMap.getFileId()) == 0) {
+      return false;
+    }
+    (view != null ? view : addRootView(operation)).known |= MAP_ROOT;
+    return true;
+  }
+
+  // Reads the root extents in the view of the operation. A caller may publish only
+  // if no operation can hold an uncommitted root.
+  private int probeRoots(
+      final AtomicOperation operation, final boolean allFiles, final boolean publish) {
+    assert isSharedOwner() || isExclusiveOwner();
+    final long mapPages = rootExtent(operation, collectionPositionMap.getFileId());
+    if (mapPages == 0 && !allFiles) {
+      return 0;
     }
 
-    assert stateEntry.getPageIndex() == 0;
-    try {
-      final var paginatedCollectionState =
-          new PaginatedCollectionStateV2(stateEntry);
-      paginatedCollectionState.setFileSize(0);
-      paginatedCollectionState.setApproximateRecordsCount(0);
-      approximateRecordsCount = 0;
-    } finally {
-      stateEntry.close();
+    final long dataPages = rootExtent(operation, fileId);
+    final long fsmPages = rootExtent(operation, freeSpaceMap.getFileId());
+    final long dirtyPages = rootExtent(operation, dirtyPageBitSet.getFileId());
+    final int present = (mapPages > 0 ? MAP_ROOT : 0)
+        | (dataPages > 0 ? DATA_ROOT : 0)
+        | (fsmPages > 0 ? FREE_SPACE_ROOT : 0)
+        | (dirtyPages > 0 ? DIRTY_BITS_ROOT : 0);
+    if (publish && present == ALL_ROOTS) {
+      // No listed operation holds an uncommitted root. The shared fact replaces
+      // all private knowledge.
+      rootViews = null;
+      rootsPresent = true;
     }
+    return present;
+  }
+
+  // Drops the entries of ended operations. Returns the entry of this operation or null.
+  private RootView rootView(final AtomicOperation operation) {
+    assert isExclusiveOwner();
+    final var views = rootViews;
+    if (views == null) {
+      return null;
+    }
+    final long threadId = Thread.currentThread().threadId();
+    final var lockName = getLockName();
+    RootView found = null;
+    for (int i = views.size() - 1; i >= 0; i--) {
+      final var view = views.get(i);
+      final var owner = view.get();
+      if (owner == operation) {
+        found = view;
+      } else if (owner == null
+          // Another thread owned the writer lock. That operation released the lock.
+          || view.threadId != threadId
+          // An operation drops its lock bookkeeping after commit or rollback.
+          || owner.lockedObjectMode(lockName) == null) {
+        views.remove(i);
+      }
+    }
+    if (views.isEmpty()) {
+      rootViews = null;
+    }
+    return found;
+  }
+
+  private RootView addRootView(final AtomicOperation operation) {
+    final var view = new RootView(operation);
+    if (rootViews == null) {
+      rootViews = new ArrayList<>(1);
+    }
+    rootViews.add(view);
+    return view;
+  }
+
+  // Call rootView first. It drops the entries of ended operations.
+  private boolean hasRootWriter() {
+    final var views = rootViews;
+    if (views != null) {
+      for (final var view : views) {
+        if (view.writer) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private boolean knowsAllRoots(final AtomicOperation operation) {
+    final var view = rootView(operation);
+    return view != null && view.known == ALL_ROOTS;
+  }
+
+  // Record the writer before it can expose the new root through an extent query.
+  void markRootAllocation(final AtomicOperation operation) {
+    var view = rootView(operation);
+    if (view == null) {
+      view = addRootView(operation);
+    }
+    view.writer = true;
+  }
+
+  // Called under the writer lock when the file binding changes. The private
+  // knowledge of every operation describes the previous binding.
+  private void resetRootKnowledge(@Nullable final AtomicOperation bindingWriter) {
+    assert isExclusiveOwner();
+    rootsPresent = false;
+    if (bindingWriter != null) {
+      markRootAllocation(bindingWriter);
+    }
+    final var views = rootViews;
+    if (views != null) {
+      for (final var view : views) {
+        view.known = 0;
+      }
+    }
+  }
+
+  /** Called under the collection writer lock before creating a position or record. */
+  private void ensureRoots(final AtomicOperation operation) throws IOException {
+    if (rootsPresent) {
+      return;
+    }
+    var view = rootView(operation);
+    if (view != null && view.known == ALL_ROOTS) {
+      return;
+    }
+    final int present = probeRoots(operation, true, !hasRootWriter());
+    if (rootsPresent) {
+      return;
+    }
+    if (view == null) {
+      view = addRootView(operation);
+    }
+    if (present != ALL_ROOTS) {
+      // Record the writer before the first allocation.
+      view.writer = true;
+      if ((present & DATA_ROOT) == 0) {
+        try (final var entry = allocatePageForWrite(operation, fileId, STATE_ENTRY_INDEX)) {
+          final var state = new PaginatedCollectionStateV2(entry);
+          state.setFileSize(0);
+          state.setApproximateRecordsCount(0);
+        }
+      }
+      if ((present & MAP_ROOT) == 0) {
+        collectionPositionMap.initRoot(operation);
+      }
+      if ((present & FREE_SPACE_ROOT) == 0) {
+        freeSpaceMap.initRoot(operation);
+      }
+      if ((present & DIRTY_BITS_ROOT) == 0) {
+        dirtyPageBitSet.initRoot(operation);
+      }
+    }
+    // Only this operation may use the knowledge. It is never copied to rootsPresent.
+    view.known = ALL_ROOTS;
   }
 
   private static PhysicalPosition[] convertToPhysicalPositions(final long[] collectionPositions) {
@@ -2353,15 +2747,28 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       @Nonnull AtomicOperation atomicOperation) throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> doGetRecordStatus(collectionPosition, atomicOperation),
+        () -> {
+          requireActiveForOptimisticLookup(atomicOperation);
+          return toRecordStatus(
+              collectionPositionMap.getWithStatusOptimistic(collectionPosition, atomicOperation)
+                  .status());
+        },
         () -> doGetRecordStatus(collectionPosition, atomicOperation));
+  }
+
+  private static void requireActiveForOptimisticLookup(AtomicOperation atomicOperation) {
+    if (!atomicOperation.isActive()) {
+      // Let the pinned lookup decide whether it needs to use the operation.
+      throw OptimisticReadFailedException.INSTANCE;
+    }
   }
 
   private RECORD_STATUS doGetRecordStatus(long collectionPosition,
       @Nonnull AtomicOperation atomicOperation) throws IOException {
-    final var status =
-        collectionPositionMap.getStatus(collectionPosition, atomicOperation);
+    return toRecordStatus(collectionPositionMap.getStatus(collectionPosition, atomicOperation));
+  }
 
+  private RECORD_STATUS toRecordStatus(byte status) {
     return switch (status) {
       case CollectionPositionMapBucket.NOT_EXISTENT -> RECORD_STATUS.NOT_EXISTENT;
       case CollectionPositionMapBucket.ALLOCATED -> RECORD_STATUS.ALLOCATED;

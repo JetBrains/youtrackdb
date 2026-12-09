@@ -46,6 +46,7 @@ public class BasicCommandContext implements CommandContext {
   public static final String INVALID_COMPARE_COUNT = "INVALID_COMPARE_COUNT";
 
   protected DatabaseSessionEmbedded session;
+  private boolean detachedPlanTemplate;
   protected Object[] args;
 
   protected boolean recordMetrics = false;
@@ -395,6 +396,14 @@ public class BasicCommandContext implements CommandContext {
   }
 
   /**
+   * Whether either local variable map contains a key, including a key with a null value.
+   * Parent and child contexts are not inspected.
+   */
+  public boolean hasLocalVariableKeys() {
+    return (variables != null && !variables.isEmpty()) || !systemVariables.isEmpty();
+  }
+
+  /**
    * Returns a read-only map with all the variables.
    */
   @Override
@@ -554,6 +563,17 @@ public class BasicCommandContext implements CommandContext {
     if (child != null) {
       child.setDatabaseSession(session);
     }
+  }
+
+  /** Detaches the copy of an admitted plan before cache publication. */
+  public void detachPlanTemplate() {
+    setDatabaseSession(null);
+    detachedPlanTemplate = true;
+  }
+
+  @Override
+  public boolean isDetachedPlanTemplate() {
+    return detachedPlanTemplate;
   }
 
   @Override

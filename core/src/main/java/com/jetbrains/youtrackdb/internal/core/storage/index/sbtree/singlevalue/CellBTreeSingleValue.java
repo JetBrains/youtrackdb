@@ -87,6 +87,14 @@ public interface CellBTreeSingleValue<K> {
   Stream<RawPair<K, RID>> iterateEntriesMajor(K key, boolean inclusive, boolean ascSortOrder,
       @Nonnull AtomicOperation atomicOperation);
 
+  /** Creates a cursor whose refills use the shared tree lock. */
+  Stream<RawPair<K, RID>> iterateEntriesMajorLocked(K key, boolean inclusive, boolean ascSortOrder,
+      @Nonnull AtomicOperation atomicOperation);
+
+  /** Creates an ascending cursor with the histogram batch limit and locked refills. */
+  Stream<RawPair<K, RID>> iterateEntriesMajorLockedForHistogram(K key, boolean inclusive,
+      @Nonnull AtomicOperation atomicOperation);
+
   @Nullable K firstKey(@Nonnull AtomicOperation atomicOperation);
 
   @Nullable K lastKey(@Nonnull AtomicOperation atomicOperation);
@@ -123,11 +131,11 @@ public interface CellBTreeSingleValue<K> {
       @Nonnull AtomicOperation atomicOperation, long delta);
 
   /**
-   * Sets the cached engine ID for lock-free snapshot queries during
+   * Sets the cached, never-reused engine file base id for lock-free snapshot queries during
    * tombstone GC. Called by the owning index engine after construction.
    * Default no-op for implementations that don't support GC.
    */
-  default void setEngineId(long engineId) {
+  default void setHistoryFileBaseId(long fileBaseId) {
     // no-op by default
   }
 

@@ -7,7 +7,7 @@ public final class WALRecordTypes {
   public static final int ATOMIC_UNIT_START_RECORD = 8;
   public static final int ATOMIC_UNIT_END_RECORD = 9;
   public static final int FILE_CREATED_WAL_RECORD = 10;
-  public static final int NON_TX_OPERATION_PERFORMED_WAL_RECORD = 11;
+  // ID 11 (formerly NonTxOperationPerformedWALRecord) is reserved and must not be reused.
   public static final int FILE_DELETED_WAL_RECORD = 12;
   public static final int FILE_TRUNCATED_WAL_RECORD = 13;
   public static final int EMPTY_WAL_RECORD = 14;
@@ -384,4 +384,6 @@ public final class WALRecordTypes {
 
   // Page allocation declaration, distinct from the physiological page operations.
   public static final int PAGE_ALLOCATED_WAL_RECORD = PAGE_OPERATION_ID_BASE + 98;
+
+  public static final int HISTOGRAM_STATS_PAGE_WRITE_PART_OP = PAGE_OPERATION_ID_BASE + 99;
 }

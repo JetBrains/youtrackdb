@@ -5,9 +5,17 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
+import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
+import com.jetbrains.youtrackdb.internal.core.YouTrackDBConstants;
 import com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageStartupMetadata;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -220,6 +228,140 @@ public class DiskStorageStaticHelpersTest {
         testDir.toFile().exists());
     // Re-create testDir so @After cleanup does not fail
     Files.createDirectories(testDir);
+  }
+
+  // Drop removes exactly the tracker side and temporary names, not unrelated .cpt/.tmp files.
+  @Test
+  public void dropDeletesBothTrackerNamesAndKeepsUnrelatedFiles() throws IOException {
+    var side = testDir.resolve(ChangedPageTrackerFile.FILE_NAME);
+    var temporary = testDir.resolve(ChangedPageTrackerFile.TEMPORARY_FILE_NAME);
+    var unrelated = testDir.resolve("notes.cpt");
+    var suffix = testDir.resolve(ChangedPageTrackerFile.FILE_NAME + ".bak");
+    Files.writeString(side, "stale authority");
+    Files.writeString(temporary, "stale temporary");
+    Files.writeString(unrelated, "keep");
+    Files.writeString(suffix, "keep");
+    DiskStorage.deleteFilesFromDisc("trackerDrop", 3, 0, testDir.toString());
+    assertFalse(Files.exists(side));
+    assertFalse(Files.exists(temporary));
+    assertEquals("keep", Files.readString(unrelated));
+    assertEquals("keep", Files.readString(suffix));
+  }
+
+  // The real creation hook clears crash-left authority before creating startup metadata.
+  // Windows may retain empty owned names. A retry preserves unrelated contents.
+  @Test
+  public void creationHookRemovesStaleTrackerFilesBeforeStartupMetadata() throws Exception {
+    var storage = mock(DiskStorage.class, CALLS_REAL_METHODS);
+    var metadata = mock(StorageStartupMetadata.class);
+    setField(storage, "storagePath", testDir);
+    setField(storage, "startupMetadata", metadata);
+    var side = testDir.resolve(ChangedPageTrackerFile.FILE_NAME);
+    var temporary = testDir.resolve(ChangedPageTrackerFile.TEMPORARY_FILE_NAME);
+    var unrelated = testDir.resolve("notes.tmp");
+    Files.writeString(side, "stale authority");
+    Files.writeString(temporary, "stale temporary");
+    Files.writeString(unrelated, "keep");
+    storage.preCreateSteps();
+    for (var owned : new Path[] {side, temporary}) {
+      assertTrue(Files.notExists(owned) || IOUtils.isOsWindows() && Files.size(owned) == 0);
+    }
+    assertEquals("keep", Files.readString(unrelated));
+    verify(metadata).create(YouTrackDBConstants.getRawVersion());
+    DiskStorage.removeStaleChangedPageFiles(testDir);
+  }
+
+  // A nonempty directory at either owned name cannot be silently deleted. Creation propagates
+  // the removal error before startup metadata is created. Drop follows its retry-and-fail policy.
+  @Test
+  public void staleTrackerRemovalFailureStopsCreationAndDrop() throws Exception {
+    for (var name : new String[] {ChangedPageTrackerFile.FILE_NAME,
+        ChangedPageTrackerFile.TEMPORARY_FILE_NAME}) {
+      var blocked = testDir.resolve(name);
+      Files.createDirectory(blocked);
+      var child = blocked.resolve("keep.txt");
+      Files.writeString(child, "keep");
+      var storage = mock(DiskStorage.class, CALLS_REAL_METHODS);
+      var metadata = mock(StorageStartupMetadata.class);
+      setField(storage, "storagePath", testDir);
+      setField(storage, "startupMetadata", metadata);
+      assertThrows(IOException.class, storage::preCreateSteps);
+      verifyNoInteractions(metadata);
+      assertThrows(StorageException.class,
+          () -> DiskStorage.deleteFilesFromDisc("trackerDrop", 2, 0, testDir.toString()));
+      assertEquals("keep", Files.readString(child));
+      Files.delete(child);
+      Files.delete(blocked);
+    }
+  }
+
+  // A directory with only a layout 30 disk name is visible and the fallback sweep removes it.
+  // Legacy omissions and foreign files remain untouched.
+  @Test
+  public void computedDiskNamesAreStorageEvidenceAndFallbackDeletionTargets() throws IOException {
+    for (var role : com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole
+        .values()) {
+      var identity =
+          new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity(
+              role, 7);
+      var diskName =
+          com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames
+              .layout28DiskName(identity);
+      var page = Files.createFile(testDir.resolve(diskName));
+      assertTrue(DiskStorage.exists(testDir));
+      DiskStorage.deleteFilesFromDisc("computed", 1, 0, testDir.toString());
+      assertFalse(Files.exists(page));
+      assertFalse(Files.exists(testDir));
+      Files.createDirectories(testDir);
+    }
+    for (String retained : new String[] {"orders.dpb", "config.fcm", "config.dcm",
+        "foreign.txt", "foreign.p26", "ytdb-p28-collection-7-dirty-page-bit-set_1.dpb",
+        "ytdb-p28-collection-7-dirty-page-bit-set.dpb"}) {
+      Files.createFile(testDir.resolve(retained));
+    }
+    assertFalse(DiskStorage.exists(testDir));
+    DiskStorage.deleteFilesFromDisc("retained", 1, 0, testDir.toString());
+    try (var files = Files.list(testDir)) {
+      assertEquals(7, files.count());
+    }
+  }
+
+  // A missing database directory must not make the parent sweep delete layout 30 files.
+  // The legacy .cm deletion and foreign-file retention still apply in that parent.
+  @Test
+  public void missingDatabaseDirectoryRetainsParentLayout30Files() throws IOException {
+    assertParentSweepRetainsLayout30Files(testDir.resolve("missing-database"));
+  }
+
+  // A plain file used as the database path has the same parent-sweep boundary.
+  // Layout 30 files and unrelated files survive, while the legacy .cm file is deleted.
+  @Test
+  public void plainFileDatabasePathRetainsParentLayout30Files() throws IOException {
+    var databasePath = Files.createFile(testDir.resolve("database-path"));
+    assertParentSweepRetainsLayout30Files(databasePath);
+    assertTrue(Files.exists(databasePath));
+  }
+
+  private void assertParentSweepRetainsLayout30Files(Path databasePath) throws IOException {
+    var firstPage = Files.createFile(
+        testDir.resolve("ytdb-p28-collection-0-record-data_650489682.pcl"));
+    var secondPage = Files.createFile(
+        testDir.resolve("ytdb-p28-index-7-null-key-data_2055768198.cbt"));
+    var legacy = Files.createFile(testDir.resolve("legacy.cm"));
+    var foreign = Files.createFile(testDir.resolve("foreign.txt"));
+
+    DiskStorage.deleteFilesFromDisc("parentSweep", 1, 0, databasePath.toString());
+
+    assertTrue(Files.exists(firstPage));
+    assertTrue(Files.exists(secondPage));
+    assertTrue(Files.exists(foreign));
+    assertFalse(Files.exists(legacy));
+  }
+
+  private static void setField(DiskStorage storage, String name, Object value) throws Exception {
+    var field = DiskStorage.class.getDeclaredField(name);
+    field.setAccessible(true);
+    field.set(storage, value);
   }
 
   // -----------------------------------------------------------------------
@@ -453,8 +595,28 @@ public class DiskStorageStaticHelpersTest {
    */
   @Test
   public void restoredStorageLayoutVersionOfThisBuildIsAccepted() {
+    // Equality with the admitted source matters, not membership in the supported set.
+    for (var format : com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat
+        .values()) {
+      DiskStorage.validateRestoredStorageLayoutVersion("matrix", format.layoutVersion(), format);
+      for (var conflicting : new int[] {24, 25, 26, 27, 28, 29, 30, 31}) {
+        if (conflicting != format.layoutVersion()) {
+          var failure = assertThrows(StorageException.class,
+              () -> DiskStorage.validateRestoredStorageLayoutVersion("matrix", conflicting,
+                  format));
+          assertTrue(failure.getMessage().contains(
+              "The restored configuration reports storage layout version " + conflicting
+                  + ". The admitted source reports storage layout version "
+                  + format.layoutVersion() + ". The stored storage layout versions disagree."));
+          assertFalse(failure.getMessage().contains("Export"));
+          assertFalse(failure.getMessage().contains("Import"));
+          assertFalse(failure.getMessage().contains("A newer YouTrackDB version"));
+        }
+      }
+    }
     DiskStorage.validateRestoredStorageLayoutVersion(
-        "acceptedLayout", StorageConfiguration.CURRENT_VERSION);
+        "acceptedLayout", StorageConfiguration.CURRENT_VERSION,
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
   }
 
   /**
@@ -470,7 +632,8 @@ public class DiskStorageStaticHelpersTest {
         assertThrows(
             StorageException.class,
             () -> DiskStorage.validateRestoredStorageLayoutVersion(
-                "refusedLayout", StorageConfiguration.CURRENT_VERSION - 1));
+                "refusedLayout", StorageConfiguration.CURRENT_VERSION - 1,
+                com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29));
 
     assertTrue(
         "the refusal must name the restored storage layout version, saw: " + refusal.getMessage(),

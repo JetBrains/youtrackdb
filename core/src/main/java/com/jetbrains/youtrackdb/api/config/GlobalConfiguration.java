@@ -39,6 +39,13 @@ public enum GlobalConfiguration {
       Boolean.class,
       false),
 
+  ENVIRONMENT_HOST_CONTROLS_PROCESS_EXIT(
+      "youtrackdb.environment.hostControlsProcessExit",
+      "Leaves signal handling and process exit to the host program."
+          + " The engine installs no signal handlers or shutdown hook.",
+      Boolean.class,
+      false),
+
   ENVIRONMENT_LOCK_MANAGER_CONCURRENCY_LEVEL(
       "youtrackdb.environment.lock.concurrency.level",
       "Concurrency level of lock manager",
@@ -163,6 +170,43 @@ public enum GlobalConfiguration {
       "youtrackdb.storage.diskCache.bufferSize", "Size of disk buffer in megabytes", Integer.class,
       4 << 10),
 
+  DISK_CACHE_COMMIT_PAGE_LIMIT(
+      "youtrackdb.storage.diskCache.commitPageLimit",
+      "Maximum changed pages in one page-set commit. Unit: pages. Range: 1 to 2147483647."
+          + " Default: 1024. The effective limit is the smaller of this value and the pin budget"
+          + " rounded down to whole pages. A zero pin budget turns the page-set protocol off."
+          + " A positive percent that rounds down to zero pages also turns it off and logs a"
+          + " startup warning with the setting, percent and cache page count. Disk storage only."
+          + " The in-memory engine does not use this setting. A large pin budget can keep the"
+          + " cache above its configured size. The frame pool can keep freed memory."
+          + " The automatic cache size leaves little free memory."
+          + " Read once at engine startup and not changeable at runtime."
+          + " Only the value for the whole Java process counts, set through a system property"
+          + " or the YOUTRACKDB_DISK_CACHE_COMMIT_PAGE_LIMIT environment variable."
+          + " A per-database-factory YouTrackDBConfig value has no effect.",
+      Integer.class,
+      1024, false, false, true),
+
+  DISK_CACHE_COMMIT_PIN_BUDGET_PERCENT(
+      "youtrackdb.storage.diskCache.commitPinBudgetPercent",
+      "Shared page-set commit pin budget as a decimal percent of read-cache pages."
+          + " Range: 0 to 15 inclusive. Default: 1.0. NaN and infinity are not valid."
+          + " Budget pages are the cache page count times the percent divided by 100,"
+          + " rounded down to whole pages. Zero turns the page-set protocol off."
+          + " A positive percent that rounds down to zero pages also turns it off and logs a"
+          + " startup warning with the setting, percent and cache page count."
+          + " Disk storage only. The in-memory engine does not use this setting."
+          + " Pinned pages can keep the cache above its configured size."
+          + " The frame pool can keep freed memory."
+          + " The automatic cache size leaves little free memory, so choose a large budget"
+          + " only when the server has enough memory."
+          + " Read once at engine startup and not changeable at runtime."
+          + " Only the value for the whole Java process counts, set through a system property"
+          + " or the YOUTRACKDB_DISK_CACHE_COMMIT_PIN_BUDGET_PERCENT environment variable."
+          + " A per-database-factory YouTrackDBConfig value has no effect.",
+      Double.class,
+      1.0, false, false, true),
+
   DISK_WRITE_CACHE_PART(
       "youtrackdb.storage.diskCache.writeCachePart",
       "Percentage of disk cache, which is used as write cache",
@@ -177,16 +221,15 @@ public enum GlobalConfiguration {
 
   STORAGE_CHECKSUM_MODE(
       "youtrackdb.storage.diskCache.checksumMode",
-      "Controls the per-page checksum storage and verification done by the file cache. Possible"
-          + " modes: 'off' – checksums are completely off; 'store' – checksums are calculated and"
-          + " stored on page flushes, no verification is done on page loads, stored checksums are"
-          + " verified only during user-initiated health checks; 'StoreAndVerify' – checksums are"
-          + " calculated and stored on page flushes, verification is performed on each page load,"
-          + " errors are reported in the log; 'StoreAndThrow' – same as `storeAndVerify` with"
-          + " addition of exceptions thrown on errors, this mode is useful for debugging and"
-          + " testing, but should be avoided in a production environment;"
-          + " 'StoreAndSwitchReadOnlyMode' (default) - Same as 'StoreAndVerify' with addition that"
-          + " storage will be switched in read only mode till it will not be repaired.",
+      "This option controls how the disk cache stores and verifies page checksums, which"
+          + " detect damage to stored pages. Production uses only the default mode"
+          + " StoreAndSwitchReadOnlyMode. The modes Off, Store, StoreAndVerify, and StoreAndThrow"
+          + " are deprecated and must not be used. In the default mode during normal operation, if"
+          + " a disk page fails verification on load, the cache logs the failure and returns the"
+          + " damaged page. Open storage enters an error state where some operations, such as"
+          + " saving records, can fail while some reads still succeed. Close the owning YouTrackDB"
+          + " instance and reopen the embedded database, or restart the server, but neither action"
+          + " guarantees repair.",
       String.class,
       "StoreAndSwitchReadOnlyMode",
       false),
@@ -218,6 +261,13 @@ public enum GlobalConfiguration {
       Integer.class,
       10_000),
 
+  STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS(
+      "youtrackdb.storage.mergeConcurrentEdgeAdditions",
+      "Allows concurrent transactions to add edges to the same vertex at commit. "
+          + "Each storage reads this setting when it opens. The database does not store it.",
+      Boolean.class,
+      true),
+
   STORAGE_CALL_FSYNC(
       "youtrackdb.storage.callFsync",
       "Call the file synchronization system call in the live storage engine, true by default. "
@@ -236,6 +286,16 @@ public enum GlobalConfiguration {
           + "This log prevents pages to be teared apart so it is not recommended to switch it off.",
       Boolean.class,
       true),
+
+  STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT(
+      "youtrackdb.storage.doubleWriteLog.synchronizationLimit",
+      "Maximum number of successful page writes waiting for synchronization in each storage."
+          + " At the default, heap use per storage is about 64 to 80 MiB with compressed"
+          + " object references and about 80 to 100 MiB without them."
+          + " The limit applies to each storage separately."
+          + " A value below 1 makes disk storage open and create fail.",
+      Integer.class,
+      1_048_576),
 
   STORAGE_DOUBLE_WRITE_LOG_MAX_SEG_SIZE(
       "youtrackdb.storage.doubleWriteLog.maxSegSize",
@@ -452,9 +512,10 @@ public enum GlobalConfiguration {
 
   DISK_CACHE_PAGE_SIZE(
       "youtrackdb.storage.diskCache.pageSize",
-      "Size of page of disk buffer (in kilobytes). !!! NEVER CHANGE THIS VALUE !!!",
+      "Process-wide storage page size in kilobytes. The process fixes this size at startup."
+          + " Restart the process after changing it. The size must match the database.",
       Integer.class,
-      8),
+      4),
 
   DISK_CACHE_FREE_SPACE_LIMIT(
       "youtrackdb.storage.diskCache.diskFreeSpaceLimit",
@@ -530,9 +591,13 @@ public enum GlobalConfiguration {
       40,
       true),
 
+  /**
+   * @deprecated This setting has no effect.
+   */
+  @Deprecated
   INDEX_SYNCHRONOUS_AUTO_REBUILD(
       "youtrackdb.index.auto.synchronousAutoRebuild",
-      "Synchronous execution of auto rebuilding of indexes, in case of a DB crash",
+      "This setting has no effect.",
       Boolean.class,
       true),
 
@@ -557,8 +622,10 @@ public enum GlobalConfiguration {
 
   BTREE_MAX_KEY_SIZE(
       "youtrackdb.btree.maxKeySize",
-      "Maximum size of a key, which can be put in the SBTree in bytes (-1 by default, calculated"
-          + " automatically from the page size)",
+      "Maximum index key size in bytes. The value -1 uses 30% of the page size, rounded down."
+          + " This gives 1,228 bytes at the default page size. The database records the limit"
+          + " at creation. Single-field indexes shorten oversized string and binary keys to"
+          + " a fixed prefix when the recorded limit is positive.",
       Integer.class,
       -1),
 
@@ -840,9 +907,9 @@ public enum GlobalConfiguration {
   // CLASS
   CLASS_COLLECTIONS_COUNT(
       "youtrackdb.class.collectionsCount",
-      "Minimum collections to create when a new class is created. 0 means Automatic",
+      "Minimum collections to create for a new class. Default is 1. 0 means automatic (1).",
       Integer.class,
-      8),
+      1),
 
   // LOG
   LOG_SUPPORTS_ANSI(
@@ -1486,6 +1553,15 @@ public enum GlobalConfiguration {
           + "An explicit NULLS FIRST/LAST clause overrides this setting.",
       OrderByNullsPlacement.class,
       OrderByNullsPlacement.LAST,
+      true),
+
+  QUERY_INDEX_ORDERED_MAX_EQUALITY_CANDIDATES(
+      "youtrackdb.query.indexOrdered.maxEqualityCandidates",
+      "Maximum candidate RIDs retained by an index-ordered MATCH equality fetch."
+          + " Auto-scaled to 0.5% of max heap, clamped to [100K, 10M]",
+      Integer.class,
+      (int) Math.min(10_000_000L,
+          Math.max(100_000L, Runtime.getRuntime().maxMemory() / 200)),
       true),
 
   QUERY_INDEX_ORDERED_MIN_LINKBAG(

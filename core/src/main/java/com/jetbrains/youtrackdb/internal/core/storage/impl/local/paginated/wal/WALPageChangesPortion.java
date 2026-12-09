@@ -1,12 +1,13 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal;
 
-import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.ByteSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.ShortSerializer;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /**
  * Represents a portion of changes applied to a WAL page.
@@ -16,7 +17,9 @@ import java.nio.ByteBuffer;
 public final class WALPageChangesPortion implements WALChanges {
 
   private static final int PAGE_SIZE =
-      GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() << 10;
+      ProcessPageSize.bytes();
+
+  private static final ByteOrder NATIVE_ORDER = ByteOrder.nativeOrder();
 
   private static final int CHUNK_SIZE = 32;
   private static final int PORTION_SIZE = 32;
@@ -93,6 +96,37 @@ public final class WALPageChangesPortion implements WALChanges {
 
   @Override
   public int getIntValue(ByteBuffer pointer, int offset) {
+    if (pageChunks == null) {
+      if (offset >= 0 && offset <= pageSize - Integer.BYTES) {
+        return readBaseInt(pointer, offset);
+      }
+    } else if (isInPageAndChunk(offset)) {
+      var chunk = findChunk(offset);
+      if (chunk != null) {
+        return IntegerSerializer.deserializeNative(chunk, offset % CHUNK_SIZE);
+      }
+      return readBaseInt(pointer, offset);
+    }
+
+    return copyIntValue(pointer, offset);
+  }
+
+  private boolean isInPageAndChunk(int offset) {
+    // Reject chunk crossings before testing the page bounds.
+    return (offset & (CHUNK_SIZE - 1)) <= CHUNK_SIZE - Integer.BYTES
+        && offset >= 0 && offset <= pageSize - Integer.BYTES;
+  }
+
+  private static int readBaseInt(ByteBuffer pointer, int offset) {
+    if (pointer == null) {
+      return 0;
+    }
+    // The absolute read preserves position. Swap the result rather than changing buffer order.
+    var value = pointer.getInt(offset);
+    return pointer.order() == NATIVE_ORDER ? value : Integer.reverseBytes(value);
+  }
+
+  private int copyIntValue(ByteBuffer pointer, int offset) {
     var data = new byte[IntegerSerializer.INT_SIZE];
 
     readData(pointer, offset, data);
@@ -111,11 +145,27 @@ public final class WALPageChangesPortion implements WALChanges {
 
   @Override
   public byte getByteValue(ByteBuffer pointer, int offset) {
+    if (offset >= 0 && offset < pageSize) {
+      if (pageChunks != null) {
+        var chunk = findChunk(offset);
+        if (chunk != null) {
+          return chunk[offset % CHUNK_SIZE];
+        }
+      }
+      return pointer == null ? 0 : pointer.get(offset);
+    }
+
     var data = new byte[1];
 
     readData(pointer, offset, data);
 
     return data[0];
+  }
+
+  // The caller has checked the page bounds and that the overlay has changes.
+  private byte[] findChunk(int offset) {
+    var portion = pageChunks[offset / PORTION_BYTES];
+    return portion == null ? null : portion[offset % PORTION_BYTES / CHUNK_SIZE];
   }
 
   @Override
@@ -198,6 +248,10 @@ public final class WALPageChangesPortion implements WALChanges {
   @Override
   public void fromStream(ByteBuffer buffer) {
     int chunkLength = buffer.getShort();
+    // Each chunk has two index bytes and fixed-size content. Check before allocating chunks.
+    if (chunkLength < 0 || chunkLength > buffer.remaining() / (2 + CHUNK_SIZE)) {
+      throw new IllegalArgumentException("Page change count exceeds WAL record content");
+    }
 
     for (var c = 0; c < chunkLength; c++) {
       int i = buffer.get();

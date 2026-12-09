@@ -156,6 +156,23 @@ final class OrderGlobalStepRecogniser implements StepRecogniser {
     if (!ctx.bindStepLabels(orderStep, boundary)) {
       return Outcome.DECLINE;
     }
+    if (ctx instanceof WalkerContext walker && !ctx.emitGroupEntries()) {
+      var session = walker.environment != null ? walker.environment.session()
+          : YTDBStrategyUtil.resolveYtdbSession(
+              YTDBStrategyUtil.rootTraversal(orderStep.getTraversal()));
+      if (session != null) {
+        var schema = session.getMetadata().getImmutableSchemaSnapshot();
+        if (schema != null) {
+          // Use the same immediate producer walk as native ordering. In particular, select does
+          // not inherit LINK metadata from the alias it names. No pattern class is rewritten.
+          walker.orderCollationClasses.put(boundary,
+              YTDBOrderCollationStrategy.orderedClasses(schema, orderStep).stream()
+                  .map(
+                      com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass::getName)
+                  .toList());
+        }
+      }
+    }
     ctx.setOrderBy(MatchProjectionBuilder.orderBy(items));
     // Entry-mode ORDER BY uses projection aliases (key/value), not the boundary element alias —
     // still a sort of the current GROUP BY / entry stream, so a following LIMIT may attach.
@@ -176,8 +193,9 @@ final class OrderGlobalStepRecogniser implements StepRecogniser {
    */
   private static boolean hasDeclaredUnionCollation(
       OrderGlobalStep<?, ?> step, RecognitionContext ctx, String boundary) {
-    var session = YTDBStrategyUtil.resolveYtdbSession(
-        YTDBStrategyUtil.rootTraversal(step.getTraversal()));
+    var session = ctx instanceof WalkerContext walker && walker.environment != null
+        ? walker.environment.session() : YTDBStrategyUtil.resolveYtdbSession(
+            YTDBStrategyUtil.rootTraversal(step.getTraversal()));
     if (session == null) {
       return false;
     }
@@ -187,6 +205,15 @@ final class OrderGlobalStepRecogniser implements StepRecogniser {
     }
     var classes = YTDBOrderCollationStrategy.graphClasses(schema);
     for (var pair : step.getComparators()) {
+      if (pair.getValue0() instanceof IdentityTraversal
+          && ctx.boundaryOutputType() == BoundaryOutputType.SINGLE_VALUE
+          && ctx instanceof WalkerContext walker) {
+        var keys = walker.shaping().presencePropertyKeys();
+        if (keys.size() == 1
+            && OrderByCollationResolver.declaredCollation(classes, keys.getFirst()) != null) {
+          return true;
+        }
+      }
       var target = ByModulatorTranslator.orderModulatorPresenceTarget(
           boundary, pair.getValue0(), ctx::resolveUserLabel);
       if (target.isPresent()
@@ -356,7 +383,12 @@ final class OrderGlobalStepRecogniser implements StepRecogniser {
     encoder.appendToken("ord", Integer.toString(comparators == null ? 0 : comparators.size()));
     if (comparators != null) {
       for (var pair : comparators) {
-        encoder.appendToken(String.valueOf(pair.getValue1()));
+        Object comparator = pair.getValue1();
+        if (encoder.buffer != null
+            && !(comparator instanceof org.apache.tinkerpop.gremlin.process.traversal.Order)) {
+          throw GremlinShapeBuffer.UNSUPPORTED;
+        }
+        encoder.appendToken(String.valueOf(comparator));
       }
     }
     return true;

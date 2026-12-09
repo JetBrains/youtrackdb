@@ -22,12 +22,14 @@ package com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.comparator.DefaultComparator;
+import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.BinarySerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.ShortSerializer;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.exception.TooBigIndexKeyException;
 import com.jetbrains.youtrackdb.internal.core.id.SnapshotMarkerRID;
 import com.jetbrains.youtrackdb.internal.core.id.TombstoneRID;
@@ -38,12 +40,22 @@ import com.jetbrains.youtrackdb.internal.core.index.comparator.AlwaysLessKey;
 import com.jetbrains.youtrackdb.internal.core.index.engine.IndexEngineValidator;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailedException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters.Outcome;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.CellBTreeSingleValue;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates.Snapshot;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates.State;
+import com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryOnlyDiskCache;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -51,6 +63,7 @@ import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -94,14 +107,17 @@ import javax.annotation.Nullable;
  */
 public final class BTree<K> extends StorageComponent implements CellBTreeSingleValue<K> {
 
-  private static final int SPLITERATOR_CACHE_SIZE =
+  private static final int REFILL_PAGE_LIMIT = 8;
+  static final int SPLITERATOR_CACHE_SIZE =
       GlobalConfiguration.INDEX_CURSOR_PREFETCH_SIZE.getValueAsInteger();
+  private static final int HISTOGRAM_REFILL_ENTRY_LIMIT = 1_000;
   // Cached per-instance in create()/load() instead of reading from
   // GlobalConfiguration on every put(). Cannot be a static final because
   // the value depends on DISK_CACHE_PAGE_SIZE which is set by
   // AbstractStorage.checkPageSizeAndRelatedParametersInGlobalConfiguration()
   // after class loading.
   private volatile int maxKeySize;
+  private volatile int keySizeMargin;
   private static final AlwaysLessKey ALWAYS_LESS_KEY = new AlwaysLessKey();
   private static final AlwaysGreaterKey ALWAYS_GREATER_KEY = new AlwaysGreaterKey();
 
@@ -115,15 +131,17 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   private final String nullFileExtension;
   private volatile long fileId;
   private volatile long nullBucketFileId = -1;
+  private BTreeFileStates.Binding fileStates;
+  private boolean creatorHandle;
   private volatile int keySize;
   private volatile BinarySerializer<K> keySerializer;
   private final BinarySerializerFactory serializerFactory;
   private volatile PropertyTypeInternal[] keyTypes;
 
-  // Cached engine ID for lock-free snapshot queries during GC.
-  // Set by the owning index engine after construction via setEngineId().
-  // -1 means not set (GC will skip snapshot-entry checks).
-  private volatile long engineId = -1;
+  // Cached, never-reused file base id for lock-free snapshot queries during GC.
+  // Set by the owning index engine via setHistoryFileBaseId().
+  // -1 means not set (GC conservatively preserves snapshot markers).
+  private volatile long historyFileBaseId = -1;
 
   // Whether this tree is a multi-value engine's dedicated null-key tree. Explicit identity set
   // by the owning engine via setNullTree() — the component name is a file key
@@ -131,12 +149,28 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   // the config b-tree, and any other non-engine use.
   private volatile boolean nullTree;
 
+  public enum FormatPolicy {
+    EAGER_PAGES, LAZY_PAGES
+  }
+
+  private final FormatPolicy formatPolicy;
+  private final boolean lockedRefills;
+
   public BTree(
       @Nonnull final String name,
       final String dataFileExtension,
       final String nullFileExtension,
       final AbstractStorage storage) {
+    this(name, dataFileExtension, nullFileExtension, FormatPolicy.EAGER_PAGES, storage);
+  }
+
+  public BTree(String name, String dataFileExtension, String nullFileExtension,
+      FormatPolicy formatPolicy, AbstractStorage storage) {
     super(storage, name, dataFileExtension, name + dataFileExtension, true);
+    this.formatPolicy = formatPolicy;
+    this.lockedRefills = false;
+    this.dataIdentity = null;
+    this.nullIdentity = null;
     acquireExclusiveLock();
     try {
       this.nullFileExtension = nullFileExtension;
@@ -151,25 +185,86 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
       final String dataFileExtension,
       final String nullFileExtension,
       final AbstractStorage storage, BinarySerializerFactory serializerFactory) {
-    super(storage, name, dataFileExtension, name + dataFileExtension, true);
+    this(name, dataFileExtension, nullFileExtension, storage, serializerFactory, null, null);
+  }
+
+  // A tree has exactly two page files: data and the null bucket.
+  private final @Nullable PageFileIdentity dataIdentity;
+  private final @Nullable PageFileIdentity nullIdentity;
+
+  /** Supports bootstrap before the storage component factory exists. */
+  public BTree(String name, String dataFileExtension, String nullFileExtension,
+      AbstractStorage storage, BinarySerializerFactory serializerFactory,
+      PageFileIdentity dataIdentity, PageFileIdentity nullIdentity) {
+    this(name, dataFileExtension, nullFileExtension, storage, serializerFactory,
+        dataIdentity, nullIdentity, FormatPolicy.EAGER_PAGES);
+  }
+
+  public BTree(String name, String dataFileExtension, String nullFileExtension,
+      AbstractStorage storage, BinarySerializerFactory serializerFactory,
+      PageFileIdentity dataIdentity, PageFileIdentity nullIdentity, FormatPolicy formatPolicy) {
+    this(name, dataFileExtension, nullFileExtension, storage, serializerFactory, dataIdentity,
+        nullIdentity, formatPolicy, false);
+  }
+
+  public BTree(String name, String dataFileExtension, String nullFileExtension,
+      AbstractStorage storage, BinarySerializerFactory serializerFactory,
+      PageFileIdentity dataIdentity, PageFileIdentity nullIdentity, FormatPolicy formatPolicy,
+      boolean lockedRefills) {
+    super(storage, name, dataFileExtension,
+        dataIdentity == null ? name + dataFileExtension : PageFileNames.layout28(dataIdentity),
+        true);
+    validateTreeIdentities(storage, dataFileExtension, nullFileExtension, dataIdentity,
+        nullIdentity);
+    this.nullFileExtension = nullFileExtension;
+    this.dataIdentity = dataIdentity;
+    this.nullIdentity = nullIdentity;
+    this.formatPolicy = formatPolicy;
+    this.lockedRefills = lockedRefills;
     acquireExclusiveLock();
     try {
-      this.nullFileExtension = nullFileExtension;
       this.serializerFactory = serializerFactory;
     } finally {
       releaseExclusiveLock();
     }
   }
 
+  public FormatPolicy getFormatPolicy() {
+    return formatPolicy;
+  }
+
+  private static void validateTreeIdentities(AbstractStorage storage,
+      String dataExtension, String nullExtension, PageFileIdentity data, PageFileIdentity bucket) {
+    validateIdentity(storage, dataExtension, data,
+        PageFileRole.PROPERTY_DATA, PageFileRole.INDEX_DATA, PageFileRole.NULL_KEY_DATA);
+    if (data == null && bucket == null) {
+      return;
+    }
+    if (data == null || bucket == null) {
+      throw new IllegalArgumentException("Expected tree data and null-bucket roles");
+    }
+    var expected = switch (data.role()) {
+      case PROPERTY_DATA -> PageFileRole.PROPERTY_NULL_BUCKET;
+      case INDEX_DATA -> PageFileRole.INDEX_NULL_BUCKET;
+      case NULL_KEY_DATA -> PageFileRole.NULL_KEY_NULL_BUCKET;
+      default -> throw new IllegalArgumentException("Expected tree data role");
+    };
+    if (bucket.role() != expected || bucket.kind() != data.kind()
+        || bucket.componentId() != data.componentId()
+        || !nullExtension.equals(bucket.role().layout27Extension())) {
+      throw new IllegalArgumentException("Expected matching tree null-bucket owner and role");
+    }
+  }
+
   /**
-   * Sets the cached engine ID for this BTree, used during tombstone GC to
+   * Sets the cached history file base id for this BTree, used during tombstone GC to
    * perform lock-free snapshot queries via
    * {@link AbstractStorage#hasActiveIndexSnapshotEntriesById}.
    * Must be called by the owning index engine after construction.
    */
   @Override
-  public void setEngineId(long engineId) {
-    this.engineId = engineId;
+  public void setHistoryFileBaseId(long fileBaseId) {
+    this.historyFileBaseId = fileBaseId;
   }
 
   @Override
@@ -200,40 +295,43 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
             }
 
             this.keySerializer = keySerializer;
-            fileId = addFile(atomicOperation, getFullName());
-            nullBucketFileId = addFile(atomicOperation, getName() + nullFileExtension);
-
-            // Fresh file: entry point lives at the well-known ENTRY_POINT_INDEX (0).
-            try (final var entryPointCacheEntry =
-                allocatePageForWrite(atomicOperation, fileId, ENTRY_POINT_INDEX)) {
-              final var entryPoint =
-                  new CellBTreeSingleValueEntryPointV3<K>(entryPointCacheEntry);
-              entryPoint.init();
-            }
-
-            // Fresh file: root bucket lives at the well-known ROOT_INDEX (1),
-            // immediately after the entry point page.
-            try (final var rootCacheEntry =
-                allocatePageForWrite(atomicOperation, fileId, ROOT_INDEX)) {
-              @SuppressWarnings("unused")
-              final var rootBucket =
-                  new CellBTreeSingleValueBucketV3<K>(rootCacheEntry);
-              rootBucket.init(true);
-            }
-
-            // Null-bucket file is its own fresh file; the null bucket page lives at
-            // pageIndex 0.
-            try (final var nullCacheEntry =
-                allocatePageForWrite(atomicOperation, nullBucketFileId, 0)) {
-              @SuppressWarnings("unused")
-              final var nullBucket =
-                  new CellBTreeSingleValueV3NullBucket(nullCacheEntry);
-              nullBucket.init();
+            boolean reserve = formatPolicy == FormatPolicy.LAZY_PAGES
+                && checkCreationFiles(operation);
+            fileId = addFile(atomicOperation, getFullName(), dataIdentity);
+            nullBucketFileId =
+                addFile(atomicOperation, getName() + nullFileExtension, nullIdentity);
+            if (reserve) {
+              fileStates = atomicOperationsManager.getBTreeFileStates()
+                  .reserve(atomicOperation, fileId, nullBucketFileId);
+              creatorHandle = true;
+            } else {
+              bindFileStates(atomicOperation);
+              initializeDataFile(atomicOperation);
+              initializeNullBucketFile(atomicOperation);
+              if (formatPolicy == FormatPolicy.LAZY_PAGES) {
+                atomicOperationsManager.getBTreeFileStates()
+                    .rememberEagerCreation(operation, fileId, nullBucketFileId);
+              }
             }
           } finally {
             releaseExclusiveLock();
           }
         });
+  }
+
+  private void initializeDataFile(AtomicOperation operation) throws IOException {
+    try (var entry = allocatePageForWrite(operation, fileId, ENTRY_POINT_INDEX)) {
+      new CellBTreeSingleValueEntryPointV3<K>(entry).init();
+    }
+    try (var entry = allocatePageForWrite(operation, fileId, ROOT_INDEX)) {
+      new CellBTreeSingleValueBucketV3<K>(entry).init(true);
+    }
+  }
+
+  private void initializeNullBucketFile(AtomicOperation operation) throws IOException {
+    try (var entry = allocatePageForWrite(operation, nullBucketFileId, 0)) {
+      new CellBTreeSingleValueV3NullBucket(entry).init();
+    }
   }
 
   @Override
@@ -246,11 +344,17 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
             keySerializer.serializeNativeAsWhole(
                 serializerFactory, preprocessedKey, (Object[]) keyTypes);
 
+        if (isUninitialised(atomicOperation, false)) {
+          return null;
+        }
         return executeOptimisticStorageRead(
             atomicOperation,
             () -> getOptimistic(atomicOperation, serializedKey),
             () -> getPinned(atomicOperation, preprocessedKey, serializedKey));
       } else {
+        if (isUninitialised(atomicOperation, true)) {
+          return null;
+        }
         return executeOptimisticStorageRead(
             atomicOperation,
             () -> getNullKeyOptimistic(atomicOperation),
@@ -295,7 +399,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         return bucket.getValue(index, keySerializer, serializerFactory);
       }
 
-      // Internal node: follow child pointer, then validate the stamp to catch eviction
+      // Internal node: follow child pointer, then validate the stamp to catch writes or frame-pool reuse
       // before chasing a potentially stale page index.
       if (index >= 0) {
         pageIndex = bucket.getRight(index);
@@ -385,6 +489,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
       final var snapshotTs = opsSnapshot.snapshotTs();
       final var inProgressVersions = opsSnapshot.inProgressTxs();
 
+      if (isUninitialised(atomicOperation, false)) {
+        return null;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> getVisibleOptimistic(
@@ -399,6 +506,64 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
               "Error during getVisible of sbtree with name " + getName(), this),
           e, storage.getName());
     }
+  }
+
+  /**
+   * Looks up a visible value for a statistics build. The guard may throw to refuse the read.
+   * The shared lock orders the guard and the pinned lookup against tree deletion.
+   */
+  @Nullable public RID getVisibleForHistogram(K key, IndexesSnapshot snapshot,
+      @Nonnull AtomicOperation atomicOperation, Runnable readGuard) {
+    acquireSharedLock();
+    try {
+      readGuard.run();
+      assert key instanceof CompositeKey;
+      if (((CompositeKey) key).getKeys().size() < keySize - 1) {
+        return null;
+      }
+      final var preprocessedKey =
+          keySerializer.preprocess(serializerFactory, buildSearchKey(key), (Object[]) keyTypes);
+      final var serializedKey = keySerializer.serializeNativeAsWhole(
+          serializerFactory, preprocessedKey, (Object[]) keyTypes);
+      final var opsSnapshot = atomicOperation.getAtomicOperationsSnapshot();
+      final var snapshotTs = opsSnapshot.snapshotTs();
+      final var inProgressVersions = opsSnapshot.inProgressTxs();
+      if (isUninitialised(atomicOperation, false)) {
+        return null;
+      }
+      return getVisiblePinnedForHistogram(atomicOperation, preprocessedKey, serializedKey,
+          snapshot, snapshotTs, inProgressVersions);
+    } catch (final IOException e) {
+      throw BaseException.wrapException(
+          new CellBTreeSingleValueV3Exception(
+              "Error during getVisible of sbtree with name " + getName(), this),
+          e, storage.getName());
+    } finally {
+      releaseSharedLock();
+    }
+  }
+
+  @Nullable private RID getVisiblePinnedForHistogram(AtomicOperation atomicOperation,
+      K prefixKey, byte[] serializedKey, IndexesSnapshot snapshot, long snapshotTs,
+      LongOpenHashSet inProgressVersions) throws IOException {
+    final var search = findBucketSerialized(prefixKey, serializedKey, atomicOperation);
+    var pageIndex = search.getPageIndex();
+    var foundIndex = search.getItemIndex();
+    while (pageIndex >= 0) {
+      try (final var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
+        final var bucket = new CellBTreeSingleValueBucketV3<K>(cacheEntry);
+        try {
+          // Request the scanner's exhaustion signal, as the optimistic reader does.
+          // A null result then proves that the key prefix has ended.
+          return scanLeafForVisible(bucket, foundIndex, prefixKey, snapshot, snapshotTs,
+              inProgressVersions, true);
+        } catch (final OptimisticReadFailedException exhausted) {
+          pageIndex = (int) bucket.getRightSibling();
+          foundIndex = Integer.MIN_VALUE;
+        }
+      }
+    }
+    return null;
   }
 
   /**
@@ -680,7 +845,13 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
               key = keySerializer.preprocess(serializerFactory, key, (Object[]) keyTypes);
               final var serializedKey =
                   keySerializer.serializeNativeAsWhole(serializerFactory, key, (Object[]) keyTypes);
-              if (maxKeySize > 0 && serializedKey.length > maxKeySize) {
+              // The RID allowance belongs only to the active prefix rule. Read the recorded
+              // limit fresh, as index-level key preparation does.
+              // Configuration trees have no margin and must not read their own configuration
+              // while its write lock is held.
+              int margin = keySizeMargin > 0 && storage.getRecordedMaxIndexKeySize() > 0
+                  ? keySizeMargin : 0;
+              if (maxKeySize > 0 && serializedKey.length > (long) maxKeySize + margin) {
                 // The display name (the index's logical name), not the internal ie_<fileBaseId>
                 // component stem — this exception is user-facing.
                 throw new TooBigIndexKeyException(storage.getName(),
@@ -690,6 +861,26 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
                         + ", allowed  "
                         + maxKeySize,
                     getDisplayName());
+              }
+              var firstWrite = prepareFirstWrite(atomicOperation, false);
+              var entryValidator = validator;
+              if (firstWrite instanceof BTreeFileStates.PrivateFirstWrite) {
+                if (entryValidator != null) {
+                  var result = entryValidator.validate(key, null, value);
+                  if (result == IndexEngineValidator.IGNORE) {
+                    return -1;
+                  }
+                  value = (RID) result;
+                  entryValidator = null;
+                }
+                // The validator can put into this tree. Search its new pages if it did.
+                if (!atomicOperation.hasChangesForPage(fileId, ENTRY_POINT_INDEX)) {
+                  return insertFirstDataEntry(atomicOperation, serializedKey,
+                      serializeValue(value));
+                }
+              } else if (firstWrite instanceof BTreeFileStates.Claim claim) {
+                return putFirstDataEntry(atomicOperation, claim, key, serializedKey, value,
+                    entryValidator);
               }
               var bucketSearchResult =
                   findBucketForUpdate(key, serializedKey, atomicOperation);
@@ -718,13 +909,13 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
                 oldValue = CellBTreeSingleValueBucketV3.decodeRID(collectionId, collectionPosition);
               }
 
-              if (validator != null) {
+              if (entryValidator != null) {
                 var failure = true; // assuming validation throws by default
                 var ignored = false;
 
                 try {
 
-                  final var result = validator.validate(key, oldValue, value);
+                  final var result = entryValidator.validate(key, oldValue, value);
                   if (result == IndexEngineValidator.IGNORE) {
                     ignored = true;
                     failure = false;
@@ -740,12 +931,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
                 }
               }
 
-              final var serializedValue =
-                  new byte[ShortSerializer.SHORT_SIZE + LongSerializer.LONG_SIZE];
-              ShortSerializer.INSTANCE.serializeNative(
-                  (short) value.getCollectionId(), serializedValue, 0);
-              LongSerializer.serializeNative(
-                  value.getCollectionPosition(), serializedValue, ShortSerializer.SHORT_SIZE);
+              final var serializedValue = serializeValue(value);
 
               int insertionIndex;
               final int sizeDiff;
@@ -825,35 +1011,238 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
               // sizeDiff == 0 means a value was updated (remove + re-insert).
               return sizeDiff;
             } else {
-              var sizeDiff = 0;
-              final RID oldValue;
-              try (final var cacheEntry =
-                  loadPageForWrite(atomicOperation, nullBucketFileId, 0, true)) {
-                final var nullBucket =
-                    new CellBTreeSingleValueV3NullBucket(cacheEntry);
-                oldValue = nullBucket.getValue();
-
-                if (validator != null) {
-                  final var result = validator.validate(null, oldValue, value);
-                  if (result == IndexEngineValidator.IGNORE) {
-                    return -1;
-                  }
-                }
-
-                if (oldValue != null) {
-                  sizeDiff = -1;
-                }
-                nullBucket.setValue(value);
+              var firstWrite = prepareFirstWrite(atomicOperation, true);
+              if (firstWrite instanceof BTreeFileStates.PrivateFirstWrite) {
+                return putFirstPrivateNullEntry(atomicOperation, value, validator);
               }
-              sizeDiff++;
-              updateSize(sizeDiff, atomicOperation);
-              // sizeDiff == 1 means null key is new; 0 means null key updated.
-              return sizeDiff;
+              if (firstWrite instanceof BTreeFileStates.Claim claim) {
+                return putFirstNullEntry(atomicOperation, claim, value, validator);
+              }
+              return writeNullEntry(atomicOperation, value, validator);
             }
           } finally {
             releaseExclusiveLock();
           }
         });
+  }
+
+  private int writeNullEntry(AtomicOperation operation, RID value,
+      @Nullable IndexEngineValidator<K, RID> validator) throws IOException {
+    int sizeDiff;
+    try (var entry = loadPageForWrite(operation, nullBucketFileId, 0, true)) {
+      var bucket = new CellBTreeSingleValueV3NullBucket(entry);
+      var oldValue = bucket.getValue();
+      if (validator != null
+          && validator.validate(null, oldValue, value) == IndexEngineValidator.IGNORE) {
+        return -1;
+      }
+      sizeDiff = oldValue == null ? 1 : 0;
+      bucket.setValue(value);
+    }
+    updateSize(sizeDiff, operation);
+    return sizeDiff;
+  }
+
+  private int putFirstPrivateNullEntry(AtomicOperation operation, RID value,
+      @Nullable IndexEngineValidator<K, RID> validator) throws IOException {
+    if (validator != null) {
+      var oldValue = operation.hasChangesForPage(nullBucketFileId, ENTRY_POINT_INDEX)
+          ? getNullKeyPinned(operation) : null;
+      if (validator.validate(null, oldValue, value) == IndexEngineValidator.IGNORE) {
+        return -1;
+      }
+    }
+
+    // Recheck each file after validation. A nested put can initialize either path.
+    boolean initializeData = !operation.hasChangesForPage(fileId, ENTRY_POINT_INDEX);
+    boolean initializeBucket = !operation.hasChangesForPage(nullBucketFileId, ENTRY_POINT_INDEX);
+    if (!initializeData && !initializeBucket) {
+      return writeNullEntry(operation, value, null);
+    }
+    try {
+      if (initializeData) {
+        initializeDataFile(operation);
+      }
+      if (initializeBucket) {
+        initializeNullBucketFile(operation);
+      }
+      return writeNullEntry(operation, value, null);
+    } catch (Throwable failure) {
+      operation.rollbackInProgress();
+      throw failure;
+    }
+  }
+
+  private static byte[] serializeValue(RID value) {
+    var bytes = new byte[ShortSerializer.SHORT_SIZE + LongSerializer.LONG_SIZE];
+    ShortSerializer.INSTANCE.serializeNative((short) value.getCollectionId(), bytes, 0);
+    LongSerializer.serializeNative(value.getCollectionPosition(), bytes,
+        ShortSerializer.SHORT_SIZE);
+    return bytes;
+  }
+
+  private @Nullable BTreeFileStates.FirstWrite prepareFirstWrite(AtomicOperation operation,
+      boolean rawNull) {
+    if (formatPolicy != FormatPolicy.LAZY_PAGES) {
+      return null;
+    }
+
+    var files = requireFileStates(false);
+    var snapshot = files.data().snapshot();
+    var data = files.data().state(snapshot);
+    var bucket = rawNull ? files.nullBucket().state(snapshot) : null;
+    boolean initializePrivate = checkPutFile(operation, snapshot, files.data(), data);
+    if (rawNull) {
+      initializePrivate |= checkPutFile(operation, snapshot, files.nullBucket(), bucket);
+    }
+    if (initializePrivate) {
+      return BTreeFileStates.PrivateFirstWrite.INSTANCE;
+    }
+    boolean checkData = mayInitialize(operation, files.data(), data);
+    boolean checkBucket = mayInitialize(operation, files.nullBucket(), bucket);
+    if (!checkData && !checkBucket) {
+      return null;
+    }
+
+    synchronized (files.data().pair()) {
+      snapshot = files.snapshot();
+      data = snapshot.state(files.data());
+      bucket = rawNull ? snapshot.state(files.nullBucket()) : null;
+      checkPutFile(operation, snapshot, files.data(), data);
+      if (rawNull) {
+        checkPutFile(operation, snapshot, files.nullBucket(), bucket);
+      }
+      boolean initializeData = checkData && needsInitialization(files.data(), data);
+      boolean initializeBucket = checkBucket && needsInitialization(files.nullBucket(), bucket);
+      return initializeData || initializeBucket
+          ? files.claimInitialization(operation, initializeData, initializeBucket) : null;
+    }
+  }
+
+  private boolean checkPutFile(AtomicOperation operation, @Nullable Snapshot snapshot,
+      BTreeFileStates.File file, @Nullable State state) {
+    rejectInDoubt(state, file.bucket());
+    if (state == null && isEmptyWithoutSlot(operation, snapshot, file)) {
+      if (snapshot.isCreating()) {
+        return true;
+      }
+      throw unavailableFile(file.bucket());
+    }
+    return false;
+  }
+
+  private static boolean mayInitialize(AtomicOperation operation, BTreeFileStates.File file,
+      @Nullable State state) {
+    return (state == State.UNKNOWN || state == State.UNINITIALISED) && operation.isActive()
+        && !operation.hasChangesForPage(file.id(), ENTRY_POINT_INDEX);
+  }
+
+  private boolean needsInitialization(BTreeFileStates.File file, @Nullable State state) {
+    if (state == State.UNKNOWN) {
+      state = discoverFileState(file);
+      file.remember(state);
+    }
+    if (state != State.UNINITIALISED) {
+      return false;
+    }
+    if (file.isClaimed()) {
+      throw new CellBTreeSingleValueV3Exception(
+          "B-tree file already has a first writer: " + physicalFileName(file.bucket()), this);
+    }
+    return true;
+  }
+
+  private void probeFirstWrite(BTreeFileStates.Claim claim) {
+    // Memory storage can reuse the blank frames that remain after a rollback.
+    if (!(writeCache instanceof DirectMemoryOnlyDiskCache)) {
+      if (claim.initializesData()) {
+        rejectCommittedFirstPage(fileId, false);
+      }
+      if (claim.initializesBucket()) {
+        rejectCommittedFirstPage(nullBucketFileId, true);
+      }
+    }
+  }
+
+  private void rejectCommittedFirstPage(long id, boolean bucket) {
+    // The atomic operation's extent can hide committed pages after a same-name re-add.
+    var page = readCache.silentLoadForRead(id, ENTRY_POINT_INDEX, writeCache, true);
+    if (page != null) {
+      readCache.releaseFromRead(page);
+      throw new CellBTreeSingleValueV3Exception(
+          "Uninitialised B-tree file already has a committed page: " + physicalFileName(bucket),
+          this);
+    }
+  }
+
+  private int putFirstDataEntry(AtomicOperation operation, BTreeFileStates.Claim claim,
+      K key, byte[] serializedKey, RID value, @Nullable IndexEngineValidator<K, RID> validator)
+      throws IOException {
+    try (claim) {
+      probeFirstWrite(claim);
+      if (validator != null) {
+        var result = validator.validate(key, null, value);
+        if (result == IndexEngineValidator.IGNORE) {
+          return -1;
+        }
+        value = (RID) result;
+      }
+      var serializedValue = serializeValue(value);
+      claim.register();
+      return insertFirstDataEntry(operation, serializedKey, serializedValue);
+    }
+  }
+
+  private int insertFirstDataEntry(AtomicOperation operation, byte[] serializedKey,
+      byte[] serializedValue) throws IOException {
+    try {
+      initializeDataFile(operation);
+      try (var root = loadPageForWrite(operation, fileId, ROOT_INDEX, true)) {
+        // The root is a new empty leaf. There is nothing to search or redistribute.
+        var bucket = new CellBTreeSingleValueBucketV3<K>(root);
+        if (!bucket.addLeafEntry(0, serializedKey, serializedValue)) {
+          throw new CellBTreeSingleValueV3Exception(
+              "First entry does not fit in the root of B-tree file: " + physicalFileName(false),
+              this);
+        }
+      }
+      updateSize(1, operation);
+      return 1;
+    } catch (Throwable failure) {
+      operation.rollbackInProgress();
+      throw failure;
+    }
+  }
+
+  private int putFirstNullEntry(AtomicOperation operation, BTreeFileStates.Claim claim,
+      RID value, @Nullable IndexEngineValidator<K, RID> validator) throws IOException {
+    try (claim) {
+      probeFirstWrite(claim);
+      // In a mixed pair the live bucket supplies the old value without taking a write overlay.
+      var oldValue = claim.initializesBucket() ? null : getNullKeyPinned(operation);
+      if (validator != null
+          && validator.validate(null, oldValue, value) == IndexEngineValidator.IGNORE) {
+        return -1;
+      }
+      claim.register();
+      try {
+        if (claim.initializesData()) {
+          initializeDataFile(operation);
+        }
+        if (claim.initializesBucket()) {
+          initializeNullBucketFile(operation);
+        }
+        try (var entry = loadPageForWrite(operation, nullBucketFileId, 0, true)) {
+          new CellBTreeSingleValueV3NullBucket(entry).setValue(value);
+        }
+        int sizeDiff = oldValue == null ? 1 : 0;
+        updateSize(sizeDiff, operation);
+        return sizeDiff;
+      } catch (Throwable failure) {
+        operation.rollbackInProgress();
+        throw failure;
+      }
+    }
   }
 
   @Override
@@ -874,8 +1263,8 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         operation -> {
           acquireExclusiveLock();
           try {
-            deleteFile(atomicOperation, fileId);
-            deleteFile(atomicOperation, nullBucketFileId);
+            deleteFile(atomicOperation, fileId, dataIdentity);
+            deleteFile(atomicOperation, nullBucketFileId, nullIdentity);
           } finally {
             releaseExclusiveLock();
           }
@@ -892,6 +1281,11 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   @Override
   public long getFileId() {
     return fileId;
+  }
+
+  @Override
+  protected boolean allowsPagelessOrphanCheck() {
+    return formatPolicy == FormatPolicy.LAZY_PAGES;
   }
 
   @Override
@@ -912,9 +1306,8 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
   @Override
   protected String getLogicalCountFieldName() {
-    // EP wrapper class CellBTreeSingleValueEntryPointV3 stores the highest occupied
-    // data-page index as pagesSize; init() seeds it at 1 (root + EP). See create()
-    // at lines 170-226.
+    // The entry point stores the highest occupied data-page index in pagesSize.
+    // initializeDataFile creates the root at index 1 and seeds pagesSize to 1.
     return "pagesSize";
   }
 
@@ -926,8 +1319,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
       final BinarySerializer<K> keySerializer, @Nonnull AtomicOperation atomicOperation) {
     acquireExclusiveLock();
     try {
-      fileId = openFile(atomicOperation, getFullName());
-      nullBucketFileId = openFile(atomicOperation, name + nullFileExtension);
+      fileId = openFile(atomicOperation, getFullName(), dataIdentity);
+      nullBucketFileId = openFile(atomicOperation, name + nullFileExtension, nullIdentity);
+      bindFileStates(atomicOperation);
 
       this.keySize = keySize;
       this.maxKeySize =
@@ -943,9 +1337,201 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     }
   }
 
+  private boolean checkCreationFiles(AtomicOperation operation) {
+    var data = writeCache.registeredFileId(physicalFileName(false));
+    var bucket = writeCache.registeredFileId(physicalFileName(true));
+    checkCreationId(operation, data, dataIdentity, false);
+    checkCreationId(operation, bucket, nullIdentity, true);
+    // A committed file deleted by this operation stays positively registered until apply.
+    boolean reuseData = data != null && data > 0;
+    boolean reuseBucket = bucket != null && bucket > 0;
+    if (reuseData != reuseBucket) {
+      throw rejectCreation(operation, reuseData, "Cannot create a mixed B-tree pair");
+    }
+    return !reuseData;
+  }
+
+  private void checkCreationId(AtomicOperation operation, @Nullable Integer registered,
+      @Nullable PageFileIdentity identity, boolean bucket) {
+    if (registered != null || identity != null) {
+      int internalId = identity == null ? Math.abs(registered) : identity.internalId();
+      long id = AbstractWriteCache.composeFileId(writeCache.getId(), internalId);
+      if (atomicOperationsManager.getBTreeFileStates().createdBy(operation, id)) {
+        throw rejectCreation(operation, bucket, "B-tree file already used by this operation");
+      }
+    }
+  }
+
+  private CellBTreeSingleValueV3Exception rejectCreation(AtomicOperation operation, boolean bucket,
+      String reason) {
+    // A caught rejection must not commit the earlier deletion or its pending page changes.
+    operation.rollbackInProgress();
+    return new CellBTreeSingleValueV3Exception(reason + ": " + physicalFileName(bucket), this);
+  }
+
+  private void bindFileStates(AtomicOperation operation) {
+    if (formatPolicy == FormatPolicy.LAZY_PAGES) {
+      fileStates = atomicOperationsManager.getBTreeFileStates()
+          .bind(operation, fileId, nullBucketFileId);
+      creatorHandle = fileStates.isCreationOwner(operation);
+    }
+  }
+
+  private boolean isUninitialised(AtomicOperation operation, boolean bucket) {
+    if (formatPolicy != FormatPolicy.LAZY_PAGES) {
+      return false;
+    }
+
+    var files = requireFileStates(bucket);
+    var file = files.file(bucket);
+    var snapshot = file.snapshot();
+    var state = file.state(snapshot);
+    if (state == null) {
+      return isEmptyWithoutSlot(operation, snapshot, file);
+    }
+    rejectInDoubt(state, file.bucket());
+    if (state == State.UNKNOWN) {
+      if (!operation.isActive() || operation.hasChangesForPage(file.id(), ENTRY_POINT_INDEX)) {
+        return false;
+      }
+      acquireSharedLock();
+      try {
+        synchronized (file.pair()) {
+          snapshot = file.snapshot();
+          state = file.state(snapshot);
+          if (state == null) {
+            return isEmptyWithoutSlot(operation, snapshot, file);
+          }
+          rejectInDoubt(state, file.bucket());
+          if (state == State.UNKNOWN) {
+            state = discoverFileState(file);
+            file.remember(state);
+          }
+          return state == State.UNINITIALISED;
+        }
+      } finally {
+        releaseSharedLock();
+      }
+    }
+    return state == State.UNINITIALISED && operation.isActive()
+        && !operation.hasChangesForPage(file.id(), 0);
+  }
+
+  private BTreeFileStates.Binding requireFileStates(boolean bucket) {
+    var files = fileStates;
+    if (files == null) {
+      throw unavailableFile(bucket);
+    }
+    return files;
+  }
+
+  private boolean isEmptyWithoutSlot(AtomicOperation operation, Snapshot snapshot,
+      BTreeFileStates.File file) {
+    if (creatorHandle) {
+      if (snapshot.isCreationRolledBack()) {
+        return true;
+      }
+      if (snapshot.isCreating() && fileStates.isCreationOwner(operation) && operation.isActive()) {
+        return !operation.hasChangesForPage(file.id(), ENTRY_POINT_INDEX);
+      }
+    }
+    throw unavailableFile(file.bucket());
+  }
+
+  private CellBTreeSingleValueV3Exception unavailableFile(boolean bucket) {
+    return new CellBTreeSingleValueV3Exception(
+        "B-tree file has no usable state: " + physicalFileName(bucket), this);
+  }
+
+  private void rejectInDoubt(@Nullable State state, boolean bucket) {
+    if (state == State.IN_DOUBT) {
+      throw new CellBTreeSingleValueV3Exception(
+          "B-tree file is in doubt: " + physicalFileName(bucket), this);
+    }
+  }
+
+  private String physicalFileName(boolean bucket) {
+    if (!bucket) {
+      return dataIdentity == null ? getFullName() : PageFileNames.layout28(dataIdentity);
+    }
+    return nullIdentity == null ? getName() + nullFileExtension
+        : PageFileNames.layout28(nullIdentity);
+  }
+
+  /**
+   * Classifies the data file under the disk lifecycle lock before any engine count read.
+   * Removes all pages only if page 0 is present and its pagesSize field is zero.
+   */
+  public void checkDataFileAtOpen(AtomicOperation operation, String indexName) {
+    if (formatPolicy != FormatPolicy.LAZY_PAGES) {
+      return;
+    }
+
+    var file = requireFileStates(false).file(false);
+    var observed = physicalSize(operation, fileId, PhysicalReadIntent.DEFENSIVE_PRESENCE) == 0
+        ? null : readFileState(file);
+    // A verified read can report damage and return a page. Stop if storage latched the error.
+    storage.checkErrorState();
+    if (observed == State.UNINITIALISED) {
+      // readFileState has released both the lock and pin before the cache purges the file.
+      var fileName = writeCache.nativeFileNameById(fileId);
+      try {
+        readCache.shrinkFile(fileId, 0, writeCache);
+      } catch (IOException | RuntimeException cause) {
+        var failure = new StorageException(storage.getName(),
+            "The check could not complete page removal for file '" + fileName
+                + "' of index '" + indexName + "'.");
+        failure.initCause(cause);
+        throw failure;
+      }
+      rememberOpenState(file, State.UNINITIALISED);
+      LogManager.instance().warn(this, storage.getName(),
+          "Removed all pages from file '%s' of index '%s'."
+              + " No entries remain in this file. Other files of the index can still hold entries."
+              + " If the index held entries before this check, rebuild the index"
+              + " before the next incremental backup.",
+          fileName, indexName);
+    } else {
+      rememberOpenState(file, observed == null ? State.UNINITIALISED : observed);
+    }
+  }
+
+  private static void rememberOpenState(BTreeFileStates.File file, State state) {
+    synchronized (file.pair()) {
+      file.remember(state);
+    }
+  }
+
+  private State discoverFileState(BTreeFileStates.File file) {
+    var state = readFileState(file);
+    return state == null ? State.UNINITIALISED : state;
+  }
+
+  @Nullable private State readFileState(BTreeFileStates.File file) {
+    var page = readCache.silentLoadForRead(file.id(), ENTRY_POINT_INDEX, writeCache, true);
+    if (page == null) {
+      return null;
+    }
+
+    try {
+      var stamp = page.acquireSharedLock();
+      try {
+        return file.bucket() || new CellBTreeSingleValueEntryPointV3<K>(page).getPagesSize() != 0
+            ? State.INITIALISED : State.UNINITIALISED;
+      } finally {
+        page.releaseSharedLock(stamp);
+      }
+    } finally {
+      readCache.releaseFromRead(page);
+    }
+  }
+
   @Override
   public long size(@Nonnull AtomicOperation atomicOperation) {
     try {
+      if (isUninitialised(atomicOperation, false)) {
+        return 0;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> {
@@ -974,6 +1560,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   @Override
   public long getApproximateEntriesCount(@Nonnull AtomicOperation atomicOperation) {
     try {
+      if (isUninitialised(atomicOperation, false)) {
+        return 0;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> {
@@ -1009,6 +1598,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     executeInsideComponentOperation(
         atomicOperation,
         operation -> {
+          if (skipApproximateCountWrite(operation, count)) {
+            return;
+          }
           try (final var entryPointCacheEntry =
               loadPageForWrite(
                   atomicOperation, fileId, ENTRY_POINT_INDEX, true)) {
@@ -1025,6 +1617,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     executeInsideComponentOperation(
         atomicOperation,
         operation -> {
+          if (skipApproximateCountWrite(operation, delta)) {
+            return;
+          }
           try (final var entryPointCacheEntry =
               loadPageForWrite(
                   atomicOperation, fileId, ENTRY_POINT_INDEX, true)) {
@@ -1038,6 +1633,29 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
             entryPoint.setApproximateEntriesCount(updated);
           }
         });
+  }
+
+  private boolean skipApproximateCountWrite(AtomicOperation operation, long value) {
+    if (!isUninitialised(operation, false)) {
+      return false;
+    }
+    if (value != 0) {
+      throw new CellBTreeSingleValueV3Exception(
+          "Cannot write approximate entry count value " + value
+              + " to uninitialised B-tree " + getName() + ".",
+          this);
+    }
+    return true;
+  }
+
+  /**
+   * Enables the compact-RID growth allowance for one variable-length user key.
+   * Non-unique engines call this on creation and load, before publishing the tree.
+   */
+  public void configureKeySizeMargin(PropertyTypeInternal[] userKeyTypes) {
+    keySizeMargin = userKeyTypes != null && userKeyTypes.length == 1
+        && (userKeyTypes[0] == PropertyTypeInternal.STRING
+            || userKeyTypes[0] == PropertyTypeInternal.BINARY) ? Long.BYTES : 0;
   }
 
   @Override
@@ -1087,7 +1705,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
               return removedValue;
             } else {
-              return removeNullBucket(atomicOperation);
+              return removeNullKey(atomicOperation);
             }
           } finally {
             releaseExclusiveLock();
@@ -1429,7 +2047,11 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   }
 
   void assertFreePages(AtomicOperation atomicOperation) {
+    assert atomicOperation != null;
     try {
+      if (isUninitialised(atomicOperation, false)) {
+        return;
+      }
       executeOptimisticStorageRead(
           atomicOperation,
           () -> doAssertFreePages(atomicOperation),
@@ -1516,23 +2138,90 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     }
   }
 
-  private RID removeNullBucket(final AtomicOperation atomicOperation) throws IOException {
-    RID removedValue;
+  private RID removeNullKey(AtomicOperation operation) throws IOException {
+    if (formatPolicy != FormatPolicy.LAZY_PAGES) {
+      var removedValue = removeNullBucket(operation, null);
+      if (removedValue != null) {
+        updateSize(-1, operation);
+      }
+      return removedValue;
+    }
+
+    var files = requireFileStates(true);
+    var snapshot = files.snapshot();
+    var data = snapshot.state(files.data());
+    var bucket = snapshot.state(files.nullBucket());
+    rejectInDoubt(data, false);
+    rejectInDoubt(bucket, true);
+    boolean coldBucket = bucket == State.UNKNOWN;
+    if (coldBucket) {
+      synchronized (files.nullBucket().pair()) {
+        var current = files.snapshot();
+        bucket = current.state(files.nullBucket());
+        rejectInDoubt(bucket, true);
+        if (isEmptyForNullRemoval(operation, current, files.nullBucket(), bucket)) {
+          return null;
+        }
+      }
+    } else if (isEmptyForNullRemoval(operation, snapshot, files.nullBucket(), bucket)) {
+      return null;
+    }
+
+    var removedValue = removeNullBucket(operation, data == null ? snapshot : null);
+    if (removedValue == null) {
+      return null;
+    }
+    // The caller holds the component and tree locks. Resolve cold data only after the
+    // bucket page has been released so the pair monitor never nests inside its page lock.
+    boolean emptyData;
+    if (coldBucket || data == State.UNKNOWN) {
+      synchronized (files.data().pair()) {
+        snapshot = files.snapshot();
+        data = snapshot.state(files.data());
+        rejectInDoubt(data, false);
+        emptyData = isEmptyForNullRemoval(operation, snapshot, files.data(), data);
+      }
+    } else {
+      emptyData = isEmptyForNullRemoval(operation, snapshot, files.data(), data);
+    }
+    if (!emptyData) {
+      updateSize(-1, operation);
+    }
+    return removedValue;
+  }
+
+  private boolean isEmptyForNullRemoval(AtomicOperation operation, Snapshot snapshot,
+      BTreeFileStates.File file, @Nullable State state) {
+    if (state == null) {
+      return isEmptyWithoutSlot(operation, snapshot, file);
+    }
+    if ((state != State.UNKNOWN && state != State.UNINITIALISED) || !operation.isActive()
+        || operation.hasChangesForPage(file.id(), ENTRY_POINT_INDEX)) {
+      return false;
+    }
+    if (state == State.UNKNOWN) {
+      state = discoverFileState(file);
+      file.remember(state);
+    }
+    return state == State.UNINITIALISED;
+  }
+
+  private RID removeNullBucket(AtomicOperation atomicOperation, @Nullable Snapshot missingData)
+      throws IOException {
     try (final var nullCacheEntry =
         loadPageForWrite(atomicOperation, nullBucketFileId, 0, true)) {
       final var nullBucket =
           new CellBTreeSingleValueV3NullBucket(nullCacheEntry);
-      removedValue = nullBucket.getValue();
-
+      var removedValue = nullBucket.getValue();
       if (removedValue != null) {
+        // A nonempty bucket can require a size update in the data file.
+        if (missingData != null) {
+          isEmptyWithoutSlot(atomicOperation, missingData, fileStates.data());
+        }
         nullBucket.removeValue();
       }
+      return removedValue;
     }
-
-    if (removedValue != null) {
-      updateSize(-1, atomicOperation);
-    }
-    return removedValue;
   }
 
   @Override
@@ -1593,7 +2282,11 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
   @Override
   @Nullable public K firstKey(@Nonnull AtomicOperation atomicOperation) {
+    assert atomicOperation != null;
     try {
+      if (isUninitialised(atomicOperation, false)) {
+        return null;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> doFirstKey(atomicOperation),
@@ -1603,6 +2296,28 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
           new CellBTreeSingleValueV3Exception(
               "Error during finding first key in sbtree [" + getName() + "]", this),
           e, storage.getName());
+    }
+  }
+
+  /**
+   * Probes the first key for a statistics build. Run the guard even if the tree is empty.
+   */
+  @Nullable public K firstKeyForHistogram(
+      @Nonnull AtomicOperation atomicOperation, Runnable readGuard) {
+    acquireSharedLock();
+    try {
+      readGuard.run();
+      if (isUninitialised(atomicOperation, false)) {
+        return null;
+      }
+      return doFirstKey(atomicOperation);
+    } catch (final IOException e) {
+      throw BaseException.wrapException(
+          new CellBTreeSingleValueV3Exception(
+              "Error during finding first key in sbtree [" + getName() + "]", this),
+          e, storage.getName());
+    } finally {
+      releaseSharedLock();
     }
   }
 
@@ -1625,7 +2340,11 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
   @Override
   @Nullable public K lastKey(@Nonnull AtomicOperation atomicOperation) {
+    assert atomicOperation != null;
     try {
+      if (isUninitialised(atomicOperation, false)) {
+        return null;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> doLastKey(atomicOperation),
@@ -1807,13 +2526,53 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         atomicOperation);
   }
 
+  @Override
+  public Stream<RawPair<K, RID>> iterateEntriesMajorLocked(
+      K key, boolean inclusive, boolean ascSortOrder, AtomicOperation op) {
+    if (!ascSortOrder) {
+      return StreamSupport.stream(iterateEntriesMajorDesc(key, inclusive, op, true), false);
+    }
+    return iterateEntriesMajorAscLocked(key, inclusive, op, SPLITERATOR_CACHE_SIZE);
+  }
+
+  @Override
+  public Stream<RawPair<K, RID>> iterateEntriesMajorLockedForHistogram(
+      K key, boolean inclusive, AtomicOperation op) {
+    return iterateEntriesMajorAscLocked(key, inclusive, op, HISTOGRAM_REFILL_ENTRY_LIMIT);
+  }
+
+  private Stream<RawPair<K, RID>> iterateEntriesMajorAscLocked(
+      K key, boolean inclusive, AtomicOperation op, int refillEntryLimit) {
+    key = keySerializer.preprocess(serializerFactory, key, (Object[]) keyTypes);
+    return StreamSupport.stream(new SpliteratorForward<>(this,
+        enhanceCompositeKeyMajorAsc(key, inclusive), null, inclusive, false, op, true,
+        refillEntryLimit), false);
+  }
+
+  /**
+   * Creates a forward cursor for a statistics build. The guard runs under the shared lock at
+   * the first fetch and every refill, but not while the cursor returns buffered entries.
+   */
+  public Stream<RawPair<K, RID>> iterateEntriesMajorForHistogram(
+      K key, boolean inclusive, @Nonnull AtomicOperation atomicOperation, Runnable readGuard) {
+    key = keySerializer.preprocess(serializerFactory, key, (Object[]) keyTypes);
+    key = enhanceCompositeKeyMajorAsc(key, inclusive);
+    return StreamSupport.stream(
+        new SpliteratorForward.Guarded<>(this, key, inclusive, atomicOperation, readGuard), false);
+  }
+
   private Spliterator<RawPair<K, RID>> iterateEntriesMajorDesc(K key, final boolean inclusive,
       AtomicOperation atomicOperation) {
+    return iterateEntriesMajorDesc(key, inclusive, atomicOperation, false);
+  }
+
+  private Spliterator<RawPair<K, RID>> iterateEntriesMajorDesc(K key, boolean inclusive,
+      AtomicOperation atomicOperation, boolean lockedScan) {
     key = keySerializer.preprocess(serializerFactory, key, (Object[]) keyTypes);
     key = enhanceCompositeKeyMajorDesc(key, inclusive);
 
     return new SpliteratorBackward<>(this, key, null, inclusive, false,
-        atomicOperation);
+        atomicOperation, lockedScan);
   }
 
   private K enhanceCompositeKeyMajorAsc(K key, final boolean inclusive) {
@@ -2331,9 +3090,13 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   private Optional<RemoveSearchResult> findBucketForRemove(
       final K key, final AtomicOperation atomicOperation) throws IOException {
 
-    final var path = new ArrayList<RemovalPathItem>(8);
     final var serializedKey =
         keySerializer.serializeNativeAsWhole(serializerFactory, key, (Object[]) keyTypes);
+    if (isUninitialised(atomicOperation, false)) {
+      return Optional.empty();
+    }
+
+    final var path = new ArrayList<RemovalPathItem>(8);
 
     var pageIndex = ROOT_INDEX;
 
@@ -2563,20 +3326,18 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     LOWEST_BOUNDARY
   }
 
-  public void fetchBackwardNextCachePortion(SpliteratorBackward<K> iter,
-      @Nonnull AtomicOperation atomicOperation) {
-    final K lastKey;
-    if (iter.getDataCache().isEmpty()) {
-      lastKey = null;
-    } else {
-      lastKey = iter.getDataCache().getLast().first();
+  void fetchBackwardNextCachePortion(SpliteratorBackward<K> iter,
+      AtomicOperation atomicOperation, boolean lockedScan) {
+    var outcome = tryCachePortion(iter, atomicOperation, lockedScan);
+    RefillOutcomeCounters.record(outcome);
+    if (outcome == Outcome.SUCCESS) {
+      return;
     }
-
     iter.getDataCache().clear();
     iter.setCacheIterator(Collections.emptyIterator());
 
     try {
-      fetchBackwardCachePortionInner(iter, atomicOperation, lastKey);
+      fetchBackwardCachePortionInner(iter, atomicOperation);
     } catch (final IOException e) {
       throw BaseException.wrapException(
           new CellBTreeSingleValueV3Exception("Error during entity iteration", this), e,
@@ -2585,267 +3346,557 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   }
 
   private void fetchBackwardCachePortionInner(SpliteratorBackward<K> iter,
-      AtomicOperation atomicOperation, K lastKey) throws IOException {
-    // Cursor fetch methods mutate spliterator state and have no optimistic variant,
-    // so we acquire the shared lock directly rather than using
-    // executeOptimisticStorageRead (which could retry with corrupted state).
+      AtomicOperation atomicOperation) throws IOException {
     acquireSharedLock();
     try {
-      doFetchBackwardCachePortion(iter, atomicOperation, lastKey);
+      doFetchBackwardCachePortion(iter, atomicOperation);
     } finally {
       releaseSharedLock();
     }
   }
 
   private void doFetchBackwardCachePortion(SpliteratorBackward<K> iter,
-      AtomicOperation atomicOperation, K lastKey) throws IOException {
-    if (iter.getPageIndex() > -1) {
-      if (readKeysFromBucketsBackward(atomicOperation, iter)) {
-        return;
+      AtomicOperation atomicOperation) throws IOException {
+    if (isUninitialised(atomicOperation, false)) {
+      return;
+    }
+    var continuation = iter.getContinuation();
+    if (continuation != null && readKeysFromBucketsBackward(atomicOperation, iter,
+        continuation.pageIndex(), continuation.itemIndex(), continuation.key())) {
+      return;
+    }
+    if (continuation == null && iter.getToKey() == null) {
+      var start = lastItem(atomicOperation);
+      if (start.isPresent()) {
+        var position = start.get();
+        readKeysFromBucketsBackward(atomicOperation, iter, (int) position.getPageIndex(),
+            position.getItemIndex(), null);
       }
+      return;
     }
 
-    if (iter.getDataCache().isEmpty()) {
-      if (lastKey == null) {
-        if (iter.getToKey() != null) {
-          final var searchResult = findBucket(iter.getToKey(), atomicOperation);
-          iter.setPageIndex((int) searchResult.getPageIndex());
-
-          if (searchResult.getItemIndex() >= 0) {
-            if (iter.isToKeyInclusive()) {
-              iter.setItemIndex(searchResult.getItemIndex());
-            } else {
-              iter.setItemIndex(searchResult.getItemIndex() - 1);
-            }
-          } else {
-            iter.setItemIndex(-searchResult.getItemIndex() - 2);
-          }
-        } else {
-          final var bucketSearchResult = lastItem(atomicOperation);
-          if (bucketSearchResult.isPresent()) {
-            final var searchResult = bucketSearchResult.get();
-            iter.setPageIndex((int) searchResult.getPageIndex());
-            iter.setItemIndex(searchResult.getItemIndex());
-          } else {
-            return;
-          }
-        }
-
-      } else {
-        final var bucketSearchResult = findBucket(lastKey, atomicOperation);
-
-        iter.setPageIndex((int) bucketSearchResult.getPageIndex());
-        if (bucketSearchResult.getItemIndex() >= 0) {
-          iter.setItemIndex(bucketSearchResult.getItemIndex() - 1);
-        } else {
-          iter.setItemIndex(-bucketSearchResult.getItemIndex() - 2);
-        }
-      }
-      iter.setLastLSN(null);
-      readKeysFromBucketsBackward(atomicOperation, iter);
-    }
+    var key = continuation == null ? iter.getToKey()
+        : keySerializer.deserializeNativeObject(serializerFactory, continuation.key(), 0);
+    var position = findBucket(key, atomicOperation);
+    int slot = backwardStartSlot(position.getItemIndex(),
+        continuation == null && iter.isToKeyInclusive());
+    readKeysFromBucketsBackward(atomicOperation, iter, (int) position.getPageIndex(), slot, null);
   }
 
   void fetchNextForwardCachePortion(SpliteratorForward<K> iter,
-      @Nonnull AtomicOperation atomicOperation) {
-    final K lastKey;
-    if (!iter.getDataCache().isEmpty()) {
-      lastKey = iter.getDataCache().getLast().first();
-    } else {
-      lastKey = null;
+      AtomicOperation atomicOperation, boolean lockedScan) {
+    var outcome = tryCachePortion(iter, atomicOperation, lockedScan);
+    RefillOutcomeCounters.record(outcome);
+    if (outcome == Outcome.SUCCESS) {
+      return;
     }
-
-    iter.getDataCache().clear();
-    iter.setCacheIterator(Collections.emptyIterator());
-
+    prepareForwardCacheFetch(iter);
     try {
-      fetchForwardCachePortionInner(iter, atomicOperation, lastKey);
+      fetchForwardCachePortionInner(iter, atomicOperation);
     } catch (final IOException e) {
-      throw BaseException.wrapException(
-          new CellBTreeSingleValueV3Exception(
-              "Error during entity iteration", BTree.this),
-          e, storage.getName());
+      throw forwardFetchError(e);
     }
   }
 
-  private void fetchForwardCachePortionInner(SpliteratorForward<K> iter,
-      AtomicOperation atomicOperation, K lastKey) throws IOException {
-    // Cursor fetch methods mutate spliterator state and have no optimistic variant,
-    // so we acquire the shared lock directly rather than using
-    // executeOptimisticStorageRead (which could retry with corrupted state).
+  private Outcome tryCachePortion(RefillCursor<K> iter, AtomicOperation op,
+      boolean lockedScan) {
+    if (lockedScan || lockedRefills) {
+      return Outcome.LOCKED_SCAN_POLICY;
+    }
+    if (!op.isActive()) {
+      return Outcome.LOCKED_NO_ACTIVE_OPERATION;
+    }
+    if (!readCache.supportsOptimisticReads()) {
+      return Outcome.LOCKED_UNSUPPORTED_CACHE;
+    }
+    var scope = op.getOptimisticReadScope();
+    if (scope.isAttemptActive()) {
+      return Outcome.LOCKED_NESTED_ATTEMPT;
+    }
+    long id = fileId;
+    if (id == 0 || op.hasFileLifecycleChange(id)) {
+      return Outcome.LOCKED_FILE_NOT_READY;
+    }
+    if (isExclusiveOwner()) {
+      return Outcome.LOCKED_EXCLUSIVE_TREE_LOCK;
+    }
+
+    var binding = fileStates;
+    BTreeFileStates.File file = null;
+    Snapshot before = null;
+    if (formatPolicy == FormatPolicy.LAZY_PAGES) {
+      if (binding == null) {
+        return Outcome.LOCKED_FILE_NOT_READY;
+      }
+      file = binding.data();
+      before = file.snapshot();
+      if (file.id() != id || file.state(before) != State.INITIALISED) {
+        return Outcome.LOCKED_FILE_NOT_READY;
+      }
+    }
+
+    scope.beginAttempt(getApplyPhaseEpoch());
+    CursorContinuation next;
+    try {
+      next = iter.scanOptimistic(this, op, scope, id);
+      scope.validateOrThrow();
+      // Binding checks do not cover the apply-to-publication interval in YTDB-1915.
+      if (file != null && (binding != fileStates || before != file.snapshot())) {
+        return Outcome.FALLBACK_VALIDATION;
+      }
+      recordOptimisticAccesses(scope);
+    } catch (RefillRejected rejected) {
+      return rejected.outcome;
+    } catch (RuntimeException | AssertionError rejected) {
+      // Replay on the locked path to report errors from the actual operation view.
+      return Outcome.FALLBACK_VALIDATION;
+    } finally {
+      scope.endAttempt();
+    }
+
+    iter.publishStagedBatch(next);
+    return Outcome.SUCCESS;
+  }
+
+  private static final class RefillRejected extends RuntimeException {
+
+    private static final RefillRejected LOCAL_CHANGES =
+        new RefillRejected(Outcome.FALLBACK_LOCAL_CHANGES);
+    private static final RefillRejected READ_LIMIT =
+        new RefillRejected(Outcome.FALLBACK_PAGE_READ_LIMIT);
+
+    private final Outcome outcome;
+
+    private RefillRejected(Outcome outcome) {
+      super(null, null, false, false);
+      this.outcome = outcome;
+    }
+  }
+
+  CursorContinuation scanForwardOptimistic(SpliteratorForward<K> iter, AtomicOperation op,
+      OptimisticReadScope scope, long id) {
+    var page = iter.stagingPage();
+    var batch = iter.stageBatch();
+    var previous = iter.getContinuation();
+    var next = previous;
+    long pageIndex = previous == null ? ROOT_INDEX : previous.pageIndex();
+    boolean checkingHint = previous != null;
+    boolean seeking = true;
+    K seekKey = iter.getFromKey();
+    int depth = 0;
+    for (;;) {
+      // Only keyed root descent counts toward the same depth limit as findBucket.
+      if (!checkingHint && seeking && seekKey != null && ++depth > MAX_PATH_LENGTH) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+      var source = readRefillPage(op, scope, id, pageIndex);
+      page.readHeader(source, scope, true);
+
+      int slot = 0;
+      if (checkingHint) {
+        checkingHint = false;
+        if (!matchesRefillHint(page, source, scope, previous, -1)) {
+          seekKey = keySerializer.deserializeNativeObject(serializerFactory, previous.key(), 0);
+          pageIndex = ROOT_INDEX;
+          continue;
+        }
+        slot = previous.itemIndex();
+        seeking = false;
+      } else if (seeking) {
+        int found = seekKey == null ? -1 : findRefillSlot(page, source, scope, seekKey);
+        int insertion = forwardStartSlot(found, true);
+        if (!page.leaf) {
+          boolean right = found >= 0 || insertion == page.size;
+          pageIndex = page.child(source, scope, Math.min(insertion, page.size - 1), right);
+          continue;
+        }
+        slot = forwardStartSlot(found, previous == null && iter.isFromKeyInclusive());
+        seeking = false;
+      } else if (!page.leaf) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+
+      int firstSlot = slot;
+      boolean reachedBound = false;
+      for (; slot < page.size && batch.size() < SPLITERATOR_CACHE_SIZE; slot++) {
+        page.readKey(source, scope, slot, keySerializer, serializerFactory);
+        var key = page.key(keySerializer, serializerFactory);
+        if (pastForwardBound(iter, key)) {
+          reachedBound = true;
+          break;
+        }
+        batch.add(new RawPair<>(key, page.value()));
+      }
+      if (slot != firstSlot) {
+        // The bound probe overwrites the scratch holding the last accepted key.
+        if (reachedBound) {
+          page.readKey(source, scope, slot - 1, keySerializer, serializerFactory);
+        }
+        next = new CursorContinuation((int) pageIndex, slot, page.anchor());
+      }
+      if (reachedBound || batch.size() >= SPLITERATOR_CACHE_SIZE) {
+        return next;
+      }
+      pageIndex = page.sibling();
+      if (pageIndex == -1) {
+        return next;
+      }
+    }
+  }
+
+  CursorContinuation scanBackwardOptimistic(SpliteratorBackward<K> iter, AtomicOperation op,
+      OptimisticReadScope scope, long id) {
+    var page = iter.stagingPage();
+    var batch = iter.stageBatch();
+    var previous = iter.getContinuation();
+    var next = previous;
+    long pageIndex = previous == null ? ROOT_INDEX : previous.pageIndex();
+    boolean checkingHint = previous != null;
+    boolean seeking = true;
+    K seekKey = iter.getToKey();
+    int depth = 0;
+    for (;;) {
+      if (!checkingHint && seeking && seekKey != null && ++depth > MAX_PATH_LENGTH) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+      var source = readRefillPage(op, scope, id, pageIndex);
+      page.readHeader(source, scope, false);
+      int slot = page.size - 1;
+      if (checkingHint) {
+        checkingHint = false;
+        if (!matchesRefillHint(page, source, scope, previous, 1)) {
+          seekKey = keySerializer.deserializeNativeObject(serializerFactory, previous.key(), 0);
+          pageIndex = ROOT_INDEX;
+          continue;
+        }
+        slot = previous.itemIndex();
+        seeking = false;
+      } else if (seeking) {
+        if (!page.leaf) {
+          if (seekKey == null) {
+            pageIndex = page.child(source, scope, page.size - 1, true);
+          } else {
+            int found = findRefillSlot(page, source, scope, seekKey);
+            int insertion = found < 0 ? -found - 1 : found;
+            boolean right = found >= 0 || insertion == page.size;
+            pageIndex = page.child(source, scope, Math.min(insertion, page.size - 1), right);
+          }
+          continue;
+        }
+        if (seekKey != null) {
+          int found = findRefillSlot(page, source, scope, seekKey);
+          slot = backwardStartSlot(found, previous == null && iter.isToKeyInclusive());
+        }
+        seeking = false;
+      } else if (!page.leaf) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+
+      int firstSlot = slot;
+      boolean reachedBound = false;
+      for (; slot >= 0 && batch.size() < SPLITERATOR_CACHE_SIZE; slot--) {
+        page.readKey(source, scope, slot, keySerializer, serializerFactory);
+        var key = page.key(keySerializer, serializerFactory);
+        if (pastBackwardBound(iter, key)) {
+          reachedBound = true;
+          break;
+        }
+        batch.add(new RawPair<>(key, page.value()));
+      }
+      if (slot != firstSlot) {
+        if (reachedBound) {
+          // The bound probe overwrote the scratch holding the last accepted key.
+          page.readKey(source, scope, slot + 1, keySerializer, serializerFactory);
+        }
+        next = new CursorContinuation((int) pageIndex, slot, page.anchor());
+      }
+      if (reachedBound || batch.size() >= SPLITERATOR_CACHE_SIZE) {
+        return next;
+      }
+      // Keep the right page in the read set. A split on the left can change this link.
+      // Follow the link even when the rightmost leaf is empty.
+      pageIndex = page.sibling();
+      if (pageIndex == -1) {
+        return next;
+      }
+    }
+  }
+
+  private ByteBuffer readRefillPage(AtomicOperation op, OptimisticReadScope scope,
+      long id, long pageIndex) {
+    if (scope.count() == REFILL_PAGE_LIMIT) {
+      throw RefillRejected.READ_LIMIT;
+    }
+    if (pageIndex < ROOT_INDEX || pageIndex > Integer.MAX_VALUE) {
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+    if (op.hasChangesForPage(id, pageIndex)) {
+      throw RefillRejected.LOCAL_CHANGES;
+    }
+    return recordOptimisticPage(scope, id, pageIndex);
+  }
+
+  private boolean matchesRefillHint(CellBTreeSingleValueBucketV3.CursorPage page,
+      ByteBuffer source, OptimisticReadScope scope, CursorContinuation previous, int anchorOffset) {
+    int anchorSlot = previous.itemIndex() + anchorOffset;
+    if (!page.leaf || anchorSlot < 0 || anchorSlot >= page.size) {
+      return false;
+    }
+    page.readKey(source, scope, anchorSlot, keySerializer, serializerFactory);
+    return page.matches(previous.key());
+  }
+
+  private int findRefillSlot(CellBTreeSingleValueBucketV3.CursorPage page,
+      ByteBuffer source, OptimisticReadScope scope, K seekKey) {
+    int low = 0;
+    int high = page.size - 1;
+    while (low <= high) {
+      int mid = (low + high) >>> 1;
+      page.readKey(source, scope, mid, keySerializer, serializerFactory);
+      var key = page.key(keySerializer, serializerFactory);
+      int cmp = comparator.compare(key, seekKey);
+      if (cmp < 0) {
+        low = mid + 1;
+      } else if (cmp > 0) {
+        high = mid - 1;
+      } else {
+        return mid;
+      }
+    }
+    return -low - 1;
+  }
+
+  private static int forwardStartSlot(int found, boolean inclusive) {
+    return found < 0 ? -found - 1 : inclusive ? found : found + 1;
+  }
+
+  private static int backwardStartSlot(int found, boolean inclusive) {
+    return found < 0 ? -found - 2 : inclusive ? found : found - 1;
+  }
+
+  private boolean pastBackwardBound(SpliteratorBackward<K> iter, K key) {
+    if (iter.getFromKey() == null) {
+      return false;
+    }
+    int cmp = comparator.compare(key, iter.getFromKey());
+    return iter.isFromKeyInclusive() ? cmp < 0 : cmp <= 0;
+  }
+
+  private boolean pastForwardBound(SpliteratorForward<K> iter, K key) {
+    if (iter.getToKey() == null) {
+      return false;
+    }
+    int cmp = comparator.compare(key, iter.getToKey());
+    return iter.isToKeyInclusive() ? cmp > 0 : cmp >= 0;
+  }
+
+  void fetchNextForwardCachePortionForHistogram(SpliteratorForward<K> iter,
+      AtomicOperation atomicOperation, Runnable readGuard) {
+    RefillOutcomeCounters.record(Outcome.LOCKED_SCAN_POLICY);
     acquireSharedLock();
     try {
-      doFetchForwardCachePortion(iter, atomicOperation, lastKey);
+      readGuard.run();
+      prepareForwardCacheFetch(iter);
+      doFetchForwardCachePortion(iter, atomicOperation);
+    } catch (final IOException e) {
+      throw forwardFetchError(e);
+    } finally {
+      releaseSharedLock();
+    }
+  }
+
+  private void prepareForwardCacheFetch(SpliteratorForward<K> iter) {
+    iter.getDataCache().clear();
+    iter.setCacheIterator(Collections.emptyIterator());
+  }
+
+  private RuntimeException forwardFetchError(IOException e) {
+    return BaseException.wrapException(
+        new CellBTreeSingleValueV3Exception(
+            "Error during entity iteration", BTree.this),
+        e, storage.getName());
+  }
+
+  private void fetchForwardCachePortionInner(SpliteratorForward<K> iter,
+      AtomicOperation atomicOperation) throws IOException {
+    acquireSharedLock();
+    try {
+      doFetchForwardCachePortion(iter, atomicOperation);
     } finally {
       releaseSharedLock();
     }
   }
 
   private void doFetchForwardCachePortion(SpliteratorForward<K> iter,
-      AtomicOperation atomicOperation, K lastKey) throws IOException {
-    if (iter.getPageIndex() > -1) {
-      if (readKeysFromBucketsForward(atomicOperation, iter)) {
-        return;
+      AtomicOperation atomicOperation) throws IOException {
+    if (isUninitialised(atomicOperation, false)) {
+      return;
+    }
+    var continuation = iter.getContinuation();
+    if (continuation != null && readKeysFromBucketsForward(atomicOperation, iter,
+        continuation.pageIndex(), continuation.itemIndex(), continuation.key())) {
+      return;
+    }
+    if (continuation == null && iter.getFromKey() == null) {
+      var start = firstItem(atomicOperation);
+      if (start.isPresent()) {
+        var position = start.get();
+        readKeysFromBucketsForward(atomicOperation, iter, (int) position.getPageIndex(),
+            position.getItemIndex(), null);
       }
+      return;
     }
 
-    if (iter.getDataCache().isEmpty()) {
-      if (lastKey == null) {
-        if (iter.getFromKey() != null) {
-          final var searchResult =
-              findBucket(iter.getFromKey(), atomicOperation);
-          iter.setPageIndex((int) searchResult.getPageIndex());
+    var key = continuation == null ? iter.getFromKey()
+        : keySerializer.deserializeNativeObject(serializerFactory, continuation.key(), 0);
+    var position = findBucket(key, atomicOperation);
+    int itemIndex = forwardStartSlot(position.getItemIndex(),
+        continuation == null && iter.isFromKeyInclusive());
+    readKeysFromBucketsForward(atomicOperation, iter, (int) position.getPageIndex(), itemIndex,
+        null);
+  }
 
-          if (searchResult.getItemIndex() >= 0) {
-            if (iter.isFromKeyInclusive()) {
-              iter.setItemIndex(searchResult.getItemIndex());
-            } else {
-              iter.setItemIndex(searchResult.getItemIndex() + 1);
-            }
-          } else {
-            iter.setItemIndex(-searchResult.getItemIndex() - 1);
-          }
-        } else {
-          final var bucketSearchResult = firstItem(atomicOperation);
-          if (bucketSearchResult.isPresent()) {
-            final var searchResult = bucketSearchResult.get();
-            iter.setPageIndex((int) searchResult.getPageIndex());
-            iter.setItemIndex(searchResult.getItemIndex());
-          } else {
-            return;
-          }
-        }
+  abstract static class RefillCursor<K> {
 
+    @Nullable CursorContinuation continuation;
+    List<RawPair<K, RID>> dataCache = new ArrayList<>();
+    private List<RawPair<K, RID>> stagedBatch;
+    private CellBTreeSingleValueBucketV3.CursorPage stagingPage;
+
+    abstract CursorContinuation scanOptimistic(BTree<K> tree, AtomicOperation op,
+        OptimisticReadScope scope, long id);
+
+    List<RawPair<K, RID>> stageBatch() {
+      if (stagedBatch == null) {
+        stagedBatch = new ArrayList<>();
       } else {
-        final var bucketSearchResult = findBucket(lastKey, atomicOperation);
-
-        iter.setPageIndex((int) bucketSearchResult.getPageIndex());
-        if (bucketSearchResult.getItemIndex() >= 0) {
-          iter.setItemIndex(bucketSearchResult.getItemIndex() + 1);
-        } else {
-          iter.setItemIndex(-bucketSearchResult.getItemIndex() - 1);
-        }
+        stagedBatch.clear();
       }
-      iter.setLastLSN(null);
-      readKeysFromBucketsForward(atomicOperation, iter);
+      return stagedBatch;
+    }
+
+    CellBTreeSingleValueBucketV3.CursorPage stagingPage() {
+      if (stagingPage == null) {
+        stagingPage = new CellBTreeSingleValueBucketV3.CursorPage();
+      }
+      return stagingPage;
+    }
+
+    void publishStagedBatch(CursorContinuation next) {
+      var previous = dataCache;
+      dataCache = stagedBatch;
+      stagedBatch = previous;
+      continuation = next;
     }
   }
 
-  private boolean readKeysFromBucketsForward(
-      AtomicOperation atomicOperation, SpliteratorForward<K> iter) throws IOException {
-    var cacheEntry = loadPageForRead(atomicOperation, fileId, iter.getPageIndex());
-    try {
-      var bucket = new CellBTreeSingleValueBucketV3<K>(cacheEntry);
-      if (iter.getLastLSN() == null || bucket.getLsn().equals(iter.getLastLSN())) {
-        while (true) {
-          var bucketSize = bucket.size();
-          if (iter.getItemIndex() >= bucketSize) {
-            iter.setPageIndex((int) bucket.getRightSibling());
-
-            if (iter.getPageIndex() < 0) {
-              return true;
-            }
-
-            iter.setItemIndex(0);
-            cacheEntry.close();
-
-            cacheEntry = loadPageForRead(atomicOperation, fileId, iter.getPageIndex());
-            bucket = new CellBTreeSingleValueBucketV3<>(cacheEntry);
-
-            bucketSize = bucket.size();
-          }
-
-          iter.setLastLSN(bucket.getLsn());
-
-          for (;
-              iter.getItemIndex() < bucketSize
-                  && iter.getDataCache().size() < SPLITERATOR_CACHE_SIZE;
-              iter.setItemIndex(iter.getItemIndex() + 1)) {
-            @SuppressWarnings("ObjectAllocationInLoop")
-            var entry =
-                bucket.getEntry(iter.getItemIndex(), keySerializer, serializerFactory);
-
-            if (iter.getToKey() != null) {
-              if (iter.isToKeyInclusive()) {
-                if (comparator.compare(entry.key, iter.getToKey()) > 0) {
-                  return true;
-                }
-              } else if (comparator.compare(entry.key, iter.getToKey()) >= 0) {
-                return true;
-              }
-            }
-
-            //noinspection ObjectAllocationInLoop
-            iter.getDataCache().add(new RawPair<>(entry.key, entry.value));
-          }
-
-          if (iter.getDataCache().size() >= SPLITERATOR_CACHE_SIZE) {
-            return true;
-          }
-        }
-      }
-    } finally {
-      cacheEntry.close();
-    }
-
-    return false;
+  // The position and the private snapshot are published together after a successful refill.
+  record CursorContinuation(int pageIndex, int itemIndex, byte[] key) {
   }
 
-  private boolean readKeysFromBucketsBackward(
-      AtomicOperation atomicOperation, SpliteratorBackward<K> iter) throws IOException {
-    var cacheEntry = loadPageForRead(atomicOperation, fileId, iter.getPageIndex());
-    try {
-      var bucket = new CellBTreeSingleValueBucketV3<K>(cacheEntry);
-      if (iter.getLastLSN() == null || bucket.getLsn().equals(iter.getLastLSN())) {
-        while (true) {
-          if (iter.getItemIndex() < 0) {
-            iter.setPageIndex((int) bucket.getLeftSibling());
+  // Only a leaf with the stored anchor directly adjacent to the saved slot proves continuation.
+  // Different encodings of comparator-equal keys can only cause a root search.
+  private boolean matchesContinuation(CellBTreeSingleValueBucketV3<K> bucket, int anchorIndex,
+      byte[] lastKey) {
+    return bucket.isLeaf() && anchorIndex >= 0 && anchorIndex < bucket.size()
+        && Arrays.equals(bucket.getRawKey(anchorIndex, keySerializer, serializerFactory), lastKey);
+  }
 
-            if (iter.getPageIndex() < 0) {
-              return true;
-            }
-
-            cacheEntry.close();
-
-            cacheEntry = loadPageForRead(atomicOperation, fileId, iter.getPageIndex());
-            bucket = new CellBTreeSingleValueBucketV3<>(cacheEntry);
-            final var bucketSize = bucket.size();
-            iter.setItemIndex(bucketSize - 1);
-          }
-
-          iter.setLastLSN(bucket.getLsn());
-
-          for (;
-              iter.getItemIndex() >= 0 && iter.getDataCache().size() < SPLITERATOR_CACHE_SIZE;
-              iter.setItemIndex(iter.getItemIndex() - 1)) {
-            @SuppressWarnings("ObjectAllocationInLoop")
-            var entry =
-                bucket.getEntry(iter.getItemIndex(), keySerializer, serializerFactory);
-
-            if (iter.getFromKey() != null) {
-              if (iter.isFromKeyInclusive()) {
-                if (comparator.compare(entry.key, iter.getFromKey()) < 0) {
-                  return true;
-                }
-              } else if (comparator.compare(entry.key, iter.getFromKey()) <= 0) {
-                return true;
-              }
-            }
-
-            //noinspection ObjectAllocationInLoop
-            iter.getDataCache().add(new RawPair<>(entry.key, entry.value));
-          }
-
-          if (iter.getDataCache().size() >= SPLITERATOR_CACHE_SIZE) {
-            return true;
-          }
+  private boolean readKeysFromBucketsForward(AtomicOperation atomicOperation,
+      SpliteratorForward<K> iter, int pageIndex, int itemIndex, @Nullable byte[] lastKey)
+      throws IOException {
+    CursorContinuation next = null;
+    var cache = iter.getDataCache();
+    int refillEntryLimit = iter.getRefillEntryLimit();
+    do {
+      try (var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
+        var bucket = new CellBTreeSingleValueBucketV3<K>(cacheEntry);
+        if (lastKey != null && !matchesContinuation(bucket, itemIndex - 1, lastKey)) {
+          return false;
         }
-      }
-    } finally {
-      cacheEntry.close();
-    }
+        lastKey = null;
+        int bucketSize = bucket.size();
+        int startIndex = itemIndex;
+        boolean reachedBound = false;
+        for (; itemIndex < bucketSize && cache.size() < refillEntryLimit; itemIndex++) {
+          @SuppressWarnings("ObjectAllocationInLoop")
+          var entry = bucket.getEntry(itemIndex, keySerializer, serializerFactory);
+          if (pastForwardBound(iter, entry.key)) {
+            reachedBound = true;
+            break;
+          }
 
-    return false;
+          //noinspection ObjectAllocationInLoop
+          cache.add(new RawPair<>(entry.key, entry.value));
+        }
+        // Keep the hint on the leaf that supplied the last key, even across empty siblings.
+        if (itemIndex != startIndex) {
+          //noinspection ObjectAllocationInLoop
+          next = new CursorContinuation(pageIndex, itemIndex,
+              bucket.getRawKey(itemIndex - 1, keySerializer, serializerFactory));
+        }
+        if (reachedBound || cache.size() >= refillEntryLimit) {
+          break;
+        }
+        pageIndex = (int) bucket.getRightSibling();
+      }
+      itemIndex = 0;
+    } while (pageIndex >= 0);
+    if (next != null) {
+      iter.setContinuation(next);
+    }
+    return true;
+  }
+
+  private boolean readKeysFromBucketsBackward(AtomicOperation atomicOperation,
+      SpliteratorBackward<K> iter, int pageIndex, int itemIndex, @Nullable byte[] lastKey)
+      throws IOException {
+    CursorContinuation next = null;
+    boolean enteringSibling = false;
+    var cache = iter.getDataCache();
+    do {
+      try (var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
+        var bucket = new CellBTreeSingleValueBucketV3<K>(cacheEntry);
+        if (lastKey != null && !matchesContinuation(bucket, itemIndex + 1, lastKey)) {
+          return false;
+        }
+        lastKey = null;
+        if (enteringSibling) {
+          itemIndex = bucket.size() - 1;
+        }
+        int startIndex = itemIndex;
+        boolean reachedBound = false;
+        for (; itemIndex >= 0 && cache.size() < SPLITERATOR_CACHE_SIZE; itemIndex--) {
+          @SuppressWarnings("ObjectAllocationInLoop")
+          var entry = bucket.getEntry(itemIndex, keySerializer, serializerFactory);
+          if (iter.getFromKey() != null) {
+            int comparison = comparator.compare(entry.key, iter.getFromKey());
+            if (iter.isFromKeyInclusive() ? comparison < 0 : comparison <= 0) {
+              reachedBound = true;
+              break;
+            }
+          }
+
+          //noinspection ObjectAllocationInLoop
+          cache.add(new RawPair<>(entry.key, entry.value));
+        }
+        // Keep the hint on the leaf that supplied the last key, even across empty siblings.
+        if (itemIndex != startIndex) {
+          //noinspection ObjectAllocationInLoop
+          next = new CursorContinuation(pageIndex, itemIndex,
+              bucket.getRawKey(itemIndex + 1, keySerializer, serializerFactory));
+        }
+        if (reachedBound || cache.size() >= SPLITERATOR_CACHE_SIZE) {
+          break;
+        }
+        pageIndex = (int) bucket.getLeftSibling();
+      }
+      enteringSibling = true;
+    } while (pageIndex >= 0);
+    if (next != null) {
+      iter.setContinuation(next);
+    }
+    return true;
   }
 
   // ---- Tombstone GC helpers (used during leaf page split) ----
@@ -2867,16 +3918,16 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
   /**
    * Checks whether any active snapshot entries exist for the given
-   * user-key prefix, using the cached {@link #engineId} for a lock-free
+   * user-key prefix, using the cached {@link #historyFileBaseId} for a lock-free
    * lookup. Falls back to {@code true} (safe: never demotes) if the
-   * engine ID was not set.
+   * history file base id was not set.
    *
    * @param isNullTree pre-computed flag for null-tree detection
    */
   private boolean hasActiveSnapshotEntries(
       CompositeKey compositeKey, boolean isNullTree, long lwm) {
-    if (engineId < 0) {
-      // engineId not set — conservatively assume active entries exist,
+    if (historyFileBaseId < 0) {
+      // History file base id not set — conservatively assume active entries exist,
       // so markers are not demoted.
       return true;
     }
@@ -2884,7 +3935,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     var userKeyPrefix = new CompositeKey(
         allKeys.subList(0, allKeys.size() - 1));
     return storage.hasActiveIndexSnapshotEntriesById(
-        engineId, isNullTree, userKeyPrefix, lwm);
+        historyFileBaseId, isNullTree, userKeyPrefix, lwm);
   }
 
   /**
@@ -2961,7 +4012,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         // MARKER — demote if no active snapshot entries exist
         if (key instanceof CompositeKey compositeKey
             && !hasActiveSnapshotEntries(compositeKey, isNullTree, lwm)) {
-          // Demote in-place on the page (WAL-tracked via setLongValue)
+          // Demotion registers no page operation. The survivor append or split logs its bytes.
           keyBucket.demoteSnapshotMarkerValue(
               i, keySerializer, serializerFactory);
         }
@@ -2993,9 +4044,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         : "Survivors (" + survivors.size()
             + ") cannot exceed original bucket size (" + bucketSize + ")";
 
-    keyBucket.clear();
+    keyBucket.shrink(0, keySerializer, serializerFactory);
     assert keyBucket.size() == 0
-        : "Bucket must be empty after clear(), got " + keyBucket.size();
+        : "Bucket must be empty after shrink to zero, got " + keyBucket.size();
     keyBucket.addAll(survivors, keySerializer);
     assert keyBucket.size() == survivors.size()
         : "Bucket size after rebuild (" + keyBucket.size()

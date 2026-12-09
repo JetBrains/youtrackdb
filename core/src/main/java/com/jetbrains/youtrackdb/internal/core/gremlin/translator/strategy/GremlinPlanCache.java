@@ -2,6 +2,7 @@ package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.RemovalNotification;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.CoreMetrics;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.MetricDefinition;
@@ -13,62 +14,162 @@ import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.AbstractMetadataUpdateCache;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.CacheScope;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ViewIdentity;
+import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
-import java.util.concurrent.atomic.AtomicLong;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.MatchPlanInputs;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BiConsumer;
+import java.util.function.IntConsumer;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 /**
  * Bounded physical-plan and translation caches for Gremlin-to-MATCH compilation. Both maps share
- * one metadata generation because every metadata event invalidates both. Each publication keeps
- * its own build or walk-start generation. Lookups accept only the current generation, without a
- * cache-wide lock. Invalidation advances first, then clears both maps.
+ * the base metadata generation. Reads also match the session's schema view. Only the current
+ * committed view can publish. Stale cleanup removes only its own identity holder.
  *
  * <p>Physical entries own closed templates. Boundaries copy before execution and never run or close
- * a shared template. Complete single-plan translation hits skip walking and physical planning.
- * Multi-plan traversals walk again and cache eligible children independently. Schema transactions
- * bypass both maps without recording hits or misses.
- *
- * <p>Hit and miss counters are lifetime totals. Physical lookups also feed the global profiler rates
- * {@link CoreMetrics#GREMLIN_PLAN_CACHE_HIT_RATE} and
- * {@link CoreMetrics#GREMLIN_PLAN_CACHE_MISS_RATE}.
+ * a shared template. Schema transactions bypass both maps without recording hits or misses.
+ * Hit and miss counters are lifetime totals.
  */
 public final class GremlinPlanCache
-    extends AbstractMetadataUpdateCache<String, GremlinPlanCache.StampedPlan> {
+    extends AbstractMetadataUpdateCache<String, GremlinPlanCache.Entry<InternalExecutionPlan>> {
 
-  private final AtomicLong generation = new AtomicLong();
+  /** Each publication has its own identity, including publications of the shared decline sentinel. */
+  static final class Entry<T> {
+    final T value;
+    final long generation;
+    @Nullable final ViewIdentity view;
+    // Provenance survives removal from the cache. A query never takes ownership of a template.
+    final boolean sharedPlanTemplate;
+    final boolean list;
 
+    Entry(T value, long generation) {
+      this(value, generation, null, false);
+    }
+
+    /** Explicit ownership for a fresh private plan or fixture. */
+    static <T> Entry<T> owned(T value, long generation) {
+      return new Entry<>(value, generation);
+    }
+
+    Entry(T value, long generation, @Nullable ViewIdentity view, boolean sharedPlanTemplate) {
+      this(value, generation, view, sharedPlanTemplate, false);
+    }
+
+    Entry(T value, long generation, @Nullable ViewIdentity view, boolean sharedPlanTemplate,
+        boolean list) {
+      this.value = value;
+      this.generation = generation;
+      this.view = view;
+      this.sharedPlanTemplate = sharedPlanTemplate;
+      this.list = list;
+    }
+  }
+
+  private static final class ListShare {
+
+    private final int limit;
+    private final AtomicInteger count = new AtomicInteger();
+    @Nullable private volatile IntConsumer afterReadForNewReservation;
+
+    private ListShare(int limit) {
+      this.limit = limit;
+    }
+
+    private boolean reserve(@Nullable Entry<?> previous) {
+      if (previous != null && previous.list) {
+        // The old holder's removal notification balances this increment.
+        count.incrementAndGet();
+        return true;
+      }
+      int current = count.get();
+      var hook = afterReadForNewReservation;
+      if (hook != null && current < limit) {
+        hook.accept(current);
+      }
+      while (current < limit) {
+        if (count.compareAndSet(current, current + 1)) {
+          return true;
+        }
+        current = count.get();
+      }
+      return false;
+    }
+
+    private void release(RemovalNotification<?, ? extends Entry<?>> notification) {
+      var holder = notification.getValue();
+      if (holder != null && holder.list) {
+        count.decrementAndGet();
+      }
+    }
+  }
+
+  private final ListShare planLists;
+  private final ListShare translationLists;
   private volatile long lastGlobalTimeout = GlobalConfiguration.COMMAND_TIMEOUT.getValueAsLong();
-
-  @Nullable private final Cache<String, StampedTranslation> translationCache;
-
+  @Nullable private final Cache<Object, Entry<GremlinTranslationTemplate>> translationCache;
   private final LongAdder translationHits = new LongAdder();
   private final LongAdder translationMisses = new LongAdder();
-
-  // Package-private constructor seam for deterministic advance-before-clear race tests.
   @Nullable private final Runnable beforeClear;
 
-  record StampedPlan(InternalExecutionPlan plan, long generation) {
+  // Test hooks expose publication and advance-before-clear interleavings without locking readers.
+  @Nullable volatile Runnable afterPlanPublication;
+  @Nullable volatile Runnable afterTranslationPublication;
+  @Nullable volatile Runnable afterCounterIncrement;
+
+  private volatile boolean runtimeRidStartEnabled = true;
+
+  /** Internal database-scoped benchmark control. It is resolved once per query. */
+  public boolean isRuntimeRidStartEnabled() {
+    return runtimeRidStartEnabled;
   }
 
-  // The envelope identifies each publication, including declines with no plan payload.
-  private record StampedTranslation(GremlinTranslationTemplate template, long generation) {
+  public void setRuntimeRidStartEnabled(boolean enabled) {
+    runtimeRidStartEnabled = enabled;
   }
 
-  /** @param size maximum entries per map, or zero to disable caching */
+  /** Observe-only seam at the real planner boundary. It may count or throw, not supply a plan. */
+  @Nullable volatile BiConsumer<MatchPlanInputs, BasicCommandContext> beforeUncachedPlanning;
+
+  /**
+   * @param size the size of the cache; 0 means cache disabled
+   */
   public GremlinPlanCache(int size) {
     this(size, null);
   }
 
   GremlinPlanCache(int size, @Nullable Runnable beforeClear) {
-    super(size);
-    this.translationCache = size > 0 ? CacheBuilder.newBuilder().maximumSize(size).build() : null;
+    this(size, beforeClear, new ListShare(size / 10));
+  }
+
+  private GremlinPlanCache(int size, @Nullable Runnable beforeClear, ListShare planLists) {
+    super(size, planLists.limit > 0 ? planLists::release : null);
+    this.planLists = planLists;
+    this.translationLists = new ListShare(size / 10);
+    this.translationCache = size <= 0 ? null : translationLists.limit == 0
+        ? CacheBuilder.newBuilder().maximumSize(size).build()
+        : CacheBuilder.newBuilder().maximumSize(size).removalListener(translationLists::release)
+            .build();
     this.beforeClear = beforeClear;
   }
 
-  public static long getLastInvalidation(@Nonnull DatabaseSessionEmbedded db) {
-    return instance(db).getLastInvalidation();
+  // Test hook runs once after the first eligible count read and before the first CAS.
+  void afterReadForNewListReservation(boolean translation, @Nullable IntConsumer hook) {
+    (translation ? translationLists : planLists).afterReadForNewReservation = hook;
+  }
+
+  // Test inspection is meaningful only after concurrent map operations settle.
+  int listCount(boolean translation) {
+    return (translation ? translationLists : planLists).count.get();
+  }
+
+  long residentLists(boolean translation) {
+    var map = translation ? translationCache : cache;
+    return map == null ? 0 : map.asMap().values().stream().filter(entry -> entry.list).count();
   }
 
   boolean isEnabled() {
@@ -77,18 +178,18 @@ public final class GremlinPlanCache
 
   /** Capture before settings, shape extraction, or walking can read metadata. */
   public long getGeneration() {
-    return generation.get();
+    return getInvalidationCounter();
   }
 
-  /** Returns true only for a currently valid physical entry. */
+  /** Checks the physical map's generation without a session view. */
   public boolean contains(String fingerprint) {
     return peekStored(fingerprint) != null;
   }
 
-  /** Returns true only for a currently valid translation or decline entry. */
-  public boolean containsTranslation(String shapeKey) {
+  /** Checks the translation map's generation without a session view. */
+  public boolean containsTranslation(Object shapeKey) {
     var entry = translationCache == null ? null : translationCache.getIfPresent(shapeKey);
-    return entry != null && entry.generation() == generation.get();
+    return entry != null && entry.generation == getInvalidationCounter();
   }
 
   public long getTranslationHits() {
@@ -116,50 +217,64 @@ public final class GremlinPlanCache
     return instance(db).templateInternal(fingerprint, db);
   }
 
-  /** Publishes with the unchanged generation captured before the build's first metadata read. */
-  @Nullable public static InternalExecutionPlan put(
-      String fingerprint, InternalExecutionPlan plan, DatabaseSessionEmbedded db,
-      long buildGeneration) {
-    if (db == null || fingerprint == null) {
-      return null;
-    }
-    return instance(db).putInternal(fingerprint, plan, db, buildGeneration);
-  }
-
   @Nullable public static GremlinTranslationTemplate getTranslation(
-      String shapeKey, DatabaseSessionEmbedded db) {
+      Object shapeKey, DatabaseSessionEmbedded db) {
     if (db == null || shapeKey == null) {
       return null;
     }
     return instance(db).getTranslationInternal(shapeKey, db);
   }
 
-  public static void putTranslation(
-      String shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
-      long walkGeneration) {
-    if (db == null || shapeKey == null || template == null) {
-      return;
+  @Nullable static GremlinTranslationTemplate putTranslation(
+      Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
+      CacheScope scope) {
+    if (db != null && shapeKey != null && template != null) {
+      return instance(db).putTranslationInternal(shapeKey, template, db, scope);
     }
-    instance(db).putTranslationInternal(shapeKey, template, db, walkGeneration);
+    return null;
   }
 
-  @Nullable InternalExecutionPlan putInternal(String fingerprint, InternalExecutionPlan plan,
-      DatabaseSessionEmbedded db, long buildGeneration) {
-    if (db.getTxSchemaState() != null || fingerprint == null || !cacheEnabled()
-        || !plan.canBeCached()) {
-      return null;
+  /** Normalize timeout before capturing the generation, not after shape extraction. */
+  void prepare(DatabaseSessionEmbedded db) {
+    invalidateIfTimeoutChanged(db);
+  }
+
+  void putInternal(
+      String fingerprint, ExecutionPlan plan, DatabaseSessionEmbedded db, CacheScope scope) {
+    putInternal(fingerprint, plan, db, scope, false);
+  }
+
+  void putInternal(String fingerprint, ExecutionPlan plan, DatabaseSessionEmbedded db,
+      CacheScope scope, boolean list) {
+    if (fingerprint == null || !cacheEnabled() || !scope.currentView(db)) {
+      return;
     }
-    var copyCtx = new BasicCommandContext(db);
-    var copy = plan.copy(copyCtx);
+    if (list && planLists.count.get() >= planLists.limit) {
+      // Refuse a new key without inspecting the plan. Compute checks replacements again.
+      var previous = planLists.limit == 0 ? null : cache.asMap().get(fingerprint);
+      if (previous == null || !previous.list) {
+        return;
+      }
+    }
+    var internal = (InternalExecutionPlan) plan;
+    // Session-specific count and security decisions must not enter the shared cache.
+    if (!internal.canBeCached()) {
+      return;
+    }
+    var ctx = new BasicCommandContext(db);
+    var copy = internal.copy(ctx);
     copy.close();
-    var entry = new StampedPlan(copy, buildGeneration);
-    // Compare inside compute so an older publisher never overwrites a newer entry. Late stale
-    // entries stay stored until replacement or eviction, but every lookup rejects their stamp.
-    var published = cache.asMap().compute(fingerprint,
-        (key, previous) -> previous == null || previous.generation() <= buildGeneration ? entry
-            : previous);
-    // Return provenance for this exact publication, not another plan with an equal key.
-    return published == entry && entry.generation() == generation.get() ? copy : null;
+    ctx.detachPlanTemplate();
+    var entry = new Entry<InternalExecutionPlan>(copy, scope.generation, scope.view, true, list);
+    cache.asMap().compute(fingerprint,
+        (key, previous) -> replacement(previous, entry, db, scope, planLists));
+    var hook = afterPlanPublication;
+    if (hook != null) {
+      hook.run();
+    }
+    if (!canUse(db, scope)) {
+      cache.asMap().remove(fingerprint, entry);
+    }
   }
 
   @Nullable InternalExecutionPlan getInternal(
@@ -172,62 +287,132 @@ public final class GremlinPlanCache
     if (db.getTxSchemaState() != null) {
       return null;
     }
-    invalidateIfTimeoutChanged(db);
+    prepare(db);
+    var entry = planEntry(fingerprint, db, new CacheScope(getGeneration(), true, db));
+    return entry == null ? null : entry.value;
+  }
+
+  /** Inspects a closed template by generation only. Does not record a hit or miss. */
+  @Nullable InternalExecutionPlan peekStored(String fingerprint) {
+    var entry = getCached(fingerprint);
+    return entry != null && entry.generation == getInvalidationCounter() ? entry.value : null;
+  }
+
+  /** The captured value precedes parameter harvesting; a newer entry cannot serve old bindings. */
+  @Nullable Entry<InternalExecutionPlan> planEntry(
+      String fingerprint, DatabaseSessionEmbedded db, CacheScope scope) {
+    if (db.getTxSchemaState() != null) {
+      return null;
+    }
+    prepare(db);
     if (fingerprint == null || !cacheEnabled()) {
       return null;
     }
-    var result = peekStored(fingerprint);
-    if (result != null) {
+    var entry = getCached(fingerprint);
+    if (valid(entry, db, scope)) {
       recordHit();
       recordProfilerRate(CoreMetrics.GREMLIN_PLAN_CACHE_HIT_RATE);
-      return result;
+      return entry;
     }
     recordMiss();
     recordProfilerRate(CoreMetrics.GREMLIN_PLAN_CACHE_MISS_RATE);
     return null;
   }
 
-  /** Returns only a current closed template, without recording a hit or miss. */
-  @Nullable InternalExecutionPlan peekStored(String fingerprint) {
+  @Nullable Entry<InternalExecutionPlan> peekEntry(
+      String fingerprint, DatabaseSessionEmbedded db, CacheScope scope) {
     var entry = getCached(fingerprint);
-    return entry != null && entry.generation() == generation.get() ? entry.plan() : null;
+    return valid(entry, db, scope) ? entry : null;
+  }
+
+  boolean canUse(DatabaseSessionEmbedded db, CacheScope scope) {
+    return scope.generation == getInvalidationCounter() && scope.currentView(db);
+  }
+
+  private boolean valid(@Nullable Entry<?> entry, DatabaseSessionEmbedded db, CacheScope scope) {
+    return entry != null && entry.generation == scope.generation && entry.view == scope.view
+        && canUse(db, scope);
+  }
+
+  @Nullable private static <T> Entry<T> replacement(@Nullable Entry<T> previous, Entry<T> entry,
+      DatabaseSessionEmbedded db, CacheScope scope, ListShare share) {
+    // Recheck under the map update so a late writer cannot displace a newer view.
+    if ((previous != null && previous.generation > entry.generation) || !scope.currentView(db)) {
+      return previous;
+    }
+    return !entry.list || share.reserve(previous) ? entry : previous;
   }
 
   @Nullable GremlinTranslationTemplate getTranslationInternal(
-      String shapeKey, DatabaseSessionEmbedded db) {
+      Object shapeKey, DatabaseSessionEmbedded db) {
+    prepare(db);
+    return getTranslationInternal(shapeKey, db, new CacheScope(getGeneration(), true, db));
+  }
+
+  @Nullable GremlinTranslationTemplate getTranslationInternal(
+      Object shapeKey, DatabaseSessionEmbedded db, CacheScope scope) {
     if (db.getTxSchemaState() != null) {
       return null;
     }
-    invalidateIfTimeoutChanged(db);
+    prepare(db);
     if (shapeKey == null || translationCache == null) {
       return null;
     }
     var entry = translationCache.getIfPresent(shapeKey);
-    if (entry != null && entry.generation() == generation.get()) {
+    if (valid(entry, db, scope)) {
       translationHits.increment();
-      return entry.template();
+      return entry.value;
     }
     translationMisses.increment();
     return null;
   }
 
-  void putTranslationInternal(String shapeKey, GremlinTranslationTemplate template,
-      DatabaseSessionEmbedded db, long walkGeneration) {
-    if (db.getTxSchemaState() != null || shapeKey == null || translationCache == null) {
-      return;
+  @Nullable GremlinTranslationTemplate putTranslationInternal(
+      Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
+      CacheScope scope) {
+    if (shapeKey == null || translationCache == null || !scope.currentView(db)) {
+      return null;
     }
-    var entry = new StampedTranslation(template, walkGeneration);
-    translationCache.asMap().compute(shapeKey,
-        (key, previous) -> previous == null || previous.generation() <= walkGeneration ? entry
-            : previous);
+    var list = template instanceof GremlinTranslationTemplate.Translate translated
+        && translated.runtimeRidList() != null && translated.runtimeRidList().listLength() > 0;
+    if (list && translationLists.limit > 0
+        && translationLists.count.get() >= translationLists.limit) {
+      // Skip compute for a new list when the share is full.
+      // Use compute to replace a resident list entry.
+      var previous = translationCache.getIfPresent(shapeKey);
+      if (previous == null || !previous.list) {
+        return valid(previous, db, scope) ? previous.value : null;
+      }
+    }
+    if (!list || translationLists.limit > 0) {
+      var entry = new Entry<>(template, scope.generation, scope.view, false, list);
+      translationCache.asMap().compute(shapeKey,
+          (key, previous) -> replacement(previous, entry, db, scope, translationLists));
+      var hook = afterTranslationPublication;
+      if (hook != null) {
+        hook.run();
+      }
+      if (!canUse(db, scope)) {
+        translationCache.asMap().remove(shapeKey, entry);
+      }
+    }
+    var resident = translationCache.getIfPresent(shapeKey);
+    return valid(resident, db, scope) ? resident.value : null;
+  }
+
+  @Override
+  protected void afterGenerationAdvanced() {
+    var hook = afterCounterIncrement;
+    if (hook != null) {
+      hook.run();
+    }
+    if (beforeClear != null) {
+      beforeClear.run();
+    }
   }
 
   @Override
   public void invalidate() {
-    generation.incrementAndGet();
-    if (beforeClear != null) {
-      beforeClear.run();
-    }
     super.invalidate();
     if (translationCache != null) {
       translationCache.invalidateAll();
@@ -245,17 +430,15 @@ public final class GremlinPlanCache
 
   private static void recordProfilerRate(MetricDefinition<Global, TimeRate> definition) {
     var registry = metricsRegistry();
-    if (registry == null) {
-      return;
+    if (registry != null) {
+      registry.globalMetric(definition).record();
     }
-    registry.globalMetric(definition).record();
   }
 
   @Nullable private static MetricsRegistry metricsRegistry() {
     try {
       return YouTrackDBEnginesManager.instance().getMetricsRegistry();
     } catch (RuntimeException ignored) {
-      // Engine / profiler not initialised (common in unit tests).
       return null;
     }
   }

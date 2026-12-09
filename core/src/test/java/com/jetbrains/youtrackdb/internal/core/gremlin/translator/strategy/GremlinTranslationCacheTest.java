@@ -2,25 +2,37 @@ package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.Mockito.mockConstruction;
+import static org.mockito.Mockito.mockingDetails;
+import static org.mockito.Mockito.spy;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.api.config.OrderByNullsPlacement;
 import com.jetbrains.youtrackdb.api.gremlin.tokens.YTDBQueryConfigParam;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.core.db.SharedContext;
 import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.OrderedExpandSliceListShapingOp;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.OrderedHopStage;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.CacheScope;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.TranslatorEquivalenceSupport.Cardinality;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.TranslatorEquivalenceSupport.Recognition;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
+import com.jetbrains.youtrackdb.internal.core.metadata.MetadataDefault;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.ImmutableSchema;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaProxy;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLOrderBy;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLOrderByItem;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import org.apache.tinkerpop.gremlin.process.traversal.Compare;
@@ -53,6 +65,87 @@ import org.junit.experimental.categories.Category;
  */
 @Category(SequentialTest.class)
 public class GremlinTranslationCacheTest extends GraphBaseTest {
+
+  @org.junit.Rule
+  public final com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.ForceMatchTranslationRule forceMatch =
+      new com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.ForceMatchTranslationRule();
+
+  /** Equal hashes must not merge distinct shapes, and key storage must be immutable. */
+  @Test
+  public void compactKeysResolveHashCollisionsByFullEquality() {
+    Object[] tokens = {"Aa"};
+    var first = new GremlinShapeKey(tokens);
+    var second = new GremlinShapeKey(new Object[] {"BB"});
+    tokens[0] = "BB";
+    assertThat(first.hashCode()).isEqualTo(second.hashCode());
+    assertThat(first).isNotEqualTo(second);
+    assertThat(first).isEqualTo(new GremlinShapeKey(new Object[] {"Aa"}));
+    assertThat(first).isNotEqualTo("Aa");
+  }
+
+  /** Different hops with identical slot roles retain their own current values on replay. */
+  @Test
+  public void deferredHarvestReplaysHopSlotsWithoutRevisitingTheTraversal() {
+    for (boolean swapped : List.of(false, true)) {
+      var admin = graph.traversal().V().out().has("age", P.gt(swapped ? 40 : 30))
+          .out().has("age", P.lt(swapped ? 30 : 40)).asAdmin();
+      TextShapeOracle.verify(admin);
+      var extraction = GremlinStepWalker.extractShape(admin, graphSession());
+      assertThat(extraction.encoder().harvested()).isFalse();
+      // Replay must use only the recorded slots, not the traversal or its current step list.
+      while (!admin.getSteps().isEmpty()) {
+        admin.removeStep(0);
+      }
+      assertThat(extraction.bindings().values())
+          .containsExactlyInAnyOrder(swapped ? 40 : 30, swapped ? 30 : 40);
+      assertThat(extraction.bindings().get(0)).isEqualTo(swapped ? 40 : 30);
+      assertThat(extraction.bindings().get(1)).isEqualTo(swapped ? 30 : 40);
+      assertThat(extraction.encoder().harvested()).isTrue();
+      assertThat(extraction.bindings()).hasSize(2);
+      assertThat(extraction.bindings()).isSameAs(extraction.bindings());
+      assertThat(extraction.hasContributions()).isSameAs(extraction.hasContributions());
+      assertThat(extraction.nativeOperands()).isSameAs(extraction.nativeOperands());
+    }
+  }
+
+  /** Collection arity, item types and strategy settings are decision inputs, not rebound values. */
+  @Test
+  public void compactKeysDistinguishCollectionsAndStrategyInputs() {
+    var one = new GremlinShapeEncoder(null);
+    var two = new GremlinShapeEncoder(null);
+    var typed = new GremlinShapeEncoder(null);
+    one.appendPredicate(P.within(List.of(1)), false);
+    two.appendPredicate(P.within(List.of(1, 2)), false);
+    typed.appendPredicate(P.within(List.of("1")), false);
+    assertThat(one.compactKey()).isNotEqualTo(two.compactKey()).isNotEqualTo(typed.compactKey());
+    var traversal = graph.traversal().V().has("name", "a").asAdmin();
+    var placements =
+        com.jetbrains.youtrackdb.internal.core.sql.ResolvedOrderByNullsPlacement.SHIPPED;
+    var base = new TranslationEnvironment(graphSession(), false, null);
+    var edge = new TranslationEnvironment(graphSession(), true, null);
+    var productive = new TranslationEnvironment(graphSession(), false, java.util.Set.of("name"));
+    var key = GremlinShapeExtractor.extract(GremlinStepWalker.PRODUCTION_RECOGNISERS,
+        GremlinStepWalker.TRANSPARENT_STEPS, traversal, graphSession(), null, placements, null,
+        base).key();
+    for (var environment : List.of(edge, productive)) {
+      var changed = GremlinShapeExtractor.extract(GremlinStepWalker.PRODUCTION_RECOGNISERS,
+          GremlinStepWalker.TRANSPARENT_STEPS, traversal, graphSession(), null, placements, null,
+          environment).key();
+      assertThat(changed).isNotEqualTo(key);
+    }
+  }
+
+  /** The plan fingerprint predicate renderer must match the independent text renderer exactly. */
+  @Test
+  public void predicateFingerprintTextMatchesFrozenBase() {
+    for (P<?> predicate : List.of(P.eq(null), P.within(1, 2), TextP.regex("a"),
+        TextP.notRegex("a"), P.gt(3).and(P.lt(9)))) {
+      var reference = new FrozenTextEncoder(null);
+      reference.appendPredicate(predicate, false);
+      assertThat(GremlinShapeEncoder.predicateStructure(predicate, false))
+          .isEqualTo(reference.key());
+    }
+  }
 
   private Object previousAscending;
   private Object previousDescending;
@@ -127,6 +220,281 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     assertThat(sortedNames(second)).containsExactly("Bob");
     assertThat(cache.getTranslationHits()).isEqualTo(hitsBefore + 1);
     assertThat(cache.getTranslationMisses()).isEqualTo(missesBefore + 1);
+  }
+
+  @Test
+  public void firstEligibleQueryAfterSnapshotDiscardPublishesBothMapsAndTheNextHits()
+      throws Exception {
+    graph.addVertex(T.label, "Person", "name", "Alice", "age", 30);
+    graph.tx().commit();
+    var db = graphSession();
+    var cache = GremlinPlanCache.instance(db);
+    cache.prepare(db);
+    var generation = cache.getGeneration();
+    var schema = db.getSharedContext().getSchema();
+    schema.forceSnapshot();
+    assertThat(snapshotField().get(schema)).isNull();
+    assertThat(db.getMetadata().getPinnedSchemaSnapshot()).isNull();
+    assertThat(cache.getGeneration()).isEqualTo(generation);
+
+    var planPublications = new AtomicInteger();
+    var translationPublications = new AtomicInteger();
+    cache.afterPlanPublication = planPublications::incrementAndGet;
+    cache.afterTranslationPublication = translationPublications::incrementAndGet;
+    try {
+      var cold = graph.traversal().V().has("age", 30).asAdmin();
+      var strategy = GremlinToMatchStrategy.withTranslationCache(true);
+      strategy.apply(cold);
+      assertThat(planPublications.get()).as("first physical publication").isEqualTo(1);
+      assertThat(translationPublications.get()).as("first translation publication").isEqualTo(1);
+      var plan = ((YTDBMatchPlanStep<?, ?>) cold.getStartStep()).getPlan();
+      var planHits = cache.getHits();
+      var translationHits = cache.getTranslationHits();
+      var physical = graph.traversal().V().has("age", 30).asAdmin();
+      GremlinToMatchStrategy.withTranslationCache(false).apply(physical);
+      assertThat(((YTDBMatchPlanStep<?, ?>) physical.getStartStep()).getPlan()).isSameAs(plan);
+      assertThat(cache.getHits()).isEqualTo(planHits + 1);
+      var translation = graph.traversal().V().has("age", 30).asAdmin();
+      strategy.apply(translation);
+      assertThat(((YTDBMatchPlanStep<?, ?>) translation.getStartStep()).getPlan()).isSameAs(plan);
+      assertThat(cache.getTranslationHits()).isEqualTo(translationHits + 1);
+      assertThat(sortedNames(translation.toList())).containsExactly("Alice");
+    } finally {
+      cache.afterPlanPublication = null;
+      cache.afterTranslationPublication = null;
+    }
+  }
+
+  // The hit selects its cached plan from A and preserves the original step routing at refresh.
+  // It installs the selected plan after B becomes current.
+  @Test
+  public void physicalHitInstallsViewAPlanAfterRefreshBeforeTranslationPublication() {
+    observeInstallationAcrossViewRefresh(true);
+  }
+
+  // The miss path builds its plan under A and preserves the original step routing at refresh.
+  // Like the hit, it installs the selected plan after B becomes current.
+  @Test
+  public void bothCachesMissAndInstallViewAPlanAfterRefreshBeforeTranslationPublication() {
+    observeInstallationAcrossViewRefresh(false);
+  }
+
+  private void observeInstallationAcrossViewRefresh(boolean warmPhysicalCache) {
+    graph.addVertex(T.label, "Person", "name", "Alice", "age", 30);
+    graph.tx().commit();
+    var db = graphSession();
+    var schema = db.getSharedContext().getSchema();
+    var cache = GremlinPlanCache.instance(db);
+    cache.prepare(db);
+    var viewA = schema.currentViewIdentity();
+    var generation = cache.getGeneration();
+    var buildViews = new ArrayList<SchemaShared.ViewIdentity>();
+    var selected = new ArrayList<GremlinPlanCache.Entry<InternalExecutionPlan>>();
+    var refreshedViews = new ArrayList<SchemaShared.ViewIdentity>();
+    var translationPublications = new AtomicInteger();
+    try {
+      cache.beforeUncachedPlanning = (inputs, context) -> {
+        assertThat(db.getMetadata().getPinnedSchemaSnapshot()).isNull();
+        buildViews.add(db.getMetadata().getSchema().committedViewIdentity());
+      };
+      cache.afterTranslationPublication = translationPublications::incrementAndGet;
+      InternalExecutionPlan warmPlan = null;
+      if (warmPhysicalCache) {
+        var warmup = graph.traversal().V().has("age", 30).asAdmin();
+        GremlinToMatchStrategy.withTranslationCache(false).apply(warmup);
+        warmPlan = ((YTDBMatchPlanStep<?, ?>) warmup.getStartStep()).getPlan();
+      }
+      assertThat(buildViews).hasSize(warmPhysicalCache ? 1 : 0);
+      var hits = cache.getHits();
+      var misses = cache.getMisses();
+      var translationHits = cache.getTranslationHits();
+      var translationMisses = cache.getTranslationMisses();
+      var query = graph.traversal().V().has("age", 30).asAdmin();
+      assertThat(query.isLocked()).as("traversal not locked at strategy entry").isFalse();
+      var originalStart = query.getStartStep();
+      var originalEnd = query.getEndStep();
+      var originalParent = query.getParent();
+      var originalStrategies = query.getStrategies();
+      var originalStrategyOrder = List.copyOf(originalStrategies.toList());
+      var originalSideEffects = query.getSideEffects();
+      var originalSteps = List.copyOf(query.getSteps());
+      var originalPrevious = originalSteps.stream().map(step -> step.getPreviousStep()).toList();
+      var originalNext = originalSteps.stream().map(step -> step.getNextStep()).toList();
+      var originalOwners = originalSteps.stream().map(step -> step.getTraversal()).toList();
+      var strategy = new GremlinToMatchStrategy(GremlinToMatchTranslator::translate,
+          (session, translation, scope) -> {
+            var entry = GremlinToMatchStrategy.buildPlanEntry(session, translation, scope);
+            selected.add(entry);
+            return entry;
+          }, true, GremlinToMatchStrategy::assertAgreement, () -> {
+            // Confirm selection under A before checking how the traversal can reach steps.
+            // An unlocked DefaultTraversal replaces its cached execution endpoint before
+            // iterating. Its public end step only describes the step list.
+            assertThat(selected).hasSize(1);
+            assertThat(selected.getFirst().view).isSameAs(viewA);
+            assertThat(db.getMetadata().getPinnedSchemaSnapshot()).isNull();
+            assertThat(db.getMetadata().getSchema().committedViewIdentity()).isSameAs(viewA);
+            assertThat(query.isLocked()).as("traversal not locked before the view change")
+                .isFalse();
+            assertThat(
+                ((org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal<?, ?>) query)
+                    .isClosed())
+                .as("traversal not closed before the view change").isFalse();
+            assertThat(query.getParent()).as("parent before the view change")
+                .isSameAs(originalParent);
+            assertThat(query.getStrategies()).as("strategies before the view change")
+                .isSameAs(originalStrategies);
+            var strategiesBeforeRefresh = query.getStrategies().toList();
+            assertThat(strategiesBeforeRefresh).as("strategy count before the view change")
+                .hasSize(originalStrategyOrder.size());
+            for (int i = 0; i < originalStrategyOrder.size(); i++) {
+              assertThat(strategiesBeforeRefresh.get(i)).as("strategy %s before the view change", i)
+                  .isSameAs(originalStrategyOrder.get(i));
+            }
+            var sideEffects = query.getSideEffects();
+            assertThat(sideEffects).as("side effects before the view change")
+                .isSameAs(originalSideEffects);
+            assertThat(sideEffects.keys()).as("side-effect keys before the view change").isEmpty();
+            assertThat(sideEffects.getSackInitialValue()).as("sack supplier before the view change")
+                .isNull();
+            assertThat(sideEffects.getSackSplitter()).as("sack splitter before the view change")
+                .isNull();
+            assertThat(sideEffects.getSackMerger()).as("sack merger before the view change")
+                .isNull();
+            var stepsBeforeRefresh = query.getSteps();
+            assertThat(stepsBeforeRefresh).as("step count before the view change")
+                .hasSize(originalSteps.size());
+            for (int i = 0; i < originalSteps.size(); i++) {
+              var step = stepsBeforeRefresh.get(i);
+              org.assertj.core.api.Assertions.assertThatObject(step)
+                  .as("step %s before the view change", i).isSameAs(originalSteps.get(i));
+              org.assertj.core.api.Assertions.assertThatObject(step.getPreviousStep())
+                  .as("previous link at step %s before the view change", i)
+                  .isSameAs(originalPrevious.get(i));
+              org.assertj.core.api.Assertions.assertThatObject(step.getNextStep())
+                  .as("next link at step %s before the view change", i)
+                  .isSameAs(originalNext.get(i));
+              org.assertj.core.api.Assertions.assertThatObject(step.getTraversal())
+                  .as("owning traversal at step %s before the view change", i)
+                  .isSameAs(originalOwners.get(i));
+            }
+            org.assertj.core.api.Assertions.assertThatObject(query.getStartStep())
+                .as("start step before the view change").isSameAs(originalStart);
+            org.assertj.core.api.Assertions.assertThatObject(query.getEndStep())
+                .as("end step before the view change").isSameAs(originalEnd);
+            schema.forceSnapshot();
+            refreshedViews.add(db.getMetadata().getSchema().committedViewIdentity());
+          });
+      strategy.apply(query);
+
+      assertThat(refreshedViews).hasSize(1);
+      var viewB = refreshedViews.getFirst();
+      assertThat(viewB).as("committed view identity after refresh").isNotSameAs(viewA);
+      assertThat(db.getMetadata().getSchema().committedViewIdentity()).isSameAs(viewB);
+      assertThat(db.getMetadata().getPinnedSchemaSnapshot()).isNull();
+      assertThat(cache.getGeneration()).isEqualTo(generation);
+      assertThat(cache.getHits()).as("physical cache hits")
+          .isEqualTo(hits + (warmPhysicalCache ? 1 : 0));
+      assertThat(cache.getMisses()).isEqualTo(misses + (warmPhysicalCache ? 0 : 1));
+      assertThat(cache.getTranslationHits()).isEqualTo(translationHits);
+      assertThat(cache.getTranslationMisses()).isEqualTo(translationMisses + 1);
+      assertThat(translationPublications).hasValue(0);
+      assertThat(buildViews).containsExactly(viewA);
+      var entry = selected.getFirst();
+      assertThat(entry.sharedPlanTemplate).isTrue();
+      if (warmPhysicalCache) {
+        assertThat(entry.value).as("view A template from warmup").isSameAs(warmPlan);
+      }
+      assertThat(query.getSteps()).as("only the installed plan step remains").hasSize(1);
+      assertThat(query.getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
+      var installed = ((YTDBMatchPlanStep<?, ?>) query.getStartStep()).getPlan();
+      assertThat(installed).as("view A template installed while B is current")
+          .isSameAs(entry.value);
+      assertThat(sortedNames(query.toList())).containsExactly("Alice");
+    } finally {
+      cache.beforeUncachedPlanning = null;
+      cache.afterTranslationPublication = null;
+    }
+  }
+
+  @Test
+  public void strategyTranslationHitDoesNotEnumerateMetadata() throws Exception {
+    assertStrategyHitDoesNotEnumerateMetadata(true);
+  }
+
+  @Test
+  public void strategyPhysicalHitDoesNotEnumerateMetadata() throws Exception {
+    assertStrategyHitDoesNotEnumerateMetadata(false);
+  }
+
+  private void assertStrategyHitDoesNotEnumerateMetadata(boolean translationCache)
+      throws Exception {
+    graph.addVertex(T.label, "Person", "name", "Alice", "age", 30);
+    graph.addVertex(T.label, "Person", "name", "Bob", "age", 40);
+    graph.tx().commit();
+    var db = graphSession();
+    var shared = db.getSharedContext();
+    var cache = GremlinPlanCache.instance(db);
+    var strategy = GremlinToMatchStrategy.withTranslationCache(translationCache);
+    var cold = graph.traversal().V().has("age", 30).asAdmin();
+    strategy.apply(cold);
+    var plan = ((YTDBMatchPlanStep<?, ?>) cold.getStartStep()).getPlan();
+
+    var schemaField = SharedContext.class.getDeclaredField("schema");
+    var indexField = SharedContext.class.getDeclaredField("indexManager");
+    var proxyField = MetadataDefault.class.getDeclaredField("schema");
+    schemaField.setAccessible(true);
+    indexField.setAccessible(true);
+    proxyField.setAccessible(true);
+    var metadata = db.getMetadata();
+    var proxy = metadata.getSchema();
+    var schema = shared.getSchema();
+    var indexes = shared.getIndexManager();
+    var snapshot = db.getMetadata().getImmutableSchemaSnapshot();
+    var snapshotSpy = spy(snapshot);
+    var indexSpy = spy(indexes);
+    var field = snapshotField();
+    var planHits = cache.getHits();
+    var translationHits = cache.getTranslationHits();
+    var warm = graph.traversal().V().has("age", 40).asAdmin();
+    try (var builds = mockConstruction(ImmutableSchema.class)) {
+      field.set(schema, snapshotSpy);
+      var schemaSpy = spy(schema);
+      schemaField.set(shared, schemaSpy);
+      proxyField.set(metadata, new SchemaProxy(schemaSpy, db));
+      indexField.set(shared, indexSpy);
+      // Observe compilation, not metadata access during row execution.
+      strategy.apply(warm);
+      assertThat(builds.constructed()).as("snapshot builds during strategy hit").isEmpty();
+      assertNoEnumeration(snapshotSpy, "immutable snapshot");
+      assertNoEnumeration(schemaSpy, "shared schema");
+      assertNoEnumeration(indexSpy, "index manager");
+    } finally {
+      indexField.set(shared, indexes);
+      proxyField.set(metadata, proxy);
+      schemaField.set(shared, schema);
+      field.set(schema, snapshot);
+    }
+    assertThat(((YTDBMatchPlanStep<?, ?>) warm.getStartStep()).getPlan()).isSameAs(plan);
+    assertThat(cache.getHits()).isEqualTo(planHits + (translationCache ? 0 : 1));
+    assertThat(cache.getTranslationHits()).isEqualTo(translationHits + (translationCache ? 1 : 0));
+    assertThat(sortedNames(warm.toList())).containsExactly("Bob");
+  }
+
+  private static void assertNoEnumeration(Object observer, String label) {
+    assertThat(mockingDetails(observer).getInvocations().stream()
+        .map(invocation -> invocation.getMethod())
+        .filter(method -> Collection.class.isAssignableFrom(method.getReturnType())
+            || Map.class.isAssignableFrom(method.getReturnType()))
+        .map(method -> method.getName())
+        .toList())
+        .as("metadata enumeration through %s", label).isEmpty();
+  }
+
+  private static java.lang.reflect.Field snapshotField() throws NoSuchFieldException {
+    var field = SchemaShared.class.getDeclaredField("snapshot");
+    field.setAccessible(true);
+    return field;
   }
 
   /**
@@ -349,7 +717,7 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
       var admin = observed(shape, observer);
       var extraction = GremlinStepWalker.extractShape(admin, graphSession());
       assertThat(analyses.get()).as("real extraction performs no merge analysis").isZero();
-      assertThat(extraction.key()).doesNotContain("sk:6:absent", "lp:6:absent");
+      assertThat(extraction.key().toString()).doesNotContain("sk:6:absent", "lp:6:absent");
       assertThat(extraction.orderedExpandAbsent()).isTrue();
       assertThat(extraction.nativeOperands()).isEmpty();
       assertThat(StepStreamCursor.requiresOrderedBarriers(admin.getSteps())).isFalse();
@@ -389,7 +757,8 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     for (int call = 0; call < 2; call++) {
       var compiled = observed(ordered, observer);
       strategy.apply(compiled);
-      assertThat(analyses.getAndSet(0)).as("cold extraction and walk, then warm extraction")
+      assertThat(analyses.getAndSet(0))
+          .as("PF4: cold extraction and walk, then exactly one warm MATCH extraction")
           .isEqualTo(call == 0 ? 2 : 1);
       assertThat(walks.get()).isEqualTo(1);
       assertThat(TranslatorEquivalenceSupport.countBoundarySteps(compiled)).isEqualTo(1);
@@ -503,7 +872,7 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
         assertThat(extraction.nativeOperands()).hasSize(2);
         assertThat(extraction.hasContributions().get(1).slots()).isEmpty();
         var missing = new GremlinShapeExtractor.Extraction(extraction.key(), extraction.bindings(),
-            true, extraction.hasContributions(), List.of(), false);
+            true, extraction.hasContributions(), List.of(), false, 0);
         assertThat(OrderedFilterBinding.fromExtraction(walk.shaping(), missing)).isNull();
         assertThat(OrderedFilterBinding.fromExtraction(walk.shaping(), extraction)).isNotNull();
         assertThat(runCountedHop(shape, strategy)).containsExactlyElementsOf(runNativeHop(shape));
@@ -573,10 +942,15 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
       var wrongShaping = stored.shaping().withListShapingOps(
           List.of(new OrderedExpandSliceListShapingOp(stages)));
       assertThat(OrderedFilterBinding.fromExtraction(wrongShaping, extraction)).isNull();
-      GremlinPlanCache.putTranslation(extraction.key(), new GremlinTranslationTemplate.Translate(
+      var poisoned = new GremlinTranslationTemplate.Translate(
           stored.planTemplate(), stored.boundaryAlias(), stored.outputType(), stored.returnClass(),
-          wrongShaping, stored.bindingCount(), stored.hasContributions()), graphSession(),
-          GremlinPlanCache.instance(graphSession()).getGeneration());
+          wrongShaping, stored.bindingCount(), stored.hasContributions(), stored.decision());
+      var cache = GremlinPlanCache.instance(graphSession());
+      cache.invalidate();
+      GremlinPlanCache.putTranslation(extraction.key(), poisoned, graphSession(),
+          new CacheScope(cache.getGeneration(), true, graphSession()));
+      assertThat(GremlinPlanCache.getTranslation(extraction.key(), graphSession()))
+          .isSameAs(poisoned);
       var walks = new AtomicInteger();
       var failures = new ArrayList<String>();
       var strategy = countingStrategy(walks, failures::add);
@@ -685,16 +1059,42 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     var failures = new ArrayList<String>();
     var strategy = new GremlinToMatchStrategy(
         traversal -> GremlinStepWalker.production().walk(ordered.get().asAdmin()),
-        GremlinToMatchStrategy::buildPlan, true, failures::add);
+        productionPlanBuilder(), true, failures::add, null);
     Supplier<org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal<?, ?>> absent =
         () -> graph.traversal().withSack(1).V().hasLabel("MissedSource");
-    String key = GremlinStepWalker.extractShape(absent.get().asAdmin(), graphSession()).key();
+    GremlinShapeKey key =
+        GremlinStepWalker.extractShape(absent.get().asAdmin(), graphSession()).key();
     var expected = runNativeHop(ordered);
     assertThat(expected).as("live paths keep the two converging sources distinct").hasSize(3);
     assertThat(expected.getFirst()).isEqualTo(expected.getLast()).isNotEqualTo(expected.get(1));
     assertThat(runCountedHop(absent, strategy)).containsExactlyElementsOf(expected);
     assertThat(failures).containsExactly("Ordered expand contradicts extraction absence");
     assertThat(GremlinPlanCache.getTranslation(key, graphSession())).isNull();
+  }
+
+  /** A cold binding mismatch refuses publication before the publication hook can run. */
+  @Test
+  public void failedBindingAgreement_skipsPublicationHookAndTranslationStore() {
+    graph.addVertex(T.label, "AgreementPerson", "age", 30);
+    graph.tx().commit();
+    var cache = GremlinPlanCache.instance(graphSession());
+    var admin = graph.traversal().V().hasLabel("AgreementPerson").asAdmin();
+    var extraction = GremlinStepWalker.extractShape(admin, graphSession());
+    assertThat(extraction.complete()).isTrue();
+    var failures = new ArrayList<String>();
+    var publications = new AtomicInteger();
+    var strategy = new GremlinToMatchStrategy(
+        traversal -> GremlinToMatchTranslator.translate(
+            graph.traversal().V().hasLabel("AgreementPerson").has("age", 30).asAdmin()),
+        productionPlanBuilder(), true, failures::add, publications::incrementAndGet);
+
+    strategy.apply(admin);
+
+    assertThat(TranslatorEquivalenceSupport.countBoundarySteps(admin)).isEqualTo(1);
+    assertThat(failures).containsExactly("Cold translation binding agreement failed");
+    assertThat(publications.get()).isZero();
+    assertThat(cache.containsTranslation(extraction.key())).isFalse();
+    assertThat(GremlinPlanCache.getTranslation(extraction.key(), graphSession())).isNull();
   }
 
   /** Empty and finite deferred prefixes use their own layouts on either side of the slice. */
@@ -805,7 +1205,11 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
                   .contains(GremlinPredicateAdapter.SlotRole.PREFIX));
           // A fingerprint includes every emitted MATCH filter and path item, not extraction slots.
           var sql = GremlinPlanFingerprint.fingerprint(walked.inputs(), walked.shaping());
-          assertThat(sqlDigest(sql)).as(kind + " SQL fingerprint after hop-gate reset")
+          assertThat(walked.inputs().promotedPresenceKeys()).isEmpty();
+          assertThat(sql).containsOnlyOnce("|promotedPresence=");
+          // Pin MATCH structure independently of the empty translator-origin metadata section.
+          assertThat(sqlDigest(sql.replace("|promotedPresence=", "")))
+              .as(kind + " SQL fingerprint after hop-gate reset")
               .isEqualTo(baselineSqlDigest(kind, prefix));
           if (firstSql == null) {
             firstSql = sql;
@@ -1137,20 +1541,72 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
         GremlinPredicateAdapter.SlotRole.OPERAND));
     var wrong = new ArrayList<>(original);
     wrong.set(wrong.size() - 1, new HasBindingContext.Contribution(contribution.context(), slots));
-    GremlinPlanCache.putTranslation(key, new GremlinTranslationTemplate.Translate(
+    var poisoned = new GremlinTranslationTemplate.Translate(
         stored.planTemplate(), stored.boundaryAlias(), stored.outputType(),
-        stored.returnClass(), stored.shaping(), stored.bindingCount(), wrong), graphSession(),
-        GremlinPlanCache.instance(graphSession()).getGeneration());
+        stored.returnClass(), stored.shaping(), stored.bindingCount(), wrong, stored.decision());
+    var cache = GremlinPlanCache.instance(graphSession());
+    cache.invalidate();
+    GremlinPlanCache.putTranslation(key, poisoned, graphSession(),
+        new CacheScope(cache.getGeneration(), true, graphSession()));
+    assertThat(GremlinPlanCache.getTranslation(key, graphSession())).isSameAs(poisoned);
     var walks = new AtomicInteger();
     Supplier<org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal<?, ?>> next =
         () -> graph.traversal().V().hasLabel("MismatchPerson")
             .has("name", TextP.startingWith("bo")).values("name");
     var failures = new ArrayList<String>();
     var nativeRows = runNativeHop(next);
-    assertThat(runCountedHop(next, countingStrategy(walks, failures::add)))
-        .containsExactlyElementsOf(nativeRows);
+    var strategy = countingStrategy(walks, failures::add);
+    assertThat(runCountedHop(next, strategy)).containsExactlyElementsOf(nativeRows);
     assertThat(walks.get()).as("equal count but wrong slot role must walk again").isEqualTo(1);
     assertThat(failures).containsExactly("Translation cache binding agreement failed");
+    assertThat(GremlinPlanCache.getTranslation(key, graphSession())).isNotSameAs(poisoned);
+    assertThat(runCountedHop(next, strategy)).containsExactlyElementsOf(nativeRows);
+    assertThat(walks.get()).as("the repaired slot layout must splice on the next call")
+        .isEqualTo(1);
+  }
+
+  /** Invalidation during warm binding harvest walks again without an agreement warning or error. */
+  @Test
+  public void invalidationBetweenWarmGenerationChecksFallsBackSilently() {
+    graph.addVertex(T.label, "Person", "name", "Alice");
+    graph.addVertex(T.label, "Person", "name", "Bob");
+    graph.tx().commit();
+    Supplier<GraphTraversal<?, ?>> query =
+        () -> graph.traversal().V().hasLabel("Person").has("name", "Bob").values("name");
+    var walks = new AtomicInteger();
+    var strategy = countingStrategy(walks);
+    assertThat(runCountedHop(query, strategy)).containsExactly("Bob");
+    assertThat(walks).hasValue(1);
+    var db = graphSession();
+    var cache = GremlinPlanCache.instance(db);
+    var generation = cache.getGeneration();
+    var hits = cache.getTranslationHits();
+    var metrics = GremlinTranslationMetrics.of(db);
+    var errors = metrics.getErrors();
+    var invalidations = new AtomicInteger();
+    strategy.extractionObserver = extraction -> {
+      assertThat(extraction.encoder().harvested()).isFalse();
+      // This existing deferred-harvest seam runs after lookup and the first generation check.
+      extraction.encoder().deferHarvest(() -> {
+        assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+        invalidations.incrementAndGet();
+        cache.invalidate();
+      });
+    };
+    try (var logs = com.jetbrains.youtrackdb.internal.LogRecordCollector
+        .attachTo(GremlinToMatchStrategy.class)) {
+      var raw = query.get().asAdmin();
+      strategy.apply(raw);
+      assertThat(invalidations).hasValue(1);
+      assertThat(cache.getGeneration()).isGreaterThan(generation);
+      assertThat(walks).as("a stale warm template must fall back to a fresh walk").hasValue(2);
+      assertThat(TranslatorEquivalenceSupport.countBoundarySteps(raw)).isEqualTo(1);
+      assertThat(metrics.getErrors()).isEqualTo(errors);
+      assertThat(logs.warnedWithAll("Gremlin translation agreement failed")).isFalse();
+      assertThat(raw.toList().stream().map(String::valueOf).toList()).containsExactly("Bob");
+    } finally {
+      strategy.extractionObserver = null;
+    }
   }
 
   /** A compiled regex must be reconstructed, not have only its P value replaced. */
@@ -1293,6 +1749,10 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     return ordered.out("unsafeHopEdge").has(key, predicate).limit(1).values("name");
   }
 
+  private static GremlinToMatchStrategy.MatchPlanBuilder productionPlanBuilder() {
+    return GremlinToMatchStrategy::buildPlanEntry;
+  }
+
   private GremlinToMatchStrategy countingStrategy(AtomicInteger walks) {
     return countingStrategy(walks, GremlinToMatchStrategy::assertAgreement);
   }
@@ -1315,7 +1775,7 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
         return GremlinToMatchTranslator.translate(traversal, includesMissing, placements,
             polymorphic);
       }
-    }, GremlinToMatchStrategy::buildPlan, true, agreementFailure);
+    }, productionPlanBuilder(), true, agreementFailure, null);
   }
 
   private List<String> runNativeHop(Supplier<
@@ -1973,6 +2433,46 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     assertThat(second.getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
     assertThat(cache.getTranslationHits()).isEqualTo(hitsBefore + 1);
     assertThat(cache.getTranslationMisses()).isEqualTo(missesBefore + 1);
+  }
+
+  /**
+   * A real declined walk inside a schema transaction neither reads a committed Decline nor
+   * publishes a new Decline. Once the transaction ends, the walk can cache the new shape.
+   */
+  @Test
+  public void declinedWalkInSchemaTransactionBypassesBothTranslationCacheDirections() {
+    graph.addVertex(T.label, "Person", "name", "Alice");
+    graph.tx().commit();
+    var cache = GremlinPlanCache.instance(graphSession());
+    var existing = graph.traversal().V().barrier(0).asAdmin();
+    var existingKey = shapeKey(existing);
+    GremlinToMatchStrategy.instance().apply(existing);
+    assertThat(GremlinPlanCache.getTranslation(existingKey, graphSession()))
+        .isInstanceOf(GremlinTranslationTemplate.Decline.class);
+
+    var newKey = shapeKey(() -> graph.traversal().V().barrier(0).out("knows"));
+    // Distinct step structure prevents the committed Decline from answering this walk.
+    assertThat(newKey).isNotEqualTo(existingKey);
+    var hits = cache.getTranslationHits();
+    var misses = cache.getTranslationMisses();
+    graphSession().getMetadata().getSchema().createClass("TxDeclineOnly");
+    assertThat(graphSession().getTxSchemaState()).isNotNull();
+    var oldWalk = graph.traversal().V().barrier(0).asAdmin();
+    var newWalk = graph.traversal().V().barrier(0).out("knows").asAdmin();
+    GremlinToMatchStrategy.instance().apply(oldWalk);
+    GremlinToMatchStrategy.instance().apply(newWalk);
+    assertThat(oldWalk.getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
+    assertThat(newWalk.getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
+    assertThat(cache.getTranslationHits()).isEqualTo(hits);
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses);
+    assertThat(cache.containsTranslation(newKey)).isFalse();
+    graph.tx().rollback();
+    var outside = graph.traversal().V().barrier(0).out("knows").asAdmin();
+    GremlinToMatchStrategy.instance().apply(outside);
+    assertThat(outside.getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
+    assertThat(GremlinPlanCache.getTranslation(newKey, graphSession()))
+        .as("the same declined shape must cache normally outside the schema transaction")
+        .isInstanceOf(GremlinTranslationTemplate.Decline.class);
   }
 
   /**
@@ -2771,19 +3271,53 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
         () -> graph.traversal().V().hasId(P.eq(id)));
   }
 
-  /** Successful RID routes rewalk with private physical plans and never publish translation templates. */
+  /** Runtime RID routes copy shared templates on open, while predicate RID routes stay private. */
   @Test
-  public void ridRoutesKeepPhysicalPlansAndTranslationTemplatesPrivate() {
+  public void ridRoutesKeepPhysicalPlansAndTranslationTemplatesPrivate() throws Exception {
     var alice = graph.addVertex(T.label, "Person", "name", "Alice");
     var bob = graph.addVertex(T.label, "Person", "name", "Bob");
     alice.addEdge("knows", bob);
     graph.tx().commit();
     var db = graphSession();
     var cache = GremlinPlanCache.instance(db);
+    for (var runtimeRoute = 0; runtimeRoute < 2; runtimeRoute++) {
+      var raw = runtimeRoute == 0
+          ? graph.traversal().V(alice.id()).out("knows").asAdmin()
+          : graph.traversal().V().hasId(alice.id()).out("knows").asAdmin();
+      var decision = RuntimeRidStartEligibility.evaluate(raw, true);
+      var translation = GremlinToMatchTranslator.translate(raw, null, null, null, decision);
+      assertThat(translation.cacheEligible()).isTrue();
+      var fingerprint =
+          GremlinPlanFingerprint.fingerprint(translation.inputs(), translation.shaping());
+      var entry = GremlinToMatchStrategy.buildPlanEntry(db, translation,
+          new CacheScope(cache.getGeneration(), true, db));
+      var publisher = org.mockito.Mockito.spy(entry.value);
+      org.mockito.Mockito
+          .doAnswer(invocation -> org.mockito.Mockito.spy(invocation.callRealMethod()))
+          .when(publisher).copy(org.mockito.ArgumentMatchers.any());
+      cache.putInternal(fingerprint, publisher, db,
+          new CacheScope(cache.getGeneration(), true, db));
+      var template = cache.peekStored(fingerprint);
+      org.mockito.Mockito.clearInvocations(template);
+      for (var call = 0; call < 2; call++) {
+        var traversal = runtimeRoute == 0
+            ? graph.traversal().V(alice.id()).out("knows").asAdmin()
+            : graph.traversal().V().hasId(alice.id()).out("knows").asAdmin();
+        GremlinToMatchStrategy.instance().apply(traversal);
+        assertThat(traversal.getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
+        var step = (YTDBMatchPlanStep<?, ?>) traversal.getStartStep();
+        assertThat(step.getPlan()).isSameAs(template);
+        assertThat(sortedNames(traversal.toList())).containsExactly("Bob");
+        assertThat(step.getPlan()).isNotSameAs(template);
+        traversal.close();
+        org.mockito.Mockito.verify(template, org.mockito.Mockito.never()).start();
+        org.mockito.Mockito.verify(template, org.mockito.Mockito.never()).close();
+      }
+      // Each route starts with a fresh physical and translation publication.
+      cache.invalidate();
+    }
     for (var call = 0; call < 2; call++) {
       var routes = List.of(
-          graph.traversal().V(alice.id()).out("knows").asAdmin(),
-          graph.traversal().V().hasId(alice.id()).out("knows").asAdmin(),
           graph.traversal().V().where(__.hasId(alice.id())).out("knows").asAdmin());
       for (var traversal : routes) {
         var extraction = GremlinStepWalker.extractShape(traversal, db);
@@ -2826,7 +3360,7 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     var strategy = new GremlinToMatchStrategy(t -> {
       walks.incrementAndGet();
       return GremlinToMatchTranslator.translate(t);
-    }, GremlinToMatchStrategy::buildPlan, true);
+    }, GremlinToMatchStrategy::buildPlanEntry, true);
     var extraction = GremlinStepWalker.extractShape(
         graph.traversal().V(alice.id(), alice.id()).out("knows").asAdmin(), db);
     assertThat(extraction.complete()).isTrue();
@@ -2840,7 +3374,7 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
         cache.invalidate();
         // A late decline with the old walk stamp cannot suppress the next real walk.
         GremlinPlanCache.putTranslation(extraction.key(), new GremlinTranslationTemplate.Decline(),
-            db, generation);
+            db, new CacheScope(generation, true, db));
         assertThat(cache.containsTranslation(extraction.key())).isFalse();
       }
       var traversal = graph.traversal().V(alice.id(), alice.id()).out("knows").asAdmin();
@@ -2854,7 +3388,8 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     }
     assertThat(cache.getHits()).isEqualTo(physicalHits);
     assertThat(cache.getMisses()).isEqualTo(physicalMisses);
-    assertThat(cache.getTranslationInternal(extraction.key(), db))
+    assertThat(cache.getTranslationInternal(extraction.key(), db,
+        new CacheScope(cache.getGeneration(), true, db)))
         .isInstanceOf(GremlinTranslationTemplate.Decline.class);
   }
 
@@ -3099,22 +3634,25 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     return extraction;
   }
 
-  private String shapeKey(
+  private GremlinShapeKey shapeKey(
       java.util.function.Supplier<
           org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal<?, ?>> supplier) {
     return shapeKey(supplier.get().asAdmin());
   }
 
-  private String shapeKey(Traversal.Admin<?, ?> admin) {
+  private GremlinShapeKey shapeKey(Traversal.Admin<?, ?> admin) {
+    TextShapeOracle.verify(admin);
     var extraction = GremlinStepWalker.extractShape(admin, graphSession());
     assertThat(extraction.complete()).isTrue();
     return extraction.key();
   }
 
-  private String rawShapeKey(
+  private GremlinShapeKey rawShapeKey(
       java.util.function.Supplier<
           org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal<?, ?>> supplier) {
-    return GremlinStepWalker.extractShape(supplier.get().asAdmin(), graphSession()).key();
+    var admin = supplier.get().asAdmin();
+    TextShapeOracle.verify(admin);
+    return GremlinStepWalker.extractShape(admin, graphSession()).key();
   }
 
   private List<?> apply(
@@ -3153,7 +3691,7 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
   }
 
   /** Returns the order shape key for the supplied order mode. */
-  private String captureOrderShapeKeyWith(boolean value) {
+  private GremlinShapeKey captureOrderShapeKeyWith(boolean value) {
     var config = graphSession().getConfiguration();
     var previous =
         config.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_ORDER_INCLUDES_MISSING_KEY);
@@ -3165,7 +3703,7 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     }
   }
 
-  private String captureShapeKeyWithPolymorphic(boolean value) {
+  private GremlinShapeKey captureShapeKeyWithPolymorphic(boolean value) {
     var config = graphSession().getConfiguration();
     var previous =
         config.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_POLYMORPHIC_BY_DEFAULT);

@@ -21,7 +21,9 @@ import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternal;
+import com.jetbrains.youtrackdb.internal.core.index.IndexEngineTestSupport;
 import com.jetbrains.youtrackdb.internal.core.index.engine.BaseIndexEngine;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.StorageCollection;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
@@ -29,7 +31,10 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionV2;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
-import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
@@ -495,13 +500,13 @@ public class TruncateOrphansAfterRecoveryIT {
   /** See {@link #runCleanShutdownScenario}. */
   @Test
   public void noOpOnCleanShutdownReopenForNullCbtUnderChecksumOff() throws Exception {
-    runCleanShutdownScenario(ChecksumMode.Off, selectAnyNullCbt());
+    runCleanShutdownScenario(ChecksumMode.Off, selectNullIndexCbt());
   }
 
   /** See {@link #runCleanShutdownScenario}. */
   @Test
   public void noOpOnCleanShutdownReopenForNullCbtUnderStoreAndThrow() throws Exception {
-    runCleanShutdownScenario(ChecksumMode.StoreAndThrow, selectAnyNullCbt());
+    runCleanShutdownScenario(ChecksumMode.StoreAndThrow, selectNullIndexCbt());
   }
 
   /**
@@ -517,9 +522,7 @@ public class TruncateOrphansAfterRecoveryIT {
    * setup body provisions a schema rich enough for every selector to find its file:
    * one class with a NOTUNIQUE String index produces {@code .pcl} (cluster),
    * {@code .cpm} (position map), {@code .grb} (per-cluster SLBB), and the index's
-   * sub-files ({@code <index>.cbt} for the svTree leg and
-   * {@code <index>$null.cbt} for the nullTree leg — created by inserting at least
-   * one null-keyed entity).
+   * two data files. Rows with and without keys populate both trees.
    */
   private void runCleanShutdownScenario(
       ChecksumMode checksumMode, CleanShutdownFileSelector fileSelector) throws Exception {
@@ -539,7 +542,7 @@ public class TruncateOrphansAfterRecoveryIT {
       //   .cpm  — sibling of every .pcl (CollectionPositionMapV2)
       //   .grb  — per-cluster SharedLinkBagBTree, created at addCollection()
       //   .cbt  — svTree leg of the NOTUNIQUE index
-      //   $null.cbt — nullTree leg, created when at least one null-keyed entity exists
+      //   $null.cbt — nullTree leg, populated by the null-keyed rows below
       var schema = session.getMetadata().getSchema();
       var clazz = schema.createClass("CleanShutdown");
       clazz.createProperty("key",
@@ -553,8 +556,7 @@ public class TruncateOrphansAfterRecoveryIT {
           var entity = transaction.newEntity("CleanShutdown");
           entity.setProperty("key", "k-" + i);
         }
-        // Two null-keyed entities populate the nullTree, so the
-        // <index>$null.cbt file actually exists on disk.
+        // Two null-keyed entities give the nullTree a nonzero extent.
         for (var i = 0; i < 2; i++) {
           var entity = transaction.newEntity("CleanShutdown");
           // Don't set "key" — the entity routes through the nullTree on commit.
@@ -603,12 +605,7 @@ public class TruncateOrphansAfterRecoveryIT {
    * (the NOTUNIQUE index produces both this and the {@code $null.cbt} nullTree).
    */
   private static CleanShutdownFileSelector selectIndexCbt() {
-    return (session, cache) -> cache.files().keySet().stream()
-        .filter(name -> name.endsWith(".cbt") && !name.endsWith("$null.cbt"))
-        .findFirst()
-        .orElseThrow(() -> new AssertionError(
-            "No svTree .cbt file in the cache; clean-shutdown setup did not produce"
-                + " the expected index file shape"));
+    return (session, cache) -> indexDataFileName(session, "CleanShutdown.key", false);
   }
 
   /** Selector: any per-cluster {@code SharedLinkBagBTree} ({@code .grb}) file. */
@@ -620,18 +617,27 @@ public class TruncateOrphansAfterRecoveryIT {
             "No .grb file in the cache; clean-shutdown setup did not produce a SLBB"));
   }
 
-  /**
-   * Selector: the multi-value engine's nullTree {@code $null.cbt} data file. Present only
-   * when the NOTUNIQUE index has at least one null-keyed entity (the setup body inserts
-   * two so this file exists reliably).
-   */
-  private static CleanShutdownFileSelector selectAnyNullCbt() {
-    return (session, cache) -> cache.files().keySet().stream()
-        .filter(name -> name.endsWith("$null.cbt"))
-        .findFirst()
-        .orElseThrow(() -> new AssertionError(
-            "No <index>$null.cbt file in the cache; clean-shutdown setup did not"
-                + " produce a null-keyed entity to populate the nullTree"));
+  /** Selector: the populated null-key data file of the {@code CleanShutdown.key} index. */
+  private static CleanShutdownFileSelector selectNullIndexCbt() {
+    return (session, cache) -> indexDataFileName(session, "CleanShutdown.key", true);
+  }
+
+  private static String indexDataFileName(DatabaseSessionEmbedded session, String indexName,
+      boolean nullKeys) {
+    var engine = (BTreeIndexEngine) IndexEngineTestSupport.engine(session, indexName);
+    var storage = session.getStorage();
+    int id = engine.getFileBaseId();
+    var role = nullKeys ? PageFileRole.NULL_KEY_DATA : PageFileRole.INDEX_DATA;
+    var suffix = nullKeys ? AbstractStorage.NULL_TREE_SUFFIX : "";
+    var fileName = storage.getStorageFormat() == StorageFormat.LAYOUT_30
+        ? PageFileNames.layout28(new PageFileIdentity(role, id))
+        : AbstractStorage.indexEngineFileStem(id) + suffix + ".cbt";
+    var cache = storage.getWriteCache();
+    assertThat(cache.exists(fileName)).as(fileName).isTrue();
+    // The trim comparison needs a real entry point and root, not an unrelated empty index.
+    assertThat(cache.getFilledUpTo(cache.fileIdByName(fileName))).as(fileName)
+        .isGreaterThanOrEqualTo(2);
+    return fileName;
   }
 
   // ---------------------------------------------------------------------------
@@ -699,12 +705,7 @@ public class TruncateOrphansAfterRecoveryIT {
       });
       var storage = (DiskStorage) session.getStorage();
       var wowCache = (WOWCache) storage.getWriteCache();
-      var cbtFileName = wowCache.files().keySet().stream()
-          .filter(name -> name.endsWith(".cbt"))
-          .findFirst()
-          .orElseThrow(() -> new AssertionError(
-              "No .cbt file in the file map; index appears not to have allocated"
-                  + " a single-value B-tree on disk"));
+      var cbtFileName = indexDataFileName(session, "Indexed.key", false);
       var fileId = wowCache.fileIdByName(cbtFileName);
       nativeFileName = wowCache.nativeFileNameById(fileId);
       pageSize = wowCache.pageSize();
@@ -870,8 +871,8 @@ public class TruncateOrphansAfterRecoveryIT {
   // which holds two CellBTreeSingleValue trees: svTree for non-null keys (covered by the
   // .cbt scenarios above) and nullTree for null-keyed entries. The nullTree's primary
   // data file is named "<index>$null.cbt" (NULL_TREE_SUFFIX = "$null"; data extension is
-  // DATA_FILE_EXTENSION = ".cbt"). The companion null-bucket file ".nbt" is a single page
-  // by construction and never grows — the page-extension surface is the nullTree's .cbt.
+  // DATA_FILE_EXTENSION = ".cbt"). The nullTree stores user-null entries in that data file.
+  // The companion raw-null bucket is not used by this scenario.
   //
   // The dispatch path under test is AbstractStorage.truncateOrphansAfterRecovery's Group
   // 2 BTreeMultiValueIndexEngine branch, which fans out to nullTree.verifyAndTruncateOrphans
@@ -958,15 +959,7 @@ public class TruncateOrphansAfterRecoveryIT {
       });
       var storage = (DiskStorage) session.getStorage();
       var wowCache = (WOWCache) storage.getWriteCache();
-      // The nullTree's data file is "<index>$null.cbt"; pick the one that ends with the
-      // composite "$null.cbt" suffix so it does not collide with the svTree's plain
-      // "<index>.cbt" sibling (which the .cbt scenarios above already pin).
-      var nullCbtFileName = wowCache.files().keySet().stream()
-          .filter(name -> name.endsWith("$null.cbt"))
-          .findFirst()
-          .orElseThrow(() -> new AssertionError(
-              "No <index>$null.cbt file in the file map; the multi-value engine's null"
-                  + " sub-tree appears not to have been created on disk"));
+      var nullCbtFileName = indexDataFileName(session, "NullIndexed.key", true);
       var fileId = wowCache.fileIdByName(nullCbtFileName);
       nativeFileName = wowCache.nativeFileNameById(fileId);
       pageSize = wowCache.pageSize();
@@ -1022,8 +1015,8 @@ public class TruncateOrphansAfterRecoveryIT {
    * is load-bearing for the {@code .pcl} and {@code .cpm} scenarios. At the default count
    * (8) a class is backed by eight collections, and the {@code "default"} collection
    * selection strategy routes every inserted record to {@code collectionIds[0]}, leaving
-   * the other seven {@code .pcl}/{@code .cpm} files empty (state-page {@code fileSize == 0},
-   * one physical page). The scenario helpers select their target file with
+   * the other seven {@code .pcl}/{@code .cpm} files without pages. The scenario helpers
+   * select their target file with
    * {@code files().keySet().stream()...findFirst()}, whose order is the file map's hash
    * order rather than the insertion target, so they could land on an empty cluster. An
    * orphan tail fabricated on a logical-empty file trips the recovery pass's intentional
@@ -1061,9 +1054,8 @@ public class TruncateOrphansAfterRecoveryIT {
    * reads, so the recovery pass's downstream loads (if any) under any checksum mode
    * would not trip on a corruption check.
    *
-   * <p>The file layout is: {@link File#HEADER_SIZE} bytes of header, then {@code N} data
-   * pages of {@code pageSize} bytes each. The fabrication appends to the end of the file
-   * with a fresh {@link RandomAccessFile} write.
+   * <p>The file consists of data pages of {@code pageSize} bytes each. The fabrication
+   * appends to the end of the file with a fresh {@link RandomAccessFile} write.
    */
   private static OrphanFabricator magicStampedOrphanFabricator() {
     return (file, pageSize, orphanPages) -> {
@@ -1355,10 +1347,8 @@ public class TruncateOrphansAfterRecoveryIT {
       // the doomed TX. The rollback restores the logical horizon but does not physically
       // truncate an already-flushed page (a tolerated physical orphan; see
       // cleanReopenDoesNotRepairPreExistingPhysicalOrphan). File.length() after the rollback
-      // therefore depends on background-flush timing, not on the rollback outcome, so it
-      // raced the old assertion on macOS arm / JDK 21 (observed 9216 vs the 1024 baseline).
-      // The logical row count is the deterministic invariant the rollback actually
-      // guarantees.
+      // depends on background-flush timing, not on the rollback outcome. The logical row
+      // count is the deterministic invariant.
       try {
         session.executeInTx(transaction -> {
           insertGrowthWorkload(transaction, "RolledBack");
@@ -1458,7 +1448,7 @@ public class TruncateOrphansAfterRecoveryIT {
 
       // The same growth workload the rolled-back variant uses, but committed: executeInTx
       // returns normally, so the physical-apply path inside commitChanges runs and the
-      // cluster's .pcl grows past its initial page.
+      // cluster's .pcl gets a state page and data pages.
       session.executeInTx(transaction -> insertGrowthWorkload(transaction, "Committed"));
 
       // commitChanges writes the new data pages into the WOWCache but does NOT physically

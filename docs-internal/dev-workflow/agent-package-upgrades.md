@@ -17,7 +17,7 @@ understood without it. Give each YTDB-specific rule one owning project document.
 
 ## Reconciliation record
 
-Last reconciled against **ytdb-slate 0.17.0**.
+Last reconciled against **ytdb-slate 0.22.0**.
 
 This reconciliation read these package documents:
 
@@ -53,3 +53,5 @@ This reconciliation read these package documents:
 
 The check covered the YTDB configuration in `.pi/slate.json` and its prompt documents.
 It also covered worker action folders and `change-records.md` § Manual records and safe writes.
+The project inherits the package ordinary and compressor models without a `router` override.
+Adapter acceptance checks live in `machine-local-setup.md`.

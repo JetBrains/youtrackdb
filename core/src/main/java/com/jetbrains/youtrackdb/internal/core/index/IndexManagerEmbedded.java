@@ -23,13 +23,13 @@ import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.listener.ProgressListener;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.util.MultiKey;
-import com.jetbrains.youtrackdb.internal.common.util.UncaughtExceptionHandler;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.record.RecordOperation;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Identifiable;
 import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.InvalidIndexEngineIdException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexBuildStateStore;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.TxSchemaState;
@@ -81,8 +81,6 @@ import javax.annotation.Nullable;
  */
 public class IndexManagerEmbedded extends IndexManagerAbstract {
 
-  private volatile Thread recreateIndexesThread = null;
-
   /** Test-only fault seam fired after each reconciled lookup-map publication step. */
   private volatile Runnable reconciledIndexPublicationTestHook;
 
@@ -90,8 +88,6 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
   public void setReconciledIndexPublicationTestHook(Runnable hook) {
     reconciledIndexPublicationTestHook = hook;
   }
-
-  volatile boolean rebuildCompleted = false;
 
   protected final AtomicInteger writeLockNesting = new AtomicInteger();
 
@@ -162,21 +158,19 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
 
   @Override
   public void load(DatabaseSessionEmbedded session) {
-    if (!autoRecreateIndexesAfterCrash(session)) {
-      session.executeInTxInternal(transaction -> {
-        acquireExclusiveLock(transaction);
-        try {
-          indexManagerIdentity =
-              RecordIdInternal.fromString(
-                  session.getStorage().getIndexMgrRecordId(),
-                  false);
-          var entity = (EntityImpl) session.loadEntity(indexManagerIdentity);
-          load(transaction, entity);
-        } finally {
-          releaseExclusiveLock(session, false);
-        }
-      });
-    }
+    session.executeInTxInternal(transaction -> {
+      acquireExclusiveLock(transaction);
+      try {
+        indexManagerIdentity =
+            RecordIdInternal.fromString(
+                session.getStorage().getIndexMgrRecordId(),
+                false);
+        var entity = (EntityImpl) session.loadEntity(indexManagerIdentity);
+        load(transaction, entity);
+      } finally {
+        releaseExclusiveLock(session, false);
+      }
+    });
   }
 
   @Override
@@ -880,6 +874,8 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
       algorithm = Indexes.chooseDefaultIndexAlgorithm(type);
     }
 
+    final int indexVersion = newIndexVersion(type, algorithm);
+
     if (session.getTransactionInternal().isActive()) {
       // De-guarded: a schema transaction no longer throws here. A create is itself a schema write,
       // so seed the tx-local schema state and record the index definition against its owning class
@@ -943,7 +939,8 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
       var deferredCollections =
           resolveDeferredCollectionNames(collectionIdsToIndex, session);
       deferredHandle.markDeferred(
-          new IndexMetadata(iName, indexDefinition, deferredCollections, type, algorithm, -1,
+          new IndexMetadata(iName, indexDefinition, deferredCollections, type, algorithm,
+              indexVersion,
               metadata));
       // Record the created index into the tx-local overlay so the owning class's raw index set
       // resolves the new index during the transaction, then force-rebuild the snapshot so the next
@@ -982,7 +979,7 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
                 collectionsToIndex,
                 indexType,
                 indexAlgorithm,
-                -1,
+                indexVersion,
                 metadata);
 
         index = createIndexFromMetadata(transaction, storage, im);
@@ -1007,6 +1004,24 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
     idx.fillIndex(session, progressListener);
 
     return idx;
+  }
+
+  private static int newIndexVersion(String type, @Nullable String algorithm) {
+    if (!DefaultIndexFactory.BTREE_ALGORITHM.equals(algorithm) || type.isEmpty()) {
+      return -1;
+    }
+
+    // Match the creation lookup's case-sensitive pair in registry order.
+    // The creation path reports an unsupported pair.
+    var factories = Indexes.getAllFactories();
+    while (factories.hasNext()) {
+      var factory = factories.next();
+      if (factory.getTypes().contains(type) && factory.getAlgorithms().contains(algorithm)) {
+        return factory.getClass() == DefaultIndexFactory.class
+            ? BTreeIndexEngine.LAZY_PAGES_VERSION : -1;
+      }
+    }
+    return -1;
   }
 
   /**
@@ -1673,11 +1688,12 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
       if (key instanceof Collection<?> keys) {
         for (final var keyItem : keys) {
           if (!definition.isNullValuesIgnored() || keyItem != null) {
-            handle.doPut(session, (AbstractStorage) storage, keyItem, rid);
+            handle.doPut(session, (AbstractStorage) storage, handle.getCollatingValue(keyItem),
+                rid);
           }
         }
       } else if (!definition.isNullValuesIgnored() || key != null) {
-        handle.doPut(session, (AbstractStorage) storage, key, rid);
+        handle.doPut(session, (AbstractStorage) storage, handle.getCollatingValue(key), rid);
       }
     }
   }
@@ -1760,76 +1776,6 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
         applied.index().addCollectionInMemoryAtCommit(applied.collectionName());
       }
     }
-  }
-
-  public List<Map<String, Object>> getIndexesConfiguration(DatabaseSessionEmbedded session) {
-    acquireSharedLock();
-    try {
-      return indexes.values().stream()
-          .map(index -> index.getConfiguration(session))
-          .collect(Collectors.toList());
-    } finally {
-      releaseSharedLock();
-    }
-  }
-
-  public void recreateIndexes(DatabaseSessionEmbedded session) {
-    session.executeInTxInternal(transaction -> {
-      acquireExclusiveLock(transaction);
-      try {
-        if (recreateIndexesThread != null && recreateIndexesThread.isAlive())
-        // BUILDING ALREADY IN PROGRESS
-        {
-          return;
-        }
-
-        Runnable recreateIndexesTask = new RecreateIndexesTask(this, session.getSharedContext());
-        recreateIndexesThread = new Thread(recreateIndexesTask, "YouTrackDB rebuild indexes");
-        recreateIndexesThread.setUncaughtExceptionHandler(new UncaughtExceptionHandler());
-        recreateIndexesThread.start();
-      } finally {
-        releaseExclusiveLock(session, true);
-      }
-    });
-
-    if (session
-        .getConfiguration()
-        .getValueAsBoolean(GlobalConfiguration.INDEX_SYNCHRONOUS_AUTO_REBUILD)) {
-      waitTillIndexRestore();
-      session.getMetadata().reload();
-    }
-  }
-
-  public void waitTillIndexRestore() {
-    if (recreateIndexesThread != null && recreateIndexesThread.isAlive()) {
-      if (Thread.currentThread().equals(recreateIndexesThread)) {
-        return;
-      }
-
-      LogManager.instance().info(this, "Wait till indexes restore after crash was finished.");
-      while (recreateIndexesThread.isAlive()) {
-        try {
-          recreateIndexesThread.join();
-          LogManager.instance().info(this, "Indexes restore after crash was finished.");
-        } catch (InterruptedException e) {
-          LogManager.instance().info(this, "Index rebuild task was interrupted.", e);
-        }
-      }
-    }
-  }
-
-  public boolean autoRecreateIndexesAfterCrash(DatabaseSessionEmbedded session) {
-    if (rebuildCompleted) {
-      return false;
-    }
-
-    final var storage = session.getStorage();
-    if (storage instanceof AbstractStorage paginatedStorage) {
-      return paginatedStorage.wereDataRestoredAfterOpen()
-          && paginatedStorage.wereNonTxOperationsPerformedInPreviousOpen();
-    }
-
-    return false;
   }
 
   /**

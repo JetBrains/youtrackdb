@@ -26,17 +26,26 @@ import com.jetbrains.youtrackdb.internal.common.directmemory.PageFrame;
 import com.jetbrains.youtrackdb.internal.common.function.TxConsumer;
 import com.jetbrains.youtrackdb.internal.common.function.TxFunction;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ApplyPhaseEpoch;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailedException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailureCounters;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.PageView;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.CacheEntryChanges;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
@@ -100,6 +109,47 @@ public abstract class StorageComponent extends SharedResourceAbstract {
   private final ApplyPhaseEpoch applyPhaseEpoch;
 
   private final boolean durable;
+
+  private static final java.util.EnumSet<PageFileRole> REBUILDABLE_ROLES =
+      java.util.EnumSet.of(PageFileRole.FREE_SPACE_MAP, PageFileRole.DIRTY_PAGE_BIT_SET,
+          PageFileRole.CONFIG_FREE_SPACE_MAP, PageFileRole.CONFIG_DIRTY_PAGE_BIT_SET,
+          PageFileRole.HISTOGRAM);
+
+  /**
+   * Validates explicit ownership only and returns nothing. Subclasses call this directly after
+   * {@code super(...)} and before assigning fields or acquiring locks.
+   * Legacy construction does not inspect the storage format.
+   */
+  protected static void validateIdentity(AbstractStorage storage, String extension,
+      @Nullable PageFileIdentity identity, PageFileRole... allowedRoles) {
+    if (identity == null) {
+      return;
+    }
+    if (storage.getStorageFormat() != StorageFormat.LAYOUT_30) {
+      throw new StorageException(storage.getName(), "Page-file identities require layout 30");
+    }
+    if (!extension.equals(identity.role().layout27Extension())
+        || !java.util.List.of(allowedRoles).contains(identity.role())) {
+      throw new IllegalArgumentException("Page-file role does not match the component");
+    }
+  }
+
+  private long expectedFileId(PageFileIdentity identity) {
+    return AbstractWriteCache.composeFileId(writeCache.getId(), identity.internalId());
+  }
+
+  /**
+   * The owning caller asserts that the owner is live and this auxiliary can be rebuilt.
+   * Creation requires the storage state write lock through the end of the atomic operation.
+   */
+  protected final long reconstructAuxiliary(AtomicOperation operation,
+      @Nullable PageFileIdentity identity) throws IOException {
+    if (identity == null || !REBUILDABLE_ROLES.contains(identity.role())) {
+      throw new StorageException(storage.getName(), "Not a rebuildable auxiliary: " + identity);
+    }
+    return operation.addFile(PageFileNames.layout28(identity), expectedFileId(identity),
+        !durable, true);
+  }
 
   public StorageComponent(
       @Nonnull final AbstractStorage storage,
@@ -215,10 +265,10 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * at runtime — its only job is to anchor audit-grep for the question "where does this storage
    * component read physical size from, and why is the physical surface the right answer here?".
    *
-   * <p>Each constant pins one of the five behavioural shapes enumerated by the surviving consumer
-   * set. A new consumer should pick the closest matching shape; a shape that does not fit any
-   * existing constant is a signal to revisit the cross-transaction discovery contract on the
-   * enclosing class rather than introduce a sixth flavour without review.
+   * <p>Each constant describes a supported shape. {@link #BOOTSTRAP_EMPTINESS_CHECK} has no
+   * production caller. A new consumer should pick the closest matching shape. If none fits,
+   * revisit the cross-transaction discovery contract on the enclosing class before adding an
+   * intent.
    */
   public enum PhysicalReadIntent {
     /**
@@ -344,10 +394,27 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     return atomicOperation.addFile(fileName, !durable);
   }
 
+  protected long addFile(AtomicOperation operation, String fileName,
+      @Nullable PageFileIdentity identity) throws IOException {
+    if (identity == null) {
+      return addFile(operation, fileName);
+    }
+    return operation.addFile(PageFileNames.layout28(identity), expectedFileId(identity),
+        !durable, false);
+  }
+
   protected long openFile(@Nonnull final AtomicOperation atomicOperation, final String fileName)
       throws IOException {
     assert atomicOperation != null;
     return atomicOperation.loadFile(fileName);
+  }
+
+  protected long openFile(AtomicOperation operation, String fileName,
+      @Nullable PageFileIdentity identity) throws IOException {
+    if (identity == null) {
+      return openFile(operation, fileName);
+    }
+    return operation.loadFile(PageFileNames.layout28(identity), expectedFileId(identity));
   }
 
   protected void deleteFile(@Nonnull final AtomicOperation atomicOperation, final long fileId)
@@ -356,20 +423,36 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     atomicOperation.deleteFile(fileId);
   }
 
+  protected void deleteFile(AtomicOperation operation, long fileId,
+      @Nullable PageFileIdentity identity) throws IOException {
+    if (identity != null
+        && operation.loadFile(PageFileNames.layout28(identity), expectedFileId(identity))
+            != fileId) {
+      throw new StorageException(storage.getName(), "Deletion handle changed");
+    }
+    deleteFile(operation, fileId);
+  }
+
   protected boolean isFileExists(
       @Nonnull final AtomicOperation atomicOperation, final String fileName) {
     assert atomicOperation != null;
     return atomicOperation.isFileExists(fileName);
   }
 
+  protected boolean isFileExists(AtomicOperation operation, String fileName,
+      @Nullable PageFileIdentity identity) {
+    if (identity == null) {
+      return isFileExists(operation, fileName);
+    }
+    return operation.isFileExists(PageFileNames.layout28(identity), expectedFileId(identity));
+  }
+
   // --- Recovery-time orphan-truncation template method ---
 
   /**
-   * Returns the disk-cache file id of this component's primary data file. The four
-   * entry-point-equipped components (BTree, SharedLinkBagBTree, CollectionPositionMapV2,
-   * PaginatedCollectionV2) override this with their stored {@code fileId} field; EP-less
-   * components (FreeSpaceMap, CollectionDirtyPageBitSet, IndexHistogramManager) inherit the
-   * default-throw because the recovery-time orphan-truncation pass never iterates over them.
+   * Returns the cache file ID of this component's primary file. Components that expose
+   * a backing file ID override this method. Recovery uses it for orphan truncation.
+   * Collection root discovery also uses it for the free space map and dirty page bit set.
    */
   protected long getFileId() {
     throw new UnsupportedOperationException(
@@ -386,6 +469,10 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * logical horizon (the partial-flush "orphan" pages that survive a crash between an
    * allocator-only physical extend and the corresponding logical-counter advance).
    *
+   * <p>Components that allow an absent entry point check the physical extent first. A zero extent
+   * runs only the sibling hook. The corruption check reuses a positive extent. The logical
+   * count and page size determine the truncate target.
+   *
    * <p>The {@code max(pageSize, ...)} floor preserves the EP page itself on the fresh-component
    * branch ({@code logicalPages == 0}): a healthy CPMV2 or PCV2 computes a target of
    * {@code 1 * pageSize}, which keeps the EP / state page and is a no-op against current
@@ -399,9 +486,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * <ul>
    *   <li>(a) a true {@code logical < physical} corruption shape that WAL replay is supposed
    *       to prevent — operators handle this through the storage-corruption runbook;</li>
-   *   <li>(b) a fresh-create + partial-flush-orphan case: a brand-new component whose
-   *       {@code create()} bumped physical via an allocation that reached AsyncFile but
-   *       crashed before the commit landed on disk, so the EP counter is still its initial
+   *   <li>(b) a bootstrap with a partial-flush orphan: an allocation extended the
+   *       physical file before a crash, but the EP counter is still its initial
    *       0 while physical now holds the partial-flushed orphan tail. The escape valve is
    *       the allocator-only {@code op.loadOrAddPageForWrite} contract — the next allocation
    *       observes the physical orphan via the {@code op.filledUpTo > knownIndex} check and
@@ -412,10 +498,9 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * <p>Both shapes are handled identically here: skip-with-WARN, leaving the truncate for
    * operator review. Asymmetry note: BTree / SLBB EPs {@code init()} their counter to
    * {@code 1}, so {@code logicalPages == 0} is itself anomalous; CPMV2 / PCV2 EPs
-   * {@code init()} their counter to {@code 0}, which is the legitimate post-create state — the
-   * {@code physicalBytes > pageSize} second clause is what discriminates a healthy fresh
-   * CPMV2 / PCV2 (physical == {@code pageSize}, one EP page only) from a real
-   * {@code logical < physical} shape.
+   * initialize their counters to {@code 0}. An opted-in component with zero extent needs
+   * no entry-point read or shrink. The second clause distinguishes an initialized empty
+   * collection file (one EP page) from a file with a zero counter and an orphan tail.
    *
    * <p>EP-read failures (e.g., a corrupted EP page surfaced by
    * {@code checksumMode=StoreAndThrow}) propagate the {@link IOException} through this
@@ -423,10 +508,9 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * intentional: without the EP we cannot compute the truncate target, and silently skipping
    * the component would re-introduce the partial-flush-orphan path the pass exists to fix.
    *
-   * <p>After the primary truncate dispatches, {@link #verifyAndTruncateOrphansSiblings} runs
-   * so components with embedded sibling files (PCV2's embedded CPM is the only current case)
-   * can delegate their sibling's truncate without exposing the embedded reference to the
-   * orchestrator.
+   * <p>{@link #verifyAndTruncateOrphansSiblings} checks the embedded position map even
+   * when the primary file has no pages. The corruption warning ends the pass before
+   * the sibling check.
    *
    * @param atomicOperation enclosing recovery-pass atomic operation
    * @param readCache       read cache the truncate dispatches through
@@ -439,13 +523,21 @@ public abstract class StorageComponent extends SharedResourceAbstract {
       @Nonnull final WriteCache writeCache)
       throws IOException {
     final long fileId = getFileId();
-    final int logicalPages = readLogicalPageCountFromEntryPoint(atomicOperation);
+    final boolean allowsPageless = allowsPagelessOrphanCheck();
+    final int logicalPages;
+    final long physicalPages;
+    if (allowsPageless) {
+      physicalPages = physicalSize(atomicOperation, fileId, PhysicalReadIntent.RECOVERY_REBUILD);
+      if (physicalPages == 0) {
+        verifyAndTruncateOrphansSiblings(atomicOperation, readCache, writeCache);
+        return;
+      }
+      logicalPages = readLogicalPageCountFromEntryPoint(atomicOperation);
+    } else {
+      logicalPages = readLogicalPageCountFromEntryPoint(atomicOperation);
+      physicalPages = physicalSize(atomicOperation, fileId, PhysicalReadIntent.RECOVERY_REBUILD);
+    }
     final int pageSize = writeCache.pageSize();
-    // Physical size in pages, read via the gated StorageComponent.physicalSize helper
-    // (RECOVERY_REBUILD intent — the recovery pass is a one-shot scan over committed
-    // pages to decide whether to drop a physical-orphan tail).
-    final long physicalPages =
-        physicalSize(atomicOperation, fileId, PhysicalReadIntent.RECOVERY_REBUILD);
     final long physicalBytes = physicalPages * (long) pageSize;
 
     if (logicalPages == 0 && physicalBytes > pageSize) {
@@ -466,6 +558,11 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     // Hook for components with embedded sibling files (PCV2's embedded CPM is the only
     // current case). Default no-op; overridden where needed.
     verifyAndTruncateOrphansSiblings(atomicOperation, readCache, writeCache);
+  }
+
+  /** Whether zero extent permits skipping the entry-point read while still checking siblings. */
+  protected boolean allowsPagelessOrphanCheck() {
+    return false;
   }
 
   /**
@@ -564,13 +661,12 @@ public abstract class StorageComponent extends SharedResourceAbstract {
   }
 
   /**
-   * Performs an optimistic cache lookup: returns a {@link PageView} for the given page
-   * without CAS-based pinning. The caller must read data from the PageView's buffer and
-   * validate the stamp afterward (via {@link OptimisticReadScope#validateOrThrow()} or
-   * {@link OptimisticReadScope#validateLastOrThrow()}).
-   *
-   * <p>Throws {@link OptimisticReadFailedException} on cache miss, stamp == 0 (exclusive
-   * lock held), or coordinate mismatch (frame reused for a different page).
+   * Returns an optimistic {@link PageView} without pinning a cache hit.
+   * On a miss during an attempt, a supporting cache can load an existing page.
+   * The load releases its temporary pin before returning the view.
+   * After reading the buffer, validate its cached-frame identity and stamp with
+   * {@link OptimisticReadScope#validateOrThrow()} or
+   * {@link OptimisticReadScope#validateLastOrThrow()}.
    *
    * @param atomicOperation the current atomic operation (provides the scope)
    * @param fileId          the file ID of the page
@@ -586,42 +682,109 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     assert pageIndex >= 0 && pageIndex <= Integer.MAX_VALUE
         : "pageIndex out of int range: " + pageIndex;
 
+    final var scope = atomicOperation.getOptimisticReadScope();
+    scope.checkFailed();
+
     // If the current transaction has uncommitted WAL changes for this page,
     // the optimistic path would return stale committed data. Force fallback.
     if (atomicOperation.hasChangesForPage(fileId, pageIndex)) {
-      throw OptimisticReadFailedException.INSTANCE;
+      throw OptimisticReadFailureCounters
+          .failure(OptimisticReadFailureCounters.Cause.LOCAL_CHANGES);
     }
 
-    final PageFrame frame = readCache.getPageFrameOptimistic(fileId, pageIndex);
+    final var entry = readCache.getCacheEntryOptimistic(fileId, pageIndex);
+    // Outside an attempt the transaction load can grow the file.
+    if (entry == null && scope.isAttemptActive() && readCache.supportsOptimisticReads()) {
+      return loadMissingPageOptimistic(atomicOperation, scope, fileId, pageIndex);
+    }
+    final var pointer = entry == null ? null : entry.getCachePointer();
+    final PageFrame frame = pointer == null ? null : pointer.getPageFrame();
     if (frame == null) {
-      throw OptimisticReadFailedException.INSTANCE;
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.LOOKUP_MISS);
     }
 
     final long stamp = frame.tryOptimisticRead();
     if (stamp == 0) {
       // Exclusive lock is held — cannot read optimistically
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.STAMP);
+    }
+
+    checkPageCoordinates(frame, fileId, pageIndex);
+    scope.record(frame, stamp, entry);
+    return new PageView(frame.getBuffer(), frame, stamp, entry);
+  }
+
+  /** Records an unpinned page and returns its buffer. The caller checks local page changes. */
+  protected ByteBuffer recordOptimisticPage(
+      OptimisticReadScope scope, long fileId, long pageIndex) {
+    scope.checkFailed();
+    final var entry = readCache.getCacheEntryOptimistic(fileId, pageIndex);
+    final var pointer = entry == null ? null : entry.getCachePointer();
+    final PageFrame frame = pointer == null ? null : pointer.getPageFrame();
+    if (frame == null) {
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.LOOKUP_MISS);
+    }
+
+    final long stamp = frame.tryOptimisticRead();
+    if (stamp == 0) {
+      // Exclusive lock is held — cannot read optimistically
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.STAMP);
+    }
+
+    checkPageCoordinates(frame, fileId, pageIndex);
+    scope.record(frame, stamp, entry);
+    return frame.getBuffer();
+  }
+
+  private PageView loadMissingPageOptimistic(
+      AtomicOperation operation, OptimisticReadScope scope, long fileId, long pageIndex) {
+    final CacheEntry entry;
+    try {
+      entry = operation.loadPageForRead(fileId, pageIndex);
+    } catch (IOException e) {
+      scope.fail(OptimisticReadFailureCounters.Cause.LOAD);
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+    if (entry == null) {
+      // The transaction or cache already marked the attempt.
       throw OptimisticReadFailedException.INSTANCE;
     }
 
-    // Verify coordinates match to detect frame reuse (frame may have been
-    // recycled for a different page between the CHM lookup and stamp acquisition)
+    try {
+      if (entry instanceof CacheEntryChanges) {
+        throw OptimisticReadFailureCounters
+            .failure(OptimisticReadFailureCounters.Cause.LOCAL_CHANGES);
+      }
+      // Reuse the identity and stamp that the scoped load recorded while pinned.
+      final int last = scope.count() - 1;
+      final var frame = scope.getFrame(last);
+      checkPageCoordinates(frame, fileId, pageIndex);
+      return new PageView(frame.getBuffer(), frame, scope.getStamp(last), entry);
+    } finally {
+      operation.releasePageFromRead(entry);
+    }
+  }
+
+  private static void checkPageCoordinates(PageFrame frame, long fileId, long pageIndex) {
+    // A frame can move after a lookup. A load can normalize the file ID.
     if (frame.getFileId() != fileId || frame.getPageIndex() != (int) pageIndex) {
-      throw OptimisticReadFailedException.INSTANCE;
+      throw OptimisticReadFailureCounters.failure(OptimisticReadFailureCounters.Cause.COORDINATES);
     }
-
-    final OptimisticReadScope scope = atomicOperation.getOptimisticReadScope();
-    scope.record(frame, stamp);
-
-    return new PageView(frame.getBuffer(), frame, stamp);
   }
 
   /**
-   * Executes a read operation using the optimistic (no-CAS) path, falling back to the
-   * CAS-pinned path if validation fails.
+   * Tries an optimistic read before taking the component's shared lock.
    *
-   * <p>The optimistic lambda reads data without pinning pages. If any page is evicted or
-   * modified during the read, the scope validation fails and the pinned lambda runs
-   * instead (under the component's shared lock).
+   * <p>Optimistic lookups do not pin cache hits. Loads pin pages while recording their stamps.
+   * Writers and frame-pool reuse invalidate stamps. Final validation also checks cached-frame
+   * identity because eviction alone need not invalidate stamps. If validation rejects the read,
+   * the pinned lambda runs under the component's shared lock.
+   *
+   * <p>A shared-cache load failure that a locked hit cannot repeat is kept in the scope.
+   * Loads then return no page and validation signals a failed attempt. Only the outermost
+   * wrapper reports the original throwable, after the lambda has unwound its page locals.
+   * Such a failure skips the locked fallback, even if the lambda swallows the retry signal
+   * or exits with another exception.
    *
    * <p>Reentrancy note: acquireSharedLock() is safe even if the current thread already
    * holds the exclusive lock on this component — SharedResourceAbstract's lock tracking
@@ -639,20 +802,8 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     assert atomicOperation != null;
 
     final OptimisticReadScope scope = atomicOperation.getOptimisticReadScope();
-    scope.reset(getApplyPhaseEpoch());
-    // -ea-only guard against nested optimistic read attempts: a nested
-    // executeOptimisticStorageRead call from inside an optimistic lambda would wipe the
-    // outer scope's stamps via reset(), silently voiding the outer validation. Kept
-    // OUTSIDE the try below — the fallback catch swallows AssertionError, so an assert
-    // placed inside the try could never surface. See OptimisticReadScope#enterAttempt.
-    assert scope.enterAttempt() : "Nested optimistic read attempt on " + getLockName();
+    scope.beginAttempt(getApplyPhaseEpoch());
 
-    // Tracks whether the fallback catch below already closed the attempt. The attempt
-    // must be closed exactly once on EVERY exit path — including throwables the catch
-    // does not handle (a checked IOException from the optimistic lambda, or a VM error)
-    // — otherwise attemptActive stays latched and every subsequent optimistic read on
-    // this AtomicOperation fails with a spurious "Nested optimistic read attempt"
-    // AssertionError under -ea.
     var attemptClosedByFallback = false;
     try {
       final T result = optimistic.apply();
@@ -664,6 +815,9 @@ public abstract class StorageComponent extends SharedResourceAbstract {
 
       return result;
     } catch (final RuntimeException | AssertionError e) {
+      if (scope.isOutermostAttempt()) {
+        scope.checkLoadFailure();
+      }
       // Catch RuntimeException and AssertionError because speculative reads from
       // stale/reused PageFrames can produce arbitrary exceptions (AIOOBE, NPE, etc.)
       // and assertion failures (e.g., position-consistency checks seeing stale data)
@@ -673,13 +827,16 @@ public abstract class StorageComponent extends SharedResourceAbstract {
       // caught — they propagate to the caller (and the finally below still closes
       // the attempt).
 
-      // Close the attempt before the pinned fallback runs: the fallback may itself
-      // legitimately start fresh optimistic reads (e.g., via helper methods), which
-      // must not trip a stale nesting flag. If a nested reset was detected during the
-      // failed attempt, this assert surfaces it (the nested AssertionError itself was
-      // swallowed by this catch).
+      // End production attempt state before entering the pinned fallback.
       attemptClosedByFallback = true;
-      assert scope.exitAttempt() : "Nested optimistic read detected on " + getLockName();
+      scope.endAttempt();
+      if (scope.isAttemptActive()) {
+        // Do not run a pinned fallback inside a failed enclosing attempt.
+        if (!(e instanceof OptimisticReadFailedException)) {
+          scope.fail(OptimisticReadFailureCounters.Cause.LOAD);
+        }
+        throw OptimisticReadFailedException.INSTANCE;
+      }
 
       acquireSharedLock();
       try {
@@ -688,11 +845,15 @@ public abstract class StorageComponent extends SharedResourceAbstract {
         releaseSharedLock();
       }
     } finally {
-      // Close the attempt on all remaining exit paths: normal return, and any
-      // throwable the catch above does not handle. Skipped when the fallback already
-      // closed it (exitAttempt is not idempotent — a second call reports ill-formed).
       if (!attemptClosedByFallback) {
-        assert scope.exitAttempt() : "Nested optimistic read detected on " + getLockName();
+        try {
+          // Report only after the lambda unwinds, including checked-exception and Error exits.
+          if (scope.isOutermostAttempt()) {
+            scope.checkLoadFailure();
+          }
+        } finally {
+          scope.endAttempt();
+        }
       }
     }
   }
@@ -708,9 +869,7 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     assert atomicOperation != null;
 
     final OptimisticReadScope scope = atomicOperation.getOptimisticReadScope();
-    scope.reset(getApplyPhaseEpoch());
-    // See the nesting-guard comments in the T-returning overload above.
-    assert scope.enterAttempt() : "Nested optimistic read attempt on " + getLockName();
+    scope.beginAttempt(getApplyPhaseEpoch());
 
     var attemptClosedByFallback = false;
     try {
@@ -719,9 +878,19 @@ public abstract class StorageComponent extends SharedResourceAbstract {
 
       recordOptimisticAccesses(scope);
     } catch (final RuntimeException | AssertionError e) {
+      if (scope.isOutermostAttempt()) {
+        scope.checkLoadFailure();
+      }
       // See comment in the T-returning overload above.
       attemptClosedByFallback = true;
-      assert scope.exitAttempt() : "Nested optimistic read detected on " + getLockName();
+      scope.endAttempt();
+      if (scope.isAttemptActive()) {
+        // Do not run a pinned fallback inside a failed enclosing attempt.
+        if (!(e instanceof OptimisticReadFailedException)) {
+          scope.fail(OptimisticReadFailureCounters.Cause.LOAD);
+        }
+        throw OptimisticReadFailedException.INSTANCE;
+      }
 
       acquireSharedLock();
       try {
@@ -731,7 +900,14 @@ public abstract class StorageComponent extends SharedResourceAbstract {
       }
     } finally {
       if (!attemptClosedByFallback) {
-        assert scope.exitAttempt() : "Nested optimistic read detected on " + getLockName();
+        try {
+          // Report only after the lambda unwinds, including checked-exception and Error exits.
+          if (scope.isOutermostAttempt()) {
+            scope.checkLoadFailure();
+          }
+        } finally {
+          scope.endAttempt();
+        }
       }
     }
   }
@@ -747,23 +923,27 @@ public abstract class StorageComponent extends SharedResourceAbstract {
    * belt-and-braces hardening for the apply-phase epoch (YTDB-1178). The historical failure
    * mode this guards against is a <em>false null</em>: an optimistic B-tree descent composing
    * a per-page-valid but mutually inconsistent view and concluding "absent" for a present
-   * key. The epoch closes that race; this re-check is an independent second line of defense
-   * plus a live detector for any unmodeled anomaly.
+   * key. The epoch protects against fallback commits. Page-set commits lock every frame
+   * before the first change, so frame stamps, cached-frame identity and the pinned-load
+   * rules protect readers. This re-check is an independent second line of defense and
+   * a live detector for any unmodeled anomaly.
    *
    * <p>Decision rules:
    *
    * <ul>
-   *   <li>The re-check triggers ONLY when the optimistic attempt completed cleanly (per-page
-   *       stamps AND epoch both validated) and {@code recheckTrigger} accepts the result
+   *   <li>The re-check triggers ONLY when the optimistic attempt completed cleanly (cached-frame
+   *       identity, stamps, and epoch validated) and {@code recheckTrigger} accepts the result
    *       (typically: the lookup came back null). It NEVER triggers after the pinned fallback
    *       ran — the fallback's result is already authoritative, and re-checking it would make
    *       every legitimate miss pay the pinned cost twice more.
-   *   <li>On trigger, the pinned lambda runs once under the component shared lock. A non-null
-   *       pinned result that differs from the optimistic one is a disagreement: a rate-limited
+   *   <li>Nested attempts skip the locked re-check. Their result and stamps remain covered by
+   *       the outer attempt's final validation and locked fallback.
+   *   <li>On an outermost trigger, the pinned lambda runs once under the component shared lock.
+   *       A non-null pinned result that differs from the optimistic one is a disagreement: a rate-limited
    *       ERROR is emitted and the pinned result is returned. If the pinned result is null too,
    *       the null is confirmed and returned silently.
    *   <li>The trigger fires only on the load-bearing NULL by design: stale validated
-   *       NON-null results are guaranteed consistent by the apply-phase epoch, and
+   *       NON-null results are guaranteed consistent by the validation protocol, and
    *       re-verifying them would double the pinned cost of every successful lookup.
    * </ul>
    *
@@ -782,9 +962,7 @@ public abstract class StorageComponent extends SharedResourceAbstract {
     assert atomicOperation != null;
 
     final OptimisticReadScope scope = atomicOperation.getOptimisticReadScope();
-    scope.reset(getApplyPhaseEpoch());
-    // See the nesting-guard comments in executeOptimisticStorageRead.
-    assert scope.enterAttempt() : "Nested optimistic read attempt on " + getLockName();
+    scope.beginAttempt(getApplyPhaseEpoch());
 
     final T result;
     var attemptClosedByFallback = false;
@@ -794,10 +972,20 @@ public abstract class StorageComponent extends SharedResourceAbstract {
 
       recordOptimisticAccesses(scope);
     } catch (final RuntimeException | AssertionError e) {
+      if (scope.isOutermostAttempt()) {
+        scope.checkLoadFailure();
+      }
       // Same fallback semantics as executeOptimisticStorageRead — and deliberately NO
       // re-check on this path: the pinned result below is already authoritative.
       attemptClosedByFallback = true;
-      assert scope.exitAttempt() : "Nested optimistic read detected on " + getLockName();
+      scope.endAttempt();
+      if (scope.isAttemptActive()) {
+        // Do not run a pinned fallback inside a failed enclosing attempt.
+        if (!(e instanceof OptimisticReadFailedException)) {
+          scope.fail(OptimisticReadFailureCounters.Cause.LOAD);
+        }
+        throw OptimisticReadFailedException.INSTANCE;
+      }
 
       acquireSharedLock();
       try {
@@ -807,14 +995,21 @@ public abstract class StorageComponent extends SharedResourceAbstract {
       }
     } finally {
       if (!attemptClosedByFallback) {
-        assert scope.exitAttempt() : "Nested optimistic read detected on " + getLockName();
+        try {
+          // Report only after the lambda unwinds, including checked-exception and Error exits.
+          if (scope.isOutermostAttempt()) {
+            scope.checkLoadFailure();
+          }
+        } finally {
+          scope.endAttempt();
+        }
       }
     }
 
     // Reaching here means the optimistic attempt completed cleanly (the catch above either
     // returned or threw). The trigger and the re-check run OUTSIDE the try/catch so that a
     // pinned-path failure cannot be misrouted into a second fallback.
-    if (!recheckTrigger.test(result)) {
+    if (scope.isAttemptActive() || !recheckTrigger.test(result)) {
       return result;
     }
 
@@ -919,18 +1114,18 @@ public abstract class StorageComponent extends SharedResourceAbstract {
   }
 
   /**
-   * Records successful optimistic accesses for all pages tracked in the scope.
-   * Must be called after scope validation succeeds, before scope.reset().
-   *
-   * <p>Note: there is a benign TOCTOU between validateOrThrow() and reading frame
-   * coordinates here — an evictor could reassign the frame between validation and
-   * the coordinate reads. This would cause a frequency bump for the wrong page,
-   * which is harmless: it only slightly skews eviction heuristics.
+   * Records accesses for the cache entries that the outermost attempt validated.
+   * The pinned read path already records accesses for pinned pages.
    */
-  private void recordOptimisticAccesses(final OptimisticReadScope scope) {
+  protected final void recordOptimisticAccesses(final OptimisticReadScope scope) {
+    if (!scope.isOutermostAttempt()) {
+      return;
+    }
     for (int i = 0; i < scope.count(); i++) {
-      final PageFrame frame = scope.getFrame(i);
-      readCache.recordOptimisticAccess(frame.getFileId(), frame.getPageIndex());
+      if (scope.isPinned(i)) {
+        continue;
+      }
+      readCache.recordOptimisticAccess(scope.getEntry(i));
     }
   }
 }

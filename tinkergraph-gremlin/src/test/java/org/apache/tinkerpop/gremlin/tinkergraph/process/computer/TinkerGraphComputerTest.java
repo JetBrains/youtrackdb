@@ -18,16 +18,20 @@
  */
 package org.apache.tinkerpop.gremlin.tinkergraph.process.computer;
 
+import static org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__.has;
+import static org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__.or;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeTrue;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -36,16 +40,26 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BinaryOperator;
+import org.apache.tinkerpop.gremlin.process.computer.Computer;
 import org.apache.tinkerpop.gremlin.process.computer.ComputerResult;
 import org.apache.tinkerpop.gremlin.process.computer.GraphComputer;
 import org.apache.tinkerpop.gremlin.process.computer.Memory;
 import org.apache.tinkerpop.gremlin.process.computer.MemoryComputeKey;
 import org.apache.tinkerpop.gremlin.process.computer.MessageScope;
 import org.apache.tinkerpop.gremlin.process.computer.Messenger;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.strategy.decoration.VertexProgramStrategy;
 import org.apache.tinkerpop.gremlin.process.computer.util.StaticVertexProgram;
+import org.apache.tinkerpop.gremlin.process.traversal.P;
+import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
+import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.BulkSet;
+import org.apache.tinkerpop.gremlin.process.traversal.strategy.decoration.SubgraphStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversalStrategies;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
+import org.apache.tinkerpop.gremlin.tinkergraph.process.TinkerGraphNoStrategyComputerProvider;
+import org.apache.tinkerpop.gremlin.tinkergraph.structure.TinkerFactory;
 import org.apache.tinkerpop.gremlin.tinkergraph.structure.TinkerGraph;
 import org.junit.Test;
 
@@ -98,6 +112,54 @@ public class TinkerGraphComputerTest {
       assertEquals("No reducer may run for a failed round", 0, program.merges.get());
       assertEquals(0L, program.sharedMemory.<BulkSet<String>>get(RoundProgram.BULK).longSize());
       assertTrue(program.sharedMemory.<Map<String, Integer>>get(RoundProgram.COUNTS).isEmpty());
+    }
+  }
+
+  @Test(timeout = 30000)
+  public void shouldReduceSubgraphPlaceholdersWhenVertexProgramStrategyRunsFirst()
+      throws Exception {
+    final SubgraphStrategy subgraph = SubgraphStrategy.build()
+        .checkAdjacentVertices(false)
+        .edges(or(has("weight", 0.4d).hasLabel("created"), has("weight", 1.0d).hasLabel("created")))
+        .vertices(has("name", P.within("josh", "lop", "ripple")))
+        .create();
+    try (TinkerGraph graph = TinkerFactory.createModern();
+        GraphTraversalSource g = graph.traversal();
+        GraphTraversalSource sg = new TinkerGraphNoStrategyComputerProvider().traversal(graph)
+            .withComputer(Computer.compute().workers(1)).withStrategies(subgraph)) {
+      final Object josh = g.V().has("name", "josh").id().next();
+      assertEquals(2L, countWithVertexProgramFirst(sg.V(josh).out().count(), subgraph));
+      assertEquals(0L, countWithVertexProgramFirst(sg.V(josh).in().count(), subgraph));
+      assertEquals(2L, countWithVertexProgramFirst(sg.V(josh).bothE().count(), subgraph));
+      assertEquals(2L, countWithVertexProgramFirst(sg.V(josh).both().count(), subgraph));
+    }
+  }
+
+  private static long countWithVertexProgramFirst(final Traversal<?, Long> count,
+      final SubgraphStrategy subgraph) {
+    final Traversal.Admin<?, Long> traversal = count.asAdmin();
+    final VertexProgramStrategy vertexProgram =
+        traversal.getStrategies().getStrategy(VertexProgramStrategy.class).orElseThrow();
+    final List<TraversalStrategy<?>> ordered = new ArrayList<>(traversal.getStrategies().toList());
+    assertTrue("The outer traversal must have SubgraphStrategy", ordered.contains(subgraph));
+
+    // Wrap the traversal first so the subgraph rewrite can create a placeholder in the program.
+    ordered.remove(vertexProgram);
+    ordered.add(ordered.indexOf(subgraph), vertexProgram);
+    traversal.setStrategies(new OrderedStrategies(ordered));
+
+    final List<TraversalStrategy<?>> actual = traversal.getStrategies().toList();
+    final int programIndex = actual.indexOf(vertexProgram);
+    assertTrue("The outer traversal must apply VertexProgramStrategy before SubgraphStrategy",
+        programIndex >= 0 && programIndex < actual.indexOf(subgraph));
+    return traversal.next();
+  }
+
+  private static class OrderedStrategies extends DefaultTraversalStrategies {
+
+    private OrderedStrategies(final List<TraversalStrategy<?>> ordered) {
+      // Insert in order without sorting the outer strategies again.
+      traversalStrategies.addAll(ordered);
     }
   }
 

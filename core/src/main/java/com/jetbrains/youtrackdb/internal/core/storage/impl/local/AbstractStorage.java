@@ -33,6 +33,7 @@ import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedExc
 import com.jetbrains.youtrackdb.internal.common.io.YTIOException;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.CoreMetrics;
+import com.jetbrains.youtrackdb.internal.common.profiler.metrics.Counter;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.Stopwatch;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.BinarySerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
@@ -46,6 +47,7 @@ import com.jetbrains.youtrackdb.internal.core.config.IndexEngineData;
 import com.jetbrains.youtrackdb.internal.core.config.StorageCollectionConfiguration;
 import com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.config.StorageConfigurationUpdateListener;
+import com.jetbrains.youtrackdb.internal.core.config.StoragePaginatedCollectionConfiguration;
 import com.jetbrains.youtrackdb.internal.core.conflict.RecordConflictStrategy;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
@@ -104,9 +106,13 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeIntern
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.TxSchemaState;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.impl.index.CompositeKeySerializer;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.record.RecordSerializer;
+import com.jetbrains.youtrackdb.internal.core.serialization.serializer.record.binary.RecordSerializerBinary;
+import com.jetbrains.youtrackdb.internal.core.serialization.serializer.record.binary.RecordSerializerBinaryV1;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.stream.StreamSerializerRID;
+import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.IdentifiableStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.PhysicalPosition;
 import com.jetbrains.youtrackdb.internal.core.storage.RawBuffer;
@@ -116,10 +122,13 @@ import com.jetbrains.youtrackdb.internal.core.storage.Storage;
 import com.jetbrains.youtrackdb.internal.core.storage.StorageCollection;
 import com.jetbrains.youtrackdb.internal.core.storage.StorageCollection.ATTRIBUTES;
 import com.jetbrains.youtrackdb.internal.core.storage.StorageReadResult;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.RecoveryPageContext;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.BackgroundExceptionListener;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker.CheckpointOutcome;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker.CheckpointResult;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPositionMapBucket.PositionEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.PaginatedCollection;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.PaginatedCollection.RECORD_STATUS;
@@ -127,7 +136,14 @@ import com.jetbrains.youtrackdb.internal.core.storage.collection.SnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.VisibilityKey;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionV2;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
+import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.PreparedBackupChain;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileKind;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
@@ -141,7 +157,6 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.F
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.HighLevelTransactionChangeRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.NonTxOperationPerformedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.OperationUnitRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
@@ -152,7 +167,10 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.W
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecordsFactory;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.WALRecordDecodeException;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.EmptyWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.BTreeBasedLinkBag;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkCollectionsBTreeManager;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkCollectionsBTreeManagerShared;
@@ -163,6 +181,7 @@ import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransaction;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionIndexChanges;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionIndexChangesPerKey;
+import com.jetbrains.youtrackdb.internal.core.tx.PureAdditionCandidate;
 import it.unimi.dsi.fastutil.ints.Int2ObjectMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -200,6 +219,7 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -207,8 +227,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiPredicate;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -231,6 +253,7 @@ public abstract class AbstractStorage
     PageIsBrokenListener {
 
   private static final Logger logger = LoggerFactory.getLogger(AbstractStorage.class);
+  private static final long KEEP_SESSION_VERSION = -1;
   private final AtomicReference<Consumer<AbstractStorage>> checkpointFloorTestAction =
       new AtomicReference<>();
   private final AtomicReference<Consumer<AbstractStorage>> afterCloseAtomicTestAction =
@@ -292,7 +315,7 @@ public abstract class AbstractStorage
           o -> o.record.getIdentity());
 
   /** Suffix appended to index engine names for null-key trees. */
-  public static final String NULL_TREE_SUFFIX = "$null";
+  public static final String NULL_TREE_SUFFIX = PageFileNames.NULL_TREE_SUFFIX;
 
   /**
    * The stem prefix of file-base-id-keyed index-engine files ({@code ie_<fileBaseId>} plus the
@@ -301,7 +324,8 @@ public abstract class AbstractStorage
    * rolled-back create on the in-memory profile (whose eager cache install does not revert) can
    * never have its file base id handed out again.
    */
-  public static final String INDEX_ENGINE_FILE_STEM_PREFIX = "ie_";
+  public static final String INDEX_ENGINE_FILE_STEM_PREFIX =
+      PageFileNames.INDEX_ENGINE_FILE_STEM_PREFIX;
 
   /**
    * The storage-component name stem of the engine with the given stable file base id — the
@@ -349,7 +373,7 @@ public abstract class AbstractStorage
         return Integer.compare(aSize, bSize);
       };
 
-  protected volatile LinkCollectionsBTreeManagerShared linkCollectionsBTreeManager;
+  protected final LinkCollectionsBTreeManagerShared linkCollectionsBTreeManager;
 
   private final Map<String, StorageCollection> collectionMap = new HashMap<>();
   private final List<StorageCollection> collections = new CopyOnWriteArrayList<>();
@@ -378,8 +402,6 @@ public abstract class AbstractStorage
    */
   private final ConcurrentLinkedDeque<Long> operatorFreezeIds = new ConcurrentLinkedDeque<>();
 
-  private volatile boolean wereNonTxOperationsPerformedInPreviousOpen;
-
   /**
    * Internal file IDs of non-durable files deleted during crash recovery, used by WAL replay
    * ({@link #restoreAtomicUnit}) to skip records referencing these files. Populated by
@@ -392,6 +414,8 @@ public abstract class AbstractStorage
 
   private final Map<String, BaseIndexEngine> indexEngineNameMap = new HashMap<>();
   private final List<BaseIndexEngine> indexEngines = new ArrayList<>();
+  private StorageFormat storageFormat = StorageFormat.productionDefault();
+
   private final StorageIdentityHolder storageIdentityHolder;
   private final IndexLifecycleRegistry indexLifecycleRegistry;
   private static final String TOP_LEVEL_INDEX_LIFECYCLES =
@@ -409,11 +433,15 @@ public abstract class AbstractStorage
    * operation) reverts with the files, but on the in-memory profile a rolled-back create's eager
    * file install survives, so a reverting allocator would re-issue the burned id and wedge every
    * subsequent create against the surviving orphan. Burning the value instead keeps allocation
-   * collision-free on both profiles. Seeded at {@link #openIndexes} from
-   * max(persisted floor, max persisted engine {@code fileBaseId}, max swept
-   * {@code ie_<n>} file stem) — see {@link #seedIndexEngineFileBaseIdHwm}.
+   * collision-free on both profiles. Seeded before component load by {@link #seedComponentIds}
+   * from the persisted floor, persisted engine entries and registered file names. Layout 30
+   * also includes its persisted per-kind counter.
+   * Layout 29 allocations stop at {@link Integer#MAX_VALUE}. Layout 30 uses the 25-bit
+   * component-id ceiling through the per-kind allocator.
    */
   private final AtomicLong indexEngineFileBaseIdHwm = new AtomicLong();
+  private final AtomicLong collectionComponentIdHwm = new AtomicLong();
+  private final AtomicLong configurationComponentIdHwm = new AtomicLong();
 
   /**
    * Storage-level shared cache for histogram snapshots, keyed by engine ID.
@@ -421,6 +449,10 @@ public abstract class AbstractStorage
    */
   private final ConcurrentHashMap<Integer, HistogramSnapshot> histogramSnapshotCache =
       new ConcurrentHashMap<>();
+
+  // A new map for each physical open. Verification can report from the loading thread.
+  @Nullable private volatile Map<String, Set<Long>> openPageFailures;
+  private boolean openChecksumAllowsStatisticsPageRemoval;
 
   /**
    * Executor reference for histogram managers. Must NOT be the ioExecutor
@@ -465,6 +497,9 @@ public abstract class AbstractStorage
   protected final ScalableRWLock stateLock;
 
   protected volatile StorageConfiguration configuration;
+
+  // Published when configuration is created or loaded, including after a restore.
+  private volatile int recordedMaxIndexKeySize;
   protected volatile CurrentStorageComponentsFactory componentsFactory;
   protected final String name;
   private final AtomicLong version = new AtomicLong();
@@ -485,6 +520,9 @@ public abstract class AbstractStorage
   private final Stopwatch dropDuration;
   private final Stopwatch synchDuration;
   private final Stopwatch shutdownDuration;
+  private final Counter walVacuumRunCount;
+  private final Counter walVacuumTimeNanos;
+  private final Counter walVacuumRemovalRunCount;
 
   // Per-thread holder for the minimum active operation timestamp (tsMin).
   // Used by the low-water-mark GC to determine which snapshot index entries are safe to evict.
@@ -497,6 +535,9 @@ public abstract class AbstractStorage
   // Uses identity equality (MapMaker.weakKeys() default), matching TsMinHolder's inherited
   // Object.equals/hashCode.
   protected final Set<TsMinHolder> tsMins = newTsMinsSet();
+
+  @Nullable private volatile PureAdditionRanges pureAdditionRanges;
+  @Nullable private ScheduledFuture<?> pureAdditionCleanup;
 
   // Commit-window re-entry counter, per thread. A schema-carrying commit takes
   // stateLock.writeLock() from the start and then, while still holding it,
@@ -520,13 +561,13 @@ public abstract class AbstractStorage
     return Sets.newSetFromMap(new MapMaker().weakKeys().makeMap());
   }
 
-  // Shared snapshot index: maps (componentId, collectionPosition, recordVersion) → PositionEntry.
+  // Shared snapshot index: maps (collectionId, collectionPosition, recordVersion) → PositionEntry.
   // Replaces per-collection snapshotIndex fields in PaginatedCollectionV2, enabling centralized
   // low-water-mark GC across all collections.
   protected final ConcurrentSkipListMap<SnapshotKey, PositionEntry> sharedSnapshotIndex =
       new ConcurrentSkipListMap<>();
 
-  // Visibility index: maps (recordTs, componentId, collectionPosition) → SnapshotKey.
+  // Visibility index: maps (recordTs, collectionId, collectionPosition) → SnapshotKey.
   // Ordering by recordTs first enables efficient range-scan eviction via headMap(lowWaterMark).
   protected final ConcurrentSkipListMap<VisibilityKey, SnapshotKey> visibilityIndex =
       new ConcurrentSkipListMap<>();
@@ -537,7 +578,7 @@ public abstract class AbstractStorage
   // Incremented during flushSnapshotBuffers(), decremented during evictStaleSnapshotEntries().
   protected final AtomicLong snapshotIndexSize = new AtomicLong();
 
-  // Indexes snapshot: maps CompositeKey(indexId, userKey..., version) → RID (TombstoneRID or plain).
+  // Indexes snapshot: CompositeKey(historyFileBaseId, userKey..., version) → RID (tombstone or plain).
   private final ConcurrentSkipListMap<CompositeKey, RID> sharedIndexesSnapshot =
       new ConcurrentSkipListMap<>();
   private final ConcurrentSkipListMap<CompositeKey, RID> sharedNullIndexesSnapshot =
@@ -557,14 +598,14 @@ public abstract class AbstractStorage
   // evictStaleIndexesSnapshotEntries().
   protected final AtomicLong indexesSnapshotEntriesCount = new AtomicLong();
 
-  // Edge snapshot index: maps (componentId, ridBagId, targetCollection, targetPosition, version)
+  // Edge snapshot index: maps (linkBagFileId, ridBagId, targetCollection, targetPosition, version)
   // → LinkBagValue. Stores old versions of link bag entries for snapshot isolation on edges.
   // Parallel to sharedSnapshotIndex but with edge-specific key types and full value storage
   // (B-tree entries don't have stable page positions across splits/merges).
   protected final ConcurrentSkipListMap<EdgeSnapshotKey, LinkBagValue> sharedEdgeSnapshotIndex =
       new ConcurrentSkipListMap<>();
 
-  // Edge visibility index: maps (recordTs, componentId, ridBagId, targetCollection,
+  // Edge visibility index: maps (recordTs, linkBagFileId, ridBagId, targetCollection,
   // targetPosition) → EdgeSnapshotKey. Ordering by recordTs first enables efficient
   // range-scan eviction via headMap(lowWaterMark), same pattern as visibilityIndex.
   protected final ConcurrentSkipListMap<EdgeVisibilityKey, EdgeSnapshotKey> edgeVisibilityIndex =
@@ -624,6 +665,11 @@ public abstract class AbstractStorage
     shutdownDuration = YouTrackDBEnginesManager.instance()
         .getMetricsRegistry()
         .databaseMetric(CoreMetrics.DATABASE_SHUTDOWN_DURATION, this.name);
+    var metrics = YouTrackDBEnginesManager.instance().getMetricsRegistry();
+    walVacuumRunCount = metrics.databaseMetric(CoreMetrics.WAL_VACUUM_RUN_COUNT, this.name);
+    walVacuumTimeNanos = metrics.databaseMetric(CoreMetrics.WAL_VACUUM_TIME_NANOS, this.name);
+    walVacuumRemovalRunCount =
+        metrics.databaseMetric(CoreMetrics.WAL_VACUUM_REMOVAL_RUN_COUNT, this.name);
   }
 
   protected static String normalizeName(String name) {
@@ -821,7 +867,7 @@ public abstract class AbstractStorage
   }
 
   private static void checkPageSizeAndRelatedParametersInGlobalConfiguration(String dbName) {
-    final var pageSize = GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() << 10;
+    final var pageSize = ProcessPageSize.bytes();
     var maxKeySize = GlobalConfiguration.BTREE_MAX_KEY_SIZE.getValueAsInteger();
     var bTreeMaxKeySize = (int) (pageSize * 0.3);
 
@@ -861,6 +907,7 @@ public abstract class AbstractStorage
   }
 
   public final void open(final ContextConfiguration contextConfiguration) {
+    ProcessPageSize.checkConfiguration(contextConfiguration);
     try {
       stateLock.readLock().lock();
       try {
@@ -877,6 +924,8 @@ public abstract class AbstractStorage
       }
 
       checkPageSizeAndRelatedParametersInGlobalConfiguration(name);
+      boolean physicalOpenStarted = false;
+      boolean metadataOpened = false;
       try {
         stateLock.writeLock().lock();
         try {
@@ -907,19 +956,31 @@ public abstract class AbstractStorage
                 "Cannot open the storage '" + name + "' because it does not exist in path: " + url);
           }
 
+          validateStorageConfiguration(contextConfiguration);
+          // Only acquisitions of this physical attempt belong to failure cleanup. Closed fields
+          // from an earlier open are not resources of this attempt.
+          prepareOpenResources();
+          physicalOpenStarted = true;
+          openPageFailures = new ConcurrentHashMap<>();
           // This call is the single admission decision of storage open. Admission runs before
           // write-ahead log initialization and before recovery, so a rejected image never reaches
           // recovery. A write-ahead log records a change before that change reaches its final file.
           readStorageIdentity();
+          final var startupMetadata = checkIfStorageDirty();
+          metadataOpened = true;
           readIv();
 
-          initWalAndDiskCache(contextConfiguration);
+          // Use the same settings as the cache. Loading stored configuration can change them.
+          openChecksumAllowsStatisticsPageRemoval = this instanceof DiskStorage
+              && contextConfiguration.getValueAsEnum(
+                  GlobalConfiguration.STORAGE_CHECKSUM_MODE, ChecksumMode.class)
+                  == ChecksumMode.StoreAndSwitchReadOnlyMode;
+          initWalAndDiskCacheOnOpen(contextConfiguration);
 
           // Register all PageOperation types so recovery can deserialize logical WAL records.
           // Must happen after WAL initialization (above) and before recoverIfNeeded() (below).
           PageOperationRegistry.registerAll(WALRecordsFactory.INSTANCE);
 
-          final var startupMetadata = checkIfStorageDirty();
           final var openingFloor = operationIdFloorOnOpen(startupMetadata.lastTxId);
           if (openingFloor >= idGen.getLastId()) {
             idGen.advanceToAtLeast(openingFloor);
@@ -932,19 +993,22 @@ public abstract class AbstractStorage
                   nextOperationId(idGen.getLastId(), "storage open"));
           atomicOperationsManager = new AtomicOperationsManager(this, atomicOperationsTable);
 
+          verifyStartupHistory();
           recoverIfNeeded();
 
           atomicOperationsManager.executeInsideAtomicOperation(
               atomicOperation -> {
-                if (CollectionBasedStorageConfiguration.exists(writeCache)) {
+                if (CollectionBasedStorageConfiguration.exists(this, atomicOperation)) {
                   configuration = new CollectionBasedStorageConfiguration(this);
                   ((CollectionBasedStorageConfiguration) configuration)
                       .load(contextConfiguration, atomicOperation);
+                  refreshRecordedMaxIndexKeySize(atomicOperation);
 
                   // otherwise delayed to disk based storage to convert old format to new format.
                 }
 
                 initConfiguration(contextConfiguration, atomicOperation);
+                seedComponentIds(atomicOperation);
               });
 
           atomicOperationsManager.executeInsideAtomicOperation(
@@ -970,34 +1034,12 @@ public abstract class AbstractStorage
           atomicOperationsManager.executeInsideAtomicOperation(this::openCollections);
           atomicOperationsManager.executeInsideAtomicOperation(this::openIndexes);
 
-          // Recovery-time orphan-truncation pass. Restores the per-component
-          // logical <= physical invariant before any non-recovery transaction runs.
-          // Gated on wereDataRestoredAfterOpen: on the disk engine an orphan (physical
-          // pages past the logical horizon) is crash-only. A rolled-back transaction
-          // leaves zero physical footprint (the physical apply runs only inside
-          // commitChanges, which endAtomicOperation skips on rollback), and no correct
-          // production read extends a file outside crash recovery (this read-extend
-          // invariant is established in the read-cache-concurrency-bug design:
-          // WOWCache.loadOrAdd's extend branches are unreachable from loadForRead because
-          // no component reads past its own logical horizon), so a cleanly-closed
-          // database is orphan-free. An orphan can therefore arise only from a crash,
-          // and a crash always leaves isDirty() == true at the next open, which sets
-          // wereDataRestoredAfterOpen during recoverIfNeeded(). The pass runs whenever
-          // WAL replay happened. We gate on the field rather than a re-read isDirty()
-          // because recoverIfNeeded -> flushAllData -> clearStorageDirty has already
-          // cleared the dirty flag by the time we reach here, so isDirty() would read
-          // false even on a crash reopen; the field is the surviving "did this open
-          // replay WAL" signal. The field is shared with
-          // IndexManagerEmbedded.autoRecreateIndexesAfterCrash and is set once and never
-          // reset, so it is left alone on close.
-          //
-          // Trade-off: the pass is best-effort: truncateOrphansAfterRecovery wraps each
-          // per-component verifyAndTruncateOrphans dispatch in a try/catch that logs a
-          // truncate IOException as a WARN and continues. Skipping the pass on a clean
-          // reopen drops the cross-clean-cycle retry of a transient truncate failure on
-          // an otherwise readable component. That is bounded-acceptable: such a failure
-          // is loud (it logs a WARN at the reopen where it occurred) and is re-armed by
-          // any later crash, which sets the field again and re-runs the pass.
+          // The orphan-truncation pass uses a flag that belongs to this storage object.
+          // recoverIfNeeded sets wereDataRestoredAfterOpen when the storage is dirty.
+          // It sets the flag before WAL replay.
+          // Nothing resets the flag.
+          // A later clean reopen of the same object runs the pass again.
+          // A new storage object starts with the flag false.
           if (wereDataRestoredAfterOpen) {
             atomicOperationsManager.executeInsideAtomicOperation(
                 this::truncateOrphansAfterRecovery);
@@ -1015,8 +1057,21 @@ public abstract class AbstractStorage
                 }
               });
 
+          finishStartupHistory();
           status = STATUS.MIGRATION;
+        } catch (Throwable primary) {
+          try {
+            abortStartupHistory(primary);
+          } catch (Throwable secondary) {
+            suppressOpenFailure(primary, secondary);
+          } finally {
+            status = STATUS.CLOSED;
+          }
+          throw primary;
         } finally {
+          if (physicalOpenStarted) {
+            openPageFailures = null;
+          }
           stateLock.writeLock().unlock();
         }
 
@@ -1053,6 +1108,7 @@ public abstract class AbstractStorage
           }
 
           atomicOperationsManager.executeInsideAtomicOperation(this::checkRidBagsPresence);
+          openPureAdditionRanges(contextConfiguration);
           status = STATUS.OPEN;
           startStaleTransactionMonitor();
           migration.countDown();
@@ -1062,36 +1118,75 @@ public abstract class AbstractStorage
 
       } catch (final Throwable e) {
         try {
-          if (writeCache != null) {
+          abortStartupHistory(e);
+        } catch (Throwable secondary) {
+          suppressOpenFailure(e, secondary);
+        }
+        try {
+          if (atomicOperationsManager != null) {
+            atomicOperationsManager.getBTreeFileStates().clear();
+          }
+        } catch (Throwable secondary) {
+          suppressOpenFailure(e, secondary);
+        }
+
+        var cacheClosed = true;
+        try {
+          if (physicalOpenStarted && writeCache != null) {
             readCache.closeStorage(writeCache);
           }
-        } catch (final Exception ee) {
-          // ignore
+        } catch (final Throwable ee) {
+          cacheClosed = false;
+          suppressOpenFailure(e, ee);
         }
 
         try {
-          if (writeAheadLog != null) {
+          if (physicalOpenStarted && writeAheadLog != null) {
             writeAheadLog.close();
           }
-        } catch (final Exception ee) {
-          // ignore
+        } catch (final Throwable ee) {
+          suppressOpenFailure(e, ee);
         }
 
-        try {
-          postCloseSteps(false, true, idGen.getLastId());
-        } catch (final Exception ee) {
-          // ignore
+        // Another process may open once the metadata lock is released. Release it only after
+        // the cache writers have stopped and their files have closed.
+        if (metadataOpened && cacheClosed) {
+          try {
+            postCloseSteps(false, true, idGen.getLastId());
+          } catch (final Throwable ee) {
+            suppressOpenFailure(e, ee);
+          }
         }
 
+        closePureAdditionRanges();
         status = STATUS.CLOSED;
         throw e;
       }
     } catch (final RuntimeException ee) {
-      throw logAndPrepareForRethrow(ee);
+      RuntimeException prepared = ee;
+      try {
+        prepared = logAndPrepareForRethrow(ee);
+      } catch (Throwable secondary) {
+        suppressOpenFailure(ee, secondary);
+      }
+      throw prepared;
     } catch (final Error ee) {
-      throw logAndPrepareForRethrow(ee);
+      Error prepared = ee;
+      try {
+        prepared = logAndPrepareForRethrow(ee);
+      } catch (Throwable secondary) {
+        suppressOpenFailure(ee, secondary);
+      }
+      throw prepared;
     } catch (final Throwable t) {
-      throw logAndPrepareForRethrow(t);
+      RuntimeException prepared;
+      try {
+        prepared = logAndPrepareForRethrow(t);
+      } catch (Throwable secondary) {
+        suppressOpenFailure(t, secondary);
+        prepared = new RuntimeException(t);
+      }
+      throw prepared;
     } finally {
       if (status == STATUS.OPEN) {
         sessionCount.incrementAndGet();
@@ -1101,6 +1196,50 @@ public abstract class AbstractStorage
     final var additionalArgs = new Object[] {getURL(), YouTrackDBConstants.getVersion()};
     LogManager.instance()
         .info(this, "Storage '%s' is opened under YouTrackDB distribution : %s", additionalArgs);
+  }
+
+  /**
+   * Attaches secondary failures on a best-effort basis because suppression can be disabled.
+   * Primary failure identity is the guarantee, even when attachment fails.
+   */
+  protected static void suppressOpenFailure(Throwable primary, Throwable secondary) {
+    if (primary != secondary) {
+      try {
+        primary.addSuppressed(secondary);
+      } catch (Throwable ignored) {
+        // Cleanup and diagnostic failures must never replace the original open failure.
+      }
+    }
+  }
+
+  /** Validate engine-specific settings before physical startup changes state or acquires resources. */
+  protected void validateStorageConfiguration(ContextConfiguration contextConfiguration) {
+  }
+
+  /** Disk open starts new acquisitions. Memory open retains its existing in-memory image. */
+  protected void prepareOpenResources() {
+  }
+
+  /** Persistent startup history hooks are inert for engines without a disk startup owner. */
+  protected void verifyStartupHistory() throws IOException {
+  }
+
+  protected void startupHistoryBarrier() throws IOException {
+  }
+
+  protected void beginStartupReplay() {
+  }
+
+  protected void endStartupReplay() {
+  }
+
+  protected void startupReplayFailed() {
+  }
+
+  protected void finishStartupHistory() throws IOException {
+  }
+
+  protected void abortStartupHistory(Throwable primary) {
   }
 
   protected abstract void readIv() throws IOException;
@@ -1120,12 +1259,6 @@ public abstract class AbstractStorage
       throw new StorageException(name, "Storage '" + name + "' is not properly initialized");
     }
 
-    // Seed the file-base-id allocator before any engine loads: openIndexes is on every path that
-    // brings persisted engines back to life (normal open and the incremental-restore reopen), so
-    // seeding here guarantees no later allocation can collide with a persisted or orphaned file
-    // base id.
-    seedIndexEngineFileBaseIdHwm(atomicOperation);
-
     final var indexNames = configuration.indexEngines(atomicOperation);
     var counter = 0;
 
@@ -1142,7 +1275,11 @@ public abstract class AbstractStorage
 
       final var engine = Indexes.createIndexEngine(this, engineData);
 
-      engine.load(engineData, atomicOperation);
+      if (this instanceof DiskStorage && engine instanceof BTreeIndexEngine btreeEngine) {
+        btreeEngine.loadForDiskOpen(engineData, atomicOperation);
+      } else {
+        engine.load(engineData, atomicOperation);
+      }
 
       // Wire histogram manager for B-tree engines
       if (engine instanceof BTreeIndexEngine btreeEngine) {
@@ -1159,38 +1296,76 @@ public abstract class AbstractStorage
   }
 
   /**
-   * Seeds the in-process file-base-id high-water mark from every durable trace an allocation can
-   * leave, taking the max of three inputs:
+   * Seeds live allocation marks after configuration load and before any component load.
+   * The caller owns the storage write lock. Configuration load must have released its own lock.
+   * This hook writes no counters and never lowers a live mark. Index evidence includes:
    *
    * <ol>
-   *   <li>the persisted floor — the last successfully committed allocation;
+   *   <li>the persisted floor — the last successfully committed allocation.
    *   <li>the max {@code fileBaseId} across the persisted engine entries — defends against a
-   *       floor that lags the entries (e.g. a partially restored configuration);
+   *       floor that lags the entries (e.g. a partially restored configuration).
    *   <li>the max {@code ie_<n>} stem among the write cache's files — defends against an orphaned
    *       engine file that survived a rolled-back create on the in-memory profile (the eager
    *       cache install does not revert) and would otherwise collide with a re-issued id.
    * </ol>
    *
+   * <p>Layout 30 also seeds per-kind marks from strict logical names in live files and the
+   * deletion inventory. Malformed live names with the reserved {@code ytdb-p28-} prefix reject
+   * open. Deletion names that fail strict parsing are ignored.
+   *
    * <p>Never lowers the mark: the update takes {@code max(current, seed)}, so a re-seed (an
    * incremental restore into an already-open storage) keeps the monotonicity guarantee.
    */
-  private void seedIndexEngineFileBaseIdHwm(final AtomicOperation atomicOperation) {
-    long seed = ((CollectionBasedStorageConfiguration) configuration)
-        .getIndexEngineFileBaseIdFloor(atomicOperation);
+  protected final void seedComponentIds(final AtomicOperation atomicOperation) {
+    assert stateLock.isWriteLockedByCurrentThread();
+    final var layout30 = storageFormat == StorageFormat.LAYOUT_30;
+    final var config = (CollectionBasedStorageConfiguration) configuration;
+    if (layout30) {
+      for (var kind : PageFileKind.values()) {
+        componentIdHwm(kind).accumulateAndGet(
+            config.getComponentIdCounter(kind, atomicOperation), Math::max);
+      }
+    }
+    long seed = config.getIndexEngineFileBaseIdFloor(atomicOperation);
 
     for (final var engineName : configuration.indexEngines(atomicOperation)) {
       final var engineData = configuration.getIndexEngine(engineName, -1, atomicOperation);
-      if (engineData != null && engineData.getFileBaseId() > seed) {
-        seed = engineData.getFileBaseId();
+      if (engineData != null) {
+        validateComponentIdEvidence(engineData.getFileBaseId(), "index entry '" + engineName + "'");
+        seed = Math.max(seed, engineData.getFileBaseId());
       }
     }
 
     final var wc = writeCache;
     if (wc != null) {
       for (final var fileName : wc.files().keySet()) {
-        final var swept = parseIndexEngineFileBaseId(fileName);
-        if (swept > seed) {
-          seed = swept;
+        if (layout30) {
+          final var identity = PageFileNames.parseLayout28(fileName);
+          if (identity.isPresent()) {
+            final var file = identity.get();
+            componentIdHwm(file.kind()).accumulateAndGet(file.componentId(), Math::max);
+            continue;
+          }
+          if (fileName.startsWith("ytdb-p28-")) {
+            throw new StorageException(name,
+                "Invalid layout 30 registered page-file name '" + fileName + "'");
+          }
+        }
+        // Keep the staging-era legacy accepted set, including leading zeros and $null.ixs.
+        final var swept =
+            PageFileNames.parseLegacyIndexEngineFileBaseIdEvidence(fileName, layout30);
+        seed = Math.max(seed, swept);
+      }
+    }
+
+    if (layout30 && wc != null) {
+      // Negative registrations mix deletions and bookings. Both conservatively reserve ids.
+      // Only logical names qualify. Old disk-name aliases and user tombstones are not evidence.
+      for (final var fileName : wc.deletedFiles()) {
+        final var identity = PageFileNames.parseLayout28(fileName);
+        if (identity.isPresent()) {
+          final var file = identity.get();
+          componentIdHwm(file.kind()).accumulateAndGet(file.componentId(), Math::max);
         }
       }
     }
@@ -1200,83 +1375,28 @@ public abstract class AbstractStorage
   }
 
   /**
-   * Extracts the file base id from an engine file name of the shape
-   * {@code ie_<n>[$null].<engine extension>}, or {@code -1} when the name cannot be an engine
-   * file. Three rejection filters keep foreign artifacts from polluting the HWM seed:
-   *
-   * <ul>
-   *   <li>the extension must belong to the engine family ({@code .cbt}/{@code .nbt}/{@code .ixs})
-   *       — a user collection legally named {@code ie_123} produces files with collection
-   *       extensions and is ignored;
-   *   <li>the id must be pure digits — names with signs or other characters are not ours;
-   *   <li>the id must fit the allocator's {@code (0, Integer.MAX_VALUE]} range — an
-   *       out-of-range value cannot have been allocated, and accepting it would push the
-   *       high-water mark past the persistable ceiling and permanently brick index creation.
-   * </ul>
-   *
-   * <p>Accepted matches can still include a crash-window orphan: a kill between the physical
-   * file creation inside {@code commitChanges} and the WAL end-record becoming durable leaves a
-   * registered empty {@code ie_*} file whose atomic unit is discarded on replay. That file leaks
-   * (bounded, one family per crashed create, never collected) and its id is burned by this sweep
-   * — accepted behavior: burning the id is exactly what keeps the leaked file from ever
-   * colliding with a future engine's family.
-   */
-  private static long parseIndexEngineFileBaseId(final String fileName) {
-    final var extensionStart = fileName.lastIndexOf('.');
-    if (extensionStart <= 0) {
-      return -1;
-    }
-    if (!isIndexEngineFileExtension(fileName.substring(extensionStart))) {
-      return -1;
-    }
-    var stem = fileName.substring(0, extensionStart);
-    if (stem.endsWith(NULL_TREE_SUFFIX)) {
-      stem = stem.substring(0, stem.length() - NULL_TREE_SUFFIX.length());
-    }
-    if (!stem.startsWith(INDEX_ENGINE_FILE_STEM_PREFIX)) {
-      return -1;
-    }
-    final var digits = stem.substring(INDEX_ENGINE_FILE_STEM_PREFIX.length());
-    if (digits.isEmpty()) {
-      return -1;
-    }
-    for (var i = 0; i < digits.length(); i++) {
-      final var c = digits.charAt(i);
-      if (c < '0' || c > '9') {
-        return -1;
-      }
-    }
-    final long parsed;
-    try {
-      parsed = Long.parseLong(digits);
-    } catch (final NumberFormatException ignore) {
-      // More digits than a long can carry — certainly not an allocated id.
-      return -1;
-    }
-    if (parsed <= 0 || parsed > Integer.MAX_VALUE) {
-      return -1;
-    }
-    return parsed;
-  }
-
-  /**
    * Allocates the next index-engine file base id and persists the new floor inside
    * {@code atomicOperation}. The returned value is unique for the storage's whole lifetime: the
    * in-process high-water mark only ever grows (a rolled-back allocation burns its value — see
    * {@link #indexEngineFileBaseIdHwm}), and the floor write makes the allocation durable together
    * with the engine files it is for.
    *
-   * <p>Must be called with {@code stateLock.writeLock()} held (both engine-create paths — the
-   * public {@link #addIndexEngine(IndexMetadata, Map)} and the commit-window
-   * {@link #createIndexEngineInCommitWindow}) — hold it): the exclusive lock serializes the
-   * increment-then-persist pair against concurrent creates. The lock carries no owner, so the
-   * assert can only check that the exclusive window is held by somebody; a caller that must
-   * itself hold the lock cannot race another holder anyway.
+   * <p>The calling thread must own the storage write lock. Both the public
+   * {@link #addIndexEngine(IndexMetadata, Map)} path and the commit-window
+   * {@link #createIndexEngineInCommitWindow} path hold it. The exclusive lock serializes the
+   * mark update and floor write against concurrent creates. Commit-window acquisition through
+   * {@code exclusiveLockWithAbort} also records the current thread as the write owner.
+   *
+   * <p>Layout 29 allocations stop at {@link Integer#MAX_VALUE}. Layout 30 delegates to the
+   * per-kind allocator with the 25-bit component-id ceiling.
    *
    * <p>Package-private for tests.
    */
   int allocateIndexEngineFileBaseId(final AtomicOperation atomicOperation) {
-    assert stateLock.isWriteLocked()
+    if (storageFormat == StorageFormat.LAYOUT_30) {
+      return allocateComponentId(PageFileKind.INDEX_ENGINE, atomicOperation);
+    }
+    assert stateLock.isWriteLockedByCurrentThread()
         : "index-engine file-base-id allocation requires stateLock.writeLock(): the high-water"
             + " mark increment and the floor write must be serialized against concurrent engine"
             + " creates";
@@ -1289,6 +1409,41 @@ public abstract class AbstractStorage
     ((CollectionBasedStorageConfiguration) configuration)
         .setIndexEngineFileBaseIdFloor(atomicOperation, (int) allocated);
     return (int) allocated;
+  }
+
+  private void validateComponentIdEvidence(long componentId, String entry) {
+    if (storageFormat == StorageFormat.LAYOUT_30) {
+      PageFileNames.validateLayout28ComponentIdEvidence(componentId, entry);
+    }
+  }
+
+  private AtomicLong componentIdHwm(PageFileKind kind) {
+    return switch (kind) {
+      case COLLECTION -> collectionComponentIdHwm;
+      case INDEX_ENGINE -> indexEngineFileBaseIdHwm;
+      case CONFIGURATION -> configurationComponentIdHwm;
+    };
+  }
+
+  /**
+   * Allocates within the caller's exclusive storage window and atomic operation.
+   * Rollback restores the counter bytes but leaves the live mark advanced.
+   * Configuration bootstrap uses the fixed identity instead of this allocator.
+   */
+  int allocateComponentId(PageFileKind kind, AtomicOperation atomicOperation) {
+    assert stateLock.isWriteLockedByCurrentThread()
+        : "Component allocation requires the current thread to own the storage write lock";
+    final var config = (CollectionBasedStorageConfiguration) configuration;
+    final var counter = config.getComponentIdCounter(kind, atomicOperation);
+    final var hwm = componentIdHwm(kind);
+    final var floor = Math.max(hwm.get(), counter);
+    if (floor >= PageFileIdentity.MAX_COMPONENT_ID) {
+      throw new StorageException(name, "The " + kind + " component-id space is exhausted");
+    }
+    final var allocated = (int) (floor + 1);
+    hwm.set(allocated);
+    config.setComponentIdCounter(kind, atomicOperation, allocated);
+    return allocated;
   }
 
   /**
@@ -1344,7 +1499,10 @@ public abstract class AbstractStorage
       if (collection != null) {
         final var collectionId = collection.getId();
 
-        if (!LinkCollectionsBTreeManagerShared.isComponentPresent(operation, collectionId)) {
+        if (getStorageFormat() == StorageFormat.LAYOUT_30) {
+          linkCollectionsBTreeManager.requireComponent(
+              linkCollectionsBTreeManager.captureOwner(collection, operation), operation);
+        } else if (!LinkCollectionsBTreeManagerShared.isComponentPresent(operation, collectionId)) {
           LogManager.instance()
               .info(
                   this,
@@ -1533,6 +1691,14 @@ public abstract class AbstractStorage
 
   protected void doCreate(ContextConfiguration contextConfiguration)
       throws IOException, java.lang.InterruptedException {
+    doCreate(contextConfiguration, null);
+  }
+
+  /** Creates storage with an explicit restore layout, or ordinary birth selection when null. */
+  protected void doCreate(ContextConfiguration contextConfiguration,
+      @Nullable StorageFormat sourceFormat)
+      throws IOException, java.lang.InterruptedException {
+    ProcessPageSize.checkConfiguration(contextConfiguration);
     checkPageSizeAndRelatedParametersInGlobalConfiguration(name);
 
     if (name == null) {
@@ -1562,6 +1728,19 @@ public abstract class AbstractStorage
           "Cannot create new storage '" + getURL() + "' because it already exists");
     }
 
+    if (sourceFormat != null) {
+      // Restore identity comes only from chain admission. Do not read or consume a test scope.
+      storageFormat = sourceFormat;
+    } else {
+      final var selection = SCOPED_BIRTH_FORMAT.get();
+      if (selection != null && !selection.consumed
+          && selection.context == context && selection.databaseName.equals(name)) {
+        selection.consumed = true;
+        storageFormat = selection.format;
+      } else {
+        storageFormat = StorageFormat.productionDefault();
+      }
+    }
     prepareStorageBirth();
     uuid = UUID.randomUUID();
     initIv();
@@ -1587,6 +1766,7 @@ public abstract class AbstractStorage
           ((CollectionBasedStorageConfiguration) configuration)
               .create(atomicOperation, contextConfiguration);
           configuration.setUuid(atomicOperation, uuid.toString());
+          seedComponentIds(atomicOperation);
 
           var binaryFormatVersion = atomicOperationsManager.calculateInsideAtomicOperation(
               configuration::getBinaryFormatVersion);
@@ -1594,10 +1774,9 @@ public abstract class AbstractStorage
 
           linkCollectionsBTreeManager.load(atomicOperation);
 
+          openPureAdditionRanges(contextConfiguration);
           status = STATUS.OPEN;
           startStaleTransactionMonitor();
-
-          linkCollectionsBTreeManager = new LinkCollectionsBTreeManagerShared(this);
 
           // ADD THE METADATA COLLECTION TO STORE INTERNAL STUFF
           doAddCollection(atomicOperation, MetadataDefault.COLLECTION_INTERNAL_NAME);
@@ -1640,10 +1819,11 @@ public abstract class AbstractStorage
           ((CollectionBasedStorageConfiguration) configuration)
               .setPageSize(
                   atomicOperation,
-                  GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() << 10);
+                  ProcessPageSize.bytes());
           ((CollectionBasedStorageConfiguration) configuration)
               .setMaxKeySize(
                   atomicOperation, GlobalConfiguration.BTREE_MAX_KEY_SIZE.getValueAsInteger());
+          refreshRecordedMaxIndexKeySize(atomicOperation);
 
           generateDatabaseInstanceId(atomicOperation);
           clearStorageDirty();
@@ -1807,6 +1987,46 @@ public abstract class AbstractStorage
         name);
   }
 
+  /** Returns the selected image layout, available before configuration and recovery. */
+  public final StorageFormat getStorageFormat() {
+    return storageFormat;
+  }
+
+  /** Selects the descriptor carried by admitted bootstrap metadata before recovery. */
+  protected final void selectStorageFormat(final StorageFormat format) {
+    storageFormat = Objects.requireNonNull(format, "format");
+  }
+
+  private static final ThreadLocal<BirthFormatSelection> SCOPED_BIRTH_FORMAT = new ThreadLocal<>();
+
+  private static final class BirthFormatSelection {
+    private final YouTrackDBInternalEmbedded context;
+    private final String databaseName;
+    private final StorageFormat format;
+    private boolean consumed;
+
+    private BirthFormatSelection(YouTrackDBInternalEmbedded context, String databaseName,
+        StorageFormat format) {
+      this.context = Objects.requireNonNull(context);
+      this.databaseName = Objects.requireNonNull(databaseName);
+      this.format = Objects.requireNonNull(format);
+    }
+  }
+
+  /** A thread-confined, one-shot selection for one manager and database birth, never for open. */
+  static AutoCloseable useBirthFormatForCurrentThread(YouTrackDBInternalEmbedded context,
+      String databaseName, StorageFormat format) {
+    final var previous = SCOPED_BIRTH_FORMAT.get();
+    SCOPED_BIRTH_FORMAT.set(new BirthFormatSelection(context, databaseName, format));
+    return () -> {
+      if (previous == null) {
+        SCOPED_BIRTH_FORMAT.remove();
+      } else {
+        SCOPED_BIRTH_FORMAT.set(previous);
+      }
+    };
+  }
+
   /** Reads durable identity before write-ahead log processing starts. */
   protected void readStorageIdentity() {
   }
@@ -1910,7 +2130,7 @@ public abstract class AbstractStorage
   protected abstract void initIv() throws IOException;
 
   private void checkPageSizeAndRelatedParameters(AtomicOperation atomicOperation) {
-    final var pageSize = GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() << 10;
+    final var pageSize = ProcessPageSize.bytes();
     final var maxKeySize = GlobalConfiguration.BTREE_MAX_KEY_SIZE.getValueAsInteger();
 
     if (configuration.getPageSize(atomicOperation) != -1
@@ -1934,6 +2154,16 @@ public abstract class AbstractStorage
               + " but current value is "
               + maxKeySize);
     }
+  }
+
+  /** Returns the loaded key limit without accessing configuration locks or closed caches. */
+  public int getRecordedMaxIndexKeySize() {
+    return recordedMaxIndexKeySize;
+  }
+
+  /** Refreshes the published limit before indexes can use a created or loaded configuration. */
+  protected final void refreshRecordedMaxIndexKeySize(AtomicOperation atomicOperation) {
+    recordedMaxIndexKeySize = configuration.getMaxKeySize(atomicOperation);
   }
 
   @Override
@@ -1969,15 +2199,34 @@ public abstract class AbstractStorage
     return status == STATUS.CLOSED;
   }
 
+  /**
+   * Closes the session, or shuts down the storage when {@code force} is true.
+   *
+   * <p>Forced close waits for admitted commits and running fuzzy checkpoints or WAL vacuum that
+   * hold the storage state read lock, including the histogram rebuild tail. This method throws
+   * {@link StorageStateContextException} when {@code force} is true and the caller holds the state
+   * lock in read or write mode, or has an open commit window, because {@link ScalableRWLock} is
+   * non-reentrant. This caller check does not apply to {@link #shutdown()}.
+   */
   @Override
   public final void close(DatabaseSessionEmbedded database, final boolean force) {
+    // Reject caller misuse before lock acquisition and outside storage error handling.
+    if (force && callerOwnsStateProtection()) {
+      throw new StorageStateContextException(
+          "Forced close requires a caller without the storage state lock or an open commit window");
+    }
     try {
       if (!force) {
         close(database);
         return;
       }
 
-      doShutdown();
+      stateLock.writeLock().lock();
+      try {
+        doShutdown();
+      } finally {
+        stateLock.writeLock().unlock();
+      }
     } catch (final RuntimeException ee) {
       throw logAndPrepareForRethrow(ee);
     } catch (final Error ee) {
@@ -2121,19 +2370,41 @@ public abstract class AbstractStorage
 
         makeStorageDirty();
 
-        return atomicOperationsManager.calculateInsideAtomicOperation(
-            atomicOperation -> {
-              if (dropCollectionInternal(atomicOperation, collectionId)) {
-                return false;
-              }
+        final var collection = collections.get(collectionId);
+        final AtomicOperation[] dropOperation = new AtomicOperation[1];
+        final LinkCollectionsBTreeManagerShared.CollectionOwner[] capturedOwner =
+            new LinkCollectionsBTreeManagerShared.CollectionOwner[1];
+        try {
+          return atomicOperationsManager.calculateInsideAtomicOperation(
+              atomicOperation -> {
+                dropOperation[0] = atomicOperation;
+                if (getStorageFormat() == StorageFormat.LAYOUT_30 && collection != null) {
+                  capturedOwner[0] =
+                      linkCollectionsBTreeManager.captureOwner(collection, atomicOperation);
+                }
+                if (dropCollectionInternal(atomicOperation, collectionId)) {
+                  return false;
+                }
 
-              ((CollectionBasedStorageConfiguration) configuration)
-                  .dropCollection(atomicOperation, collectionId);
-              linkCollectionsBTreeManager.deleteComponentByCollectionId(atomicOperation,
-                  collectionId);
-
-              return true;
-            });
+                ((CollectionBasedStorageConfiguration) configuration)
+                    .dropCollection(atomicOperation, collectionId);
+                if (getStorageFormat() == StorageFormat.LAYOUT_30) {
+                  linkCollectionsBTreeManager.deleteComponent(atomicOperation, capturedOwner[0]);
+                } else {
+                  linkCollectionsBTreeManager.deleteComponentByCollectionId(atomicOperation,
+                      collectionId);
+                }
+                return true;
+              });
+        } catch (final Exception | AssertionError dropFailure) {
+          // Inspect the operation only after finalization. A commitChanges failure is in doubt
+          // and leaves this flag clear, so it must not trigger speculative runtime restoration.
+          if (dropOperation[0] != null && dropOperation[0].isRollbackInProgress()
+              && collection != null) {
+            restoreFailedPublicDrop(collection, capturedOwner[0], dropFailure);
+          }
+          throw dropFailure;
+        }
       } catch (final Exception e) {
         throw BaseException.wrapException(
             new StorageException(name, "Error while removing collection '" + collectionId + "'"), e,
@@ -2250,6 +2521,11 @@ public abstract class AbstractStorage
   private void throwCollectionDoesNotExist(int collectionId) {
     throw new CollectionDoesNotExistException(name,
         "Collection with id " + collectionId + " does not exist inside of storage " + name);
+  }
+
+  /** Reports ownership without acquiring or extending storage creation exclusion. */
+  public final boolean isStateWriteLockedByCurrentThread() {
+    return stateLock.isWriteLockedByCurrentThread();
   }
 
   @Override
@@ -2761,18 +3037,16 @@ public abstract class AbstractStorage
 
       final Set<RecordOperation> newRecords = new TreeSet<>(COMMIT_RECORD_OPERATION_COMPARATOR);
 
-      for (final var txEntry : entries) {
-
-        if (txEntry.type == RecordOperation.CREATED) {
-          newRecords.add(txEntry);
-          final var collectionId = txEntry.getRecordId().getCollectionId();
-          collectionsToLock.put(collectionId, doGetAndCheckCollection(collectionId));
-        }
-      }
       stateLock.readLock().lock();
       try {
-
         checkOpennessAndMigration();
+        for (final var txEntry : entries) {
+          if (txEntry.type == RecordOperation.CREATED) {
+            newRecords.add(txEntry);
+            final var collectionId = txEntry.getRecordId().getCollectionId();
+            collectionsToLock.put(collectionId, doGetAndCheckCollection(collectionId));
+          }
+        }
 
         atomicOperationsManager.executeInsideAtomicOperation(
             atomicOperation -> {
@@ -2989,12 +3263,15 @@ public abstract class AbstractStorage
    * @param collectionsToLock collection id to its storage collection, for every touched collection.
    * @param newRecords the created-record subset, in the commit comparator's order.
    * @param collectionOverrides per-operation collection-id override from the default-collection fix.
+   * @param writeInputs optional per-operation input: a candidate for an update or a position
+   *     for a create. The apply loop needs only one lookup per operation.
    */
   private record CommitWorkingSet(
       Iterable<RecordOperation> recordOperations,
       TreeMap<Integer, StorageCollection> collectionsToLock,
       Set<RecordOperation> newRecords,
-      Map<RecordOperation, Integer> collectionOverrides) {
+      Map<RecordOperation, Integer> collectionOverrides,
+      Map<RecordOperation, Object> writeInputs) {
 
   }
 
@@ -3026,6 +3303,8 @@ public abstract class AbstractStorage
     final var collectionsToLock = new TreeMap<Integer, StorageCollection>();
     final Map<RecordOperation, Integer> collectionOverrides = new IdentityHashMap<>(8);
     final Set<RecordOperation> newRecords = new TreeSet<>(COMMIT_RECORD_OPERATION_COMPARATOR);
+    final Map<RecordOperation, Object> writeInputs = new IdentityHashMap<>(8);
+    final boolean recordPureAdditions = pureAdditionRanges != null;
 
     for (final var recordOperation : recordOperations) {
       var record = recordOperation.record;
@@ -3045,6 +3324,14 @@ public abstract class AbstractStorage
 
         if (record instanceof EntityImpl entity) {
           entity.validate();
+        }
+        if (recordPureAdditions && recordOperation.type == RecordOperation.UPDATED
+            && record.getIdentity().isPersistent() && record.isDirty()
+            && record instanceof VertexEntityImpl vertex && !vertex.isEmbedded()) {
+          var candidate = selectPureAddition(frontendTransaction, vertex);
+          if (candidate != null) {
+            writeInputs.put(recordOperation, candidate);
+          }
         }
       }
 
@@ -3075,7 +3362,19 @@ public abstract class AbstractStorage
     }
 
     return new CommitWorkingSet(recordOperations, collectionsToLock, newRecords,
-        collectionOverrides);
+        collectionOverrides, writeInputs);
+  }
+
+  @Nullable private PureAdditionCandidate selectPureAddition(FrontendTransactionImpl transaction,
+      VertexEntityImpl vertex) {
+    try {
+      return PureAdditionCandidate.select(transaction, vertex);
+    } catch (RuntimeException | AssertionError e) {
+      // Inspecting transaction state is optional. The ordinary commit still validates and writes.
+      LogManager.instance().warn(this,
+          "Could not select a pure edge addition for " + vertex.getIdentity(), e);
+      return null;
+    }
   }
 
   /**
@@ -3167,11 +3466,15 @@ public abstract class AbstractStorage
 
       Throwable error = null;
       boolean structurePublished = false;
+      // Reconciliation appends to these caller-owned lists as it proceeds, so undo retains
+      // completed drops and partial layout 30 creates even when reconciliation throws.
       // Collections dropped by reconciliation, captured for the failure-path restore arm. A drop
       // removes the collection from the in-memory registries eagerly inside reconcileCollections, so
       // a failed commit must re-register them (rollback reverts only the on-disk files). Stays empty
       // on a pure-data commit and on a schema-carry commit that drops nothing.
-      List<DroppedCollection> droppedCollections = List.of();
+      final List<DroppedCollection> droppedCollections = new ArrayList<>();
+      // Layout 30 creation identities survive failures before and after runtime publication.
+      final List<CreatedCollection> createdCollections = new ArrayList<>();
       // The transaction's index deltas (created / dropped / membership), reconciled at commit across
       // three phases: enroll the changed per-index records before the working set, build/drop and
       // populate the engines after the record apply, publish into the shared index maps after
@@ -3189,9 +3492,9 @@ public abstract class AbstractStorage
           // Reconcile structure inside the atomic-operation window, before any record serializes:
           // create the tx-local-only collections and drop the committed-only ones, recording each
           // provisional->real id. The structural file writes are WAL-reverted on a rollback.
-          droppedCollections =
-              reconcileCollections(schemaContext.committedSchema(), schemaContext.txLocalSchema(),
-                  schemaContext.txSchemaState(), atomicOperation);
+          reconcileCollections(schemaContext.committedSchema(), schemaContext.txLocalSchema(),
+              schemaContext.txSchemaState(), droppedCollections, createdCollections,
+              atomicOperation);
 
           // Test-only seam: fire any installed in-window hook now that structure is published but
           // before the record apply. Tests use it to inject a fault (verifying the failure-path undo
@@ -3340,20 +3643,27 @@ public abstract class AbstractStorage
           }
         }
 
+        final var timestampHook = afterCommitTimestampTestHook;
+        if (timestampHook != null) {
+          timestampHook.accept(atomicOperation.getCommitTs());
+        }
+
         // Gather the working set after any schema serialization so the new schema records join it.
         final var workingSet = computeCommitWorkingSet(frontendTransaction, session);
+        final var writeInputs = workingSet.writeInputs();
+        // Only candidates have been enrolled so far. Creation positions join after locking.
+        final var proof = writeInputs.isEmpty() ? null : new PureAdditionCommit();
 
         lockCollections(workingSet.collectionsToLock(), atomicOperation);
         lockLinkBags(workingSet.collectionsToLock(), atomicOperation);
         final var lockedIndexEngines = lockIndexes(indexOperations, atomicOperation);
 
-        final Map<RecordOperation, PhysicalPosition> positions = new IdentityHashMap<>(8);
         for (final var recordOperation : workingSet.newRecords()) {
           final var rec = recordOperation.record;
 
           if (allocated) {
             if (rec.getIdentity().isPersistent()) {
-              positions.put(
+              writeInputs.put(
                   recordOperation,
                   new PhysicalPosition(rec.getIdentity().getCollectionPosition()));
             } else {
@@ -3395,7 +3705,7 @@ public abstract class AbstractStorage
                         physicalPosition.collectionPosition));
               }
             }
-            positions.put(recordOperation, physicalPosition);
+            writeInputs.put(recordOperation, physicalPosition);
 
             if (rid instanceof ChangeableRecordId changeableRecordId) {
               changeableRecordId.setCollectionAndPosition(collection.getId(),
@@ -3419,19 +3729,26 @@ public abstract class AbstractStorage
         createTopLevelIndexLifecycles(
             frontendTransaction, atomicOperation, topLevelIndexLifecycles);
 
+        // The live transaction map has one operation per final RID. Identity changes re-key it
+        // during allocation. The separate write-input map follows each operation by identity.
         for (final var recordOperation : workingSet.recordOperations()) {
           commitEntry(
               frontendTransaction,
               atomicOperation,
               recordOperation,
-              positions.get(recordOperation),
-              session.getSerializer());
+              writeInputs.get(recordOperation),
+              session.getSerializer(), proof);
           result.add(recordOperation);
         }
 
         //update of b-tree based link bags
         var recordSerializationContext = frontendTransaction.getRecordSerializationContext();
-        recordSerializationContext.executeOperations(atomicOperation, this);
+        if (proof == null) {
+          recordSerializationContext.executeOperations(atomicOperation, this);
+        } else if (recordSerializationContext.executeOperations(atomicOperation, this,
+            proof::observer, proof::rejectUnknownIfMerging)) {
+          proof.finish(this, atomicOperation);
+        }
 
         commitIndexes(atomicOperation, indexOperations, lockedIndexEngines);
 
@@ -3454,6 +3771,10 @@ public abstract class AbstractStorage
           if (postBuildHook != null) {
             postBuildHook.run();
           }
+        }
+        // Record preparation, deferred writes and index population can evaluate conditions.
+        if (proof != null) {
+          proof.rejectSecurityConditionIfMerging(frontendTransaction);
         }
       } catch (final IOException | RuntimeException | AssertionError e) {
         // AssertionError is caught so a persisted-side underflow from
@@ -3478,7 +3799,8 @@ public abstract class AbstractStorage
         if (error != null) {
           rollback(error, atomicOperation);
           if (schemaContext != null && structurePublished) {
-            undoSchemaCarryRegistryPublication(schemaContext, indexPlan, droppedCollections);
+            undoSchemaCarryRegistryPublication(schemaContext, indexPlan, droppedCollections,
+                createdCollections);
           }
         } else {
           // endTxCommit invokes AtomicOperationsManager.endAtomicOperation,
@@ -3533,7 +3855,8 @@ public abstract class AbstractStorage
           } catch (final IOException | RuntimeException | AssertionError e) {
             if (atomicOperation.isRollbackInProgress()) {
               if (schemaContext != null && structurePublished) {
-                undoSchemaCarryRegistryPublication(schemaContext, indexPlan, droppedCollections);
+                undoSchemaCarryRegistryPublication(schemaContext, indexPlan, droppedCollections,
+                    createdCollections);
               }
             } else {
               setInError(e instanceof AssertionError
@@ -3696,16 +4019,19 @@ public abstract class AbstractStorage
    * Reconciles collections as the set difference over committed versus tx-local real collection
    * ids, inside the held {@code stateLock.writeLock()} with the commit window open. A collection id
    * present in the tx-local schema but absent from the committed schema is a create; the reverse is
-   * a drop. Creates use the lock-free {@link #doCreateCollection} at a commit-local first-null-slot
-   * id (so a failed commit's ids free for reuse), publish into the registries, and record the
+   * a drop. Creates use the lock-free {@link #doCreateCollection} at the first free runtime slot.
+   * Layout 30 also skips operation-visible configured owners. Creates publish into the registries
+   * and record the
    * provisional&rarr;real resolution on {@code txSchemaState}. Drops use {@link
    * #dropCollectionInternal}. Diffing by collection id rather than class name keeps a rename
    * structurally inert.
    */
-  private List<DroppedCollection> reconcileCollections(
+  private void reconcileCollections(
       final SchemaShared committedSchema,
       final SchemaShared txLocalSchema,
       final TxSchemaState txSchemaState,
+      final List<DroppedCollection> dropped,
+      final List<CreatedCollection> created,
       final AtomicOperation atomicOperation) {
     try {
       final var committedIds = committedSchema.getRealCollectionIds();
@@ -3715,20 +4041,21 @@ public abstract class AbstractStorage
       // tx-local schema's real-id set is the committed reals minus any dropped class's ids; a
       // provisional id (<= -2) is excluded from getRealCollectionIds, so it never reads as a drop.
       final var txRealIds = txLocalSchema.getRealCollectionIds();
-      final List<DroppedCollection> dropped = new ArrayList<>();
       for (final var committedId : committedIds) {
         if (!txRealIds.contains(committedId)) {
           // Capture the collection before it is nulled, so the failure path can re-register it.
           final var collection =
               committedId < collections.size() ? collections.get(committedId) : null;
+          final var owner = getStorageFormat() == StorageFormat.LAYOUT_30 && collection != null
+              ? linkCollectionsBTreeManager.captureOwner(collection, atomicOperation) : null;
           if (!dropCollectionInternal(atomicOperation, committedId)) {
             // A real drop happened (the collection existed). Record the dropped collection for the
             // failure-path undo BEFORE the two structural drops below: dropCollectionInternal has
             // already nulled the registry slot and deleted the data file, so if dropCollection or
-            // deleteComponentByCollectionId throws, the failure-path undo still needs the captured
+            // tree deletion throws, the failure-path undo still needs the captured
             // collection to re-register it. The captured `collection` is the pre-null live object, so
             // the record is complete even when a later structural drop throws.
-            dropped.add(new DroppedCollection(committedId, collection));
+            dropped.add(new DroppedCollection(committedId, collection, owner));
             // Mirror the public dropCollection(int): dropCollectionInternal deletes only the data
             // files and the in-memory entry, so also drop the storage-configuration entry and the
             // link-bag B-tree component on the same atomic operation. All three structural deletions
@@ -3737,15 +4064,20 @@ public abstract class AbstractStorage
             // and the component together).
             ((CollectionBasedStorageConfiguration) configuration)
                 .dropCollection(atomicOperation, committedId);
-            linkCollectionsBTreeManager.deleteComponentByCollectionId(atomicOperation, committedId);
+            if (getStorageFormat() == StorageFormat.LAYOUT_30) {
+              linkCollectionsBTreeManager.deleteComponent(atomicOperation, owner);
+            } else {
+              linkCollectionsBTreeManager.deleteComponentByCollectionId(atomicOperation,
+                  committedId);
+            }
           }
         }
       }
 
       // Creates: each provisional id the transaction allocated becomes a real collection created
-      // under the carried counter-only (c_<counter>) name at a commit-local first-null-slot id.
-      // Record the
-      // resolution so the patch list can rewrite every provisional reference before serialization.
+      // under the carried counter-only (c_<counter>) name at the first free runtime slot. Layout 30
+      // also skips configured owners. Record the resolution so the patch list can rewrite every
+      // provisional reference before serialization.
       final var ownedProvisionalIds = txLocalSchema.getOwnedProvisionalCollectionIds();
       for (final var entry : txProvisionalNames.int2ObjectEntrySet()) {
         final int provisionalId = entry.getIntKey();
@@ -3759,19 +4091,18 @@ public abstract class AbstractStorage
           continue;
         }
         final String collectionName = entry.getValue();
-        final int realId = nextFreeCollectionId();
-        // The allocator must hand back a genuinely free slot (an append at the list end or a null
-        // slot). undoReconciledCollections relies on this: a resolved id that collided with a
-        // committed live slot would make the undo skip a real cleanup and doCreateCollection would
-        // overwrite a live collection. Zero production cost; catches a slot-bookkeeping regression at
-        // create time during testing.
+        final int realId = nextFreeCollectionId(atomicOperation);
+        // The allocator must hand back a genuinely free slot (a null slot or an id at or beyond
+        // the list end, since layout 30 also skips configured owners). The undo relies on this:
+        // A resolved id colliding with a committed live slot would skip cleanup and overwrite a
+        // live collection. Zero production cost, catches a slot-bookkeeping regression at create
+        // time during testing.
         assert realId >= collections.size() || collections.get(realId) == null
             : "commit-local allocator returned an occupied collection slot " + realId;
-        final var collection = doCreateCollection(atomicOperation, collectionName, realId);
+        final var collection = doCreateCollection(atomicOperation, collectionName, realId, created);
         registerCollection(collection);
         txSchemaState.recordResolvedCollectionId(provisionalId, realId);
       }
-      return dropped;
     } catch (final IOException e) {
       // Wrap as an unchecked StorageException so the schema-carry commit's RuntimeException/Error
       // catch reaches the registry-undo path, mirroring how the public structural methods wrap
@@ -3783,21 +4114,57 @@ public abstract class AbstractStorage
   }
 
   /**
-   * The first null slot in {@code collections}, or the list size when none is free — the
-   * commit-local collection-id allocator's next id. Seeded by a direct read of the shared
+   * Returns the first free runtime slot, or appends when none is free. Layout 29 checks only the
+   * runtime list. Layout 30 also skips operation-visible configuration owners, including beyond
+   * the list end. The commit-local collection-id allocator reads the shared
    * {@code collections} list, which is safe because the caller holds {@code stateLock.writeLock()}
    * (the seed read sits inside the write-lock window so it excludes the non-commit
    * engine registrars that run under {@code stateLock.write} alone). Reused between successive
    * creates within one reconciliation because each create publishes its collection into the slot
    * before the next call scans.
    */
-  private int nextFreeCollectionId() {
-    for (var i = 0; i < collections.size(); i++) {
-      if (collections.get(i) == null) {
-        return i;
-      }
+  private int nextFreeCollectionId(AtomicOperation operation) {
+    var id = 0;
+    while ((id < collections.size() && collections.get(id) != null)
+        || isCollectionSlotOwned(id, operation)) {
+      id++;
     }
-    return collections.size();
+    return id;
+  }
+
+  /** Reads the current configuration instance in either startup order and after restore. */
+  public List<StoragePaginatedCollectionConfiguration> readCollectionOwners(
+      AtomicOperation operation) {
+    return ((CollectionBasedStorageConfiguration) configuration).readCollections(operation);
+  }
+
+  /** Reads the current configuration entry in either startup order and after restore. */
+  public @Nullable StoragePaginatedCollectionConfiguration readCollectionOwner(
+      int collectionId, AtomicOperation operation) {
+    return ((CollectionBasedStorageConfiguration) configuration)
+        .readCollection(collectionId, operation);
+  }
+
+  /** Resolves once through operation-visible configuration without reentering the state lock. */
+  public LinkCollectionsBTreeManagerShared.CollectionOwner captureCollectionOwner(
+      int collectionId, AtomicOperation operation) {
+    final var entry = readCollectionOwner(collectionId, operation);
+    if (entry == null) {
+      throw new StorageException(name, "No configured collection owner for " + collectionId);
+    }
+    return linkCollectionsBTreeManager.captureOwner(collectionId, entry.getComponentId(),
+        operation);
+  }
+
+  private boolean isCollectionSlotOwned(int collectionId, AtomicOperation operation) {
+    return getStorageFormat() == StorageFormat.LAYOUT_30
+        && ((CollectionBasedStorageConfiguration) configuration)
+            .readCollection(collectionId, operation) != null;
+  }
+
+  /** A layout 30 create captured before publication, including its loaded-tree identity. */
+  private record CreatedCollection(StorageCollection collection,
+      LinkCollectionsBTreeManagerShared.CollectionOwner owner) {
   }
 
   /**
@@ -3807,7 +4174,8 @@ public abstract class AbstractStorage
    * by the rolled-back atomic operation, so re-registering the same object restores a consistent
    * view).
    */
-  private record DroppedCollection(int id, StorageCollection collection) {
+  private record DroppedCollection(int id, StorageCollection collection,
+      LinkCollectionsBTreeManagerShared.CollectionOwner owner) {
 
   }
 
@@ -3837,9 +4205,10 @@ public abstract class AbstractStorage
   private void undoSchemaCarryRegistryPublication(
       final SchemaCommitContext schemaContext,
       @Nullable final IndexManagerEmbedded.ReconciledIndexPlan indexPlan,
-      final List<DroppedCollection> droppedCollections) {
+      final List<DroppedCollection> droppedCollections,
+      final List<CreatedCollection> createdCollections) {
     undoReconciledCollections(schemaContext.committedSchema(),
-        schemaContext.txSchemaState(), droppedCollections);
+        schemaContext.txSchemaState(), droppedCollections, createdCollections);
     if (indexPlan != null) {
       undoReconciledIndexEngines(indexPlan.createdEngineExternalIds());
       restoreReconciledDroppedIndexEngines(indexPlan.droppedEngines());
@@ -3861,19 +4230,20 @@ public abstract class AbstractStorage
    * link-bag B-tree component vanish with the atomic operation and only the in-memory registry needs
    * undoing. The in-memory engine eagerly installs every new file into its cache and does <em>not</em>
    * revert that install on rollback (see {@code AtomicOperationBinaryTracking.addFile}), so the
-   * created collection's data file and its id-named {@code global_collection_<id>.grb} component
-   * survive the rollback as orphans; the surviving component then blocks the next id-reusing create
-   * with a "file already exists" error. This arm drops that orphaned structure in a fresh atomic
-   * operation (the failed commit's operation is already closed by {@code rollback}), guarded on the
-   * orphaned component still being present so it is a no-op on the disk engine (where rollback already
-   * removed it) and the real cleanup on the in-memory engine. The fresh atomic operation commits
+   * created collection's data file and tree can survive rollback as orphans. Layout 30 cleanup
+   * derives the tree from the captured component identity, independently of slot reuse.
+   * This arm drops that orphaned structure in a fresh atomic
+   * operation (the failed commit's operation is already closed by {@code rollback}). Layout 29
+   * uses tree presence as its orphan discriminator. Layout 30 separately checks ordinary files,
+   * removes loaded-tree state and checks configuration ownership. The fresh atomic operation commits
    * normally, so the orphan removal is itself durable.
    *
    * @param dropped the collections reconciliation dropped, in drop order; restored in memory here.
+   * @param created captured layout 30 creates, including failures before runtime publication.
    */
   private void undoReconciledCollections(
       final SchemaShared committedSchema, final TxSchemaState txSchemaState,
-      final List<DroppedCollection> dropped) {
+      final List<DroppedCollection> dropped, final List<CreatedCollection> created) {
     final var committedIds = committedSchema.getRealCollectionIds();
     // The slots this same reconciliation dropped. A commit that drops a committed collection frees
     // its slot for the commit-local allocator, so a created collection's resolved real id CAN
@@ -3884,26 +4254,42 @@ public abstract class AbstractStorage
     for (final var entry : dropped) {
       droppedIds.add(entry.id());
     }
-    for (final var realId : txSchemaState.getResolvedCollectionIds().values()) {
-      // Only drop ids the commit created (resolved from a provisional), never a pre-existing
-      // committed id. A resolved id that reads as committed but sits in droppedIds reused a slot
-      // this same reconciliation freed: it is commit-created and must be undone here, so the
-      // drop-restore loop below finds the slot null again for the original occupant.
-      if (committedIds.contains(realId) && !droppedIds.contains((int) realId)) {
-        continue;
-      }
-      final var collection = realId < collections.size() ? collections.get(realId) : null;
-      if (collection != null) {
+    // Layout 30 uses captured identities for all creates, published or not. Remove B before A.
+    // Layout 29 retains its resolved-id cleanup loop and tolerant restoration below.
+    for (final var entry : created) {
+      final var collection = entry.collection();
+      final var id = collection.getId();
+      if (id < collections.size() && collections.get(id) == collection) {
         collectionMap.remove(collection.getName().toLowerCase(Locale.ROOT));
-        collections.set(realId, null);
-        // Drop the created collection's surviving structure (in-memory engine only — see the method
-        // Javadoc). The collection was just removed from the registry above, so pass the captured
-        // object to the structural cleanup rather than re-reading the now-null slot. The cleanup
-        // must know whether this create reused a slot this same reconciliation dropped: on that
-        // path the slot-keyed structures (config entry, link-bag component) present after the
-        // rollback belong to the restored dropped collection, and deleting them would durably
-        // destroy the survivor's registration — see the slot-reuse branch inside.
-        revertCreatedCollectionStructure(realId, collection, droppedIds.contains((int) realId));
+        collections.set(id, null);
+      }
+      revertCreatedCollectionStructure(id, collection, droppedIds.contains(id), entry.owner());
+    }
+    // Layout 29 resolves published creates through their provisional-to-real ids.
+    // Layout 30 already cleaned creation-time captures above, including unresolved partial creates.
+    // Re-reading a reused slot cannot reliably identify the failed layout 30 owner.
+    if (getStorageFormat() != StorageFormat.LAYOUT_30) {
+      for (final var realId : txSchemaState.getResolvedCollectionIds().values()) {
+        // Only drop ids the commit created (resolved from a provisional), never a pre-existing
+        // committed id. A resolved id that reads as committed but sits in droppedIds reused a slot
+        // this same reconciliation freed: it is commit-created and must be undone here, so the
+        // drop-restore loop below finds the slot null again for the original occupant.
+        if (committedIds.contains(realId) && !droppedIds.contains((int) realId)) {
+          continue;
+        }
+        final var collection = realId < collections.size() ? collections.get(realId) : null;
+        if (collection != null) {
+          collectionMap.remove(collection.getName().toLowerCase(Locale.ROOT));
+          collections.set(realId, null);
+          // Drop the created collection's surviving structure (in-memory engine only — see the method
+          // Javadoc). The collection was just removed from the registry above, so pass the captured
+          // object to the structural cleanup rather than re-reading the now-null slot. The cleanup
+          // must know whether this create reused a slot this same reconciliation dropped: on that
+          // path the slot-keyed structures (config entry, link-bag component) present after the
+          // rollback belong to the restored dropped collection, and deleting them would durably
+          // destroy the survivor's registration — see the slot-reuse branch inside.
+          revertCreatedCollectionStructure(realId, collection, droppedIds.contains((int) realId));
+        }
       }
     }
     // Re-register each dropped collection: rollback restored its files, so the captured object is
@@ -3911,36 +4297,65 @@ public abstract class AbstractStorage
     // commit that dropped a collection would leave the registry reporting it absent while it is
     // fully present on disk and in the storage configuration. The slot guard keeps the restore
     // idempotent if a later create somehow reused the freed slot.
+    // Keep restore order aligned with restoreFailedPublicDrop: layout 30 restores the tree
+    // before registration. Layout 29 registers first. Public drop also checks for a null owner,
+    // contains an occupied layout 30 slot in error state, and suppresses restore errors.
+    // Schema undo expects captured owners. It only logs occupied slots and does not suppress
+    // restore errors on the commit failure.
     for (final var entry : dropped) {
       final var collection = entry.collection();
       if (collection == null) {
         continue;
       }
       if (entry.id() < collections.size() && collections.get(entry.id()) == null) {
-        registerCollection(collection);
+        if (getStorageFormat() != StorageFormat.LAYOUT_30) {
+          registerCollection(collection);
+        }
         // The drop also removed the collection's SharedLinkBagBTree from the link-bag manager's
-        // in-memory map EAGERLY (deleteComponentByCollectionId is not rollback-aware; only the
-        // file delete was buffered and reverted), and every link-bag access resolves through that
+        // in-memory map eagerly. Neither layout's tree deletion rolls back the map removal. Only
+        // the file delete was buffered and reverted, and every link-bag access resolves through that
         // map with no reload branch — without this restore the re-registered collection's first
         // link-bag operation fails until a reopen rebuilds the map. Best-effort like the
         // surrounding cleanup: a failure here is logged, never thrown over the propagating commit
-        // failure. The read-only operation is the lightweight snapshot-only kind (started and
+        // failure. Layout 30 also moves the storage to error state if required restoration fails.
+        // The read-only operation is the lightweight snapshot-only kind (started and
         // deactivated, never applied), so it works even when the storage is already in error
         // state (the error gate covers component-write operations only).
         try {
           final var restoreReadOperation = atomicOperationsManager.startAtomicOperation();
           try {
-            linkCollectionsBTreeManager.restoreComponentByCollectionId(
-                restoreReadOperation, entry.id());
+            if (getStorageFormat() == StorageFormat.LAYOUT_30) {
+              final var configured = ((CollectionBasedStorageConfiguration) configuration)
+                  .readCollection(entry.id(), restoreReadOperation);
+              if (configured == null
+                  || !Objects.equals(configured.getComponentId(), entry.owner().componentId())) {
+                throw new StorageException(name,
+                    "Restored collection ownership mismatch: " + entry.id());
+              }
+              linkCollectionsBTreeManager.restoreComponent(restoreReadOperation, entry.owner());
+              // Publish only after all required identity-owned state has been restored.
+              registerCollection(collection);
+            } else {
+              linkCollectionsBTreeManager.restoreComponentByCollectionId(
+                  restoreReadOperation, entry.id());
+            }
           } finally {
             restoreReadOperation.deactivate();
           }
         } catch (final RuntimeException | AssertionError linkBagRestoreFailure) {
+          if (getStorageFormat() == StorageFormat.LAYOUT_30 && !isInError()) {
+            // Neither undo entry point guarantees error state, for example AssertionError rollback.
+            // Contain incomplete restoration without replacing an already stored commit failure.
+            setInError(linkBagRestoreFailure instanceof AssertionError
+                ? BaseException.wrapException(
+                    new StorageException(name, "Required collection restoration failed"),
+                    linkBagRestoreFailure, name)
+                : linkBagRestoreFailure);
+          }
           LogManager.instance()
               .error(this,
                   "Failed to restore the link-bag component registration of collection '%s'"
-                      + " (slot %d) during failed-commit undo; link-bag operations on the restored"
-                      + " collection will fail until the storage reopens",
+                      + " (slot %d) during failed-commit undo; reopen the storage",
                   linkBagRestoreFailure, collection.getName(), entry.id());
         }
       } else {
@@ -3965,14 +4380,13 @@ public abstract class AbstractStorage
   }
 
   /**
-   * Drops the surviving structure of a collection that a failed schema-carry commit created: the
-   * link-bag B-tree component, the storage-config entry, and the collection's own data file. The
-   * mirror of {@link #doCreateCollection}, which writes exactly those three structures. Runs in a
-   * fresh atomic operation because the failed commit's operation is already closed by {@code
-   * rollback}. Guarded on the orphaned component still being present so it is a no-op on the disk
-   * engine (where rollback reverted every structure already) and the real cleanup on the in-memory
-   * engine (where the eager cache install survived the rollback). See {@link
-   * #undoReconciledCollections} for why only the in-memory engine leaves an orphan.
+   * Drops the surviving structure of a collection that a failed schema-carry commit created on
+   * layout 29: the link-bag B-tree component, the storage-config entry, and the collection's own
+   * data file. This overload is layout 29 only. It mirrors {@link #doCreateCollection}, which
+   * writes exactly those three structures. Runs in a fresh atomic operation because the failed
+   * commit's operation is already closed by {@code rollback}. The surviving tree is the cleanup
+   * discriminator. See {@link #undoReconciledCollections} for why only the in-memory engine leaves
+   * an orphan.
    *
    * <p>Best-effort and self-contained: this runs from the failure-path {@code finally} while the
    * original commit exception is propagating, so any failure here is logged and swallowed rather than
@@ -3998,17 +4412,51 @@ public abstract class AbstractStorage
    *                   data file.
    * @param slotReused whether {@code realId} is a slot this same reconciliation dropped (the
    *                   created collection reused the freed slot).
+   * @throws IllegalStateException if called on layout 30, which requires the captured-owner
+   *                               overload.
    */
   private void revertCreatedCollectionStructure(final int realId,
       final StorageCollection collection, final boolean slotReused) {
+    if (getStorageFormat() == StorageFormat.LAYOUT_30) {
+      throw new IllegalStateException("Layout 30 cleanup requires a captured creation owner");
+    }
+    revertCreatedCollectionStructure(realId, collection, slotReused, null);
+  }
+
+  /**
+   * Reverts a failed create using its retained identity, never an owner recaptured from its slot.
+   *
+   * @param failedOwner layout 30 creation owner captured before rollback, null on layout 29.
+   */
+  private void revertCreatedCollectionStructure(final int realId,
+      final StorageCollection collection, final boolean slotReused,
+      final LinkCollectionsBTreeManagerShared.CollectionOwner failedOwner) {
     // Enters the freezer UNARMED (the internal atomic-operation wrapper below) while holding the
     // metadata-write mutex, the schema and index-manager write locks, and stateLock.writeLock.
     // Never parks under an operator freeze: an operator freeze can only arm under
     // stateLock.readLock (see freeze()), which the held write lock excludes across threads for
     // this whole window. If that premise changes, this undo could park unbounded here with no gate.
+    if (getStorageFormat() == StorageFormat.LAYOUT_30) {
+      // Loaded state is eager and needs no write operation. Remove it even if file cleanup cannot
+      // start because the failed commit put the storage in error state.
+      linkCollectionsBTreeManager.removeLoadedComponent(failedOwner);
+    }
     try {
       atomicOperationsManager.executeInsideAtomicOperation(
           atomicOperation -> {
+            if (getStorageFormat() == StorageFormat.LAYOUT_30) {
+              if (collection.exists(atomicOperation)) {
+                collection.delete(atomicOperation);
+              }
+              linkCollectionsBTreeManager.deleteComponent(atomicOperation, failedOwner);
+              final var config = (CollectionBasedStorageConfiguration) configuration;
+              final var current = config.readCollection(realId, atomicOperation);
+              if (current != null
+                  && Objects.equals(current.getComponentId(), failedOwner.componentId())) {
+                config.dropCollection(atomicOperation, realId);
+              }
+              return;
+            }
             if (slotReused) {
               // Slot-reuse: every id-keyed structure at this slot now belongs to the restored
               // dropped collection (see Javadoc). Only the created collection's own name-keyed
@@ -4055,7 +4503,7 @@ public abstract class AbstractStorage
   /**
    * The first null slot in {@code indexEngines}, or the list size when none is free — the
    * commit-local index-engine-id allocator's next id. The index analogue of {@link
-   * #nextFreeCollectionId()}: it lets a failed engine-creating commit free its id for reuse on the
+   * #nextFreeCollectionId(AtomicOperation)}: it lets a failed engine-creating commit free its id for reuse on the
    * next commit, so the failed-commit registry-cleanliness guarantee extends from collections to
    * engines. Seeded by a direct read of the shared {@code indexEngines} list, which is safe because
    * the caller holds {@code stateLock.writeLock()} inside the commit window. Reused between successive
@@ -4298,6 +4746,7 @@ public abstract class AbstractStorage
    * reads is the pre-commit state again; a fresh engine is reconstructed from the captured durable
    * {@link IndexEngineData} through the same {@code Indexes.createIndexEngine} + {@code engine.load}
    * path {@link #openIndexes} uses at startup, and re-registered at the original slot.
+   * The captured file base id also reconnects it to the history retained by engine delete.
    *
    * <p>A fresh engine object is rebuilt rather than re-publishing the torn one: {@code
    * deleteIndexEngineInCommitWindow} ran the engine's own {@code delete}, which for a B-tree engine
@@ -4426,8 +4875,10 @@ public abstract class AbstractStorage
             }
             // Ownership asymmetry drives the two deletes below — and this fresh cleanup
             // operation COMMITS, so a wrong delete here is durable. The engine FILES are
-            // fileBaseId-keyed and file base ids are never reused, so surviving ie_* files
-            // provably belong to the reverted engine: delete them unconditionally. The config
+            // fileBaseId-keyed and file base ids are never reused. Layout 29 matches legacy
+            // stems and engine extensions. Layout 30 checks every INDEX_ENGINE role by name
+            // and expected internal id, rejecting identity conflicts. Surviving family files
+            // therefore belong to the reverted engine: delete them unconditionally. The config
             // ENTRY is name-keyed, and after the failed commit's rollback the entry under this
             // engine's name may not be this engine's at all: it is either absent (pure failed
             // create — the entry write reverted with the rolled-back operation) or the restored
@@ -4461,27 +4912,53 @@ public abstract class AbstractStorage
    * cache — the in-memory-vs-disk discriminator for the failed-commit engine cleanup arms, the
    * engine analogue of the collection arm's
    * {@code LinkCollectionsBTreeManagerShared.isComponentPresent}. Every file of an engine's
-   * family carries the {@code ie_<fileBaseId>} stem (the multi-value null tree appends
-   * {@link #NULL_TREE_SUFFIX}), so the check strips each file name's extension and matches the
-   * remaining stem exactly — keyed by the stable id, never by parsing an index name out of a
-   * file name. The write cache reflects the committed physical files: the eager cache install
-   * survives a rollback on the in-memory profile and is reverted on the disk profile, so a
-   * surviving stem match is exactly an orphan to clean up.
+   * family is keyed by its stable file base id, never the reusable engine slot or index name.
+   * Layout 30 probes every {@link PageFileKind#INDEX_ENGINE} role by its canonical name and
+   * expected internal id. It checks all roles even after finding a survivor, so a conflicting
+   * registration cannot be hidden by another surviving file. A family name registered under an
+   * unexpected internal id is an identity conflict, not an absent file.
    *
-   * <p>Matching is restricted to the engine file-extension family (see
-   * {@link #isIndexEngineFileExtension}): a user artifact whose name happens to share the stem
-   * shape (e.g. a collection named {@code ie_7}, whose files carry collection extensions) must
-   * never false-positive the cleanup arm into a spurious delete attempt.
+   * <p>Layout 29 matches the {@code ie_<fileBaseId>} stem and its {@link #NULL_TREE_SUFFIX}
+   * variant exactly. Matching is restricted to the engine file-extension family (see
+   * {@link PageFileNames#isIndexEngineFileExtension}): a user artifact whose name happens to share
+   * the stem shape (e.g. a collection named {@code ie_7}, whose files carry collection extensions)
+   * must never false-positive the cleanup arm into a spurious delete attempt.
+   *
+   * <p>On both layouts the write cache reflects the physical files. The eager cache install
+   * survives a rollback on the in-memory profile and is reverted on the disk profile, so a
+   * surviving family file is an orphan to clean up.
    *
    * <p>Package-private for tests.
    *
    * @param fileBaseId the dropped/created engine's stable file base id.
-   * @return {@code true} when at least one file of the engine's family survives.
+   * @return {@code true} when at least one file of the engine's family survives and, on layout 30,
+   *     no family name has a conflicting registered internal id.
+   * @throws StorageException on layout 30 if any family name is registered under an unexpected
+   *     internal id, even if another family file survives.
    */
   boolean engineFilesPresent(final int fileBaseId) {
     final var wc = writeCache;
     if (wc == null) {
       return false;
+    }
+    if (storageFormat == StorageFormat.LAYOUT_30) {
+      boolean present = false;
+      for (var role : PageFileRole.values()) {
+        if (role.kind() != PageFileKind.INDEX_ENGINE) {
+          continue;
+        }
+        var identity = new PageFileIdentity(role, fileBaseId);
+        var fileName = PageFileNames.layout28(identity);
+        var registered = wc.registeredFileId(fileName);
+        if (registered != null && Math.abs(registered) != identity.internalId()) {
+          throw new StorageException(name, "Page-file identity conflict: " + fileName);
+        }
+        if (registered != null && registered > 0 && wc.exists(fileName)
+            && wc.exists(AbstractWriteCache.composeFileId(wc.getId(), identity.internalId()))) {
+          present = true;
+        }
+      }
+      return present;
     }
     final var stem = indexEngineFileStem(fileBaseId);
     final var nullTreeStem = stem + NULL_TREE_SUFFIX;
@@ -4490,7 +4967,7 @@ public abstract class AbstractStorage
       if (extensionStart <= 0) {
         continue;
       }
-      if (!isIndexEngineFileExtension(fileName.substring(extensionStart))) {
+      if (!PageFileNames.isIndexEngineFileExtension(fileName.substring(extensionStart))) {
         continue;
       }
       final var fileStem = fileName.substring(0, extensionStart);
@@ -4499,19 +4976,6 @@ public abstract class AbstractStorage
       }
     }
     return false;
-  }
-
-  /**
-   * Whether {@code extension} (with the leading dot) is one an {@code ie_<fileBaseId>}-stemmed
-   * engine file can carry: the B-tree data file, its null bucket, or the histogram stats file.
-   * Both the open-time HWM sweep and the failed-commit file-presence check are restricted to
-   * this family so files of other components (or user artifacts) that merely share the stem
-   * shape are never mistaken for engine files.
-   */
-  private static boolean isIndexEngineFileExtension(final String extension) {
-    return BTreeMultiValueIndexEngine.DATA_FILE_EXTENSION.equals(extension)
-        || BTreeMultiValueIndexEngine.NULL_BUCKET_FILE_EXTENSION.equals(extension)
-        || IndexHistogramManager.IXS_EXTENSION.equals(extension);
   }
 
   /**
@@ -4524,6 +4988,13 @@ public abstract class AbstractStorage
    * because the installing thread and the committing thread may differ in a concurrent test.
    */
   private volatile Runnable commitWindowTestHook;
+
+  private volatile Runnable linkBagCreationTestHook;
+
+  /** Observes tree creation before the early undo capture is replaced. Runs under the state lock. */
+  public void setLinkBagCreationTestHook(Runnable hook) {
+    linkBagCreationTestHook = hook;
+  }
 
   /**
    * Installs (or clears, with {@code null}) the test-only in-window commit hook. Test-only seam — no
@@ -4746,9 +5217,8 @@ public abstract class AbstractStorage
     for (var entry : holder.getDeltas().int2ObjectEntrySet()) {
       int engineId = entry.getIntKey();
       var delta = entry.getValue();
-      // indexEngines is a plain ArrayList. Ordinary transaction commits retain the state read lock
-      // and index tree component lock through Hook B. The rebuild tail reaches Hook B after
-      // releasing both locks. That pre-existing unlocked lookup is deferred to YTDB-1268.
+      // The storage state lock protects indexEngines through Hook B. Transaction commits and
+      // the fill tail also retain the index tree locks through this hook.
       if (engineId >= 0 && engineId < indexEngines.size()) {
         var engine = indexEngines.get(engineId);
         if (engine instanceof BTreeIndexEngine btreeEngine) {
@@ -4817,9 +5287,7 @@ public abstract class AbstractStorage
     for (var entry : holder.getDeltas().entrySet()) {
       var engineId = entry.getKey();
       var delta = entry.getValue();
-      // indexEngines is a plain ArrayList. Ordinary transaction commits retain the state read lock
-      // and index tree component lock through Hook B. The rebuild tail reaches Hook B after
-      // releasing both locks. That pre-existing unlocked lookup is deferred to YTDB-1268.
+      // The commit retains the storage state lock and its index tree locks through Hook B.
       if (engineId < indexEngines.size()) {
         var engine = indexEngines.get(engineId);
         if (engine instanceof BTreeIndexEngine btreeEngine) {
@@ -5407,7 +5875,9 @@ public abstract class AbstractStorage
           btreeEngine, engineData, atomicOperation);
       if (mgr.statsFileExists(atomicOperation)) {
         // Normal path: .ixs file exists, load from it
-        mgr.openStatsFile(atomicOperation);
+        boolean removeUnusablePage = status == STATUS.CLOSED
+            && openChecksumAllowsStatisticsPageRemoval;
+        mgr.openStatsFile(atomicOperation, removeUnusablePage);
       } else {
         // Migration path: no .ixs file, create with counters from B-tree
         long totalCount = btreeEngine.getTotalCount(atomicOperation);
@@ -5421,7 +5891,7 @@ public abstract class AbstractStorage
             atomicOperation, totalCount, distinctCount, nullCount);
       }
     } catch (IOException e) {
-      // Histogram manager failure must not prevent database open.
+      // Recoverable statistics I/O leaves the engine without a histogram manager.
       // Clean up any partially-populated cache entry and null out the
       // partially-wired manager to avoid broken state (fileId == -1, no
       // snapshot in cache) causing issues on onPut/onRemove.
@@ -5483,7 +5953,9 @@ public abstract class AbstractStorage
         histogramSnapshotCache,
         histogramKeySerializer,
         componentsFactory.binarySerializerFactory,
-        histogramSerializerId);
+        histogramSerializerId,
+        storageFormat == StorageFormat.LAYOUT_30
+            ? new PageFileIdentity(PageFileRole.HISTOGRAM, engineData.getFileBaseId()) : null);
 
     // User-facing diagnostics report the index's logical name, never the ie_<n> file stem.
     mgr.setDisplayName(engineData.getName());
@@ -7250,10 +7722,6 @@ public abstract class AbstractStorage
     return orphanTruncationDispatchCountForTests.get();
   }
 
-  public boolean wereNonTxOperationsPerformedInPreviousOpen() {
-    return wereNonTxOperationsPerformedInPreviousOpen;
-  }
-
   @Override
   public final void reload(DatabaseSessionEmbedded database) {
     try {
@@ -7281,6 +7749,10 @@ public abstract class AbstractStorage
             pageIndex);
 
     if (status == STATUS.CLOSED) {
+      var failures = openPageFailures;
+      if (failures != null) {
+        failures.computeIfAbsent(fileName, ignored -> ConcurrentHashMap.newKeySet()).add(pageIndex);
+      }
       return;
     }
 
@@ -7290,6 +7762,19 @@ public abstract class AbstractStorage
       makeStorageDirty();
     } catch (final IOException e) {
       // ignore
+    }
+  }
+
+  /** Reports a verification failure even when the page was loaded earlier in this open. */
+  public final boolean pageFailedVerificationAtOpen(String fileName, long pageIndex) {
+    var failures = openPageFailures;
+    return failures != null && failures.getOrDefault(fileName, Set.of()).contains(pageIndex);
+  }
+
+  private void forgetOpenPageFailures(String fileName) {
+    var failures = openPageFailures;
+    if (failures != null) {
+      failures.remove(fileName);
     }
   }
 
@@ -7585,9 +8070,9 @@ public abstract class AbstractStorage
       var beginLSN = writeAheadLog.begin();
       var endLSN = writeAheadLog.end();
 
-      // Sample operation ownership first. A committing operation publishes its page
-      // requirements before WAL completion can remove operation-table protection. The following
-      // cache sample therefore observes either the old owner or the new owner.
+      // The anchor keeps WAL for operations that register after the table sample.
+      // Sample the table before the cache so a transfer of page ownership cannot escape both.
+      final var anchorSegment = writeAheadLog.activeSegment();
       atomicOperationsTable.compactTable();
       final var minAtomicOperationSegment =
           atomicOperationsTable.getSegmentEarliestNotPersistedOperation();
@@ -7608,6 +8093,9 @@ public abstract class AbstractStorage
       if (minAtomicOperationSegment >= 0 && fuzzySegment > minAtomicOperationSegment) {
         fuzzySegment = minAtomicOperationSegment;
       }
+      if (fuzzySegment > anchorSegment) {
+        fuzzySegment = anchorSegment;
+      }
 
       LogManager.instance()
           .debug(
@@ -7627,7 +8115,9 @@ public abstract class AbstractStorage
         }
         LogManager.instance().debug(this, "Making fuzzy checkpoint", logger);
         saveMaintenanceFloorBeforeWalRemoval();
-        writeCache.syncDataFiles(fuzzySegment);
+        writeCache.syncDataFiles();
+        // Publish tracker coverage outside the cache checkpoint bracket and filesLock.
+        checkpointChangedPages(fuzzySegment);
 
         beginLSN = writeAheadLog.begin();
         endLSN = writeAheadLog.end();
@@ -7822,6 +8312,8 @@ public abstract class AbstractStorage
 
       writeCache.flush();
 
+      // Read the anchor before either table check to retain WAL for later registrations.
+      final var anchorSegment = writeAheadLog.activeSegment();
       atomicOperationsTable.compactTable();
       final var operationSegment = atomicOperationsTable.getSegmentEarliestOperationInProgress();
       if (operationSegment >= 0) {
@@ -7831,8 +8323,8 @@ public abstract class AbstractStorage
 
       writeAheadLog.flush();
 
-      // Operation protection is sampled before cache protection. Page publication happens
-      // before WAL completion releases the operation-table owner, so no cut can miss both.
+      // Sample the table before the cache to cover page ownership transfers.
+      // The anchor also covers operations that register after these table checks.
       final var notPersistedSegment =
           atomicOperationsTable.getSegmentEarliestNotPersistedOperation();
       final var cacheSegment = writeCache.getMinimalNotFlushedSegment();
@@ -7849,7 +8341,10 @@ public abstract class AbstractStorage
       }
 
       if (protectedSegment >= 0) {
-        writeAheadLog.cutAllSegmentsSmallerThan(protectedSegment);
+        if (protectedSegment > anchorSegment) {
+          protectedSegment = anchorSegment;
+        }
+        checkpointChangedPages(protectedSegment);
         // Unresolved recovery requirements keep the dirty marker for the next open.
         LogManager.instance()
             .warn(
@@ -7857,8 +8352,12 @@ public abstract class AbstractStorage
                 "Storage %s keeps write ahead log starting from protected segment %d",
                 (Throwable) null, name, protectedSegment);
       } else {
-        writeAheadLog.cutTill(lastLSN);
-        clearStorageDirty();
+        // This record precedes the cache flush, so its segment cannot exceed the anchor.
+        final var result = checkpointChangedPages(lastLSN.getSegment());
+        // An unavailable preflight leaves recovery pending for the next checkpoint or open.
+        if (result.outcome() != CheckpointOutcome.PREFLIGHT_UNAVAILABLE) {
+          clearStorageDirty();
+        }
       }
 
     } catch (final IOException ioe) {
@@ -7894,6 +8393,22 @@ public abstract class AbstractStorage
     return exists();
   }
 
+  /**
+   * Publishes changed-page coverage or durable invalidation, then attempts the bounded WAL cut.
+   * The caller fixes the boundary after sampling all protections and calls only after successful
+   * data synchronization, outside the cache checkpoint bracket and file inventory lock. It keeps
+   * its existing storage state exclusion and handles PREFLIGHT_UNAVAILABLE as a retryable no-cut
+   * result. IOException reporting belongs to the caller's checkpoint error boundary.
+   */
+  protected abstract CheckpointResult checkpointChangedPages(long fixedBoundary) throws IOException;
+
+  /** Initializes an existing image. Storage without disk history uses its normal initializer. */
+  protected void initWalAndDiskCacheOnOpen(ContextConfiguration contextConfiguration)
+      throws IOException, java.lang.InterruptedException {
+    initWalAndDiskCache(contextConfiguration);
+  }
+
+  /** Initializes WAL and caches for creation and the default existing-image memory open. */
   protected abstract void initWalAndDiskCache(ContextConfiguration contextConfiguration)
       throws IOException, java.lang.InterruptedException;
 
@@ -8037,9 +8552,35 @@ public abstract class AbstractStorage
   public AtomicOperation startStorageTx() {
     checkOpennessAndMigration();
 
-    var atomicOperation = atomicOperationsManager.startAtomicOperation();
+    var ranges = pureAdditionRanges;
+    if (ranges == null) {
+      return registerSnapshot(atomicOperationsManager.startAtomicOperation(),
+          tsMinThreadLocal.get());
+    }
 
     var holder = tsMinThreadLocal.get();
+    registerSnapshotHolder(holder);
+    long previous = holder.rangeMin;
+    // Publish a safe floor before taking a snapshot. Only this thread writes its holder.
+    holder.rangeMin = Math.min(previous, ranges.captureFloor);
+    try {
+      var operation = atomicOperationsManager.startAtomicOperation();
+      if (afterStorageSnapshotForTesting != null) {
+        afterStorageSnapshotForTesting.run();
+      }
+      registerSnapshot(operation, holder);
+      holder.rangeMin = Math.min(previous,
+          operation.getAtomicOperationsSnapshot().firstPossiblyInvisibleTimestamp());
+      return operation;
+    } catch (RuntimeException | Error failure) {
+      holder.rangeMin = previous;
+      throw failure;
+    }
+  }
+
+  Runnable afterStorageSnapshotForTesting;
+
+  private AtomicOperation registerSnapshot(AtomicOperation atomicOperation, TsMinHolder holder) {
     assert holder.activeTxCount >= 0 : "activeTxCount is negative: " + holder.activeTxCount;
 
     // Capture diagnostic metadata before the volatile tsMin write, so the monitor never
@@ -8055,17 +8596,20 @@ public abstract class AbstractStorage
           captureStackTrace);
     }
 
-    long snapshotMin = atomicOperation.getAtomicOperationsSnapshot().minActiveOperationTs();
+    var snapshot = atomicOperation.getAtomicOperationsSnapshot();
     // Use min to preserve the oldest snapshot when multiple txs overlap on this thread.
     // GC may retain entries slightly longer than necessary, but correctness is preserved.
-    holder.tsMin = Math.min(holder.tsMin, snapshotMin);
+    holder.tsMin = Math.min(holder.tsMin, snapshot.minActiveOperationTs());
     holder.activeTxCount++;
+    registerSnapshotHolder(holder);
+    return atomicOperation;
+  }
+
+  private void registerSnapshotHolder(TsMinHolder holder) {
     if (!holder.registeredInTsMins) {
       tsMins.add(holder);
       holder.registeredInTsMins = true;
     }
-
-    return atomicOperation;
   }
 
   /**
@@ -8102,6 +8646,9 @@ public abstract class AbstractStorage
       // could see stale tsMin but cleared txStartTimeNanos.
       holder.clearDiagnostics();
       holder.setTsMinOpaque(Long.MAX_VALUE);
+      if (pureAdditionRanges != null) {
+        holder.rangeMin = Long.MAX_VALUE;
+      }
       try {
         cleanupSnapshotIndex();
       } catch (final RuntimeException e) {
@@ -8136,6 +8683,13 @@ public abstract class AbstractStorage
     if (!beforeCommitApplyTestAction.compareAndSet(null, action)) {
       throw new IllegalStateException("A commit apply action is already installed");
     }
+  }
+
+  private volatile LongConsumer afterCommitTimestampTestHook;
+
+  /** Installs a test-only hook before collection locking. Pass null to clear it. */
+  void setAfterCommitTimestampTestHook(@Nullable LongConsumer hook) {
+    afterCommitTimestampTestHook = hook;
   }
 
   private void startTxCommit(AtomicOperation atomicOperation, final boolean schemaArmed) {
@@ -8206,18 +8760,28 @@ public abstract class AbstractStorage
 
         wereDataRestoredAfterOpen = true;
 
-        // Delete non-durable files before WAL replay — their data is unrecoverable
-        // (no WAL records exist). The returned set is used by restoreAtomicUnit() to
-        // skip WAL records referencing these files.
-        deletedNonDurableFileIds = writeCache.deleteNonDurableFilesOnRecovery(readCache);
-
+        beginStartupReplay();
+        Throwable replayFailure = null;
         try {
+          // Deletion and replay form one preservation interval, including deletion failure.
+          deletedNonDurableFileIds = writeCache.deleteNonDurableFilesOnRecovery(readCache);
           restoreFromWAL();
+        } catch (Exception | Error primary) {
+          replayFailure = primary;
+          throw primary;
         } finally {
-          // Clear after replay — no longer needed, and prevents stale references
           deletedNonDurableFileIds = new IntOpenHashSet();
+          try {
+            endStartupReplay();
+          } catch (Throwable secondary) {
+            if (replayFailure == null) {
+              throw secondary;
+            }
+            suppressOpenFailure(replayFailure, secondary);
+          }
         }
 
+        startupHistoryBarrier();
         if (recoverListener != null) {
           recoverListener.onStorageRecover();
         }
@@ -8225,7 +8789,11 @@ public abstract class AbstractStorage
         flushDirtyHistograms();
         flushAllData();
       } catch (final Exception e) {
-        LogManager.instance().error(this, "Exception during storage data restore", e);
+        try {
+          LogManager.instance().error(this, "Exception during storage data restore", e);
+        } catch (Throwable secondary) {
+          suppressOpenFailure(e, secondary);
+        }
         throw e;
       }
 
@@ -8375,6 +8943,15 @@ public abstract class AbstractStorage
       final long version,
       final byte recordType,
       final StorageCollection collection) {
+    return doUpdateRecord(atomicOperation, rid, updateContent, content, version, recordType,
+        collection, null, null);
+  }
+
+  private long doUpdateRecord(
+      AtomicOperation atomicOperation, RecordIdInternal rid, boolean updateContent,
+      byte[] content, long version, byte recordType, StorageCollection collection,
+      @Nullable Consumer<RawBuffer> confirmAddition,
+      @Nullable BiPredicate<PaginatedCollectionV2, Long> prepareMerge) {
 
     collection.meters().update().record();
     try {
@@ -8384,11 +8961,28 @@ public abstract class AbstractStorage
 
       if (ppos == null || ppos.recordVersion != version) {
         final var dbVersion = ppos == null ? -1 : ppos.recordVersion;
+        if (prepareMerge != null && updateContent && collection instanceof PaginatedCollectionV2 v2
+            && prepareMerge.test(v2, dbVersion)) {
+          // The proof writes merged bytes after the deferred tree operations confirm the merge.
+          // The session copy keeps its original version because it does not contain those bytes.
+          return KEEP_SESSION_VERSION;
+        }
         throw new ConcurrentModificationException(
             name, rid, dbVersion, version, RecordOperation.UPDATED);
       }
 
       final var newRecordVersion = atomicOperation.getCommitTs();
+      if (confirmAddition != null && updateContent && newRecordVersion > version
+          && collection instanceof PaginatedCollectionV2 paginated) {
+        try {
+          confirmAddition.accept(paginated.readCurrentRecord(rid.getCollectionPosition(),
+              atomicOperation));
+        } catch (IOException | RuntimeException | AssertionError e) {
+          // Only the optional proof read and comparison can fail here. Run the ordinary write
+          // outside this catch so it still reports its own errors.
+          LogManager.instance().warn(this, "Could not confirm a pure edge addition for " + rid, e);
+        }
+      }
       ppos.recordVersion = newRecordVersion;
       if (updateContent) {
         collection.updateRecord(
@@ -8493,6 +9087,7 @@ public abstract class AbstractStorage
   private int createCollectionFromConfig(final StorageCollectionConfiguration config,
       AtomicOperation atomicOperation)
       throws IOException {
+    checkCollectionIdentity(config);
     var collection = collectionMap.get(config.name().toLowerCase(Locale.ROOT));
 
     if (collection != null) {
@@ -8503,11 +9098,21 @@ public abstract class AbstractStorage
     collection =
         StorageCollectionFactory.createCollection(
             config.name(), configuration.getVersion(atomicOperation), config.getBinaryVersion(),
-            this);
+            this, ((StoragePaginatedCollectionConfiguration) config).getComponentId());
 
     collection.configure(this, config);
 
     return registerCollection(collection);
+  }
+
+  private void checkCollectionIdentity(final StorageCollectionConfiguration config) {
+    // Null, not zero, distinguishes a legacy entry from a component-aware entry.
+    final var componentId = ((StoragePaginatedCollectionConfiguration) config).getComponentId();
+    if ((getStorageFormat() == StorageFormat.LAYOUT_30) != (componentId != null)) {
+      throw new StorageException(name,
+          "Collection '" + config.name() + "' has an identity incompatible with storage layout "
+              + getStorageFormat().layoutVersion());
+    }
   }
 
   private void setCollection(final int id, final StorageCollection collection) {
@@ -8556,16 +9161,7 @@ public abstract class AbstractStorage
 
   private int doAddCollection(final AtomicOperation atomicOperation, final String collectionName)
       throws IOException {
-    // FIND THE FIRST AVAILABLE COLLECTION ID
-    var collectionPos = collections.size();
-    for (var i = 0; i < collections.size(); ++i) {
-      if (collections.get(i) == null) {
-        collectionPos = i;
-        break;
-      }
-    }
-
-    return doAddCollection(atomicOperation, collectionName, collectionPos);
+    return doAddCollection(atomicOperation, collectionName, nextFreeCollectionId(atomicOperation));
   }
 
   private int doAddCollection(
@@ -8596,8 +9192,8 @@ public abstract class AbstractStorage
    * {@link #doAddIndexEngine(AtomicOperation, IndexEngineData)}.
    *
    * <p>The caller owns id allocation: the public {@link #doAddCollection(AtomicOperation,
-   * String)} scans for the first null slot; the commit window uses a commit-local
-   * allocator seeded inside the write lock. Returns {@code null} for a null
+   * String)} and the commit window select the first free runtime slot under the write lock.
+   * Layout 30 also skips operation-visible configured owners. Returns {@code null} for a null
    * {@code collectionName} (the no-op case the legacy path returned id {@code -1} for).
    *
    * @param atomicOperation the in-flight atomic operation that buffers the file creates.
@@ -8609,12 +9205,32 @@ public abstract class AbstractStorage
   private StorageCollection doCreateCollection(
       final AtomicOperation atomicOperation, String collectionName, final int collectionPos)
       throws IOException {
+    return doCreateCollection(atomicOperation, collectionName, collectionPos, null);
+  }
+
+  private StorageCollection doCreateCollection(final AtomicOperation atomicOperation,
+      String collectionName, final int collectionPos, final List<CreatedCollection> created)
+      throws IOException {
     if (collectionName == null) {
       return null;
     }
 
     collectionName = collectionName.toLowerCase(Locale.ROOT);
+    CollectionBasedStorageConfiguration.CollectionNameCheck nameCheck = null;
+    if (getStorageFormat() == StorageFormat.LAYOUT_30) {
+      final var config = (CollectionBasedStorageConfiguration) configuration;
+      if (isCollectionSlotOwned(collectionPos, atomicOperation)) {
+        throw new ConfigurationException(name,
+            "Collection slot or display name is still configured: " + collectionPos
+                + " / " + collectionName);
+      }
+      nameCheck = config.checkCollectionName(atomicOperation, collectionPos, collectionName);
+    }
 
+    // All creation paths hold the state write lock and carry the creation atomic operation.
+    // Allocate after the ownership guard, before construction binds the lock and epoch.
+    final Integer componentId = getStorageFormat() == StorageFormat.LAYOUT_30
+        ? allocateComponentId(PageFileKind.COLLECTION, atomicOperation) : null;
     final var collection =
         StorageCollectionFactory.createCollection(
             collectionName,
@@ -8622,15 +9238,37 @@ public abstract class AbstractStorage
             configuration
                 .getContextConfiguration()
                 .getValueAsInteger(GlobalConfiguration.STORAGE_COLLECTION_VERSION),
-            this);
-    collection.configure(collectionPos, collectionName);
+            this, componentId);
+    collection.configure(collectionPos, collectionName, componentId);
+    if (created != null && componentId != null) {
+      // Retain this entry before collection.create or configuration update can fail.
+      // The component identity is known now, but its tree handle is not.
+      // After tree creation, replace the immutable record with the full owner capture.
+      // Undo needs that handle even when rollback has removed the tree file.
+      created.add(new CreatedCollection(collection,
+          new LinkCollectionsBTreeManagerShared.CollectionOwner(collectionPos, componentId, null)));
+    }
 
     collection.create(atomicOperation);
 
+    final var collectionConfig = collection.generateCollectionConfig();
+    checkCollectionIdentity(collectionConfig);
     ((CollectionBasedStorageConfiguration) configuration)
-        .updateCollection(atomicOperation, collection.generateCollectionConfig());
+        .updateCollection(atomicOperation, collectionConfig, nameCheck);
 
-    linkCollectionsBTreeManager.createComponent(atomicOperation, collectionPos);
+    if (getStorageFormat() == StorageFormat.LAYOUT_30) {
+      linkCollectionsBTreeManager.createComponent(atomicOperation, collection);
+      final var creationHook = linkBagCreationTestHook;
+      if (creationHook != null) {
+        creationHook.run();
+      }
+      if (created != null) {
+        created.set(created.size() - 1, new CreatedCollection(collection,
+            linkCollectionsBTreeManager.captureOwner(collection, atomicOperation)));
+      }
+    } else {
+      linkCollectionsBTreeManager.createComponent(atomicOperation, collectionPos);
+    }
 
     return collection;
   }
@@ -8667,12 +9305,47 @@ public abstract class AbstractStorage
     }
   }
 
+  /**
+   * Checks stored ownership under state protection without entering the write freezer.
+   * Structural callers retain their operation so uncommitted ownership remains visible.
+   */
+  public boolean isCollectionNameStored(String name, @Nullable AtomicOperation operation) {
+    final var acquire = !stateLock.isReadLockedByCurrentThread()
+        && !stateLock.isWriteLockedByCurrentThread();
+    if (acquire) {
+      stateLock.readLock().lock();
+    }
+    try {
+      checkOpennessAndMigration();
+      final var read =
+          operation == null ? atomicOperationsManager.startAtomicOperation() : operation;
+      try {
+        return ((CollectionBasedStorageConfiguration) configuration)
+            .readCollectionByName(name, read) != null;
+      } finally {
+        if (operation == null) {
+          read.deactivate();
+        }
+      }
+    } finally {
+      if (acquire) {
+        stateLock.readLock().unlock();
+      }
+    }
+  }
+
   private void doSetCollectionAttributed(
       final AtomicOperation atomicOperation,
       final ATTRIBUTES attribute,
       final Object value,
       final StorageCollection collection) {
     final var stringValue = Optional.ofNullable(value).map(Object::toString).orElse(null);
+    final var nameCheck = getStorageFormat() == StorageFormat.LAYOUT_30
+        ? ((CollectionBasedStorageConfiguration) configuration).checkCollectionName(
+            atomicOperation, collection.getId(),
+            attribute == ATTRIBUTES.NAME ? Objects.requireNonNull(stringValue)
+                : collection.getName())
+        : null;
     switch (attribute) {
       case NAME -> {
         Objects.requireNonNull(stringValue);
@@ -8687,9 +9360,10 @@ public abstract class AbstractStorage
           "Runtime change of attribute '" + attribute + "' is not supported");
     }
 
+    final var collectionConfig = ((PaginatedCollection) collection).generateCollectionConfig();
+    checkCollectionIdentity(collectionConfig);
     ((CollectionBasedStorageConfiguration) configuration)
-        .updateCollection(atomicOperation,
-            ((PaginatedCollection) collection).generateCollectionConfig());
+        .updateCollection(atomicOperation, collectionConfig, nameCheck);
   }
 
   private boolean dropCollectionInternal(final AtomicOperation atomicOperation,
@@ -8707,6 +9381,64 @@ public abstract class AbstractStorage
     collections.set(collectionId, null);
 
     return false;
+  }
+
+  /**
+   * Repairs publication after confirmed public-drop rollback while the state write lock is held.
+   * The original failure stays primary even if required runtime state cannot be restored.
+   */
+  private void restoreFailedPublicDrop(StorageCollection collection,
+      LinkCollectionsBTreeManagerShared.CollectionOwner owner, Throwable dropFailure) {
+    // Keep restore order aligned with undoReconciledCollections: layout 30 restores the tree
+    // before registration. Layout 29 registers first. Unlike schema undo, this path checks for
+    // a null owner, contains an occupied layout 30 slot in error state, and suppresses restore
+    // errors on the drop failure. Schema undo expects owners. It only logs occupied slots
+    // and does not suppress restore errors on the commit failure.
+    final var id = collection.getId();
+    try {
+      final var occupant = collections.get(id);
+      if (occupant == collection) {
+        // Capture or deletion failed before removal. Do not register the same object twice.
+        return;
+      }
+      if (occupant != null) {
+        throw new StorageException(name, "Unexpected occupant of restored collection slot " + id);
+      }
+      if (getStorageFormat() != StorageFormat.LAYOUT_30) {
+        registerCollection(collection);
+      }
+      final var readOperation = atomicOperationsManager.startAtomicOperation();
+      try {
+        if (getStorageFormat() == StorageFormat.LAYOUT_30) {
+          final var configured = ((CollectionBasedStorageConfiguration) configuration)
+              .readCollection(id, readOperation);
+          if (configured == null || owner == null
+              || !Objects.equals(configured.getComponentId(), owner.componentId())) {
+            throw new StorageException(name, "Restored collection ownership mismatch: " + id);
+          }
+          linkCollectionsBTreeManager.restoreComponent(readOperation, owner);
+          // Validate the captured tree before publishing runtime access.
+          registerCollection(collection);
+        } else {
+          linkCollectionsBTreeManager.restoreComponentByCollectionId(readOperation, id);
+        }
+      } finally {
+        readOperation.deactivate();
+      }
+    } catch (final RuntimeException | AssertionError restoreFailure) {
+      if (getStorageFormat() == StorageFormat.LAYOUT_30 && !isInError()) {
+        setInError(restoreFailure instanceof AssertionError
+            ? BaseException.wrapException(
+                new StorageException(name, "Required collection restoration failed"),
+                restoreFailure, name)
+            : restoreFailure);
+      }
+      dropFailure.addSuppressed(restoreFailure);
+      LogManager.instance().error(this,
+          "Failed to restore collection '%s' (slot %d) after public drop rollback;"
+              + " reopen the storage",
+          restoreFailure, collection.getName(), id);
+    }
   }
 
   protected void doShutdown() throws IOException {
@@ -8777,6 +9509,7 @@ public abstract class AbstractStorage
       }
 
       stopStaleTransactionMonitor();
+      closePureAdditionRanges();
       preCloseSteps();
 
       if (!isInError()) {
@@ -8820,6 +9553,7 @@ public abstract class AbstractStorage
         collectionMap.clear();
         indexEngines.clear();
         indexEngineNameMap.clear();
+        atomicOperationsManager.getBTreeFileStates().clear();
         sharedSnapshotIndex.clear();
         visibilityIndex.clear();
         snapshotIndexSize.set(0);
@@ -8893,6 +9627,7 @@ public abstract class AbstractStorage
     }
 
     stopStaleTransactionMonitor();
+    closePureAdditionRanges();
 
     if (status != STATUS.OPEN && !isInError()) {
       throw BaseException.wrapException(
@@ -8946,6 +9681,7 @@ public abstract class AbstractStorage
       collectionMap.clear();
       indexEngines.clear();
       indexEngineNameMap.clear();
+      atomicOperationsManager.getBTreeFileStates().clear();
       sharedSnapshotIndex.clear();
       visibilityIndex.clear();
       snapshotIndexSize.set(0);
@@ -8958,28 +9694,9 @@ public abstract class AbstractStorage
       nullIndexSnapshotVisibilityIndex.clear();
       indexesSnapshotEntriesCount.set(0);
 
-      // writeCache and readCache are guaranteed non-null past this
-      // point. The entry guard at the top of doShutdownOnDelete returns
-      // early on STATUS.CLOSED and throws unless status == STATUS.OPEN
-      // or isInError(). writeCache is assigned during
-      // initWalAndDiskCache (DiskStorage.java:790 for the disk engine,
-      // DirectMemoryStorage.java:78 for the in-memory engine), and
-      // readCache is assigned in the DiskStorage constructor
-      // (DiskStorage.java:261) or during the in-memory engine's init
-      // (DirectMemoryStorage.java:74). status = STATUS.OPEN is reached
-      // only after that wiring completes; every open() failure path
-      // that flips isInError() leaves status at STATUS.CLOSED, which
-      // the early-return catches. The asserts document the invariant
-      // and runtime-check it under -ea (the test JVM default;
-      // production runs -ea off, so this is free).
-      //
-      // Listener teardown and read-cache deletion run inside a
-      // defensive try/catch(Throwable) so any unexpected runtime
-      // failure here (a future invariant violation under -ea off, an
-      // implementation that throws from a listener removal, etc.)
-      // cannot bypass writeAheadLog.delete() and re-leak the WAL's two
-      // direct-memory write buffers (the exact failure mode this
-      // commit fixed).
+      // Completed disk common-builder or memory initialization supplies both caches before OPEN.
+      // The entry guard rejects other states and returns for CLOSED, including failed opens.
+      // Listener teardown and cache deletion must not prevent the later WAL deletion attempt.
       assert writeCache != null;
       assert readCache != null;
       try {
@@ -9036,8 +9753,9 @@ public abstract class AbstractStorage
       FrontendTransactionImpl frontendTransaction,
       final AtomicOperation atomicOperation,
       final RecordOperation txEntry,
-      final PhysicalPosition allocated,
-      final RecordSerializer serializer) {
+      @Nullable Object writeInput,
+      final RecordSerializer serializer,
+      @Nullable PureAdditionCommit proof) {
     final var rec = txEntry.record;
     if (txEntry.type != RecordOperation.DELETED && !rec.isDirty())
     // NO OPERATION
@@ -9070,7 +9788,7 @@ public abstract class AbstractStorage
                   "Error During Record Serialization"),
               e, name);
         }
-        if (allocated != null) {
+        if (writeInput instanceof PhysicalPosition allocated) {
           final PhysicalPosition ppos;
           final var recordType = rec.getRecordType();
           final var recordVersion = rec.getVersion() > -1 ? atomicOperation.getCommitTs() : 0;
@@ -9097,6 +9815,8 @@ public abstract class AbstractStorage
         }
       }
       case RecordOperation.UPDATED -> {
+        int checkpoint = writeInput instanceof PureAdditionCandidate
+            ? frontendTransaction.getRecordSerializationContext().checkpoint() : 0;
         final byte[] stream;
         try {
           stream = serializer.toStream(frontendTransaction.getDatabaseSession(), rec);
@@ -9107,16 +9827,34 @@ public abstract class AbstractStorage
               e, name);
         }
 
+        var replacedVersion = rec.getVersion();
+        Consumer<RawBuffer> confirm = null;
+        BiPredicate<PaginatedCollectionV2, Long> merge = null;
+        if (writeInput instanceof PureAdditionCandidate candidate
+            && stream != null && stream.length > 1
+            && serializer instanceof RecordSerializerBinary binary
+            && binary.getCurrentSerializer() instanceof RecordSerializerBinaryV1) {
+          confirm = before -> {
+            if (matchesAdditionBuffer(before, replacedVersion, rec.getRecordType(), stream)) {
+              proof.confirmRecord(rid, replacedVersion, candidate, before.buffer(), stream);
+            }
+          };
+          merge = (paginated, currentVersion) -> preparePureAdditionMerge(frontendTransaction,
+              atomicOperation, proof, candidate, paginated, rid, replacedVersion, currentVersion,
+              rec.getRecordType(), stream, checkpoint);
+        }
         final var version =
             doUpdateRecord(
                 atomicOperation,
                 rid,
                 rec.isContentChanged(),
                 stream,
-                rec.getVersion(),
+                replacedVersion,
                 rec.getRecordType(),
-                collection);
-        rec.setVersion(version);
+                collection, confirm, merge);
+        if (version != KEEP_SESSION_VERSION) {
+          rec.setVersion(version);
+        }
       }
       case RecordOperation.DELETED -> {
         if (rec instanceof EntityImpl entity) {
@@ -9134,6 +9872,49 @@ public abstract class AbstractStorage
     }
 
     rec.unsetDirty();
+  }
+
+  private static boolean matchesAdditionBuffer(@Nullable RawBuffer before, long version,
+      byte recordType, byte[] prepared) {
+    return before != null && before.version() == version && before.recordType() == recordType
+        && before.buffer() != null && before.buffer().length > 1
+        && before.buffer()[0] == prepared[0];
+  }
+
+  private boolean preparePureAdditionMerge(FrontendTransactionImpl transaction,
+      AtomicOperation operation, PureAdditionCommit proof, PureAdditionCandidate candidate,
+      PaginatedCollectionV2 collection, RID rid, long readVersion, long currentVersion,
+      byte recordType, byte[] prepared, int checkpoint) {
+    var range = pureAdditionRanges.get(rid);
+    if (range == null) {
+      return false;
+    }
+    if (range.end() != currentVersion) {
+      pureAdditionRanges.discardIfStale(rid, currentVersion);
+      return false;
+    }
+    if (currentVersion <= readVersion || readVersion < range.start()
+        || operation.getCommitTs() <= currentVersion
+        || transaction.hasRunRecordLevelSecurityCondition()) {
+      return false;
+    }
+
+    try {
+      // The exact read version supplies the pre-image. The locked current record supplies the
+      // bytes to update.
+      long position = rid.getCollectionPosition();
+      var before = collection.readHistoricalRecordVersion(position, readVersion, operation);
+      var current = collection.readCurrentRecord(position, operation);
+      return matchesAdditionBuffer(before, readVersion, recordType, prepared)
+          && matchesAdditionBuffer(current, currentVersion, recordType, prepared)
+          && proof.prepareMerge(name, collection, rid, readVersion, currentVersion, recordType,
+              candidate, before.buffer(), prepared, current.buffer(),
+              transaction.getRecordSerializationContext(), checkpoint);
+    } catch (IOException | RuntimeException | AssertionError e) {
+      // A missing or unusable proof preserves the conflict. The actual write is not in this catch.
+      LogManager.instance().warn(this, "Could not confirm a pure edge addition for " + rid, e);
+      return false;
+    }
   }
 
   private void checkCollectionSegmentIndexRange(final int iCollectionId) {
@@ -9215,6 +9996,8 @@ public abstract class AbstractStorage
   private LogSequenceNumber restoreFrom(WriteAheadLog writeAheadLog, LogSequenceNumber lsn,
       RecoveryPageContext recoveryContext) throws IOException {
     final var atLeastOnePageUpdate = new ModifiableBoolean();
+    final var replayDeletions = new ReplayDeletions(writeAheadLog);
+    final var cursor = new RecoveryWALCursor(writeAheadLog);
 
     long recordsProcessed = 0;
     long maxOperationUnitId = -1;
@@ -9228,10 +10011,13 @@ public abstract class AbstractStorage
     LogSequenceNumber lastUpdatedLSN = null;
 
     try {
-      var records = writeAheadLog.read(lsn, 1_000);
+      var records = cursor.read(lsn);
 
       while (!records.isEmpty()) {
         for (final var walRecord : records) {
+          // Count the end before applying its unit, including that unit's own deletion.
+          replayDeletions.position = walRecord.getLsn();
+          replayDeletions.observe(walRecord);
           switch (walRecord) {
             case AtomicUnitEndRecord atomicUnitEndRecord -> {
               final var opId = atomicUnitEndRecord.getOperationUnitId();
@@ -9244,7 +10030,8 @@ public abstract class AbstractStorage
               // flushed to the disk
               if (atomicUnit != null) {
                 atomicUnit.add(walRecord);
-                restoreAtomicUnit(atomicUnit, atLeastOnePageUpdate, recoveryContext);
+                restoreAtomicUnit(atomicUnit, atLeastOnePageUpdate, recoveryContext,
+                    replayDeletions);
                 lastUpdatedLSN = walRecord.getLsn();
               }
             }
@@ -9261,16 +10048,6 @@ public abstract class AbstractStorage
                   operationUnits.computeIfAbsent(
                       operationUnitRecord.getOperationUnitId(), k -> new ArrayList<>(1024));
               operationList.add(operationUnitRecord);
-            }
-            case NonTxOperationPerformedWALRecord ignored -> {
-              if (!wereNonTxOperationsPerformedInPreviousOpen) {
-                LogManager.instance()
-                    .warn(
-                        this,
-                        "Non tx operation was used during data modification we will need index"
-                            + " rebuild.");
-                wereNonTxOperationsPerformedInPreviousOpen = true;
-              }
             }
             case null, default -> LogManager.instance()
                 .debug(this, "Record %s will be skipped during data restore",
@@ -9293,22 +10070,53 @@ public abstract class AbstractStorage
           }
         }
 
-        records = writeAheadLog.next(records.getLast().getLsn(), 1_000);
+        records = cursor.next(records.getLast().getLsn());
       }
+      cursor.checkFailure();
+    } catch (final IOException e) {
+      try {
+        try {
+          cursor.attachFailure(e);
+        } catch (Throwable secondary) {
+          suppressOpenFailure(e, secondary);
+        }
+        startupReplayFailed();
+      } catch (Throwable secondary) {
+        suppressOpenFailure(e, secondary);
+      }
+      throw e;
     } catch (final WALPageBrokenException e) {
-      LogManager.instance()
-          .error(
-              this,
-              "Data restore was paused because broken WAL page was found. The rest of changes will"
-                  + " be rolled back.",
-              e);
+      try {
+        try {
+          cursor.attachFailure(e);
+        } catch (Throwable secondary) {
+          suppressOpenFailure(e, secondary);
+        }
+        startupReplayFailed();
+        LogManager.instance().error(this,
+            "Data restore was paused because broken WAL page was found. The rest of changes will"
+                + " be rolled back.",
+            e);
+      } catch (Throwable secondary) {
+        suppressOpenFailure(e, secondary);
+        throw e;
+      }
     } catch (final RuntimeException e) {
-      LogManager.instance()
-          .error(
-              this,
-              "Data restore was paused because of exception. The rest of changes will be rolled"
-                  + " back.",
-              e);
+      try {
+        try {
+          cursor.attachFailure(e);
+        } catch (Throwable secondary) {
+          suppressOpenFailure(e, secondary);
+        }
+        startupReplayFailed();
+        LogManager.instance().error(this,
+            "Data restore was paused because of exception. The rest of changes will be rolled"
+                + " back.",
+            e);
+      } catch (Throwable secondary) {
+        suppressOpenFailure(e, secondary);
+        throw e;
+      }
     }
 
     // WAL operation identifiers are highest-issued evidence, not the next identifier to issue.
@@ -9321,6 +10129,129 @@ public abstract class AbstractStorage
     return lastUpdatedLSN;
   }
 
+  /**
+   * Both recovery reads consume the decoded prefix before reporting its failure.
+   * A deferred failure must also be checked when that prefix is empty.
+   */
+  private static final class RecoveryWALCursor {
+
+    private final WriteAheadLog wal;
+    private RuntimeException failure;
+
+    private RecoveryWALCursor(WriteAheadLog wal) {
+      this.wal = wal;
+    }
+
+    private List<WriteableWALRecord> read(LogSequenceNumber position) throws IOException {
+      checkFailure();
+      try {
+        if (wal instanceof CASDiskWriteAheadLog disk) {
+          return disk.readForRecovery(position, 1_000);
+        }
+        return wal.read(position, 1_000);
+      } catch (WALRecordDecodeException e) {
+        return deferFailure(e);
+      }
+    }
+
+    private List<WriteableWALRecord> next(LogSequenceNumber position) throws IOException {
+      checkFailure();
+      try {
+        if (wal instanceof CASDiskWriteAheadLog disk) {
+          return disk.nextForRecovery(position, 1_000);
+        }
+        return wal.next(position, 1_000);
+      } catch (WALRecordDecodeException e) {
+        return deferFailure(e);
+      }
+    }
+
+    private List<WriteableWALRecord> deferFailure(WALRecordDecodeException e) {
+      failure = e.getCauseWithSuppressed();
+      return e.getRecords();
+    }
+
+    private void checkFailure() {
+      if (failure != null) {
+        throw failure;
+      }
+    }
+
+    private void attachFailure(Throwable replayFailure) {
+      // Prefix replay can fail before the deferred decode error reaches checkFailure().
+      // Keep both causes without replacing the replay failure or suppressing it on itself.
+      if (failure != null && failure != replayFailure) {
+        replayFailure.addSuppressed(failure);
+      }
+    }
+  }
+
+  /**
+   * Deletion evidence belongs to one WAL replay, including backup replay without a page context.
+   * Unit ids are unique within that WAL, as required by the normal replay buffer.
+   */
+  private final class ReplayDeletions {
+
+    private final WriteAheadLog wal;
+    private final Map<Long, List<FileDeletedWALRecord>> pending = new HashMap<>();
+    private final Map<Integer, LogSequenceNumber> committed = new HashMap<>();
+    private LogSequenceNumber position;
+    private LogSequenceNumber observedThrough;
+    private boolean scanned;
+
+    private ReplayDeletions(WriteAheadLog wal) {
+      this.wal = wal;
+    }
+
+    private void observe(WALRecord record) {
+      // The normal reader eventually catches up with the forward reader. Do not count twice.
+      if (observedThrough != null && record.getLsn().compareTo(observedThrough) <= 0) {
+        return;
+      }
+      observedThrough = record.getLsn();
+      if (record instanceof FileDeletedWALRecord deletion) {
+        pending.computeIfAbsent(deletion.getOperationUnitId(), ignored -> new ArrayList<>())
+            .add(deletion);
+      } else if (record instanceof AtomicUnitEndRecord end) {
+        final var deletions = pending.remove(end.getOperationUnitId());
+        if (deletions != null) {
+          for (final var deletion : deletions) {
+            committed.merge(writeCache.internalFileId(deletion.getFileId()), deletion.getLsn(),
+                (left, right) -> left.compareTo(right) >= 0 ? left : right);
+          }
+        }
+      }
+    }
+
+    private boolean deletedAfter(int internalId, LogSequenceNumber pagePosition) {
+      if (!scanned) {
+        scanned = true;
+        // position is the last consumed record, not the end of its fetched batch.
+        var cursor = position;
+        final var reader = new RecoveryWALCursor(wal);
+        try {
+          var records = reader.next(cursor);
+          while (!records.isEmpty()) {
+            for (final var record : records) {
+              observe(record);
+            }
+            cursor = records.getLast().getLsn();
+            records = reader.next(cursor);
+          }
+          reader.checkFailure();
+        } catch (IOException | RuntimeException e) {
+          reader.attachFailure(e);
+          // No evidence beyond the valid prefix may authorize a skip. Normal replay still
+          // handles its own read errors and can continue using all evidence collected so far.
+          LogManager.instance().warn(AbstractStorage.this,
+              "Deletion lookahead stopped at WAL position %s", e, cursor);
+        }
+      }
+      final var deletion = committed.get(internalId);
+      return deletion != null && deletion.compareTo(pagePosition) > 0;
+    }
+  }
+
   protected final void restoreAtomicUnit(
       final List<WALRecord> atomicUnit, final ModifiableBoolean atLeastOnePageUpdate)
       throws IOException {
@@ -9330,8 +10261,15 @@ public abstract class AbstractStorage
   private void restoreAtomicUnit(final List<WALRecord> atomicUnit,
       final ModifiableBoolean atLeastOnePageUpdate, RecoveryPageContext recoveryContext)
       throws IOException {
+    // Standalone replay has no WAL to read forward and retains its existing fallback behavior.
+    restoreAtomicUnit(atomicUnit, atLeastOnePageUpdate, recoveryContext, null);
+  }
+
+  private void restoreAtomicUnit(final List<WALRecord> atomicUnit,
+      final ModifiableBoolean atLeastOnePageUpdate, RecoveryPageContext recoveryContext,
+      ReplayDeletions replayDeletions) throws IOException {
     assert atomicUnit.getLast() instanceof AtomicUnitEndRecord;
-    final var declaredAllocationPages = scanDeclaredAllocationPages(atomicUnit);
+    final var declaredAllocationPages = scanDeclaredAllocationPages(atomicUnit, replayDeletions);
     if (recoveryContext != null) {
       // A fuzzy-checkpoint WAL cut can leave only the tail of a committed unit. Its
       // allocations do not prove that earlier page changes remain in WAL.
@@ -9357,7 +10295,7 @@ public abstract class AbstractStorage
           readCache.releaseFromWrite(entry, writeCache, true);
         }
       }
-      applyAtomicUnitRecords(atomicUnit, atLeastOnePageUpdate, recoveryContext);
+      applyAtomicUnitRecords(atomicUnit, atLeastOnePageUpdate, recoveryContext, replayDeletions);
     } finally {
       if (recoveryContext != null) {
         recoveryContext.setDeclaredPages(null);
@@ -9369,6 +10307,11 @@ public abstract class AbstractStorage
   // Package-private so replay tests can check the allocation map without reflection.
   Map<Integer, TreeMap<Long, LogSequenceNumber>> scanDeclaredAllocationPages(
       final List<WALRecord> atomicUnit) throws IOException {
+    return scanDeclaredAllocationPages(atomicUnit, null);
+  }
+
+  private Map<Integer, TreeMap<Long, LogSequenceNumber>> scanDeclaredAllocationPages(
+      final List<WALRecord> atomicUnit, ReplayDeletions replayDeletions) throws IOException {
     final Map<Integer, TreeMap<Long, LogSequenceNumber>> declaredAllocationPages = new TreeMap<>();
     // Scan the whole unit before any redo. Allocation records may follow the
     // page operations that require their pages, including a pending file create.
@@ -9379,7 +10322,9 @@ public abstract class AbstractStorage
         if (deletedNonDurableFileIds.contains(internalId)) {
           continue;
         }
-        ensureFileForReplay(atomicUnit, fileId);
+        if (!ensureFileForReplay(atomicUnit, fileId, allocation.getLsn(), replayDeletions)) {
+          continue;
+        }
         declaredAllocationPages.computeIfAbsent(internalId, ignored -> new TreeMap<>())
             .put(allocation.getPageIndex(), allocation.getLsn());
       }
@@ -9388,8 +10333,8 @@ public abstract class AbstractStorage
   }
 
   private void applyAtomicUnitRecords(final List<WALRecord> atomicUnit,
-      final ModifiableBoolean atLeastOnePageUpdate, RecoveryPageContext recoveryContext)
-      throws IOException {
+      final ModifiableBoolean atLeastOnePageUpdate, RecoveryPageContext recoveryContext,
+      ReplayDeletions replayDeletions) throws IOException {
     for (final var walRecord : atomicUnit) {
       if (recoveryContext != null) {
         recoveryContext.setCurrentRecord(walRecord.getLsn());
@@ -9402,7 +10347,9 @@ public abstract class AbstractStorage
             continue;
           }
           if (writeCache.exists(fileDeletedWALRecord.getFileId())) {
+            var fileName = writeCache.fileNameById(fileDeletedWALRecord.getFileId());
             readCache.deleteFile(fileDeletedWALRecord.getFileId(), writeCache);
+            forgetOpenPageFailures(fileName);
           }
         }
         case FileCreatedWALRecord fileCreatedCreatedWALRecord -> {
@@ -9416,6 +10363,7 @@ public abstract class AbstractStorage
                 fileCreatedCreatedWALRecord.getFileName(),
                 fileCreatedCreatedWALRecord.getFileId(),
                 writeCache);
+            forgetOpenPageFailures(fileCreatedCreatedWALRecord.getFileName());
           }
         }
         case UpdatePageRecord updatePageRecord -> {
@@ -9426,7 +10374,9 @@ public abstract class AbstractStorage
             continue;
           }
 
-          ensureFileForReplay(atomicUnit, fileId);
+          if (!ensureFileForReplay(atomicUnit, fileId, walRecord.getLsn(), replayDeletions)) {
+            continue;
+          }
 
           final var pageIndex = updatePageRecord.getPageIndex();
           fileId = writeCache.externalFileId(writeCache.internalFileId(fileId));
@@ -9485,7 +10435,9 @@ public abstract class AbstractStorage
             continue;
           }
 
-          ensureFileForReplay(atomicUnit, fileId);
+          if (!ensureFileForReplay(atomicUnit, fileId, walRecord.getLsn(), replayDeletions)) {
+            continue;
+          }
 
           final var pageIndex = pageOp.getPageIndex();
           fileId = writeCache.externalFileId(writeCache.internalFileId(fileId));
@@ -9568,41 +10520,31 @@ public abstract class AbstractStorage
   }
 
   /**
-   * Materializes a file a page-redo record references but the cache has not seen yet, so
-   * WAL replay can continue across atomic units. The open-time caller has already applied the
-   * {@code deletedNonDurableFileIds} skip, so this is only reached for a genuinely missing
-   * file on that path. The incremental-backup caller
-   * ({@code DiskStorage.restoreFromIncrementalBackup}, the other of the two {@code restoreFrom}
-   * callers) reaches this helper with {@code deletedNonDurableFileIds} as the empty no-op set
-   * left behind by open-time recovery — incremental-backup restore has no non-durable-file
-   * concept, so the skip is simply inert there rather than a universal precondition. The branch
-   * order is the lazy-consult sequence (see issue YTDB-1099):
+   * Resolves the file referenced by a page change, or skips a change whose missing file is deleted
+   * later. The caller checks non-durable file exclusions first. Incremental-backup replay has no
+   * non-durable files and uses an empty exclusion set.
    *
    * <ol>
-   *   <li><b>Pending-create consult.</b> A committed file-creating unit whose physical
-   *       {@code addFile} was lost (the crash landed between its durable end record and
-   *       the completion of its apply phase) leaves a later committed unit's page redo
-   *       pointing at a file the cache never created. Scan this unit forward for the
-   *       {@link FileCreatedWALRecord} that creates the file, matched on
-   *       {@code internalFileId} because backup/restore rewrites the external high bits,
-   *       and materialize the empty file through the same
-   *       {@code readCache.addFile(name, id, writeCache)} path the
-   *       {@code FileCreatedWALRecord} branch uses. The later {@code FileCreatedWALRecord}
-   *       then replays as an idempotent no-op. Without this, the redo would throw and
-   *       {@code restoreFrom}'s {@code catch (RuntimeException)} would discard every later
-   *       unit.</li>
-   *   <li><b>{@code restoreFileById} fallback.</b> A file deleted by a later, already-applied
-   *       unit is resurrected from its persisted negative name-id entry. Load-bearing -- kept
-   *       unchanged.</li>
-   *   <li><b>Throw.</b> Neither path recovered the file, so the unit is genuinely incomplete
-   *       (its create record was never made durable) and the rest of the restore is
-   *       abandoned, exactly as before the fix.</li>
+   *   <li><b>Existing file.</b> Return true without consulting deletion evidence.</li>
+   *   <li><b>Pending-create consult.</b> Scan the current unit for a matching
+   *       {@link FileCreatedWALRecord}, comparing internal file ids because backup restore rewrites
+   *       external high bits. If its file name is absent, materialize the file through
+   *       {@code readCache.addFile(name, id, writeCache)} and return true. The unit's later create
+   *       record then replays as an idempotent no-op.</li>
+   *   <li><b>Later committed deletion.</b> If this recovery call has a counted deletion after the
+   *       page change, log the skip and return false without restoring the missing file.</li>
+   *   <li><b>{@code restoreFileById} fallback.</b> If no skip applies, attempt to restore the missing
+   *       file from its persisted negative name-id entry. Return true on success.</li>
+   *   <li><b>Throw.</b> If the file remains missing, throw {@link StorageException} so the caller
+   *       abandons the rest of the restore.</li>
    * </ol>
+   *
+   * @return true if the file exists or was materialized, false if the caller must skip the change
    */
-  private void ensureFileForReplay(final List<WALRecord> atomicUnit, final long fileId)
-      throws IOException {
+  private boolean ensureFileForReplay(final List<WALRecord> atomicUnit, final long fileId,
+      LogSequenceNumber position, ReplayDeletions replayDeletions) throws IOException {
     if (writeCache.exists(fileId)) {
-      return;
+      return true;
     }
 
     final var internalId = writeCache.internalFileId(fileId);
@@ -9623,24 +10565,33 @@ public abstract class AbstractStorage
       // physical file is absent (shrink(0) is a no-op), so no committed file is ever truncated.
       //
       // The file-recycle (same-unit delete-then-recreate) shape emits no FileCreatedWALRecord,
-      // so this forward scan finds nothing for it and correctly falls through to restoreFileById.
+      // so this scan finds nothing for it. Check later deletion evidence before the fallback.
       if (record instanceof FileCreatedWALRecord fileCreated
           && writeCache.internalFileId(fileCreated.getFileId()) == internalId
           && !writeCache.exists(fileCreated.getFileName())) {
         readCache.addFile(fileCreated.getFileName(), fileCreated.getFileId(), writeCache);
-        return;
+        forgetOpenPageFailures(fileCreated.getFileName());
+        return true;
       }
+    }
+
+    if (replayDeletions != null && replayDeletions.deletedAfter(internalId, position)) {
+      LogManager.instance().info(this,
+          "Skipping page change at %s for missing file %d: committed deletion at %s",
+          position, fileId, replayDeletions.committed.get(internalId));
+      return false;
     }
 
     final var fileName = writeCache.restoreFileById(fileId);
     if (fileName != null) {
+      forgetOpenPageFailures(fileName);
       LogManager.instance()
           .warn(
               this,
               "Previously deleted file with name "
                   + fileName
                   + " was deleted but new empty file was added to continue restore process");
-      return;
+      return true;
     }
 
     throw new StorageException(name,
@@ -9723,14 +10674,15 @@ public abstract class AbstractStorage
   private void lockLinkBags(
       final TreeMap<Integer, StorageCollection> collections,
       @Nonnull AtomicOperation atomicOperation) {
-    for (final var collectionId : collections.keySet()) {
-      var bTree = linkCollectionsBTreeManager.getComponentByCollectionId(
-          collectionId, atomicOperation);
-      // The B-tree should always exist: it is created with the collection
-      // (doAddCollection) and repaired during storage open
-      // (checkRidBagsPresence). lockCollections() already serializes
-      // concurrent commits to the same collection, so a null here would
-      // not cause a race — but it would indicate a bug elsewhere.
+    for (final var collection : collections.values()) {
+      final var collectionId = collection.getId();
+      var bTree = getStorageFormat() == StorageFormat.LAYOUT_30
+          ? linkCollectionsBTreeManager.requireComponent(
+              linkCollectionsBTreeManager.captureOwner(collection, atomicOperation),
+              atomicOperation)
+          : linkCollectionsBTreeManager.getComponentByCollectionId(collectionId, atomicOperation);
+      // Layout 30 required access has already validated registration and loaded state.
+      // Layout 29 retains its open-time repair and assertion-only diagnostic.
       assert bTree != null
           : "Link bag B-tree missing for collection " + collectionId;
       if (bTree != null) {
@@ -10169,6 +11121,11 @@ public abstract class AbstractStorage
   }
 
   void runWALVacuum() {
+    final var start = System.nanoTime();
+    walVacuumRunCount.add(1);
+    final var removed = new boolean[1];
+    WriteAheadLog observedWal = null;
+    var coordinatorStarted = false;
     stateLock.readLock().lock();
     try {
 
@@ -10176,6 +11133,9 @@ public abstract class AbstractStorage
         return;
       }
 
+      // Bind observation to the WAL protected by this lock, including after a reopen.
+      observedWal = writeAheadLog;
+      observedWal.setSegmentRemovalListener(() -> removed[0] = true);
       final var nonActiveSegments = writeAheadLog.nonActiveSegments();
       if (nonActiveSegments.length == 0) {
         return;
@@ -10210,15 +11170,18 @@ public abstract class AbstractStorage
         previousCacheSegment = cacheSegment;
       } while (minDirtySegment < flushTillSegmentId);
 
-      // Re-sample in ownership-transfer order after flushing. A concurrent commit cannot
-      // disappear from operation tracking before its cache requirement becomes visible.
+      // Take a new anchor before the final table sample to cover later registrations.
+      // Keep table-before-cache order to cover page ownership transfers.
+      final var anchorSegment = writeAheadLog.activeSegment();
       atomicOperationsTable.compactTable();
       final var operationSegment = atomicOperationsTable.getSegmentEarliestNotPersistedOperation();
-      final var activeSegment = writeAheadLog.activeSegment();
       final var cacheSegment = writeCache.getMinimalNotFlushedSegment();
-      minDirtySegment = Objects.requireNonNullElse(cacheSegment, activeSegment);
+      minDirtySegment = Objects.requireNonNullElse(cacheSegment, anchorSegment);
       if (operationSegment >= 0 && minDirtySegment > operationSegment) {
         minDirtySegment = operationSegment;
+      }
+      if (minDirtySegment > anchorSegment) {
+        minDirtySegment = anchorSegment;
       }
 
       if (minDirtySegment <= nonActiveSegments[0]) {
@@ -10231,14 +11194,33 @@ public abstract class AbstractStorage
         beforeRead.run();
       }
       saveMaintenanceFloorBeforeWalRemoval();
-      writeCache.syncDataFiles(minDirtySegment);
+      writeCache.syncDataFiles();
+      // Publish tracker coverage outside the cache checkpoint bracket and filesLock.
+      coordinatorStarted = true;
+      checkpointChangedPages(minDirtySegment);
     } catch (final Exception e) {
       LogManager.instance()
           .error(
               this, "Error during flushing of data for fuzzy checkpoint, in storage %s", e, name);
+      // Keep floor and data-force failures retryable. Coordinator failures also reach callers.
+      if (coordinatorStarted) {
+        throw BaseException.wrapException(
+            new StorageException(name, "Error during changed-page checkpoint for storage " + name),
+            e, name);
+      }
     } finally {
-      stateLock.readLock().unlock();
-      walVacuumInProgress.set(false);
+      try {
+        if (observedWal != null) {
+          observedWal.setSegmentRemovalListener(null);
+        }
+        if (removed[0]) {
+          walVacuumRemovalRunCount.add(1);
+        }
+        walVacuumTimeNanos.add(System.nanoTime() - start);
+      } finally {
+        stateLock.readLock().unlock();
+        walVacuumInProgress.set(false);
+      }
     }
   }
 
@@ -10463,7 +11445,7 @@ public abstract class AbstractStorage
    *
    * <p>When {@code collections} is non-null, each evicted snapshot entry increments the
    * {@link PaginatedCollectionV2#deadRecordCount} of the corresponding collection (looked up
-   * by {@link SnapshotKey#componentId()}). This feeds the records GC trigger condition.
+   * by {@link SnapshotKey#collectionId()}). This feeds the records GC trigger condition.
    *
    * @param lwm the global low-water-mark; entries with {@code recordTs < lwm} are evicted
    * @param snapshotIndex the shared snapshot index to remove stale entries from
@@ -10490,8 +11472,10 @@ public abstract class AbstractStorage
         sizeCounter.decrementAndGet();
         // Increment the per-collection dead record counter so the records GC
         // trigger condition can detect when enough dead records have accumulated.
+        // D2 accepts at most one lost dead-record count increase per removed snapshot entry
+        // throughout the public drop, rollback and memory restoration window.
         if (collections != null) {
-          int id = snapshotKey.componentId();
+          int id = snapshotKey.collectionId();
           if (id >= 0 && id < collections.size()) {
             var coll = collections.get(id);
             if (coll instanceof PaginatedCollectionV2 pc) {
@@ -10569,13 +11553,16 @@ public abstract class AbstractStorage
     // entries whose snapshotData was already cleaned are removed from versionIdx.
     for (var it = stale.entrySet().iterator(); it.hasNext();) {
       var entry = it.next();
-      snapshotData.remove(entry.getKey());
+      // For pairs with no shared entries, remove the tombstone before its guard so
+      // readers in a CLEAR/reinsert gap cannot see the old RID between removals.
+      // Chained updates share keys and have a separate eviction defect (YTDB-1490).
       snapshotData.remove(entry.getValue());
+      snapshotData.remove(entry.getKey());
       it.remove();
       evicted += 2;
     }
     if (evicted > 0) {
-      // Clamp to zero: concurrent clear() and eviction may both decrement
+      // Clamp to zero: explicit snapshot utility clear() and eviction may both decrement
       // for the same entries (ConcurrentSkipListMap.remove is idempotent
       // but both callers counted entries during their own iteration pass).
       final long delta = evicted;
@@ -10615,16 +11602,79 @@ public abstract class AbstractStorage
     }
   }
 
-  public IndexesSnapshot subIndexSnapshot(long indexId) {
-    return new IndexesSnapshot(
-        sharedIndexesSnapshot, indexesSnapshotVisibilityIndex, indexesSnapshotEntriesCount,
-        indexId);
+  @Nullable public PureAdditionRanges getPureAdditionRanges() {
+    return pureAdditionRanges;
   }
 
-  public IndexesSnapshot subNullIndexSnapshot(long indexId) {
+  /** Stages a pure addition while the operation holds the record's commit locks. */
+  public void stagePureAddition(AtomicOperation operation, RID rid, long replacedVersion,
+      long commitTimestamp) {
+    if (pureAdditionRanges != null) {
+      operation.stagePureAddition(new PureAdditionRanges.Addition(
+          rid, replacedVersion, commitTimestamp));
+    }
+  }
+
+  private void openPureAdditionRanges(ContextConfiguration context) {
+    if (context.getValueAsBoolean(GlobalConfiguration.STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS)) {
+      int interval = Math.max(1, configuration.getContextConfiguration()
+          .getValueAsInteger(GlobalConfiguration.STORAGE_COLLECTION_GC_PAUSE_INTERVAL));
+      pureAdditionRanges = new PureAdditionRanges();
+      pureAdditionCleanup = YouTrackDBEnginesManager.instance().getScheduledPool()
+          .scheduleWithFixedDelay(this::cleanupPureAdditionRanges, interval, interval,
+              TimeUnit.SECONDS);
+    }
+  }
+
+  void cleanupPureAdditionRanges() {
+    if (!stateLock.readLock().tryLock()) {
+      return;
+    }
+    try {
+      var ranges = pureAdditionRanges;
+      if (status != STATUS.OPEN || ranges == null || ranges.isEmpty()) {
+        return;
+      }
+      long boundary = atomicOperationsManager.captureSnapshot().firstPossiblyInvisibleTimestamp();
+      ranges.captureFloor = boundary;
+      // A capture missed by this scan takes its snapshot after the table sample.
+      for (var holder : tsMins) {
+        boundary = Math.min(boundary, holder.rangeMin);
+      }
+      ranges.evictBefore(boundary);
+    } catch (RuntimeException e) {
+      LogManager.instance().warn(this, "Pure addition range cleanup failed", e);
+    } finally {
+      stateLock.readLock().unlock();
+    }
+  }
+
+  protected final void clearPureAdditionRanges() {
+    var ranges = pureAdditionRanges;
+    if (ranges != null) {
+      ranges.clear();
+    }
+  }
+
+  protected final void closePureAdditionRanges() {
+    if (pureAdditionCleanup != null) {
+      pureAdditionCleanup.cancel(false);
+      pureAdditionCleanup = null;
+    }
+    clearPureAdditionRanges();
+    pureAdditionRanges = null;
+  }
+
+  public IndexesSnapshot subIndexSnapshot(long historyFileBaseId) {
+    return new IndexesSnapshot(
+        sharedIndexesSnapshot, indexesSnapshotVisibilityIndex, indexesSnapshotEntriesCount,
+        historyFileBaseId);
+  }
+
+  public IndexesSnapshot subNullIndexSnapshot(long historyFileBaseId) {
     return new IndexesSnapshot(
         sharedNullIndexesSnapshot, nullIndexSnapshotVisibilityIndex, indexesSnapshotEntriesCount,
-        indexId);
+        historyFileBaseId);
   }
 
   /**
@@ -10637,6 +11687,7 @@ public abstract class AbstractStorage
    * within BTree code paths instead.
    *
    * @return the scoped snapshot, or {@code null} if no engine with this name exists
+   * @throws IllegalArgumentException if the registered engine has no B-tree file base id
    */
   @Nullable public IndexesSnapshot getIndexSnapshotByEngineName(String engineName) {
     stateLock.readLock().lock();
@@ -10645,7 +11696,7 @@ public abstract class AbstractStorage
       if (engine == null) {
         return null;
       }
-      return subIndexSnapshot(engine.getId());
+      return subIndexSnapshot(requireHistoryFileBaseId(engine));
     } finally {
       stateLock.readLock().unlock();
     }
@@ -10661,6 +11712,7 @@ public abstract class AbstractStorage
    * lock ordering inversion.
    *
    * @return the scoped null snapshot, or {@code null} if no engine with this name exists
+   * @throws IllegalArgumentException if the registered engine has no B-tree file base id
    */
   @Nullable public IndexesSnapshot getNullIndexSnapshotByEngineName(String engineName) {
     stateLock.readLock().lock();
@@ -10669,7 +11721,7 @@ public abstract class AbstractStorage
       if (engine == null) {
         return null;
       }
-      return subNullIndexSnapshot(engine.getId());
+      return subNullIndexSnapshot(requireHistoryFileBaseId(engine));
     } finally {
       stateLock.readLock().unlock();
     }
@@ -10688,7 +11740,7 @@ public abstract class AbstractStorage
    * an intermediate {@link IndexesSnapshot} instance.
    *
    * <p><b>Note:</b> This method acquires {@code stateLock.readLock()} to resolve
-   * the engine name to an ID. If the caller already knows the engine ID (e.g.,
+   * the engine name to a file base id. If the caller already knows that id (e.g.,
    * from a cached field), prefer {@link #hasActiveIndexSnapshotEntriesById} to
    * avoid the lock acquisition.
    *
@@ -10714,60 +11766,75 @@ public abstract class AbstractStorage
 
     // indexEngineNameMap is a plain HashMap — guard with stateLock.readLock()
     // to avoid racing with concurrent index creation/deletion.
-    final long indexId;
+    final long historyFileBaseId;
     stateLock.readLock().lock();
     try {
       var engine = indexEngineNameMap.get(resolvedName);
       if (engine == null) {
         return false;
       }
-      indexId = engine.getId();
+      historyFileBaseId = requireHistoryFileBaseId(engine);
     } finally {
       stateLock.readLock().unlock();
     }
 
-    return hasActiveSnapshotEntriesInMap(snapshotMap, indexId, userKeyPrefix, lwm);
+    return hasActiveSnapshotEntriesInMap(snapshotMap, historyFileBaseId, userKeyPrefix, lwm);
   }
 
   /**
    * Lock-free variant of {@link #hasActiveIndexSnapshotEntries} that accepts a
-   * pre-resolved engine ID and a flag to select the snapshot map. This avoids
+   * pre-resolved, never-reused file base id and a flag to select the snapshot map. This avoids
    * acquiring {@code stateLock.readLock()} for the {@code indexEngineNameMap}
    * lookup, eliminating the lock-ordering inversion when called while holding
    * a BTree component lock.
    *
-   * @param indexId the pre-resolved index engine ID
+   * @param historyFileBaseId the pre-resolved engine file base id, never the reusable registry slot
    * @param useNullSnapshot {@code true} to query the null-key snapshot map
    * @param userKeyPrefix the key prefix (all CompositeKey elements except the version)
    * @param lwm the global low-water mark
    * @return {@code true} if at least one snapshot entry exists with version >= lwm
    */
   public boolean hasActiveIndexSnapshotEntriesById(
-      long indexId, boolean useNullSnapshot, CompositeKey userKeyPrefix, long lwm) {
-    assert indexId >= 0 : "indexId must be non-negative, got " + indexId;
+      long historyFileBaseId, boolean useNullSnapshot, CompositeKey userKeyPrefix, long lwm) {
+    assert historyFileBaseId >= 0
+        : "historyFileBaseId must be non-negative, got " + historyFileBaseId;
     final NavigableMap<CompositeKey, RID> snapshotMap =
         useNullSnapshot ? sharedNullIndexesSnapshot : sharedIndexesSnapshot;
-    return hasActiveSnapshotEntriesInMap(snapshotMap, indexId, userKeyPrefix, lwm);
+    return hasActiveSnapshotEntriesInMap(snapshotMap, historyFileBaseId, userKeyPrefix, lwm);
+  }
+
+  /**
+   * Snapshot history belongs only to B-tree engines. Reject other engines, including test
+   * stubs, rather than treating a reusable slot as history identity or reporting no history.
+   * A false empty result could let tombstone GC demote a marker that a reader still needs.
+   */
+  private static int requireHistoryFileBaseId(BaseIndexEngine engine) {
+    if (engine instanceof BTreeIndexEngine bTreeEngine) {
+      return bTreeEngine.getFileBaseId();
+    }
+    throw new IllegalArgumentException(
+        "Index snapshot history requires a B-tree engine: " + engine.getName());
   }
 
   private static final Long LONG_MAX_VALUE = Long.MAX_VALUE;
 
   private static boolean hasActiveSnapshotEntriesInMap(
       NavigableMap<CompositeKey, RID> snapshotMap,
-      long indexId,
+      long historyFileBaseId,
       CompositeKey userKeyPrefix,
       long lwm) {
     assert lwm >= 0 : "LWM must be non-negative, got " + lwm;
     var prefixKeys = userKeyPrefix.getKeys();
-    var lower = buildSnapshotBoundKey(indexId, prefixKeys, lwm);
-    var upper = buildSnapshotBoundKey(indexId, prefixKeys, LONG_MAX_VALUE);
+    var lower = buildSnapshotBoundKey(historyFileBaseId, prefixKeys, lwm);
+    var upper = buildSnapshotBoundKey(historyFileBaseId, prefixKeys, LONG_MAX_VALUE);
     return !snapshotMap.subMap(lower, true, upper, true).isEmpty();
   }
 
+  // The leading bound element is the never-reused file base id, not a registry slot.
   private static CompositeKey buildSnapshotBoundKey(
-      long indexId, List<Object> prefixKeys, long version) {
+      long historyFileBaseId, List<Object> prefixKeys, long version) {
     var key = new CompositeKey(prefixKeys.size() + 2);
-    key.addKey(indexId);
+    key.addKey(historyFileBaseId);
     for (var pk : prefixKeys) {
       key.addKey(pk);
     }

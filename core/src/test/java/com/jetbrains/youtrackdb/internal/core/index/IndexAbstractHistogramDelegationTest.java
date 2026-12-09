@@ -3,6 +3,8 @@ package com.jetbrains.youtrackdb.internal.core.index;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -19,6 +21,7 @@ import com.jetbrains.youtrackdb.internal.core.index.engine.IndexHistogramManager
 import com.jetbrains.youtrackdb.internal.core.index.engine.IndexStatistics;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.IndexEngineCallback;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import org.junit.Before;
@@ -42,8 +45,15 @@ public class IndexAbstractHistogramDelegationTest {
   private IndexNotUnique index;
 
   @Before
-  public void setUp() {
+  public void setUp() throws InvalidIndexEngineIdException {
     storage = mock(AbstractStorage.class);
+    // Execute the protected callback against the same engine stubs used by getter tests.
+    // Matching true also pins the dirty-marking contract of the rebuild tail.
+    doAnswer(call -> {
+      IndexEngineCallback<?> callback = call.getArgument(2);
+      callback.callEngine(storage.getIndexEngine(call.getArgument(1)));
+      return null;
+    }).when(storage).callIndexEngine(eq(true), anyInt(), any(IndexEngineCallback.class));
     session = mock(DatabaseSessionEmbedded.class);
     index = new IndexNotUnique(storage);
     setDescriptorIdentity(DESCRIPTOR_IDENTITY);
@@ -451,7 +461,7 @@ public class IndexAbstractHistogramDelegationTest {
     var engine = mock(BaseIndexEngine.class);
     when(storage.getIndexEngine(7)).thenReturn(engine);
 
-    // When: no exception, no interaction beyond getIndexEngine
+    // When: the protected callback resolves the engine and skips atomic work.
     invokeBuildHistogramAfterFill();
 
     verify(storage).getIndexEngine(7);
@@ -560,6 +570,66 @@ public class IndexAbstractHistogramDelegationTest {
 
     // Then: the method completed (IOException was caught and logged)
     verify(btreeEngine).buildInitialHistogram(mockAtomicOp);
+  }
+
+  @SuppressWarnings("unchecked")
+  @Test
+  public void buildHistogramAfterFill_runtimeExceptionIsCaught()
+      throws Exception {
+    setIndexId(7);
+    var im = mock(IndexMetadata.class);
+    when(im.getName()).thenReturn("failBuildIdx");
+    setIndexMetadata(im);
+
+    var manager = mock(IndexHistogramManager.class);
+    var btreeEngine = mock(BTreeIndexEngine.class);
+    when(btreeEngine.getHistogramManager()).thenReturn(manager);
+    when(storage.getIndexEngine(7)).thenReturn(btreeEngine);
+
+    // Mock executeInsideAtomicOperation to invoke the lambda, which
+    // triggers IllegalStateException from buildInitialHistogram.
+    var mockAtomicOp = mock(AtomicOperation.class);
+    var atomicOpsMgr = mock(AtomicOperationsManager.class);
+    when(storage.getAtomicOperationsManager()).thenReturn(atomicOpsMgr);
+    doAnswer(invocation -> {
+      com.jetbrains.youtrackdb.internal.common.function.TxConsumer consumer =
+          invocation.getArgument(0);
+      consumer.accept(mockAtomicOp);
+      return null;
+    }).when(atomicOpsMgr).executeInsideAtomicOperation(any());
+    doAnswer(invocation2 -> {
+      throw new IllegalStateException("simulated build failure");
+    })
+        .when(btreeEngine).buildInitialHistogram(mockAtomicOp);
+
+    // The failed build must complete and report the logical index name.
+    var records = new java.util.concurrent.CopyOnWriteArrayList<java.util.logging.LogRecord>();
+    var logger = java.util.logging.Logger.getLogger("");
+    var handler = new java.util.logging.Handler() {
+      @Override
+      public void publish(java.util.logging.LogRecord record) {
+        records.add(record);
+      }
+
+      @Override
+      public void flush() {
+      }
+
+      @Override
+      public void close() {
+      }
+    };
+    logger.addHandler(handler);
+    try {
+      invokeBuildHistogramAfterFill();
+      verify(btreeEngine).buildInitialHistogram(mockAtomicOp);
+      org.junit.Assert.assertTrue(records.stream()
+          .anyMatch(record -> record.getMessage().contains("Failed to build initial histogram")
+              && record.getMessage().contains("failBuildIdx")
+              && record.getThrown() instanceof IllegalStateException));
+    } finally {
+      logger.removeHandler(handler);
+    }
   }
 
   /**

@@ -45,8 +45,11 @@ public class YTDBGraphFactory {
   private static final ConcurrentHashMap<Path, YouTrackDBImpl> storagePathYTDBMap =
       new ConcurrentHashMap<>();
 
-  /// This method is used in [org.apache.tinkerpop.gremlin.structure.util.GraphFactory] to open a
-  /// new graph instance.
+  /**
+   * @deprecated This entry point exists only for the TinkerPop test suites. Production code must
+   *     not use it. Use {@link com.jetbrains.youtrackdb.api.YourTracks} instead.
+   */
+  @Deprecated
   @SuppressWarnings("unused")
   public static Graph open(Configuration configuration) {
     try {

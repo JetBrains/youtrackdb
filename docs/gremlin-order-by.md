@@ -37,8 +37,7 @@ Alice
 ```
 
 The null key sorts where YQL puts it. An ascending order puts the null key first. A
-descending order puts it last. The two engines agree, so one query returns the same order
-through Gremlin and through YQL.
+descending order puts it last. The two engines place the null key in the same position.
 
 A following step reads the kept record too. `order().by("age").count()` counts three
 records, not two.
@@ -136,14 +135,21 @@ YouTrackDB rejects that contradiction. Remove the strategy with
 
 ### The per-database configuration
 
-A database opened with the key in its own configuration keeps that value. Neither the
-global setting nor the system property can change it afterwards. Pass the key when the
-graph is opened.
+A database opened with the key in its configuration keeps that value. Neither the
+global setting nor the system property can change it afterwards. Pass the key when you
+create the embedded YouTrackDB instance. If you already have an open instance for the same
+storage directory, `YourTracks.instance` reuses it and does not apply the new configuration.
 
 ```java
+import com.jetbrains.youtrackdb.api.YourTracks;
+import org.apache.commons.configuration2.BaseConfiguration;
+
 var configuration = new BaseConfiguration();
 configuration.setProperty("youtrackdb.query.gremlin.orderIncludesMissingKey", false);
-var graph = GraphFactory.open(configuration);
+try (var ytdb = YourTracks.instance("data", configuration);
+    var g = ytdb.openTraversal("mydb", user, password)) {
+  // Run traversals on the existing database.
+}
 ```
 
 This route outranks only the global setting. An explicit option or the strategy still wins.

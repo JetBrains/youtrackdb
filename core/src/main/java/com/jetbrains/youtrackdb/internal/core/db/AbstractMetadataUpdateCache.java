@@ -2,6 +2,7 @@ package com.jetbrains.youtrackdb.internal.core.db;
 
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.RemovalListener;
 import com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.index.IndexManagerAbstract;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
@@ -12,7 +13,7 @@ import javax.annotation.Nullable;
 /**
  * Shared skeleton for shared-context caches invalidated by metadata changes.
  *
- * <p>The cache owns the Guava storage, the common invalidate timestamp, hit/miss counters, and the
+ * <p>The cache owns the Guava storage, the common invalidate timestamp and counter, hit/miss counters, and the
  * {@link MetadataUpdateListener} fan-in. Concrete caches keep only their key/value semantics and
  * copy policy. Counters are lifetime totals (invalidate clears entries, not stats).
  */
@@ -21,16 +22,28 @@ public abstract class AbstractMetadataUpdateCache<K, V> implements MetadataUpdat
   protected final int capacity;
   @Nullable protected final Cache<K, V> cache;
   private final AtomicLong lastInvalidation = new AtomicLong(-1);
+  private final AtomicLong invalidationCounter = new AtomicLong();
   private final LongAdder hits = new LongAdder();
   private final LongAdder misses = new LongAdder();
 
   protected AbstractMetadataUpdateCache(int size) {
+    this(size, null);
+  }
+
+  protected AbstractMetadataUpdateCache(int size, @Nullable RemovalListener<K, V> listener) {
     this.capacity = size;
-    this.cache = size > 0 ? CacheBuilder.newBuilder().maximumSize(size).build() : null;
+    this.cache = size <= 0 ? null : listener == null
+        ? CacheBuilder.newBuilder().maximumSize(size).build()
+        : CacheBuilder.newBuilder().maximumSize(size).removalListener(listener).build();
   }
 
   public long getLastInvalidation() {
     return lastInvalidation.get();
+  }
+
+  /** Monotone metadata generation for caches that validate entries on every read. */
+  public long getInvalidationCounter() {
+    return invalidationCounter.get();
   }
 
   /** Lifetime count of lookups that returned a cached entry. */
@@ -85,6 +98,9 @@ public abstract class AbstractMetadataUpdateCache<K, V> implements MetadataUpdat
   }
 
   public void invalidate() {
+    // Publish the new generation before clearing either map. Never allow 64-bit wraparound.
+    invalidationCounter.updateAndGet(Math::incrementExact);
+    afterGenerationAdvanced();
     clearEntries();
     lastInvalidation.set(System.nanoTime());
   }
@@ -94,6 +110,10 @@ public abstract class AbstractMetadataUpdateCache<K, V> implements MetadataUpdat
     if (cache != null) {
       cache.invalidateAll();
     }
+  }
+
+  /** Optional invalidation-phase hook for a cache-specific concurrency test. */
+  protected void afterGenerationAdvanced() {
   }
 
   @Override

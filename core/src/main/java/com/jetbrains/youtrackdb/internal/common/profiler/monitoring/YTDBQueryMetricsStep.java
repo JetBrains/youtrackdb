@@ -8,8 +8,11 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MultiPlanM
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.step.sideeffect.YTDBGraphStep;
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
+import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
+import java.util.List;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Bytecode;
 import org.apache.tinkerpop.gremlin.process.traversal.Script;
@@ -27,6 +30,11 @@ import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 /// This step is injected at the end of every traversal by [YTDBQueryMetricsStrategy] when
 /// query monitoring is enabled on the transaction. It passes traversers through unchanged
 /// while recording timing information.
+///
+/// At first advance, the step selects the active transaction's captured process-wide listeners
+/// first, then its configured listeners. Without an active transaction, it reads the live registry
+/// once, uses the listeners visible on the Gremlin transaction object, and reports a null
+/// identifier. A later begin does not change the selection or identifier.
 ///
 /// Two timing modes are supported:
 ///
@@ -57,8 +65,12 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
   private final String querySummary;
   private final Ticker ticker;
   private final boolean isLightweight;
+  private List<QueryMetricsListener> globalListeners;
+  private List<QueryMetricsListener> transactionListeners;
+  private String trackingId;
+  private String explicitTrackingId;
+  private Long thresholdNanos;
   private boolean hasStarted = false;
-  private boolean closed = false;
   private long startMillis;
   private long nano;
   private long endNano;
@@ -89,6 +101,9 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
   /// plan is {@code null}, which is correct. For a multi-plan union the first child's plan is
   /// surfaced — enough for scan/index detectors that inspect step types.
   ///
+  /// MATCH boundaries report no plan until the execution copy has its current session and
+  /// parameters. Diagnostic accessors can still expose a template before opening.
+  ///
   /// Called from inside the listener callback [#close] fires, which is what pins WHICH plan object
   /// a re-iterated traversal reports. A boundary step re-armed after a close swaps its plan for a
   /// fresh copy, so its accessor returns a different object per pass; the boundary's contract is
@@ -99,7 +114,7 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
     var matchPlan =
         TraversalHelper.getFirstStepOfAssignableClass(YTDBMatchPlanStep.class, traversal);
     if (matchPlan.isPresent()) {
-      return matchPlan.get().getPlan();
+      return matchPlan.get().isExecutionPlanBound() ? matchPlan.get().getPlan() : null;
     }
     var multiPlan =
         TraversalHelper.getFirstStepOfAssignableClass(MultiPlanMatchStep.class, traversal);
@@ -107,6 +122,9 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
       // getFirstStepOfAssignableClass returns a raw Optional; pin the wildcard so getPlans()
       // keeps InternalExecutionPlan rather than erasing to Object.
       MultiPlanMatchStep<?, ?> multi = multiPlan.get();
+      if (!multi.isExecutionPlanBound()) {
+        return null;
+      }
       var plans = multi.getPlans();
       return plans.isEmpty() ? null : plans.getFirst();
     }
@@ -117,110 +135,165 @@ public class YTDBQueryMetricsStep<S> extends AbstractStep<S, S> implements AutoC
 
   @Override
   public boolean hasNext() {
-    queryHasStarted();
-    if (isLightweight) {
-      try {
-        return super.hasNext();
-      } finally {
-        endNano = ticker.approximateNanoTime();
-      }
-    } else {
-      final var now = System.nanoTime();
-      try {
-        return super.hasNext();
-      } finally {
-        nano += System.nanoTime() - now;
-      }
+    return bindOnFirstAdvance() ? hasNextTimed() : super.hasNext();
+  }
+
+  private boolean hasNextTimed() {
+    var start = isLightweight ? 0 : System.nanoTime();
+    try {
+      return super.hasNext();
+    } finally {
+      finishAdvance(start);
     }
   }
 
   @Override
   public Admin<S> next() {
-    queryHasStarted();
+    return bindOnFirstAdvance() ? nextTimed() : super.next();
+  }
+
+  private Admin<S> nextTimed() {
+    var start = isLightweight ? 0 : System.nanoTime();
+    try {
+      return super.next();
+    } finally {
+      finishAdvance(start);
+    }
+  }
+
+  private void finishAdvance(long start) {
     if (isLightweight) {
-      try {
-        return super.next();
-      } finally {
-        endNano = ticker.approximateNanoTime();
-      }
+      endNano = ticker.approximateNanoTime();
     } else {
-      final var now = System.nanoTime();
-      try {
-        return super.next();
-      } finally {
-        nano += System.nanoTime() - now;
-      }
+      nano += System.nanoTime() - start;
     }
   }
 
   @Override
   public void close() throws Exception {
-    // Guard against a second close: close() is not naturally idempotent, and a started
-    // traversal can be closed more than once (e.g. toList() closes it, then an enclosing
-    // try-with-resources closes it again). Set the flag before queryFinished(...) so that
-    // even if the listener throws (the body catches and logs), a later close is still a no-op.
-    if (!hasStarted || closed) {
+    final var boundLocal = transactionListeners;
+    if (boundLocal == null) {
       return;
     }
-    closed = true;
+    // Release the selection before callbacks so repeated or reentrant close does not deliver.
+    final var boundGlobal = globalListeners;
+    globalListeners = null;
+    transactionListeners = null;
 
+    final var started = startMillis;
     final var duration = isLightweight ? endNano - nano : nano;
-    try {
-      ytdbTx.getQueryMetricsListener().queryFinished(
-          new QueryDetails() {
-            private String cachedQuery;
+    final var observedTrackingId = trackingId;
+    final var observedExplicitId = explicitTrackingId;
+    final var observedThreshold = thresholdNanos;
+    var details = new QueryDetails() {
+      private String cachedQuery;
 
-            @Override
-            public String getQuery() {
-              if (cachedQuery == null) {
-                cachedQuery =
-                    GROOVY_TRANSLATOR.get().translate(traversal.getBytecode()).getScript();
-              }
-              return cachedQuery;
-            }
+      @Override
+      public String getQuery() {
+        if (cachedQuery == null) {
+          cachedQuery = GROOVY_TRANSLATOR.get().translate(traversal.getBytecode()).getScript();
+        }
+        return cachedQuery;
+      }
 
-            @Override
-            public String getQuerySummary() {
-              return querySummary;
-            }
+      @Override
+      public String getQuerySummary() {
+        return querySummary;
+      }
 
-            @Override
-            public String getTransactionTrackingId() {
-              return ytdbTx.getTrackingId();
-            }
+      @Override
+      public String getTransactionTrackingId() {
+        return observedTrackingId;
+      }
 
-            @Override
-            public ExecutionPlan getExecutionPlan() {
-              return capturedExecutionPlan();
-            }
-          },
-          startMillis,
-          duration);
-    } catch (Exception e) {
-      LogManager.instance().error(this,
-          "Error in QueryMetricsListener callback", e);
+      @Override
+      public String getExplicitTrackingId() {
+        return observedExplicitId;
+      }
+
+      @Override
+      public Long getSlowQueryThresholdOverrideNanos() {
+        return observedThreshold;
+      }
+
+      @Override
+      public ExecutionPlan getExecutionPlan() {
+        return capturedExecutionPlan();
+      }
+    };
+    notifyListeners(boundGlobal, details, started, duration);
+    notifyListeners(boundLocal, details, started, duration);
+  }
+
+  @SuppressWarnings("removal") // Do not contain ThreadDeath while the JVM can throw it.
+  private void notifyListeners(List<QueryMetricsListener> listeners, QueryDetails details,
+      long started, long duration) {
+    for (int i = 0; i < listeners.size(); i++) {
+      var listener = listeners.get(i);
+      try {
+        listener.queryFinished(details, started, duration);
+      } catch (Exception | LinkageError | AssertionError failure) {
+        try {
+          // A listener can put operation data in a throwable. Do not pass it to the logger.
+          LogManager.instance().error(this, "Query listener %s failed with %s", null,
+              listener.getClass().getName(), failure.getClass().getName());
+        } catch (VirtualMachineError | ThreadDeath fatal) {
+          throw fatal;
+        } catch (Throwable loggingFailure) {
+          // A failed diagnostic must not interrupt delivery to the remaining listeners.
+        }
+      }
     }
   }
 
   @Override
   public void reset() {
-    // Re-arm the base AbstractStep iterator first: super.reset() clears the exhausted state
-    // so this step can be iterated again. Only then clear the monitoring state, so a re-run
-    // starts fresh with new timing measurements and fires queryFinished exactly once.
+    // Reset the iterator and monitoring state. A replay selects again at first
+    // advance and delivers only when the new selection is not empty.
     super.reset();
+    this.globalListeners = null;
+    this.transactionListeners = null;
+    this.trackingId = null;
+    this.explicitTrackingId = null;
+    this.thresholdNanos = null;
     this.hasStarted = false;
-    this.closed = false;
     this.startMillis = 0;
     this.nano = 0;
     this.endNano = 0;
   }
 
-  private void queryHasStarted() {
-    if (hasStarted) {
-      return;
+  private boolean bindOnFirstAdvance() {
+    if (!hasStarted) {
+      ytdbTx.checkCommitOutcomeListenerAccess();
+      hasStarted = true;
+      var frontend = ytdbTx.activeFrontendForQuery();
+      var global = frontend == null ? GlobalMetricsListeners.snapshot()
+          : frontend.globalListenerSnapshot();
+      var settings = ytdbTx.monitoringSettings();
+      var local = settings.queryListeners();
+      if (!global.queryListeners().isEmpty() || !local.isEmpty()) {
+        globalListeners = global.queryListeners();
+        transactionListeners = local;
+        bindValues(frontend, settings);
+        startTiming();
+      }
     }
-    hasStarted = true;
+    return transactionListeners != null;
+  }
 
+  private void bindValues(@Nullable FrontendTransactionImpl frontend,
+      TransactionMonitoringSettings settings) {
+    if (frontend != null) {
+      explicitTrackingId = settings.getExplicitTrackingId();
+      trackingId =
+          explicitTrackingId != null ? explicitTrackingId : frontend.getFallbackTrackingId();
+    }
+    var threshold = settings.slowQueryThresholdOverride();
+    // Preserve a valid override even when its nanosecond value exceeds the range of a long.
+    thresholdNanos = threshold == null ? null : TimeUnit.NANOSECONDS.convert(threshold);
+  }
+
+  private void startTiming() {
     if (isLightweight) {
       this.startMillis = ticker.approximateCurrentTimeMillis();
       this.nano = ticker.approximateNanoTime();

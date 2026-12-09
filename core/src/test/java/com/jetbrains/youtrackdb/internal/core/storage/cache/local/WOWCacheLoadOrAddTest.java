@@ -11,14 +11,22 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.LogRecordCollector;
+import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
+import com.jetbrains.youtrackdb.internal.common.directmemory.DirectMemoryAllocator;
 import com.jetbrains.youtrackdb.internal.common.directmemory.DirectMemoryAllocator.Intention;
+import com.jetbrains.youtrackdb.internal.common.directmemory.PageFrame;
+import com.jetbrains.youtrackdb.internal.common.directmemory.PageFramePool;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
@@ -32,6 +40,9 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog
 import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
@@ -43,6 +54,7 @@ import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -51,6 +63,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -58,11 +71,13 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 import org.mockito.Mockito;
 
 /**
@@ -82,7 +97,379 @@ import org.mockito.Mockito;
  * branch is therefore deferred to the dedicated cache-coverage test track that introduces
  * the necessary seams.
  */
+// The fixture changes process-global file access flags.
+@Category(SequentialTest.class)
 public class WOWCacheLoadOrAddTest {
+
+  private enum EmptyFileOrigin {
+    NEW, LEFTOVER_WITH_SUPPLIED_ID, LEFTOVER_WITH_BOOKED_ID
+  }
+
+  @Test
+  public void emptyFileIsForcedOnceBeforeRegistrationAndNotOnCleanReopen() throws Exception {
+    assertEmptyFileCreationForce(EmptyFileOrigin.NEW, null);
+  }
+
+  @Test
+  public void failedEmptyFileForcePropagatesWithoutRegisteringFile() throws Exception {
+    assertEmptyFileCreationForce(EmptyFileOrigin.NEW,
+        new IOException("injected data file force failure"));
+  }
+
+  @Test
+  public void leftoverEmptyFileIsForcedOnceBeforeRegistrationWithSuppliedId() throws Exception {
+    assertEmptyFileCreationForce(EmptyFileOrigin.LEFTOVER_WITH_SUPPLIED_ID, null);
+  }
+
+  @Test
+  public void failedLeftoverEmptyFileForceLeavesRegistryUnchangedWithSuppliedId() throws Exception {
+    assertEmptyFileCreationForce(EmptyFileOrigin.LEFTOVER_WITH_SUPPLIED_ID,
+        new IOException("injected data file force failure"));
+  }
+
+  @Test
+  public void leftoverEmptyFileIsForcedOnceBeforeRegistrationByName() throws Exception {
+    assertEmptyFileCreationForce(EmptyFileOrigin.LEFTOVER_WITH_BOOKED_ID, null);
+  }
+
+  @Test
+  public void failedLeftoverEmptyFileForceLeavesRegistryUnchangedWhenAddingByName()
+      throws Exception {
+    assertEmptyFileCreationForce(EmptyFileOrigin.LEFTOVER_WITH_BOOKED_ID,
+        new IOException("injected data file force failure"));
+  }
+
+  @Test
+  public void leftoverEmptyFileRegistersWithoutForceWhenFsyncIsDisabled() throws Exception {
+    assertEmptyFileCreationForce(EmptyFileOrigin.LEFTOVER_WITH_SUPPLIED_ID, null, false);
+  }
+
+  @Test
+  public void adoptedEmptyFileIsForcedOnceAtNextDataFileSyncNotDuringAdoption() throws Exception {
+    assertEmptyFileAdoptionForce(true);
+  }
+
+  @Test
+  public void adoptedEmptyFileIsNotForcedWhenFsyncIsDisabled() throws Exception {
+    assertEmptyFileAdoptionForce(false);
+  }
+
+  private void assertEmptyFileAdoptionForce(boolean callFsync) throws Exception {
+    wowCache.close();
+    files = new ClosableLinkedContainer<>(1024);
+    wowCache = newCache(callFsync);
+    wowCache.loadRegisteredFiles();
+
+    int internalId = 123456;
+    wowCache.bookFileId(AUX, internalId, false);
+    var expectedPath = storagePath.resolve("ytdb-p28-collection-42-free-space-map_123456.fsm");
+    Files.createFile(expectedPath);
+    assertEquals(Integer.valueOf(-internalId), wowCache.registeredFileId(AUX));
+
+    var channel = mock(AsynchronousFileChannel.class);
+    try (var opens = mockStatic(AsynchronousFileChannel.class)) {
+      opens.when(() -> AsynchronousFileChannel.open(expectedPath,
+          Set.of(StandardOpenOption.READ, StandardOpenOption.WRITE), asyncFileExecutor))
+          .thenReturn(channel);
+
+      wowCache.loadFile(AUX);
+      assertEquals(Integer.valueOf(internalId), wowCache.registeredFileId(AUX));
+      verify(channel, times(0)).force(true);
+
+      wowCache.syncDataFiles();
+      verify(channel, times(callFsync ? 1 : 0)).force(true);
+
+      wowCache.close();
+      wowCache = null;
+    }
+    verify(channel, times(callFsync ? 1 : 0)).force(true);
+  }
+
+  private void assertEmptyFileCreationForce(EmptyFileOrigin origin, IOException forceFailure)
+      throws Exception {
+    assertEmptyFileCreationForce(origin, forceFailure, true);
+  }
+
+  private void assertEmptyFileCreationForce(
+      EmptyFileOrigin origin, IOException forceFailure, boolean callFsync) throws Exception {
+    wowCache.close();
+    files = new ClosableLinkedContainer<>(1024);
+    wowCache = newCache(callFsync);
+    wowCache.loadRegisteredFiles();
+
+    int internalId = 123456;
+    boolean addByName = origin == EmptyFileOrigin.LEFTOVER_WITH_BOOKED_ID;
+    if (addByName) {
+      // Booking lets the name-only add select a known path without publishing a positive entry.
+      wowCache.bookFileId(AUX, internalId, false);
+    }
+
+    var expectedPath = storagePath.resolve("ytdb-p28-collection-42-free-space-map_123456.fsm");
+    if (origin != EmptyFileOrigin.NEW) {
+      Files.createFile(expectedPath);
+    }
+
+    Integer previousId = addByName ? -internalId : null;
+    assertEquals(previousId, wowCache.registeredFileId(AUX));
+    var registry = storagePath.resolve("name_id_map_v3.cm");
+    var before = Files.readAllBytes(registry);
+    var channel = mock(AsynchronousFileChannel.class);
+    var dataPath = new AtomicReference<Path>();
+    doAnswer(invocation -> {
+      assertEquals(0L, Files.size(dataPath.get()));
+      assertArrayEquals(before, Files.readAllBytes(registry));
+      if (forceFailure != null) {
+        throw forceFailure;
+      }
+      return null;
+    }).when(channel).force(true);
+
+    try (var opens = mockStatic(AsynchronousFileChannel.class)) {
+      opens.when(() -> AsynchronousFileChannel.open(any(Path.class),
+          eq(Set.of(StandardOpenOption.READ, StandardOpenOption.WRITE)), eq(asyncFileExecutor)))
+          .thenAnswer(invocation -> {
+            dataPath.set(invocation.getArgument(0));
+            return channel;
+          });
+
+      if (forceFailure != null) {
+        var error = assertThrows(StorageException.class,
+            () -> addEmptyFile(addByName, internalId));
+        assertSame(forceFailure, error.getCause());
+        assertEquals(previousId, wowCache.registeredFileId(AUX));
+        assertArrayEquals(before, Files.readAllBytes(registry));
+        verify(channel).close();
+      } else {
+        addEmptyFile(addByName, internalId);
+        assertTrue(Files.size(registry) > before.length);
+        wowCache.close();
+        files = new ClosableLinkedContainer<>(1024);
+        wowCache = newCache(callFsync);
+        wowCache.loadRegisteredFiles();
+        assertEquals(Integer.valueOf(internalId), wowCache.registeredFileId(AUX));
+        wowCache.close();
+        wowCache = null;
+      }
+    }
+    assertEquals(expectedPath, dataPath.get());
+    verify(channel, times(callFsync ? 1 : 0)).force(true);
+  }
+
+  private void addEmptyFile(boolean addByName, int internalId) throws IOException {
+    if (addByName) {
+      wowCache.addFile(AUX);
+    } else {
+      wowCache.addFile(AUX, internalId);
+    }
+  }
+
+  /** Negative inventory is a detached snapshot, includes bookings, and never changes live files. */
+  @Test
+  public void deletionInventorySeparatesLiveFilesAndSurvivesReopen() throws Exception {
+    final long deleted = wowCache.addFile(AUX, 123456);
+    wowCache.deleteFile(deleted);
+    wowCache.bookFileId(OTHER, 123457, false);
+    final long live = wowCache.addFile("live.dat", 123458);
+    final var snapshot = wowCache.deletedFiles();
+    assertEquals(java.util.Set.of(AUX, OTHER), new java.util.HashSet<>(snapshot));
+    assertEquals(Map.of("live.dat", live), wowCache.files());
+    snapshot.clear();
+    assertEquals(2, wowCache.deletedFiles().size());
+    wowCache.close();
+    files = new ClosableLinkedContainer<>(1024);
+    wowCache = newCache();
+    wowCache.loadRegisteredFiles();
+    assertEquals(java.util.Set.of(AUX, OTHER),
+        new java.util.HashSet<>(wowCache.deletedFiles()));
+    assertEquals(Map.of("live.dat", live), wowCache.files());
+    assertThrows(StorageException.class, () -> wowCache.bookFileId(AUX, deleted, false));
+  }
+
+  /** All normal conflicts, including identical live and negative pairs, reject without mutation. */
+  @Test
+  public void suppliedBookingRejectsLiveAndNegativeConflicts() throws Exception {
+    final int supplied = 123456;
+    final String name = AUX;
+    assertNull(wowCache.registeredFileId(name));
+    final long booked = wowCache.bookFileId(name, supplied, false);
+    assertEquals(supplied, wowCache.internalFileId(booked));
+    assertEquals(Integer.valueOf(-supplied), wowCache.registeredFileId(name));
+    assertEquals(-1L, wowCache.fileIdByName(name));
+    assertThrows(StorageException.class, () -> wowCache.bookFileId(name, supplied, false));
+    for (boolean auxiliary : new boolean[] {false, true}) {
+      assertThrows(StorageException.class,
+          () -> wowCache.bookFileId(name, supplied + 1, auxiliary));
+      assertThrows(StorageException.class,
+          () -> wowCache.bookFileId(OTHER, booked, auxiliary));
+    }
+    assertNull(wowCache.registeredFileId(OTHER));
+    assertEquals(Integer.valueOf(-supplied), wowCache.registeredFileId(name));
+    // Only the explicit live-owner auxiliary permission may reuse this matching negative pair.
+    assertEquals(booked, wowCache.bookFileId(name, booked, true));
+    wowCache.addFile(name, booked);
+    assertEquals(Integer.valueOf(supplied), wowCache.registeredFileId(name));
+    for (boolean auxiliary : new boolean[] {false, true}) {
+      assertThrows(StorageException.class, () -> wowCache.bookFileId(name, booked, auxiliary));
+      assertThrows(StorageException.class,
+          () -> wowCache.bookFileId(name, supplied + 1, auxiliary));
+      assertThrows(StorageException.class,
+          () -> wowCache.bookFileId(OTHER, booked, auxiliary));
+    }
+    assertThrows(IllegalArgumentException.class, () -> wowCache.bookFileId("invalid", 0, false));
+    assertThrows(IllegalArgumentException.class, () -> wowCache.bookFileId("invalid", -1, false));
+    assertNull(wowCache.registeredFileId("invalid"));
+  }
+
+  /** A legacy NUL-name booking must report its conflict before any disk path is built. */
+  @Test
+  public void suppliedBookingRejectsLegacyNulNameBeforeProbingDisk() {
+    final String name = "bad" + (char) 0 + ".dat";
+    final long booked = wowCache.bookFileId(name);
+    final int internalId = wowCache.internalFileId(booked);
+    final var failure = assertThrows(StorageException.class,
+        () -> wowCache.bookFileId(name, booked, false));
+    assertEquals(new StorageException(storageName,
+        "Conflicting registration or backing file for " + name + " and id " + internalId)
+        .getMessage(), failure.getMessage());
+    assertEquals(Integer.valueOf(-internalId), wowCache.registeredFileId(name));
+  }
+
+  /** Wrong deletion entries stay visible and reject. Only a matching auxiliary may rebuild. */
+  @Test
+  public void suppliedBookingChecksDeletionEntriesWithoutReactivatingThem() throws Exception {
+    final long deleted = wowCache.addFile(AUX, 123456);
+    wowCache.deleteFile(deleted);
+    assertEquals(Integer.valueOf(-123456), wowCache.registeredFileId(AUX));
+    for (boolean auxiliary : new boolean[] {false, true}) {
+      assertThrows(StorageException.class, () -> wowCache.bookFileId(AUX, 123457, auxiliary));
+      assertThrows(StorageException.class, () -> wowCache.bookFileId(OTHER, deleted, auxiliary));
+    }
+    // Strict creation rejects even a matching deletion entry.
+    assertThrows(StorageException.class, () -> wowCache.bookFileId(AUX, deleted, false));
+    assertEquals(Integer.valueOf(-123456), wowCache.registeredFileId(AUX));
+    assertEquals(deleted, wowCache.bookFileId(AUX, deleted, true));
+    wowCache.addFile(AUX, deleted);
+    assertEquals(Integer.valueOf(123456), wowCache.registeredFileId(AUX));
+  }
+
+  /** A test double cannot silently replace a supplied id with random name-based allocation. */
+  @Test
+  public void unsupportedCacheBookingFailsExplicitly() {
+    final var cache = mock(com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.class,
+        Mockito.CALLS_REAL_METHODS);
+    assertThrows(UnsupportedOperationException.class, () -> cache.bookFileId("a", 1, false));
+    assertThrows(UnsupportedOperationException.class, () -> cache.registeredFileId("a"));
+    assertTrue(cache.deletedFiles().isEmpty());
+  }
+
+  /** Rejected booking never truncates an existing file or adopts an unregistered leftover. */
+  @Test
+  public void suppliedBookingPreservesBackingBytesAndRejectsLeftovers() throws Exception {
+    final int supplied = 123456;
+    final long live = wowCache.addFile(AUX, supplied);
+    final Path backing = storagePath.resolve(wowCache.nativeFileNameById(live));
+    final byte[] bytes = {1, 3, 5, 7};
+    Files.write(backing, bytes);
+    assertThrows(StorageException.class,
+        () -> wowCache.bookFileId(AUX, live, true));
+    assertArrayEquals(bytes, Files.readAllBytes(backing));
+    assertEquals(bytes.length, Files.size(backing));
+    final Path orphan = storagePath.resolve("ytdb-p28-collection-43-free-space-map_123457.fsm");
+    Files.write(orphan, bytes);
+    for (boolean auxiliary : new boolean[] {false, true}) {
+      assertThrows(StorageException.class,
+          () -> wowCache.bookFileId(OTHER, 123457, auxiliary));
+      assertArrayEquals(bytes, Files.readAllBytes(orphan));
+      assertEquals(bytes.length, Files.size(orphan));
+      assertNull(wowCache.registeredFileId(OTHER));
+    }
+  }
+
+  /** Reopen the appended registry without close, then rebuild the auxiliary, not a disk alias. */
+  @Test
+  public void deletionRecordSurvivesRegistryReopenWithoutCleanClose() throws Exception {
+    final String logical = AUX;
+    final long fileId = wowCache.addFile(logical, 123456);
+    final String physical = wowCache.nativeFileNameById(fileId);
+    wowCache.deleteFile(fileId);
+    final var reader = WOWCache.class.getDeclaredMethod("readNextNameIdEntryV3", FileChannel.class);
+    reader.setAccessible(true);
+    try (var channel = FileChannel.open(storagePath.resolve("name_id_map_v3.cm"))) {
+      NameFileIdEntry last = null;
+      NameFileIdEntry entry;
+      while ((entry = (NameFileIdEntry) reader.invoke(wowCache, channel)) != null) {
+        last = entry;
+      }
+      assertNotNull(last);
+      assertEquals(logical, last.getName());
+      assertEquals(physical, last.getFileSystemName());
+      assertEquals(-123456, last.getFileId());
+    }
+    // Use empty maps in a fresh cache. No close or registry compaction occurs first.
+    final WOWCache abandoned = wowCache;
+    files = new ClosableLinkedContainer<>(1024);
+    wowCache = newCache();
+    try {
+      wowCache.loadRegisteredFiles();
+    } finally {
+      // Release the old cache only after the crash-style registry replay.
+      abandoned.close();
+    }
+    assertNull(wowCache.fileNameById(fileId));
+    assertEquals(Integer.valueOf(-123456), wowCache.registeredFileId(logical));
+    assertNull(wowCache.registeredFileId(physical));
+    assertEquals(fileId, wowCache.bookFileId(logical, fileId, true));
+    wowCache.addFile(logical, fileId);
+    assertEquals(Integer.valueOf(123456), wowCache.registeredFileId(logical));
+    assertTrue(Files.exists(storagePath.resolve(physical)));
+  }
+
+  /** A matching tombstone cannot authorize reconstruction over leftover backing bytes. */
+  @Test
+  public void reconstructionRejectsMatchingDeletionWithLeftover() throws Exception {
+    final long deleted = wowCache.addFile(AUX, 123456);
+    final Path backing = storagePath.resolve(wowCache.nativeFileNameById(deleted));
+    wowCache.deleteFile(deleted);
+    final byte[] bytes = {9, 8, 7};
+    Files.write(backing, bytes);
+    assertThrows(StorageException.class, () -> wowCache.bookFileId(AUX, deleted, true));
+    assertEquals(Integer.valueOf(-123456), wowCache.registeredFileId(AUX));
+    assertArrayEquals(bytes, Files.readAllBytes(backing));
+    assertEquals(bytes.length, Files.size(backing));
+  }
+
+  /** Only strict layout 30 rebuildable roles authorize reconstruction, never primary data. */
+  @Test
+  public void reconstructionPermissionRequiresRebuildableLogicalRole() {
+    for (var role : PageFileRole.values()) {
+      final var identity = new PageFileIdentity(role, 99);
+      final String logical = PageFileNames.layout28(identity);
+      final boolean rebuildable = switch (role) {
+        case FREE_SPACE_MAP, DIRTY_PAGE_BIT_SET, CONFIG_FREE_SPACE_MAP,
+            CONFIG_DIRTY_PAGE_BIT_SET, HISTOGRAM -> true;
+        default -> false;
+      };
+      if (rebuildable) {
+        final long booked = wowCache.bookFileId(logical, identity.internalId(), true);
+        assertEquals(identity.internalId(), wowCache.internalFileId(booked));
+        assertEquals(booked, wowCache.bookFileId(logical, booked, true));
+      } else {
+        final var failure = assertThrows(StorageException.class,
+            () -> wowCache.bookFileId(logical, identity.internalId(), true));
+        assertTrue(failure.getMessage().contains("rebuildable role"));
+        assertNull(wowCache.registeredFileId(logical));
+      }
+    }
+    for (String invalid : new String[] {"legacy.fsm",
+        "ytdb-p28-collection-099-free-space-map.fsm",
+        "ytdb-p28-collection-99-free-space-map_1830586723.fsm"}) {
+      assertThrows(StorageException.class, () -> wowCache.bookFileId(invalid, 123456, true));
+      assertNull(wowCache.registeredFileId(invalid));
+    }
+  }
+
+  private static final String AUX = "ytdb-p28-collection-42-free-space-map.fsm";
+  private static final String OTHER = "ytdb-p28-collection-43-free-space-map.fsm";
 
   private static final int PAGE_SIZE = DurablePage.NEXT_FREE_POSITION + 8;
   private static final long PAGES_FLUSH_INTERVAL = 10L;
@@ -90,6 +477,8 @@ public class WOWCacheLoadOrAddTest {
   private static final long EXCLUSIVE_WRITE_CACHE_MAX_SIZE = 100L;
   private static final String FILE_NAME = "wowCacheLoadOrAdd.tst";
 
+  private static boolean previousExclusiveFileAccess;
+  private static boolean previousFileLock;
   private static Path storagePath;
   private static String storageName;
   private static final ByteBufferPool bufferPool = new ByteBufferPool(PAGE_SIZE);
@@ -104,6 +493,9 @@ public class WOWCacheLoadOrAddTest {
 
   @BeforeClass
   public static void beforeClass() {
+    previousExclusiveFileAccess =
+        GlobalConfiguration.STORAGE_EXCLUSIVE_FILE_ACCESS.getValueAsBoolean();
+    previousFileLock = GlobalConfiguration.FILE_LOCK.getValueAsBoolean();
     GlobalConfiguration.STORAGE_EXCLUSIVE_FILE_ACCESS.setValue(false);
     GlobalConfiguration.FILE_LOCK.setValue(false);
     var buildDirectory = System.getProperty("buildDirectory", ".");
@@ -113,7 +505,12 @@ public class WOWCacheLoadOrAddTest {
 
   @AfterClass
   public static void afterClass() {
-    bufferPool.clear();
+    try {
+      bufferPool.clear();
+    } finally {
+      GlobalConfiguration.STORAGE_EXCLUSIVE_FILE_ACCESS.setValue(previousExclusiveFileAccess);
+      GlobalConfiguration.FILE_LOCK.setValue(previousFileLock);
+    }
   }
 
   @Before
@@ -145,27 +542,34 @@ public class WOWCacheLoadOrAddTest {
             true,
             10);
     asyncFileExecutor = Executors.newCachedThreadPool();
-    wowCache =
-        new WOWCache(
-            PAGE_SIZE,
-            false,
-            bufferPool,
-            writeAheadLog,
-            new DoubleWriteLogNoOP(),
-            PAGES_FLUSH_INTERVAL,
-            SHUTDOWN_TIMEOUT,
-            EXCLUSIVE_WRITE_CACHE_MAX_SIZE,
-            storagePath,
-            storageName,
-            files,
-            1,
-            ContextConfiguration.DOUBLE_WRITE_LOG_DEFAULT_NAME,
-            ChecksumMode.StoreAndVerify,
-            null,
-            null,
-            false,
-            asyncFileExecutor);
+    wowCache = newCache();
     wowCache.loadRegisteredFiles();
+  }
+
+  private WOWCache newCache() {
+    return newCache(false);
+  }
+
+  private WOWCache newCache(boolean callFsync) {
+    return new WOWCache(
+        PAGE_SIZE,
+        false,
+        bufferPool,
+        writeAheadLog,
+        new DoubleWriteLogNoOP(),
+        PAGES_FLUSH_INTERVAL,
+        SHUTDOWN_TIMEOUT,
+        EXCLUSIVE_WRITE_CACHE_MAX_SIZE,
+        storagePath,
+        storageName,
+        files,
+        1,
+        ContextConfiguration.DOUBLE_WRITE_LOG_DEFAULT_NAME,
+        ChecksumMode.StoreAndVerify,
+        null,
+        null,
+        callFsync,
+        asyncFileExecutor);
   }
 
   @After
@@ -213,7 +617,7 @@ public class WOWCacheLoadOrAddTest {
   private void overwritePage(long fileId, byte[] contents) throws IOException {
     var diskPath = storagePath.resolve(wowCache.nativeFileNameById(fileId));
     try (var channel = FileChannel.open(diskPath, StandardOpenOption.WRITE)) {
-      channel.write(ByteBuffer.wrap(contents), File.HEADER_SIZE);
+      channel.write(ByteBuffer.wrap(contents), 0);
     }
   }
 
@@ -268,9 +672,8 @@ public class WOWCacheLoadOrAddTest {
       var stamped = wowCache.loadOrAdd(fileId, 0, true);
       stamped.decrementReadersReferrer();
       var bytes = Files.readAllBytes(storagePath.resolve(wowCache.nativeFileNameById(fileId)));
-      bytes[File.HEADER_SIZE + DurablePage.NEXT_FREE_POSITION] ^= 1;
-      overwritePage(fileId, java.util.Arrays.copyOfRange(bytes,
-          File.HEADER_SIZE, File.HEADER_SIZE + PAGE_SIZE));
+      bytes[DurablePage.NEXT_FREE_POSITION] ^= 1;
+      overwritePage(fileId, java.util.Arrays.copyOf(bytes, PAGE_SIZE));
       var checksumRebuilt = wowCache.loadOrAdd(fileId, 0, true);
       try {
         assertEquals(new LogSequenceNumber(-1, -1),
@@ -299,13 +702,12 @@ public class WOWCacheLoadOrAddTest {
       try {
         var actual = new byte[PAGE_SIZE];
         page.getBuffer().duplicate().clear().get(actual);
-        assertArrayEquals(java.util.Arrays.copyOfRange(original,
-            File.HEADER_SIZE, File.HEADER_SIZE + PAGE_SIZE), actual);
+        assertArrayEquals(java.util.Arrays.copyOf(original, PAGE_SIZE), actual);
       } finally {
         page.decrementReadersReferrer();
       }
       try (var channel = FileChannel.open(diskPath, StandardOpenOption.WRITE)) {
-        channel.write(ByteBuffer.wrap(new byte[PAGE_SIZE]), File.HEADER_SIZE + PAGE_SIZE);
+        channel.write(ByteBuffer.wrap(new byte[PAGE_SIZE]), PAGE_SIZE);
       }
       assertThrows(StorageException.class, () -> wowCache.loadOrAdd(fileId, 1, true));
     } finally {
@@ -322,8 +724,7 @@ public class WOWCacheLoadOrAddTest {
     wowCache.loadOrAdd(fileId, 0, false).decrementReadersReferrer();
     wowCache.flush(fileId);
     var diskBytes = Files.readAllBytes(storagePath.resolve(wowCache.nativeFileNameById(fileId)));
-    var valid = java.util.Arrays.copyOfRange(diskBytes,
-        File.HEADER_SIZE, File.HEADER_SIZE + PAGE_SIZE);
+    var valid = java.util.Arrays.copyOf(diskBytes, PAGE_SIZE);
     var doubleWriteLog = mock(DoubleWriteLog.class);
     var field = WOWCache.class.getDeclaredField("doubleWriteLog");
     field.setAccessible(true);
@@ -491,6 +892,192 @@ public class WOWCacheLoadOrAddTest {
         "extend branch must advance AsyncFile.size by one page",
         1L,
         wowCache.getFilledUpTo(fileId));
+  }
+
+  /** The extend site must publish a fully zeroed page with an unset header LSN. */
+  @Test
+  public void extendPublishesCoordinatesOnlyAfterContentIsComplete() throws Exception {
+    long fileId = wowCache.addFile(FILE_NAME);
+    try (var publication = new PublicationFixture(fileId,
+        Intention.ADD_NEW_PAGE_IN_DISK_CACHE, emptyPage())) {
+      publication.check(wowCache.loadOrAdd(fileId, 0, false));
+    }
+  }
+
+  /** Disk bytes, including the header and payload, must be complete before publication. */
+  @Test
+  public void plainDiskPublishesCoordinatesOnlyAfterContentIsComplete() throws Exception {
+    var image = preparePublicationImage(false);
+    try (var publication = new PublicationFixture(image.fileId(),
+        Intention.LOAD_PAGE_FROM_DISK, image.complete())) {
+      publication.check(wowCache.loadOrAdd(image.fileId(), 0, true));
+    }
+  }
+
+  /** An encrypted disk image must be decrypted, not merely read, before publication. */
+  @Test
+  public void encryptedDiskPublishesCoordinatesOnlyAfterContentIsComplete() throws Exception {
+    var image = preparePublicationImage(true);
+    assertFalse("encrypted bytes must differ from the expected plaintext",
+        java.util.Arrays.equals(image.disk(), image.complete()));
+    try (var publication = new PublicationFixture(image.fileId(),
+        Intention.LOAD_PAGE_FROM_DISK, image.complete())) {
+      publication.check(wowCache.loadOrAdd(image.fileId(), 0, true));
+    }
+  }
+
+  /** A corrupt disk page must be replaced with the complete DWL copy before publication. */
+  @Test
+  public void repairedDiskPublishesCoordinatesOnlyAfterContentIsComplete() throws Exception {
+    checkRepairPublication(false);
+  }
+
+  /** An encrypted DWL copy must also be decrypted before the repaired frame is published. */
+  @Test
+  public void encryptedRepairPublishesCoordinatesOnlyAfterContentIsComplete() throws Exception {
+    checkRepairPublication(true);
+  }
+
+  private void checkRepairPublication(boolean encrypted) throws Exception {
+    var image = preparePublicationImage(encrypted);
+    overwritePage(image.fileId(), new byte[PAGE_SIZE]);
+    var doubleWriteLog = mock(DoubleWriteLog.class);
+    setCacheField("doubleWriteLog", doubleWriteLog);
+    when(doubleWriteLog.loadPage(eq(wowCache.internalFileId(image.fileId())), eq(0), any()))
+        .thenAnswer(invocation -> {
+          var pointer = bufferPool.acquireDirect(false, Intention.LOAD_PAGE_FROM_DISK);
+          pointer.getNativeByteBuffer().put(image.disk()).clear();
+          return pointer;
+        });
+    try (var publication = new PublicationFixture(image.fileId(),
+        Intention.LOAD_PAGE_FROM_DISK, image.complete())) {
+      publication.check(wowCache.loadOrAdd(image.fileId(), 0, true));
+      Mockito.verify(doubleWriteLog).loadPage(
+          eq(wowCache.internalFileId(image.fileId())), eq(0), any());
+    }
+  }
+
+  /** Replay must finish both the zero fill and the unset LSN before publishing a rebuild. */
+  @Test
+  public void rebuiltDiskPublishesCoordinatesOnlyAfterContentIsComplete() throws Exception {
+    var image = preparePublicationImage(false);
+    var damaged = image.disk().clone();
+    damaged[0] ^= 1;
+    overwritePage(image.fileId(), damaged);
+    declare(wowCache.internalFileId(image.fileId()), 0, new LogSequenceNumber(8, 20));
+    try (var publication = new PublicationFixture(image.fileId(),
+        Intention.LOAD_PAGE_FROM_DISK, emptyPage())) {
+      publication.check(wowCache.loadOrAdd(image.fileId(), 0, true));
+    } finally {
+      wowCache.setRecoveryPageContext(null);
+    }
+  }
+
+  private static byte[] emptyPage() {
+    var buffer = ByteBuffer.allocate(PAGE_SIZE).order(ByteOrder.nativeOrder());
+    DurablePage.setLogSequenceNumberForPage(buffer, new LogSequenceNumber(-1, -1));
+    return buffer.array();
+  }
+
+  private void setCacheField(String name, Object value) throws ReflectiveOperationException {
+    var field = WOWCache.class.getDeclaredField(name);
+    field.setAccessible(true);
+    field.set(wowCache, value);
+  }
+
+  private record PublicationImage(long fileId, byte[] disk, byte[] complete) {
+  }
+
+  private PublicationImage preparePublicationImage(boolean encrypted) throws Exception {
+    if (encrypted) {
+      // Configure the real cache encryption before creating the image. No loader seam is used.
+      setCacheField("aesKey", new byte[16]);
+      setCacheField("iv", new byte[16]);
+    }
+    long fileId = wowCache.addFile(FILE_NAME);
+    var pointer = wowCache.loadOrAdd(fileId, 0, false);
+    byte[] complete = new byte[PAGE_SIZE];
+    try {
+      var buffer = pointer.getBuffer();
+      DurablePage.setLogSequenceNumberForPage(buffer, new LogSequenceNumber(7, 19));
+      for (int i = DurablePage.NEXT_FREE_POSITION; i < PAGE_SIZE; i++) {
+        buffer.put(i, (byte) (i * 3 + 1));
+      }
+      buffer.duplicate().clear().get(complete);
+      wowCache.updateDirtyPagesTable(pointer, new LogSequenceNumber(7, 19));
+      wowCache.store(fileId, 0, pointer);
+    } finally {
+      pointer.decrementReadersReferrer();
+    }
+    wowCache.flush(fileId);
+    byte[] disk = java.util.Arrays.copyOf(
+        Files.readAllBytes(storagePath.resolve(wowCache.nativeFileNameById(fileId))), PAGE_SIZE);
+    // Encryption leaves the magic/update counter intact but encrypts the checksum and payload.
+    // Compute the plaintext checksum independently and retain the actual disk magic header.
+    System.arraycopy(disk, 0, complete, 0, WOWCache.CHECKSUM_OFFSET);
+    var crc = new java.util.zip.CRC32();
+    int dataOffset = WOWCache.CHECKSUM_OFFSET + Integer.BYTES;
+    crc.update(complete, dataOffset, PAGE_SIZE - dataOffset);
+    ByteBuffer.wrap(complete).order(ByteOrder.nativeOrder())
+        .putInt(WOWCache.CHECKSUM_OFFSET, (int) crc.getValue());
+    wowCache.setChecksumMode(ChecksumMode.StoreAndThrow);
+    return new PublicationImage(fileId, disk, complete);
+  }
+
+  /**
+   * Observes both production construction sites at the publication boundary. Assertions run
+   * inline before the real publication so no later fill can conceal premature visibility.
+   */
+  private final class PublicationFixture implements AutoCloseable {
+
+    private final DirectMemoryAllocator allocator = new DirectMemoryAllocator();
+    private final PageFramePool pool = new PageFramePool(PAGE_SIZE, allocator, 1);
+    private final PageFrame frame =
+        Mockito.spy(pool.acquire(true, Intention.TEST));
+    private final Object originalPool;
+    private final long fileId;
+
+    private PublicationFixture(long fileId, Intention intention, byte[] expected)
+        throws Exception {
+      this.fileId = fileId;
+      var poolField = WOWCache.class.getDeclaredField("pageFramePool");
+      poolField.setAccessible(true);
+      originalPool = poolField.get(wowCache);
+      var suppliedPool = Mockito.spy(pool);
+      Mockito.doReturn(frame).when(suppliedPool).acquire(true, intention);
+      Mockito.doAnswer(invocation -> {
+        var actual = new byte[PAGE_SIZE];
+        frame.getBuffer().duplicate().clear().get(actual);
+        assertArrayEquals("content must be complete at coordinate publication", expected, actual);
+        invocation.callRealMethod();
+        long stamp = frame.tryOptimisticRead();
+        assertTrue("publication must release the exclusive lock", stamp != 0);
+        assertEquals(fileId, frame.getFileId());
+        assertEquals(0, frame.getPageIndex());
+        assertTrue(frame.validate(stamp));
+        return null;
+      }).when(frame).publishPageCoordinates(fileId, 0);
+      poolField.set(wowCache, suppliedPool);
+    }
+
+    private void check(CachePointer pointer) {
+      try {
+        assertNotNull(pointer);
+        Mockito.verify(frame).publishPageCoordinates(fileId, 0);
+      } finally {
+        if (pointer != null) {
+          pointer.decrementReadersReferrer();
+        }
+      }
+    }
+
+    @Override
+    public void close() throws Exception {
+      setCacheField("pageFramePool", originalPool);
+      // clear also frees an acquired frame when a publication assertion interrupts construction.
+      pool.clear();
+      allocator.checkMemoryLeaks();
+    }
   }
 
   /**
@@ -1111,9 +1698,7 @@ public class WOWCacheLoadOrAddTest {
    * same offset would not change the file size, so a size-only check would silently
    * pass even if the page contents were trampled.
    *
-   * <p>The disk-write count is also tracked via {@link Files#size(Path)} on the
-   * underlying file, subtracting {@link File#HEADER_SIZE} per
-   * {@link AsyncFile#getUnderlyingFileSize()}.
+   * <p>Track the physical length with {@link Files#size(Path)}.
    */
   @Test
   public void writeValidPageInFileIsIdempotentAcrossRepeatedDirectInvocations()
@@ -1160,9 +1745,8 @@ public class WOWCacheLoadOrAddTest {
     }
     wowCache.flush(fileId);
 
-    // Baseline: after the marker write + flush, the underlying file size is exactly one
-    // page (HEADER_SIZE + pageSize on disk) and the byte content reflects the marker.
-    final long sizeAfterDrain = Files.size(diskPath) - File.HEADER_SIZE;
+    // After the marker write and flush, the file is one page long.
+    final long sizeAfterDrain = Files.size(diskPath);
     assertEquals(
         "after the marker-bytes flush, the underlying file size must be one page",
         (long) PAGE_SIZE,
@@ -1178,7 +1762,7 @@ public class WOWCacheLoadOrAddTest {
     // assertion alone would not, because a positional write to the same offset leaves
     // the file size unchanged.
     wowCache.writeValidPageInFile(intId, 0);
-    final long sizeAfterFirstDirect = Files.size(diskPath) - File.HEADER_SIZE;
+    final long sizeAfterFirstDirect = Files.size(diskPath);
     assertEquals(
         "first direct writeValidPageInFile call must short-circuit (no new disk write)",
         sizeAfterDrain,
@@ -1192,7 +1776,7 @@ public class WOWCacheLoadOrAddTest {
     // Second direct call: same short-circuit guard fires again; the file size and byte
     // content remain identical to the baseline.
     wowCache.writeValidPageInFile(intId, 0);
-    final long sizeAfterSecondDirect = Files.size(diskPath) - File.HEADER_SIZE;
+    final long sizeAfterSecondDirect = Files.size(diskPath);
     assertEquals(
         "second direct writeValidPageInFile call must short-circuit (no new disk write)",
         sizeAfterDrain,
@@ -1252,7 +1836,7 @@ public class WOWCacheLoadOrAddTest {
     final var diskPath = storagePath.resolve(nativeName);
 
     // Baseline: file size must reflect six pages worth of data.
-    final long sizeAfterDrain = Files.size(diskPath) - File.HEADER_SIZE;
+    final long sizeAfterDrain = Files.size(diskPath);
     assertEquals(
         "after the gap-fill executor tasks drain, the underlying file size must be six pages",
         6L * PAGE_SIZE,
@@ -1264,7 +1848,7 @@ public class WOWCacheLoadOrAddTest {
     // both the file size and the on-disk bytes unchanged.
     for (int p = 0; p <= 5; p++) {
       wowCache.writeValidPageInFile(intId, p);
-      final long sizeAfter = Files.size(diskPath) - File.HEADER_SIZE;
+      final long sizeAfter = Files.size(diskPath);
       assertEquals(
           "direct writeValidPageInFile call on gap page " + p + " must short-circuit"
               + " (no new disk write)",
@@ -1285,8 +1869,7 @@ public class WOWCacheLoadOrAddTest {
    * <p><b>Scenario.</b> {@code loadOrAdd}'s extend and gap-fill branches submit an
    * {@link EnsurePageIsValidInFileTask} to the commit executor and return without waiting for
    * it, so the stamp write is asynchronous with respect to the allocation. If the file is
-   * removed in the interval — {@code deleteFile}, or {@code replaceFileId}, which unregisters
-   * both ids from {@code files} while it rebinds them, or a backup restore — the queued task
+   * deleted in the interval by {@code deleteFile}, the queued task
    * runs against a fileId that {@code files.acquire} no longer resolves and returns
    * {@code null} for. This test drives that state deterministically: allocate and flush page 0
    * (so the file genuinely exists on disk), delete the file, then invoke
@@ -1298,8 +1881,7 @@ public class WOWCacheLoadOrAddTest {
    * The fix logs at WARN and returns.
    *
    * <p><b>Assertions.</b> The call must not throw, and it must not resurrect the deleted file
-   * on disk — a stamp write here would recreate a file the storage believes is gone (or, on the
-   * {@code replaceFileId} path, write into a fileId that now belongs to another component).
+   * on disk — a stamp write here would recreate a file the storage believes is gone.
    */
   @Test
   public void writeValidPageInFileSkipsStampWhenFileWasAlreadyRemoved() throws IOException {

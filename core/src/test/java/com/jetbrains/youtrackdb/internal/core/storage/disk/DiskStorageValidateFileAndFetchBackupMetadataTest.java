@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.disk;
 
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -13,6 +14,102 @@ import org.junit.Test;
 
 public class DiskStorageValidateFileAndFetchBackupMetadataTest {
 
+  /** Literal v6 offsets preserve all shared fields, optional pairs and both hash boundaries. */
+  @Test
+  public void versionSixContinuityAndEveryByteAreValidated() throws Exception {
+    var id = UUID.randomUUID();
+    var name = BackupUnitFiles.unitFileName(id, "db", 1);
+    var sharedUnit = backupUnitWithHeader(id, 1, 5,
+        BackupUnitFiles.supportedFeatureFormat(), BackupUnitFiles.supportedLayoutVersion(),
+        BackupUnitFiles.COMPLETED_CREATION_EVIDENCE, true);
+    var shared = java.util.Arrays.copyOfRange(sharedUnit, sharedUnit.length - 74,
+        sharedUnit.length);
+    var pair = new DiskStorage.BackupContinuity(new UUID(0x123456789abcdefL, 0x23456789abcdef1L),
+        new UUID(0x3456789abcdef12L, 0x456789abcdef123L));
+    for (var length : new int[] {390, 391, 511, 512, 65539}) {
+      for (var continuity : new DiskStorage.BackupContinuity[] {null, pair}) {
+        var unit = BackupUnitFiles.version6Bytes(new byte[length], shared,
+            DiskStorage.BARRIER_PRESENT, continuity);
+        var tail = unit.length - 122;
+        Assert.assertTrue(tail % 512 <= 390);
+        Assert.assertEquals(6, java.nio.ByteBuffer.wrap(unit).getShort(unit.length - 74));
+        Assert.assertEquals(continuity == null ? 0 : 0x434F4E54,
+            java.nio.ByteBuffer.wrap(unit).getInt(tail + 12));
+        if (continuity != null) {
+          Assert.assertEquals(pair.trackerId().getMostSignificantBits(),
+              java.nio.ByteBuffer.wrap(unit).getLong(tail + 16));
+        }
+        for (int chunk : new int[] {1, 13, 65536}) {
+          var copy = new ByteArrayOutputStream();
+          var input = new ByteArrayInputStream(unit) {
+            private boolean zero;
+
+            @Override
+            public synchronized int read(byte[] bytes, int offset, int count) {
+              zero = !zero;
+              return zero ? 0 : super.read(bytes, offset, Math.min(chunk, count));
+            }
+          };
+          var result = DiskStorage.inspectBackupUnit(name, "db", id, input, copy);
+          Assert.assertArrayEquals(unit, copy.toByteArray());
+          Assert.assertEquals(continuity, result.metadata().continuity());
+          Assert.assertEquals(id, result.metadata().databaseId());
+          Assert.assertEquals(1, result.metadata().sequenceNumber());
+          Assert.assertEquals(42, result.metadata().lastTxId());
+          Assert.assertEquals(DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29),
+              result.metadata().semanticIdentity());
+        }
+      }
+    }
+    var sound = BackupUnitFiles.version6Bytes(new byte[103], shared,
+        DiskStorage.BARRIER_PRESENT, pair);
+    var tail = sound.length - 122;
+    // UUIDs, marker, barrier and checksum must not escape either integrity check.
+    for (int offset = 0; offset < 48; offset++) {
+      for (boolean repairMetadata : new boolean[] {true, false}) {
+        var damaged = sound.clone();
+        damaged[tail + offset] ^= 1;
+        BackupUnitFiles.repairVersion6Hashes(damaged, repairMetadata, !repairMetadata);
+        var copied = new ByteArrayOutputStream();
+        var result = DiskStorage.inspectBackupUnit(name, "db", id,
+            new ByteArrayInputStream(damaged), copied);
+        Assert.assertArrayEquals(damaged, copied.toByteArray());
+        // Repairing the checksum erases a mutation to the checksum itself.
+        if (repairMetadata && offset < 8) {
+          Assert.assertNotNull(result.metadata());
+        } else {
+          Assert.assertNull("offset " + offset, result.metadata());
+          Assert.assertEquals(repairMetadata, result.contentCheckFailed());
+        }
+      }
+    }
+    for (int marker : new int[] {0, 0x434F4E54, 1, -1}) {
+      var unit = sound.clone();
+      java.nio.ByteBuffer.wrap(unit).putInt(tail + 12, marker);
+      BackupUnitFiles.repairVersion6Hashes(unit, true, true);
+      var result = DiskStorage.inspectBackupUnit(name, "db", id,
+          new ByteArrayInputStream(unit), null);
+      if (marker == 0 || marker == 0x434F4E54) {
+        Assert.assertEquals(marker == 0 ? null : pair, result.metadata().continuity());
+      } else {
+        Assert.assertEquals(DiskStorage.BackupUnitClassification.UNCLASSIFIABLE,
+            result.classification());
+        Assert.assertTrue(result.detail().contains("marker"));
+        unit[0] ^= 1;
+        result = DiskStorage.inspectBackupUnit(name, "db", id,
+            new ByteArrayInputStream(unit), null);
+        Assert.assertTrue(result.contentCheckFailed());
+        Assert.assertEquals(DiskStorage.BackupUnitClassification.UNCLASSIFIABLE,
+            result.classification());
+      }
+    }
+    for (int size : new int[] {0, 73, 74, 85, 86, 121}) {
+      var shortUnit = java.util.Arrays.copyOfRange(sound, sound.length - size, sound.length);
+      Assert.assertNull(DiskStorage.inspectBackupUnit(name, "db", id,
+          new ByteArrayInputStream(shortUnit), null).metadata());
+    }
+  }
+
   @Test
   public void testValidateFileAndFetchBackupMetadata() throws IOException {
     final var uuid = UUID.randomUUID();
@@ -23,7 +120,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
 
     final var backupMetadata = new DiskStorage.BackupMetadata(backupFormatVersion, uuid,
         sequenceNumber, startLsn, endLsn, 42L,
-        DiskStorage.supportedBackupSemanticIdentity());
+        DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29), null, 0);
 
     try (var outputStream = new ByteArrayOutputStream();
         var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(DiskStorage.XX_HASH_SEED);
@@ -71,7 +168,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
 
     final var backupMetadata = new DiskStorage.BackupMetadata(backupFormatVersion, uuid,
         sequenceNumber, startLsn, endLsn, 42L,
-        DiskStorage.supportedBackupSemanticIdentity());
+        DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29), null, 0);
 
     try (var outputStream = new ByteArrayOutputStream();
         var xxHash64 = XXHashFactory.fastestInstance()
@@ -509,7 +606,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
 
     final var backupMetadata = new DiskStorage.BackupMetadata(backupFormatVersion, uuid,
         sequenceNumber, startLsn, endLsn, 42L,
-        DiskStorage.supportedBackupSemanticIdentity());
+        DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29), null, 0);
 
     try (var outputStream = new ByteArrayOutputStream();
         var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(DiskStorage.XX_HASH_SEED);
@@ -558,7 +655,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     // When startLsn is (-1, -1), the returned metadata should have null startLsn
     final var backupMetadata = new DiskStorage.BackupMetadata(backupFormatVersion, uuid,
         sequenceNumber, null, endLsn, 42L,
-        DiskStorage.supportedBackupSemanticIdentity());
+        DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29), null, 0);
 
     try (var outputStream = new ByteArrayOutputStream();
         var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(DiskStorage.XX_HASH_SEED);
@@ -607,7 +704,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
 
     final var backupMetadata = new DiskStorage.BackupMetadata(backupFormatVersion, uuid,
         sequenceNumber, startLsn, endLsn, 42L,
-        DiskStorage.supportedBackupSemanticIdentity());
+        DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29), null, 0);
 
     try (var outputStream = new ByteArrayOutputStream();
         var xxHash64 = XXHashFactory.fastestInstance()
@@ -756,7 +853,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     // The result should still be returned (with warning logged) using the filename UUID
     final var backupMetadata = new DiskStorage.BackupMetadata(backupFormatVersion, fileNameUuid,
         sequenceNumber, startLsn, endLsn, 42L,
-        DiskStorage.supportedBackupSemanticIdentity());
+        DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29), null, 0);
 
     try (var outputStream = new ByteArrayOutputStream();
         var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(DiskStorage.XX_HASH_SEED);
@@ -851,7 +948,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     // When only segment is -1, startLsn should be null
     final var backupMetadata = new DiskStorage.BackupMetadata(backupFormatVersion, uuid,
         sequenceNumber, null, endLsn, 42L,
-        DiskStorage.supportedBackupSemanticIdentity());
+        DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29), null, 0);
 
     try (var outputStream = new ByteArrayOutputStream();
         var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(DiskStorage.XX_HASH_SEED);
@@ -901,7 +998,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     // When only position is -1, startLsn should be null
     final var backupMetadata = new DiskStorage.BackupMetadata(backupFormatVersion, uuid,
         sequenceNumber, null, endLsn, 42L,
-        DiskStorage.supportedBackupSemanticIdentity());
+        DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29), null, 0);
 
     try (var outputStream = new ByteArrayOutputStream();
         var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(DiskStorage.XX_HASH_SEED);
@@ -1006,7 +1103,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
 
     final var backupMetadata = new DiskStorage.BackupMetadata(backupFormatVersion, uuid,
         sequenceNumber, startLsn, endLsn, 42L,
-        DiskStorage.supportedBackupSemanticIdentity());
+        DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29), null, 0);
 
     try (var outputStream = new ByteArrayOutputStream();
         var xxHash64 = XXHashFactory.fastestInstance()
@@ -1095,7 +1192,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
 
     final var backupMetadata = new DiskStorage.BackupMetadata(backupFormatVersion, uuid,
         sequenceNumber, startLsn, endLsn, 42L,
-        DiskStorage.supportedBackupSemanticIdentity());
+        DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29), null, 0);
 
     try (var outputStream = new ByteArrayOutputStream();
         var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(DiskStorage.XX_HASH_SEED);
@@ -1188,7 +1285,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     // The result should still be returned (with warning logged) using the filename UUID
     final var backupMetadata = new DiskStorage.BackupMetadata(backupFormatVersion, fileNameUuid,
         sequenceNumber, startLsn, endLsn, 42L,
-        DiskStorage.supportedBackupSemanticIdentity());
+        DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29), null, 0);
 
     try (var outputStream = new ByteArrayOutputStream();
         var xxHash64 = XXHashFactory.fastestInstance().newStreamingHash64(DiskStorage.XX_HASH_SEED);
@@ -1241,7 +1338,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
    */
   private static void writeSupportedSemanticIdentity(DataOutputStream dataOutputStream)
       throws IOException {
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     dataOutputStream.writeInt(identity.featureFormatVersion());
     dataOutputStream.writeInt(identity.storageLayoutVersion());
     dataOutputStream.writeInt(identity.creationEvidence());
@@ -1296,7 +1394,59 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
       dataOutputStream.writeLong(validHash ? xxHash64.getValue() : xxHash64.getValue() + 1);
       dataOutputStream.flush();
 
-      return outputStream.toByteArray();
+      var unit = outputStream.toByteArray();
+      if (backupFormatVersion == 7) {
+        unit = BackupUnitFiles.version7Bytes(new byte[0], unit,
+            com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize
+                .kibibytes());
+        if (!validHash) {
+          unit[unit.length - 1] ^= 1;
+        }
+      } else if (backupFormatVersion == BackupUnitFiles.VERSION_6) {
+        unit = BackupUnitFiles.version6Bytes(new byte[0], unit, 0, null);
+        if (!validHash) {
+          unit[unit.length - 1] ^= 1;
+        }
+      }
+      return unit;
+    }
+  }
+
+  /** Exact layout admission and failed-hash recognition cover all encodings and unknown layouts. */
+  @Test
+  public void layoutAdmissionUsesExactSupportedSet() throws IOException {
+    var uuid = UUID.randomUUID();
+    for (var layout : new int[] {10, 24, 25, 26, 27, 28, 29, 30, 31}) {
+      for (var version : new int[] {3, 4, 5}) {
+        for (var validHash : new boolean[] {true, false}) {
+          var unit = backupUnitWithHeader(uuid, 1, version,
+              BackupUnitFiles.supportedFeatureFormat(), layout,
+              BackupUnitFiles.COMPLETED_CREATION_EVIDENCE, validHash);
+          var result = inspect(unit, unitFileName(uuid, 1), uuid);
+          var supported = layout == 29 || layout == 30;
+          var expected = !supported ? DiskStorage.BackupUnitClassification.UNCLASSIFIABLE
+              : validHash ? DiskStorage.BackupUnitClassification.SUPPORTED
+                  : DiskStorage.BackupUnitClassification.RECOGNIZED_INCOMPLETE;
+          Assert.assertEquals(expected, result.classification());
+          if (supported && validHash) {
+            Assert.assertEquals(layout,
+                result.metadata().semanticIdentity().storageLayoutVersion());
+          } else {
+            Assert.assertNull(result.metadata());
+          }
+          if (!supported && validHash) {
+            try {
+              StorageFormat.resolve(layout);
+              Assert.fail("an unsupported layout must refuse");
+            } catch (IllegalArgumentException refusal) {
+              Assert.assertEquals(refusal.getMessage(), result.detail());
+            }
+          }
+          var header = inspectHeader(unit, unitFileName(uuid, 1), uuid);
+          Assert.assertEquals(supported ? DiskStorage.BackupUnitClassification.SUPPORTED
+              : DiskStorage.BackupUnitClassification.UNCLASSIFIABLE, header.classification());
+        }
+      }
     }
   }
 
@@ -1331,7 +1481,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void featureFormatMismatchIsUnclassifiable() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion() + 1, identity.storageLayoutVersion(),
@@ -1347,28 +1498,36 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   }
 
   /**
-   * A header of another storage layout version is unsupported.
+   * Old and future layouts retain actionable guidance in full and header-only admission.
    *
-   * <p>The scenario writes an otherwise valid header whose storage layout version differs from the
-   * layout version of this build. The expected outcome has two parts. The validation rejects the
-   * unit. The classification refuses every automatic removal of the unit.
+   * <p>Integrity-valid units for layouts 25 to 28 and 31 remain unclassifiable and cannot authorize
+   * automatic removal. Old layouts direct export/import. Future layouts direct a newer version.
    */
   @Test
   public void storageLayoutMismatchIsUnclassifiable() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
-    final var unit =
-        backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
-            identity.featureFormatVersion(), identity.storageLayoutVersion() + 1,
-            identity.creationEvidence(), true);
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29);
+    for (var layout : new int[] {25, 26, 27, 28, 31}) {
+      final var unit =
+          backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
+              identity.featureFormatVersion(), layout, identity.creationEvidence(), true);
 
-    final var inspection = inspect(unit, unitFileName(uuid, 1), uuid);
-
-    Assert.assertNull("a foreign layout version must reject the unit", inspection.metadata());
-    Assert.assertEquals(
-        "a foreign layout version must stay unclassifiable",
-        DiskStorage.BackupUnitClassification.UNCLASSIFIABLE,
-        inspection.classification());
+      for (var inspection : new DiskStorage.BackupUnitInspection[] {
+          inspect(unit, unitFileName(uuid, 1), uuid),
+          inspectHeader(unit, unitFileName(uuid, 1), uuid)}) {
+        Assert.assertNull("a foreign layout version must reject the unit", inspection.metadata());
+        Assert.assertEquals(
+            "a foreign layout version must stay unclassifiable",
+            DiskStorage.BackupUnitClassification.UNCLASSIFIABLE,
+            inspection.classification());
+        var guidance = layout == 31
+            ? "A newer YouTrackDB version created this database. Open it with that version."
+            : "Export the database with the older YouTrackDB version."
+                + " Import that export with the new YouTrackDB version.";
+        Assert.assertEquals("Unsupported storage layout version: " + layout + ". " + guidance,
+            inspection.detail());
+      }
+    }
   }
 
   /**
@@ -1384,7 +1543,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void absentCreationEvidenceIsUnclassifiable() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1414,7 +1574,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void foreignCreationEvidenceIsRejected() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1439,7 +1600,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void brokenHashOfRecognizedHeaderIsRemovableOutput() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1464,7 +1626,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void brokenHashOfOldHeaderStaysUnclassifiable() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, BackupUnitFiles.VERSION_2,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1486,7 +1649,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void brokenHashOfVersion3HeaderIsRecognizedIncomplete() throws IOException {
     var uuid = UUID.randomUUID();
-    var identity = DiskStorage.supportedBackupSemanticIdentity();
+    var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     var unit = backupUnitWithHeader(uuid, 1, BackupUnitFiles.PREVIOUS_BACKUP_FORMAT_VERSION,
         identity.featureFormatVersion(), identity.storageLayoutVersion(),
         identity.creationEvidence(), false);
@@ -1504,7 +1668,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void previousAndCurrentVersionHeadersAreSupported() throws IOException {
     var uuid = UUID.randomUUID();
-    var identity = DiskStorage.supportedBackupSemanticIdentity();
+    var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     for (var version : new int[] {BackupUnitFiles.VERSION_3, BackupUnitFiles.VERSION_4,
         BackupUnitFiles.VERSION_5}) {
       var unit = backupUnitWithHeader(uuid, 1, version, identity.featureFormatVersion(),
@@ -1516,19 +1681,21 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
         Assert.assertEquals(DiskStorage.BackupUnitClassification.SUPPORTED,
             inspection.classification());
         Assert.assertEquals(version, inspection.metadata().backupFormatVersion());
+        Assert.assertNull(inspection.metadata().continuity());
       }
     }
   }
 
   /**
-   * Neither version 2 nor version 6 passes full or header-only admission.
+   * Neither version 2 nor version 8 passes full or header-only admission.
    *
-   * <p>The refusal must name the encountered version and all three supported versions.
+   * <p>The refusal must name the encountered version and all five supported versions.
    */
   @Test
   public void unsupportedVersionHeadersNameTheSupportedSet() throws IOException {
     var uuid = UUID.randomUUID();
-    var identity = DiskStorage.supportedBackupSemanticIdentity();
+    var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     for (var version : new int[] {BackupUnitFiles.OLD_BACKUP_FORMAT_VERSION,
         BackupUnitFiles.FUTURE_BACKUP_FORMAT_VERSION}) {
       var unit = backupUnitWithHeader(uuid, 1, version, identity.featureFormatVersion(),
@@ -1541,7 +1708,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
             inspection.classification());
         Assert.assertTrue(inspection.detail(), inspection.detail().contains("version " + version));
         Assert.assertTrue(inspection.detail(),
-            inspection.detail().contains("versions 3, 4, and 5"));
+            inspection.detail().contains("versions 3, 4, 5, 6, and 7"));
       }
     }
   }
@@ -1556,7 +1723,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void recognizedHeaderOfAnotherDatabaseStaysUnclassifiable() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1580,7 +1748,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void supportedUnitCarriesTheAcceptedSemanticIdentity() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1606,7 +1775,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void namingDisagreementOfARecognizedHeaderStaysUnclassifiable() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1631,7 +1801,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void unreadableSequenceNumberOfARecognizedHeaderStaysUnclassifiable() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1649,8 +1820,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   /**
    * An authentic unit of the earlier version 2 format stays unclassifiable and protected.
    *
-   * <p>A version 2 tail is twelve bytes shorter than the tail of this build, and its hash code
-   * covers every byte before that hash code. This build therefore reads the last bytes of the
+   * <p>A version 2 tail is twelve bytes shorter than the shared v3 to v7 suffix.
+   * Its hash code covers every byte before that hash code. This build reads the last bytes of the
    * content as header fields. The scenario inspects such a unit against the database identifier
    * (UUID) of its own database. The expected outcome has two parts. The validation rejects the
    * unit. The classification stays unclassifiable, so an incremental backup never deletes a real
@@ -1704,7 +1875,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void headerOnlyAdmissionAcceptsASupportedUnit() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1729,7 +1901,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void headerOnlyAdmissionSkipsTheContentCheck() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1753,7 +1926,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void headerOnlyAdmissionRefusesAnOldHeader() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, BackupUnitFiles.VERSION_2,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1775,7 +1949,8 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
   @Test
   public void headerOnlyAdmissionRefusesAbsentCreationCompletionEvidence() throws IOException {
     final var uuid = UUID.randomUUID();
-    final var identity = DiskStorage.supportedBackupSemanticIdentity();
+    final var identity = DiskStorage.supportedBackupSemanticIdentity(
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
     final var unit =
         backupUnitWithHeader(uuid, 1, DiskStorage.CURRENT_BACKUP_FORMAT_VERSION,
             identity.featureFormatVersion(), identity.storageLayoutVersion(),
@@ -1864,6 +2039,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
       int version) {
     Assert.assertTrue(inspection.detail(),
         inspection.detail().contains("backup format version " + version + ","));
-    Assert.assertTrue(inspection.detail(), inspection.detail().contains("versions 3, 4, and 5"));
+    Assert.assertTrue(inspection.detail(),
+        inspection.detail().contains("versions 3, 4, 5, 6, and 7"));
   }
 }

@@ -17,14 +17,16 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Consumer;
 import javax.annotation.Nonnull;
 
 /**
  * Synthesises a value-independent fingerprint from post-walk {@link MatchPlanInputs} for the
  * {@link GremlinPlanCache}. The key enumerates every planner-visible field on the record: positive
- * pattern topology (including per-node {@code optional}), alias classes, alias filters, positive
- * {@code matchExpressions}, detached NOT and exists expressions, return projection (items / aliases / nested
+ * pattern topology (including per-node {@code optional}), alias classes, runtime RID starts,
+ * alias filters, positive {@code matchExpressions}, detached NOT and exists expressions,
+ * return projection (items / aliases / nested
  * projections), result-shaping ({@code GROUP BY} / {@code ORDER BY} / {@code UNWIND} / {@code LIMIT}
  * / {@code SKIP} / {@code DISTINCT}), and return-mode flags ({@code $elements} / {@code $paths} /
  * {@code $patterns} / {@code $pathElements}). It never uses {@link
@@ -75,7 +77,15 @@ final class GremlinPlanFingerprint {
   static String fingerprint(@Nonnull MatchPlanInputs inputs, @Nonnull ResultShaping shaping) {
     var sb = new StringBuilder(INITIAL_KEY_CAPACITY);
     appendPattern(sb, inputs);
+    appendOrderCollationClasses(sb, inputs.orderCollationClasses());
     appendAliasFilters(sb, inputs.aliasFilters());
+    sb.append("|promotedPresence=");
+    inputs.promotedPresenceKeys().entrySet().stream().sorted(Map.Entry.comparingByKey())
+        .forEach(entry -> {
+          appendToken(sb, entry.getKey());
+          entry.getValue().stream().sorted().forEach(key -> appendToken(sb, key));
+          sb.append(';');
+        });
     appendMatchExpressions(sb, inputs.matchExpressions());
     appendNotExpressions(sb, inputs.notMatchExpressions());
     appendExistsExpressions(sb, inputs.existsMatchExpressions());
@@ -87,6 +97,7 @@ final class GremlinPlanFingerprint {
     appendResultShaping(sb, inputs);
     appendReturnModes(sb, inputs);
     appendBoundaryShaping(sb, shaping);
+    appendRuntimeRidStarts(sb, inputs);
     return sb.toString();
   }
 
@@ -108,6 +119,37 @@ final class GremlinPlanFingerprint {
     var scratch = new StringBuilder();
     render.accept(scratch);
     appendToken(sb, scratch.toString());
+  }
+
+  private static void appendOrderCollationClasses(StringBuilder sb,
+      Map<String, List<String>> classes) {
+    if (classes.isEmpty()) {
+      return;
+    }
+    sb.append(";OC:");
+    // Schema enumeration and map insertion order do not change the comparison contract.
+    for (var entry : new java.util.TreeMap<>(classes).entrySet()) {
+      appendToken(sb, entry.getKey());
+      sb.append(entry.getValue().size()).append('[');
+      entry.getValue().stream().sorted().forEach(name -> appendToken(sb, name));
+      sb.append(']');
+    }
+  }
+
+  /** Keep descriptor-free keys byte-for-byte unchanged while separating bound start shapes. */
+  private static void appendRuntimeRidStarts(StringBuilder sb, MatchPlanInputs inputs) {
+    if (inputs.runtimeRidStarts().isEmpty()) {
+      return;
+    }
+    sb.append(";RS:");
+    // A map's iteration order need not be stable across independent translations.
+    for (var entry : new TreeMap<>(inputs.runtimeRidStarts()).entrySet()) {
+      appendToken(sb, entry.getKey());
+      appendToken(sb, entry.getValue().aliasClass());
+      var start = entry.getValue();
+      var slot = Integer.toString(start.parameterSlot());
+      appendToken(sb, start.listLength() == 0 ? slot : slot + ":" + start.listLength());
+    }
   }
 
   private static void appendPattern(StringBuilder sb, MatchPlanInputs inputs) {
@@ -336,6 +378,9 @@ final class GremlinPlanFingerprint {
         .append(shaping.elementMapTokens() ? '1' : '0')
         .append(shaping.emitGroupEntries() ? '1' : '0')
         .append(shaping.emptyBarrier() ? '1' : '0');
+    if (shaping.propertyMapBulkingCapacity() > 0) {
+      sb.append(";PMB:").append(shaping.propertyMapBulkingCapacity());
+    }
     var counting = shaping.propertyGroupCount();
     if (counting != null) {
       // Other shapes retain their established fingerprint, including pinned cache contracts.

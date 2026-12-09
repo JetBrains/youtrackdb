@@ -38,6 +38,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.security.Rule;
 import com.jetbrains.youtrackdb.internal.core.query.collection.links.LinkSet;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import it.unimi.dsi.fastutil.ints.Int2IntMap;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -195,6 +196,14 @@ public abstract class SchemaShared implements CloseableInStorage {
   private volatile int version = VERSION_GENERATOR.incrementAndGet();
   private volatile RecordIdInternal identity;
   protected volatile ImmutableSchema snapshot;
+  private volatile ViewIdentity viewIdentity = new ViewIdentity();
+
+  /** Equality-only identity with no reference to the schema or its snapshot. */
+  public static final class ViewIdentity {
+
+    private ViewIdentity() {
+    }
+  }
 
   /**
    * Runtime lock-order guard probe: answers whether the current thread holds the index-manager
@@ -411,6 +420,11 @@ public abstract class SchemaShared implements CloseableInStorage {
     return null;
   }
 
+  /** Returns the current view identity even before a snapshot exists. */
+  public ViewIdentity currentViewIdentity() {
+    return viewIdentity;
+  }
+
   public ImmutableSchema makeSnapshot(DatabaseSessionEmbedded session) {
     var snapshot = this.snapshot;
 
@@ -420,7 +434,7 @@ public abstract class SchemaShared implements CloseableInStorage {
         snapshotLock.lock();
         try {
           if (this.snapshot == null) {
-            this.snapshot = new ImmutableSchema(this, session);
+            this.snapshot = new ImmutableSchema(this, session, viewIdentity);
           }
 
           return this.snapshot;
@@ -450,20 +464,23 @@ public abstract class SchemaShared implements CloseableInStorage {
   public ImmutableSchema makeUncachedSnapshot(DatabaseSessionEmbedded session) {
     acquireSchemaReadLock();
     try {
-      return new ImmutableSchema(this, session);
+      return new ImmutableSchema(this, session, new ViewIdentity());
     } finally {
       releaseSchemaReadLock();
     }
   }
 
-  public void forceSnapshot() {
-    if (snapshot == null) {
-      return;
-    }
+  /** Checks the published snapshot without taking the schema lock. */
+  public boolean isCurrentSnapshot(ImmutableSchema expected) {
+    return snapshot == expected;
+  }
 
+  public void forceSnapshot() {
     snapshotLock.lock();
     try {
+      // The builder takes the same lock. A reader of the new identity cannot see the old snapshot.
       snapshot = null;
+      viewIdentity = new ViewIdentity();
     } finally {
       snapshotLock.unlock();
     }
@@ -905,7 +922,7 @@ public abstract class SchemaShared implements CloseableInStorage {
             reload(session);
           }
         } else {
-          snapshot = null;
+          forceSnapshot();
         }
         advanceVersion();
       }
@@ -1527,7 +1544,7 @@ public abstract class SchemaShared implements CloseableInStorage {
 
       this.identity = entity.getIdentity();
       session.getStorage().setSchemaRecordId(entity.getIdentity().toString());
-      snapshot = null;
+      forceSnapshot();
     } finally {
       lock.writeLock().unlock();
     }
@@ -1706,7 +1723,12 @@ public abstract class SchemaShared implements CloseableInStorage {
     String candidate;
     do {
       candidate = COLLECTION_NAME_PREFIX + nextCollectionIndex();
-    } while (session.getCollectionIdByName(candidate) != -1);
+    } while (session.getCollectionIdByName(candidate) != -1
+        || (session.getStorage().getStorageFormat()
+            == StorageFormat.LAYOUT_30
+            && session.getStorage().isCollectionNameStored(candidate,
+                session.isTxActive() ? session.getActiveTransaction().getAtomicOperation()
+                    : null)));
     return candidate;
   }
 

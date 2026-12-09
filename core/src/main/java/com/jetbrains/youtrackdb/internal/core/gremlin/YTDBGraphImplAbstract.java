@@ -81,8 +81,10 @@ public abstract class YTDBGraphImplAbstract implements YTDBGraphInternal {
                 // in applyPost(), so ORDER BY steps gain by(T.id) before translation. Strategies
                 // below the translator name it in applyPrior() and become the decline fallback.
                 // Collation applies through engine comparison after translation. OrderNulls waits
-                // on the translator, record identifier tie-break, and standard-order strategy. Its
-                // wrapping hits only native-decline order() steps after their final slots and
+                // on the translator, record identifier tie-break, standard-order strategy, and
+                // YTDBOrderCollationStrategy. Collation must inspect framework comparator identities
+                // before YTDBOrderNullsStrategy wraps them. Wrapping hits only native-decline order()
+                // steps after their final slots and
                 // missing-key behavior are known. RepeatDeclineStrategy is the one
                 // entry that is not a provider optimization. It is a decoration strategy, and
                 // category ordering puts it before RepeatUnrollStrategy.
@@ -277,6 +279,7 @@ public abstract class YTDBGraphImplAbstract implements YTDBGraphInternal {
     }
 
     var tx = tx();
+    tx.checkCommitOutcomeListenerAccess();
 
     // When the transaction is open, use the cached parse path (statement cache +
     // originalStatement set for execution plan cache). Without one, fall back to uncached parse.
@@ -451,6 +454,11 @@ public abstract class YTDBGraphImplAbstract implements YTDBGraphInternal {
 
     threadLocalState.sessionEmbedded = currentSession;
     return currentSession;
+  }
+
+  @Nullable DatabaseSessionEmbedded cachedSession(YTDBTransaction caller) {
+    var scope = currentScope();
+    return scope.transaction == caller ? scope.sessionEmbedded : null;
   }
 
   ThreadLocalState currentScope() {

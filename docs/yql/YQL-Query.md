@@ -36,9 +36,38 @@ set of Record IDs.
   - An optional `COLLATE` clause selects the collation. Put null placement before collation, as in
     `ORDER BY name DESC NULLS FIRST COLLATE ci`.
 
-The same settings apply to Gremlin `order()`. An explicit clause overrides the setting.
+The non-index `ORDER BY` sort step stores keys only for items with a modifier or an edge lookup.
+It computes each stored variant at most once per row, when a comparison first needs it.
+Later comparisons reuse that value. Cheap items, such as plain field reads, keep direct reads
+on each comparison. Other callers of row comparison continue to compare rows directly.
+
+A variant is the value from either the row field or metadata.
+Metadata is used only when both rows being compared have a null field value.
+Comparisons evaluate sort items in clause order and stop at the first difference.
+Unused keys are not evaluated. A single-row sort evaluates no key.
+
+Keys with side effects, such as sequence methods, or mutable context reads, such as `$current`,
+run fewer times and in first-demand order. Their values and result order can depend on that order.
+A stable key does not depend on evaluation order, side effects or mutable context.
+Stable-key order, collation, null placement and direction are unchanged.
+
+The null-placement settings also apply to Gremlin `order()`.
+An explicit null-placement clause overrides the setting.
 If you are using a [projection](YQL-Query.md#projections), include the `ORDER BY` field in the
 projection. `ORDER BY` works only on returned projection properties, not on `LET` variables.
+
+**Values without a guaranteed order**
+
+YouTrackDB guarantees no order for a sort field if it cannot compare some of the values in it.
+For example, the default comparison cannot order a number against a list.
+In `SELECT` and `MATCH`, a query with `LIMIT` or `SKIP` may return different rows than you
+would get from the same portion of the result without those clauses.
+
+Suppose three records have the values `(3, 1)`, `([], 2)`, and `(1, 3)` for `value` and `rank`.
+For `ORDER BY value, rank`, a query with `LIMIT 1` may return a different record from the first
+record of the query without `LIMIT`. To avoid this effect, store one comparable kind of
+value in each sort field.
+
 - **[`UNWIND`](YQL-Query.md#unwinding)** Designates the property on which to unwind the collection. 
 - **`SKIP`** Defines the number of records you want to skip from the start of the result-set.
 - **`LIMIT`** Defines the maximum number of records in the result-set.  
