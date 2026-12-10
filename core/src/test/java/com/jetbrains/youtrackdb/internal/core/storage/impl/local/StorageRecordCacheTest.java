@@ -214,6 +214,83 @@ public class StorageRecordCacheTest {
   }
 
   @Test
+  public void lookupProtectsAnEntryFromEvictionAtTheWeightLimit() throws Exception {
+    var tasks = new ConcurrentLinkedQueue<Runnable>();
+    int weight = 63;
+    int budget = 4 * weight;
+    var target = new StorageRecordCache(budget, Duration.ofSeconds(10), nanos::get,
+        tasks::add, Scheduler.disabledScheduler());
+    var hot = entry(5, weight);
+    seed(target, hot);
+    drainMaintenance(tasks);
+
+    // The oldest entry reaches probation before the sketch starts counting at half the budget.
+    // These keys occupy distinct sketch blocks, so the next insertion beats the uncounted oldest
+    // entry if it is still on probation. Its count is below the randomized admission threshold.
+    for (int position = 2; position <= 4; position++) {
+      var id = new RecordId(1, position);
+      assertTrue(target.store(id, target.placeMarker(id), entry(5, weight)));
+      drainMaintenance(tasks);
+    }
+    assertEquals(4, backingMap(target).size());
+    for (int i = 0; i < 3; i++) {
+      assertSame(hot, target.lookup(ID, VISIBLE));
+    }
+
+    // Maintenance drains buffered reads before processing the insertion that exceeds the budget.
+    var newcomer = new RecordId(1, 5);
+    assertTrue(target.store(newcomer, target.placeMarker(newcomer), entry(5, weight)));
+    drainMaintenance(tasks);
+    assertSame("The looked-up entry should survive eviction", hot, target.lookup(ID, VISIBLE));
+    assertEquals(budget, backingMap(target).values().stream()
+        .mapToInt(StorageRecordCache.Item::weight).sum());
+  }
+
+  @Test
+  public void lookupReturnsVisibleEntryWhileMaintenanceHoldsEvictionLock() throws Exception {
+    var tasks = new ConcurrentLinkedQueue<Runnable>();
+    var insideMaintenance = new CountDownLatch(1);
+    var resumeMaintenance = new CountDownLatch(1);
+    var maintenanceThread = new AtomicReference<Thread>();
+    var target = new StorageRecordCache(256, Duration.ofSeconds(10), () -> {
+      if (Thread.currentThread() == maintenanceThread.get()) {
+        // Caffeine samples the expiration ticker while holding the eviction lock.
+        insideMaintenance.countDown();
+        try {
+          resumeMaintenance.await();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new AssertionError(e);
+        }
+      }
+      return nanos.get();
+    }, tasks::add, Scheduler.disabledScheduler());
+    var entry = entry(5, 63);
+    seed(target, entry);
+    try (var workers = Executors.newFixedThreadPool(2)) {
+      var maintenance = workers.submit(() -> {
+        maintenanceThread.set(Thread.currentThread());
+        drainMaintenance(tasks);
+      });
+      try {
+        await(insideMaintenance);
+        var lookup = workers.submit(() -> target.lookup(ID, VISIBLE));
+        assertSame(entry, lookup.get(10, TimeUnit.SECONDS));
+      } finally {
+        resumeMaintenance.countDown();
+      }
+      maintenance.get(10, TimeUnit.SECONDS);
+    }
+  }
+
+  private static void drainMaintenance(ConcurrentLinkedQueue<Runnable> tasks) {
+    Runnable task;
+    while ((task = tasks.poll()) != null) {
+      task.run();
+    }
+  }
+
+  @Test
   public void storeAlreadyInsideOldGenerationCannotPopulateTheReplacementGeneration()
       throws Exception {
     var inside = new CountDownLatch(1);

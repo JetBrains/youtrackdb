@@ -132,8 +132,8 @@ public final class StorageRecordCache {
       if (generation == null) {
         return null;
       }
-      // Quiet access avoids both eviction policy updates and maintenance on the lookup path.
-      var item = generation.cache.policy().getIfPresentQuietly(new CacheKey(id));
+      // Report access for eviction. Only try its lock to hand maintenance to the shared executor.
+      var item = generation.cache.getIfPresent(new CacheKey(id));
       return item instanceof StorageRecordCacheEntry entry
           && snapshot.isEntryVisible(entry.version()) && generation == current.get() ? entry : null;
     } catch (Throwable failure) {
