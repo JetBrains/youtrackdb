@@ -910,7 +910,7 @@ public class DiskStorageBootstrapWiringTest {
     config.setValue(ContextConfiguration.DOUBLE_WRITE_LOG_NAME, "missing-parent/registration");
     var failure = assertThrows(RuntimeException.class, () -> storage.open(config));
     assertTrue(failure.toString(),
-        hasCauseMessage(failure, "missing-parent/registration_0.dwl"));
+        hasCauseMessage(failure, Path.of("missing-parent", "registration_0.dwl").toString()));
     assertTrue("metadata close must follow cache stop and page handle release",
         cleanedBeforeUnlock.get());
   }
