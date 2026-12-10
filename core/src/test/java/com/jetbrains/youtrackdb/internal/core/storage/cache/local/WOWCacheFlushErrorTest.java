@@ -250,6 +250,22 @@ public class WOWCacheFlushErrorTest {
   }
 
   /** Verified deleted and hidden files cancel changed-page work before any handle lookup. */
+  @Test
+  public void changedWritesForDeletedAndHiddenFilesCancelWithoutHandles() throws Exception {
+    final var table = new LogicalPageFileTable();
+    final var deleted = new PageFileIdentity(PageFileRole.RECORD_DATA, 1);
+    final var hidden = new PageFileIdentity(PageFileRole.RECORD_DATA, 2);
+    table.delete(PageFileNames.layout28(deleted), deleted.internalId());
+    table.hide(PageFileNames.layout28(hidden), hidden.internalId(), new LogSequenceNumber(1, 2));
+    final var files = mock(ClosableLinkedContainer.class);
+    final var cache = changedWriteCache(table, files);
+
+    assertNull(invokePageWrites(cache, pageBuffers(deleted.internalId())));
+    assertNull(invokePageWrites(cache, pageBuffers(hidden.internalId())));
+    assertNull(readFlushError(cache));
+    Mockito.verifyNoInteractions(files);
+  }
+
   /** A missing registration fails and latches before any handle lookup. */
   @Test
   public void changedWritesForMissingFileLatchWithoutHandles() throws Exception {

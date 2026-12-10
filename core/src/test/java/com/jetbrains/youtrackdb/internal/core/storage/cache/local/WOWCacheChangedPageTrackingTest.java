@@ -103,11 +103,7 @@ public class WOWCacheChangedPageTrackingTest {
   public void tearDown() throws Exception {
     try {
       readCache.clear();
-      if (cache.logicalFiles() != null) {
-        cache.close();
-      } else {
-        cache.delete();
-      }
+      cache.delete();
       wal.delete();
     } finally {
       try {

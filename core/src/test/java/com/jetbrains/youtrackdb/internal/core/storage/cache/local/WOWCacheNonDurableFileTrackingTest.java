@@ -315,19 +315,10 @@ public class WOWCacheNonDurableFileTrackingTest {
 
   @After
   public void tearDown() throws Exception {
-    closeLogicalRegistryFixture();
     cleanUp();
   }
 
-  private void closeLogicalRegistryFixture() throws IOException {
-    if (wowCache != null && wowCache.logicalFiles() != null) {
-      wowCache.close();
-      wowCache = null;
-    }
-  }
-
   private void resetRegistryFixture() throws IOException {
-    closeLogicalRegistryFixture();
     cleanUp();
     Files.createDirectories(storagePath);
   }
@@ -1190,7 +1181,7 @@ public class WOWCacheNonDurableFileTrackingTest {
   @Test
   public void layout31DurableRetryRepairsShadowBeforePublishing() throws Exception {
     for (boolean force : new boolean[] {false, true}) {
-      resetRegistryFixture();
+      wowCache.delete();
       createNewCache(force, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
       wowCache.pauseBackgroundFlush();
       try {
@@ -1215,7 +1206,7 @@ public class WOWCacheNonDurableFileTrackingTest {
   @Test
   public void layout31FailedRepairDoesNotPublishDurableRetry() throws Exception {
     for (boolean force : new boolean[] {false, true}) {
-      resetRegistryFixture();
+      wowCache.delete();
       createNewCache(force, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
       wowCache.pauseBackgroundFlush();
       try {
@@ -1247,7 +1238,7 @@ public class WOWCacheNonDurableFileTrackingTest {
   public void layout31DurableRegistrationDoesNotOpenRegistryWithoutEarlierFailure()
       throws Exception {
     for (boolean force : new boolean[] {false, true}) {
-      resetRegistryFixture();
+      wowCache.delete();
       createNewCache(force, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
       wowCache.pauseBackgroundFlush();
       try {
@@ -1278,7 +1269,7 @@ public class WOWCacheNonDurableFileTrackingTest {
 
   @Test
   public void healthyRegistrySaveOnlyWritesShadowThenPrimary() throws Exception {
-    resetRegistryFixture();
+    wowCache.delete();
     createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
     final var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
     final var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
@@ -1334,7 +1325,7 @@ public class WOWCacheNonDurableFileTrackingTest {
   }
 
   private void assertRegistrySurvivorAtWriteStop(int stop) throws Exception {
-    resetRegistryFixture();
+    wowCache.delete();
     createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
     final var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
     final var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
@@ -1394,7 +1385,7 @@ public class WOWCacheNonDurableFileTrackingTest {
 
   private void assertFailedRegistryDoesNotPublish(boolean failWrite) throws Exception {
     for (boolean force : new boolean[] {false, true}) {
-      resetRegistryFixture();
+      wowCache.delete();
       createNewCache(force, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
       wowCache.pauseBackgroundFlush();
       try {
@@ -1532,7 +1523,7 @@ public class WOWCacheNonDurableFileTrackingTest {
 
   @Test
   public void layout31FirstSaveAfterShadowFallbackPreservesRecoveryEvidence() throws Exception {
-    resetRegistryFixture();
+    wowCache.delete();
     createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
     final var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
     final var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
@@ -1551,7 +1542,7 @@ public class WOWCacheNonDurableFileTrackingTest {
 
   @Test
   public void registryValidationFailureLeavesTheSurvivorUntouched() throws Exception {
-    resetRegistryFixture();
+    wowCache.delete();
     createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
     final var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
     final var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
@@ -1589,7 +1580,7 @@ public class WOWCacheNonDurableFileTrackingTest {
 
   @Test
   public void registryRetryValidatesBytesLeftByFailedForceAndCanDeleteBoth() throws Exception {
-    resetRegistryFixture();
+    wowCache.delete();
     createNewCache(true, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
     final var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 12302);
     final var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 12301);
@@ -1635,7 +1626,7 @@ public class WOWCacheNonDurableFileTrackingTest {
   public void layout31CleanCloseLeavesMapBytesAndBackupPathUntouched() throws Exception {
     for (boolean callFsync : new boolean[] {false, true}) {
       if (wowCache != null) {
-        resetRegistryFixture();
+        wowCache.delete();
       }
       createNewCache(callFsync, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
       final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, callFsync ? 43 : 42);
@@ -1661,7 +1652,7 @@ public class WOWCacheNonDurableFileTrackingTest {
   /** Layout 31 open ignores corrupt legacy variants and never creates a migrated V3 map. */
   @Test
   public void layout31OpenDoesNotMigrateLegacyMaps() throws Exception {
-    resetRegistryFixture();
+    wowCache.delete();
     final var bytes = new byte[] {9, 2, 6, 5};
     final var legacy = storagePath.resolve("name_id_map.cm");
     final var v2 = storagePath.resolve("name_id_map_v2.cm");
@@ -1684,7 +1675,7 @@ public class WOWCacheNonDurableFileTrackingTest {
   /** Skipping map close does not hide a required file-close failure or lose its retry owner. */
   @Test
   public void layout31CloseReportsFileFailureWithoutAccessingMapBackup() throws Exception {
-    resetRegistryFixture();
+    wowCache.delete();
     createNewCache(true, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
     final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 42);
     final var fileId = wowCache.externalFileId(identity.internalId());
@@ -1765,6 +1756,121 @@ public class WOWCacheNonDurableFileTrackingTest {
    * Creates a new WAL + WOWCache against the same storage path. Callers that already closed
    * the old cache (e.g., to corrupt side files before reopening) call this directly.
    */
+  /** Handle-free deletion preserves alias tombstones and tolerates undecodable absent ids. */
+  @Test
+  public void identityHandleFreeDeletionLeavesMapsUnchanged() throws Exception {
+    resetRegistryFixture();
+    createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
+    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12013);
+    var name = PageFileNames.layout28(identity);
+    long id = wowCache.externalFileId(identity.internalId());
+    Files.createFile(storagePath.resolve(PageFileNames.layout28DiskName(identity)));
+    assertTrue(wowCache.admitExpectedFile(identity));
+    detachIdentity(id);
+    var nameField = WOWCache.class.getDeclaredField("nameIdMap");
+    var idField = WOWCache.class.getDeclaredField("idNameMap");
+    nameField.setAccessible(true);
+    idField.setAccessible(true);
+    @SuppressWarnings("unchecked")
+    var names = (java.util.Map<String, Integer>) nameField.get(wowCache);
+    @SuppressWarnings("unchecked")
+    var ids = (java.util.Map<Integer, String>) idField.get(wowCache);
+    names.put("legacyAlias", -identity.internalId());
+    ids.put(-identity.internalId(), "legacyAlias");
+    var namesBefore = java.util.Map.copyOf(names);
+    var idsBefore = java.util.Map.copyOf(ids);
+    var registry = storagePath.resolve("name_id_map_v3.cm");
+    byte[] registryBefore = {3, 5, 8};
+    Files.write(registry, registryBefore);
+    // Seed live logical state without restoring a physical handle.
+    wowCache.logicalFiles().register(name, identity.internalId(), false);
+    wowCache.deleteFile(id);
+    assertFalse(Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(identity))));
+    assertTrue(wowCache.logicalFiles().deleted(identity.internalId()));
+    assertEquals(namesBefore, names);
+    assertEquals(idsBefore, ids);
+    assertTrue(java.util.Arrays.equals(registryBefore, Files.readAllBytes(registry)));
+    long invalidId = wowCache.externalFileId(Integer.MAX_VALUE);
+    assertThrows(IllegalArgumentException.class, () -> PageFileIdentity.decode(Integer.MAX_VALUE));
+    wowCache.deleteFile(invalidId);
+    wowCache.deleteFile(id);
+    assertEquals(namesBefore, names);
+    assertEquals(idsBefore, ids);
+    assertTrue(java.util.Arrays.equals(registryBefore, Files.readAllBytes(registry)));
+  }
+
+  /** Lookup waits for deletion's existing exclusion, then both threads finish without deadlock. */
+  @Test(timeout = 20_000)
+  public void identityDeletionAndLookupOverlapUnderExclusion() throws Exception {
+    resetRegistryFixture();
+    createNewCache(false, new DoubleWriteLogNoOP(), StorageFormat.LAYOUT_31);
+    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12008);
+    long id = wowCache.externalFileId(identity.internalId());
+    Files.createFile(storagePath.resolve(PageFileNames.layout28DiskName(identity)));
+    assertTrue(wowCache.admitExpectedFile(identity));
+    for (var fieldName : new String[] {"nameIdMap", "idNameMap"}) {
+      var field = WOWCache.class.getDeclaredField(fieldName);
+      field.setAccessible(true);
+      ((java.util.Map<?, ?>) field.get(wowCache)).clear();
+    }
+    wowCache.logicalFiles().clear();
+    var real = files.remove(id);
+    var deleting = new java.util.concurrent.CountDownLatch(1);
+    var release = new java.util.concurrent.CountDownLatch(1);
+    var lookupStarted = new java.util.concurrent.CountDownLatch(1);
+    var lookupThread = new java.util.concurrent.atomic.AtomicReference<Thread>();
+    var lockField = WOWCache.class.getDeclaredField("filesLock");
+    lockField.setAccessible(true);
+    var lock = lockField.get(wowCache);
+    var wrapped = spy(real);
+    doAnswer(invocation -> {
+      deleting.countDown();
+      assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS));
+      return invocation.callRealMethod();
+    }).when(wrapped).delete();
+    files.add(id, wrapped);
+    var executor = Executors.newFixedThreadPool(2);
+    try {
+      var deletion = executor.submit(() -> {
+        wowCache.deleteFile(id);
+        return null;
+      });
+      assertTrue(deleting.await(5, java.util.concurrent.TimeUnit.SECONDS));
+      var lookup = executor.submit(() -> {
+        lookupThread.set(Thread.currentThread());
+        lookupStarted.countDown();
+        return wowCache.admitExpectedFile(identity);
+      });
+      assertTrue(lookupStarted.await(5, java.util.concurrent.TimeUnit.SECONDS));
+      long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3);
+      while (java.util.concurrent.locks.LockSupport.getBlocker(lookupThread.get()) != lock
+          && !lookup.isDone() && System.nanoTime() < deadline) {
+        Thread.sleep(1);
+      }
+      org.junit.Assert.assertSame("lookup must park on filesLock before deletion is released", lock,
+          java.util.concurrent.locks.LockSupport.getBlocker(lookupThread.get()));
+      assertFalse("lookup cannot pass the active deletion exclusion", lookup.isDone());
+      release.countDown();
+      deletion.get(5, java.util.concurrent.TimeUnit.SECONDS);
+      assertFalse(lookup.get(5, java.util.concurrent.TimeUnit.SECONDS));
+      assertFalse(Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(identity))));
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, java.util.concurrent.TimeUnit.SECONDS));
+    }
+  }
+
+  private void detachIdentity(long id) throws Exception {
+    files.remove(id).close();
+    for (var fieldName : new String[] {"nameIdMap", "idNameMap"}) {
+      var field = WOWCache.class.getDeclaredField(fieldName);
+      field.setAccessible(true);
+      ((java.util.Map<?, ?>) field.get(wowCache)).clear();
+    }
+    wowCache.logicalFiles().clear();
+  }
+
   private void createNewCache() throws Exception {
     createNewCache(false);
   }
