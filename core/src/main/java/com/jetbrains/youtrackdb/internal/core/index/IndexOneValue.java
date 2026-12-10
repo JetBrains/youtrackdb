@@ -593,8 +593,15 @@ public abstract class IndexOneValue extends IndexAbstract {
       }
     }
 
-    // When merging, suppress pending insertions owned by the other stream.
-    var result = insertion == null ? holder : includePendingInsertion ? insertion : null;
+    RID result = holder;
+    if (insertion != null) {
+      // When merging, suppress pending insertions owned by the other stream.
+      if (includePendingInsertion) {
+        result = insertion;
+      } else {
+        result = null;
+      }
+    }
     return result == null ? null : new RawPair<>(key, result);
   }
 
