@@ -1846,8 +1846,6 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
 
   private record RecordCacheWrite(RecordCacheEffect effect, byte type) {
 
-    private static final int EMPTY_ENTRY_WEIGHT = 64;
-
     private static final Hash.Strategy<RecordId> KEY_STRATEGY = new Hash.Strategy<>() {
       @Override
       public int hashCode(RecordId id) {
@@ -1869,7 +1867,8 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
 
     private void apply(StorageRecordCache cache, RecordId id, long version) {
       switch (effect) {
-        case CONTENT -> cache.updateContent(id, version, type, EMPTY_ENTRY_WEIGHT);
+        case CONTENT ->
+            cache.updateContent(id, version, type, StorageRecordCache.EMPTY_ENTRY_WEIGHT);
         case VERSION -> cache.updateVersion(id, version);
         case REMOVE -> cache.remove(id);
       }

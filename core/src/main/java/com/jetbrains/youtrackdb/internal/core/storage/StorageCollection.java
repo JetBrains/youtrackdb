@@ -94,6 +94,15 @@ public interface StorageCollection {
   StorageReadResult readRecord(long collectionPosition, @Nonnull AtomicOperation atomicOperation)
       throws IOException;
 
+  /** Provenance for an opt-in point read. The validated optimistic path only returns the head. */
+  final class ReadHead {
+    public boolean current = true;
+  }
+
+  @Nonnull
+  StorageReadResult readRecordForCache(long collectionPosition, AtomicOperation atomicOperation,
+      ReadHead head) throws IOException;
+
   boolean exists(@Nonnull AtomicOperation atomicOperation);
 
   /**

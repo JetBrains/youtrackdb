@@ -26,6 +26,8 @@ import javax.annotation.Nullable;
 /** Storage-local cache of shared values. Callers supply immutable record IDs. */
 public final class StorageRecordCache {
 
+  public static final int EMPTY_ENTRY_WEIGHT = 64;
+
   sealed interface Item permits StorageRecordCacheEntry, Marker {
     int weight();
   }
@@ -236,7 +238,7 @@ public final class StorageRecordCache {
     return generation == null ? null : operation.apply(generation);
   }
 
-  private void recover(Throwable failure) {
+  void recover(Throwable failure) {
     retire();
     logFailure(this, failure);
   }

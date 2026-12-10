@@ -2964,6 +2964,122 @@ public abstract class AbstractStorage
     }
   }
 
+  /**
+   * Looks up a visible entry without opening pages or acquiring storage state protection.
+   * Writer bypass depends on the supplied operation, not on other operations on the same thread.
+   */
+  public final @Nullable StorageRecordCacheEntry lookupRecordCache(RecordIdInternal rid,
+      AtomicOperation operation) {
+    var cache = recordCache;
+    if (cache == null) {
+      return null;
+    }
+    try {
+      if (operation.getCommitTsUnsafe() != -1) {
+        return null;
+      }
+      return cache.lookup(new RecordId(rid), operation.getAtomicOperationsSnapshot());
+    } catch (Throwable failure) {
+      cache.recover(failure);
+      return null;
+    }
+  }
+
+  private record PendingRecordCacheStore(RecordId id, StorageRecordCache.Marker marker,
+      StorageCollection.ReadHead head) {
+  }
+
+  /**
+   * Reads the record from storage and tries to cache metadata for a committed head.
+   * Writer bypass depends on the supplied operation, not on other operations on the same thread.
+   */
+  public final @Nonnull StorageReadResult readRecordAndCache(RecordIdInternal rid,
+      AtomicOperation operation) {
+    var cache = recordCache;
+    var pending = cache == null ? null : prepareRecordCacheStore(cache, rid, operation);
+    final StorageReadResult result;
+    // Preserve the normal read failure and only clean up the cache state on an exceptional exit.
+    boolean readCompleted = false;
+    try {
+      // A pending store must read the same immutable key that owns the marker.
+      result = pending == null ? readRecordForCache(rid, operation, null)
+          : readRecordForCache(pending.id(), operation, pending.head());
+      readCompleted = true;
+    } catch (RuntimeException failure) {
+      throw logAndPrepareForRethrow(failure);
+    } catch (Error failure) {
+      throw logAndPrepareForRethrow(failure, false);
+    } finally {
+      if (!readCompleted && pending != null) {
+        cache.removeMarker(pending.id(), pending.marker());
+      }
+    }
+    if (pending != null) {
+      finishRecordCacheStore(cache, pending, operation, result);
+    }
+    return result;
+  }
+
+  private @Nullable PendingRecordCacheStore prepareRecordCacheStore(StorageRecordCache cache,
+      RecordIdInternal rid, AtomicOperation operation) {
+    try {
+      // The manager stamps the writer before returning from admission, so callers see both.
+      if (operation.getCommitTsUnsafe() != -1) {
+        return null;
+      }
+      var id = new RecordId(rid);
+      var marker = cache.placeMarker(id);
+      if (marker == null) {
+        return null;
+      }
+      var pending = new PendingRecordCacheStore(id, marker, new StorageCollection.ReadHead());
+      var hook = afterRecordCacheMarkerTestHook;
+      if (hook != null) {
+        hook.accept(id);
+      }
+      return pending;
+    } catch (Throwable failure) {
+      cache.recover(failure);
+      return null;
+    }
+  }
+
+  private void finishRecordCacheStore(StorageRecordCache cache, PendingRecordCacheStore pending,
+      AtomicOperation operation, StorageReadResult result) {
+    try {
+      // Visibility alone can accept a version above the snapshot timestamp.
+      if (!pending.head().current
+          || result.recordVersion() > operation.getAtomicOperationsSnapshot().snapshotTs()) {
+        cache.removeMarker(pending.id(), pending.marker());
+        return;
+      }
+      var entry = new StorageRecordCacheEntry(result.recordVersion(), result.recordType(),
+          newRecordCacheSharedValues(pending.id()), StorageRecordCache.EMPTY_ENTRY_WEIGHT);
+      // A failed replacement means the marker is gone or its generation has been detached.
+      cache.store(pending.id(), pending.marker(), entry);
+    } catch (Throwable failure) {
+      cache.recover(failure);
+    }
+  }
+
+  // These hooks are reached only by enabled, opt-in readers that acquired a marker.
+  private volatile Consumer<RecordId> afterRecordCacheMarkerTestHook;
+  private volatile Consumer<RecordId> duringRecordCacheEntryTestHook;
+
+  void setRecordCacheReaderTestHooks(@Nullable Consumer<RecordId> afterMarker,
+      @Nullable Consumer<RecordId> duringEntryCreation) {
+    afterRecordCacheMarkerTestHook = afterMarker;
+    duringRecordCacheEntryTestHook = duringEntryCreation;
+  }
+
+  private ConcurrentHashMap<String, Object> newRecordCacheSharedValues(RecordId id) {
+    var hook = duringRecordCacheEntryTestHook;
+    if (hook != null) {
+      hook.accept(id);
+    }
+    return new ConcurrentHashMap<>();
+  }
+
   public final AtomicOperationsManager getAtomicOperationsManager() {
     return atomicOperationsManager;
   }
@@ -8481,14 +8597,7 @@ public abstract class AbstractStorage
   @Nonnull
   private StorageReadResult readRecordInternal(@Nonnull final RecordIdInternal rid,
       @Nonnull AtomicOperation atomicOperation) {
-    if (!rid.isPersistent()) {
-      throw new RecordNotFoundException(name,
-          rid, "Cannot read record "
-              + rid
-              + " since the position is invalid in database '"
-              + name
-              + '\'');
-    }
+    checkRecordReadPosition(rid);
     // The commit window (a schema-carrying commit holding stateLock.writeLock())
     // reaches this method through session.executeReadRecord on a genuine record-cache
     // miss while serializing/promoting the schema. Re-acquiring the read lock there
@@ -8499,16 +8608,59 @@ public abstract class AbstractStorage
       stateLock.readLock().lock();
     }
     try {
-      checkOpennessAndMigration();
-      final StorageCollection collection;
-      try {
-        collection = doGetAndCheckCollection(rid.getCollectionId());
-      } catch (IllegalArgumentException e) {
-        throw BaseException.wrapException(new RecordNotFoundException(name, rid), e, name);
-      }
-      return doReadRecord(collection, rid, atomicOperation);
+      return doReadRecord(recordReadCollection(rid), rid, atomicOperation);
     } finally {
       if (!lockFree) {
+        stateLock.readLock().unlock();
+      }
+    }
+  }
+
+  private void checkRecordReadPosition(RecordIdInternal rid) {
+    if (!rid.isPersistent()) {
+      throw new RecordNotFoundException(name,
+          rid, "Cannot read record "
+              + rid
+              + " since the position is invalid in database '"
+              + name
+              + '\'');
+    }
+  }
+
+  private StorageCollection recordReadCollection(RecordIdInternal rid) {
+    checkOpennessAndMigration();
+    try {
+      return doGetAndCheckCollection(rid.getCollectionId());
+    } catch (IllegalArgumentException failure) {
+      throw BaseException.wrapException(new RecordNotFoundException(name, rid), failure, name);
+    }
+  }
+
+  private StorageReadResult readRecordForCache(RecordIdInternal rid, AtomicOperation operation,
+      @Nullable StorageCollection.ReadHead head) {
+    checkRecordReadPosition(rid);
+    // ScalableRWLock has one reader bit per thread. Do not release a bit owned by the caller.
+    boolean acquire = !callerOwnsStateProtection();
+    if (acquire) {
+      stateLock.readLock().lock();
+    }
+    try {
+      var collection = recordReadCollection(rid);
+      if (head == null) {
+        return doReadRecord(collection, rid, operation);
+      }
+      collection.meters().read().record();
+      try {
+        var result = collection.readRecordForCache(rid.getCollectionPosition(), operation, head);
+        logRecordRead(rid, result);
+        return result;
+      } catch (IOException failure) {
+        throw BaseException.wrapException(
+            new StorageException(name, "Error during read of record with rid = " + rid),
+            failure, name);
+      }
+    } finally {
+      if (acquire) {
         stateLock.readLock().unlock();
       }
     }
@@ -9105,23 +9257,26 @@ public abstract class AbstractStorage
     try {
       final var result = collection.readRecord(rid.getCollectionPosition(),
           atomicOperation);
-      if (logger.isDebugEnabled()) {
-        LogManager.instance()
-            .debug(
-                this,
-                "Read record %s v.%s size=%s bytes",
-                logger, rid,
-                result.recordVersion(),
-                result instanceof RawBuffer rb
-                    ? (rb.buffer() != null ? rb.buffer().length : 0)
-                    : result instanceof RawPageBuffer rpb ? rpb.contentLength()
-                        : 0);
-      }
-
+      logRecordRead(rid, result);
       return result;
     } catch (final IOException e) {
       throw BaseException.wrapException(
           new StorageException(name, "Error during read of record with rid = " + rid), e, name);
+    }
+  }
+
+  private void logRecordRead(RecordIdInternal rid, StorageReadResult result) {
+    if (logger.isDebugEnabled()) {
+      LogManager.instance()
+          .debug(
+              this,
+              "Read record %s v.%s size=%s bytes",
+              logger, rid,
+              result.recordVersion(),
+              result instanceof RawBuffer rb
+                  ? (rb.buffer() != null ? rb.buffer().length : 0)
+                  : result instanceof RawPageBuffer rpb ? rpb.contentLength()
+                      : 0);
     }
   }
 
