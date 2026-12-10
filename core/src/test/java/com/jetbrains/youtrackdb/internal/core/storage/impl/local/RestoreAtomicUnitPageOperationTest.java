@@ -12,6 +12,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -139,6 +140,86 @@ public class RestoreAtomicUnitPageOperationTest {
     var end = new AtomicUnitEndRecord(1, false, null);
     var wal = replayWal(List.of(new AtomicUnitStartRecord(false, 1), transition, end));
     assertEquals(end.getLsn(), storage.restoreFrom(wal, new LogSequenceNumber(1, 1)));
+  }
+
+  @Test
+  public void explicitCreateForgetsConfirmationBeforeCallingAddFile() throws Exception {
+    var memo = spy(new IntOpenHashSet(new int[] {DURABLE_INTERNAL_ID}));
+    var fileName = "durable.dat";
+    var failure = new IOException("add failed");
+    doThrow(failure).when(readCache).addFile(fileName, DURABLE_EXTERNAL_ID, writeCache);
+    assertSame(failure, replayWithMemo(memo,
+        List.of(new FileCreatedWALRecord(1, fileName, DURABLE_EXTERNAL_ID))));
+    assertFalse(memo.contains(DURABLE_INTERNAL_ID));
+  }
+
+  @Test
+  public void failedPendingCreatePropagatesAndLeavesFileUnconfirmed() throws Exception {
+    var fileName = "durable.dat";
+    when(writeCache.exists(DURABLE_EXTERNAL_ID)).thenReturn(false);
+    var failure = new IOException("materialization failed");
+    doThrow(failure).when(readCache).addFile(fileName, DURABLE_EXTERNAL_ID, writeCache);
+
+    var memo = new IntOpenHashSet();
+    assertSame(failure, replayWithMemo(memo, List.of(replayPage(2, 1),
+        new FileCreatedWALRecord(1, fileName, DURABLE_EXTERNAL_ID))));
+    assertFalse(memo.contains(DURABLE_INTERNAL_ID));
+  }
+
+  @Test
+  public void replayChecksFileAgainAfterPendingCreateInAllocationScan() throws Exception {
+    var fileName = "durable.dat";
+    when(writeCache.exists(DURABLE_EXTERNAL_ID)).thenReturn(false);
+    wireConsultMaterializes(fileName, DURABLE_EXTERNAL_ID);
+    wireReplayPage();
+    var allocation = replayPage(2, 1);
+    var end = new AtomicUnitEndRecord(1, false, null);
+    var wal = replayWal(List.of(allocation, replayPage(0, 1), replayPage(0, 1),
+        new FileCreatedWALRecord(1, fileName, DURABLE_EXTERNAL_ID), end));
+
+    assertEquals(end.getLsn(), storage.restoreFrom(wal, allocation.getLsn()));
+
+    verify(readCache).addFile(fileName, DURABLE_EXTERNAL_ID, writeCache);
+    // The scan misses, the first redo confirms the new file, and the second reuses that answer.
+    verify(writeCache, times(2)).exists(DURABLE_EXTERNAL_ID);
+  }
+
+  @Test
+  public void failedRestoreByIdPropagatesAndLeavesFileUnconfirmed() throws Exception {
+    when(writeCache.exists(DURABLE_EXTERNAL_ID)).thenReturn(false);
+    var failure = new IOException("restore failed");
+    when(writeCache.restoreFileById(DURABLE_EXTERNAL_ID)).thenThrow(failure);
+
+    var memo = new IntOpenHashSet();
+    assertSame(failure, replayWithMemo(memo, List.of(replayPage(0, 1))));
+    assertFalse(memo.contains(DURABLE_INTERNAL_ID));
+  }
+
+  @Test
+  public void replayChecksFileAgainAfterRestoreById() throws Exception {
+    wireReplayFallback();
+    var firstPage = replayPage(0, 1);
+    var end = new AtomicUnitEndRecord(1, false, null);
+    var wal = replayWal(List.of(firstPage, replayPage(0, 1), replayPage(0, 1), end));
+
+    assertEquals(end.getLsn(), storage.restoreFrom(wal, firstPage.getLsn()));
+
+    verify(writeCache).restoreFileById(DURABLE_EXTERNAL_ID);
+    // The second change checks the restored file. The third change reuses the confirmation.
+    verify(writeCache, times(2)).exists(DURABLE_EXTERNAL_ID);
+  }
+
+  private Throwable replayWithMemo(IntOpenHashSet memo, List<WALRecord> records)
+      throws Exception {
+    var unit = new ArrayList<>(records);
+    unit.add(new AtomicUnitEndRecord(1, false, null));
+    replayWal(unit);
+    var deletionsType = Class.forName(AbstractStorage.class.getName() + "$ReplayDeletions");
+    var method = AbstractStorage.class.getDeclaredMethod("restoreAtomicUnit", List.class,
+        ModifiableBoolean.class, RecoveryPageContext.class, deletionsType, IntOpenHashSet.class);
+    method.setAccessible(true);
+    return assertThrows(InvocationTargetException.class,
+        () -> method.invoke(storage, unit, new ModifiableBoolean(), null, null, memo)).getCause();
   }
 
   /** Missing-file operations must skip rather than resurrect an empty, invalid page. */
