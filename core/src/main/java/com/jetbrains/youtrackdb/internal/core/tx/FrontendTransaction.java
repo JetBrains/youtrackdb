@@ -159,6 +159,12 @@ public interface FrontendTransaction extends Transaction {
       Object key,
       Identifiable value);
 
+  /** Stages a prepared index entry without refreshing the engine. */
+  default void stageIndexEntry(
+      Index index, String indexName, OPERATION operation, Object key, Identifiable value) {
+    addIndexEntry(index, indexName, operation, key, value);
+  }
+
   /**
    * Obtains the index changes done in the context of this transaction.
    *

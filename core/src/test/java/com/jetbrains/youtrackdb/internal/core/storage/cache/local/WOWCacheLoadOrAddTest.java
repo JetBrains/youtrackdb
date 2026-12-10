@@ -10,6 +10,7 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
@@ -49,6 +50,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.IOResult;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AtomicOperationIdGen;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
@@ -57,9 +59,15 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.TestPageOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.UpdatePageRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALChanges;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import java.io.EOFException;
 import java.io.IOException;
@@ -10957,6 +10965,143 @@ public class WOWCacheLoadOrAddTest {
     } finally {
       wowCache.setRecoveryPageContext(null);
     }
+  }
+
+  @Test
+  public void replayChecksEachExistingFileOnceAcrossManyUnitsAndRecords() throws Exception {
+    var readCache = new LockFreeReadCache(bufferPool, 1024L * PAGE_SIZE, PAGE_SIZE);
+    var storage = replayStorage(readCache);
+    try {
+      // Both crash recovery and backup replay revisit each file across committed units.
+      for (boolean backupReplay : List.of(false, true)) {
+        int units = backupReplay ? 6 : 24;
+        long fileA = wowCache.addFile("replay-a-" + units + ".dat");
+        long fileB = wowCache.addFile("replay-b-" + units + ".dat");
+        var handleA = Mockito.spy(files.remove(fileA));
+        var handleB = Mockito.spy(files.remove(fileB));
+        files.add(fileA, handleA);
+        files.add(fileB, handleB);
+        var records = replayRecords(units, backupReplay ? 1 : 8, fileA, fileB);
+        var context = backupReplay ? null : new RecoveryPageContext();
+        wowCache.setRecoveryPageContext(context);
+        replay(storage, context, records);
+        // Each real AsyncFile.exists call delegates to Files.exists. The spies do not stub it.
+        verify(handleA).exists();
+        verify(handleB).exists();
+      }
+    } finally {
+      wowCache.setRecoveryPageContext(null);
+      readCache.clear();
+    }
+  }
+
+  @Test
+  public void replayRestoresFileAfterDeleteWithDifferentExternalId() throws Exception {
+    var fileId = wowCache.addFile(FILE_NAME);
+    var original = files.get(fileId);
+    var readCache = new LockFreeReadCache(bufferPool, 1024L * PAGE_SIZE, PAGE_SIZE);
+    var storage = replayStorage(readCache);
+    long backupId = (9L << 32) | wowCache.internalFileId(fileId);
+    var initial = new TestPageOperation(0, fileId, 1, new LogSequenceNumber(-1, -1), 1);
+    var deletion = new FileDeletedWALRecord(2, backupId);
+    var last = new TestPageOperation(0, fileId, 3, new LogSequenceNumber(-1, -1), 2);
+    try {
+      replay(storage, null, List.of(initial, new AtomicUnitEndRecord(1, false, null),
+          deletion, new AtomicUnitEndRecord(2, false, null),
+          last, new AtomicUnitEndRecord(3, false, null)));
+
+      assertNotSame(original, files.get(fileId));
+      assertReplayedLsn(readCache, fileId, last.getLsn());
+    } finally {
+      readCache.clear();
+    }
+  }
+
+  @Test
+  public void secondReplayRestoresFileThatWentMissingBetweenRuns() throws Exception {
+    var fileId = wowCache.addFile(FILE_NAME);
+    var readCache = new LockFreeReadCache(bufferPool, 1024L * PAGE_SIZE, PAGE_SIZE);
+    var storage = replayStorage(readCache);
+    var initial = new TestPageOperation(0, fileId, 1, new LogSequenceNumber(-1, -1), 1);
+    var last = new TestPageOperation(0, fileId, 2, new LogSequenceNumber(-1, -1), 2);
+    try {
+      replay(storage, null, List.of(initial, new AtomicUnitEndRecord(1, false, null)));
+      assertReplayedLsn(readCache, fileId, initial.getLsn());
+      readCache.deleteFile(fileId, wowCache);
+      assertFalse(wowCache.exists(fileId));
+
+      replay(storage, null, List.of(last, new AtomicUnitEndRecord(2, false, null)));
+      assertReplayedLsn(readCache, fileId, last.getLsn());
+    } finally {
+      readCache.clear();
+    }
+  }
+
+  private void assertReplayedLsn(LockFreeReadCache readCache, long fileId,
+      LogSequenceNumber expected) {
+    var page = readCache.loadForRead(fileId, 0, wowCache, true);
+    assertNotNull(page);
+    try {
+      assertEquals(expected, new DurablePage(page).getLsn());
+    } finally {
+      readCache.releaseFromRead(page);
+    }
+  }
+
+  private AbstractStorage replayStorage(LockFreeReadCache readCache) throws Exception {
+    var storage = Mockito.mock(AbstractStorage.class, Mockito.CALLS_REAL_METHODS);
+    for (var value : Map.of(
+        "writeCache", wowCache,
+        "readCache", readCache,
+        "name", storageName,
+        "idGen", new AtomicOperationIdGen(),
+        "deletedNonDurableFileIds", new IntOpenHashSet()).entrySet()) {
+      var field = AbstractStorage.class.getDeclaredField(value.getKey());
+      field.setAccessible(true);
+      field.set(storage, value.getValue());
+    }
+    return storage;
+  }
+
+  private static void replay(AbstractStorage storage, RecoveryPageContext context,
+      List<WriteableWALRecord> records) throws Exception {
+    for (int i = 0; i < records.size(); i++) {
+      records.get(i).setLsn(new LogSequenceNumber(1, i + 1));
+    }
+    var wal = mock(WriteAheadLog.class);
+    var first = records.getFirst().getLsn();
+    when(wal.read(first, 1_000)).thenReturn(records);
+    when(wal.next(any(), anyInt())).thenReturn(List.of());
+    var method = AbstractStorage.class.getDeclaredMethod("restoreFrom", WriteAheadLog.class,
+        LogSequenceNumber.class, RecoveryPageContext.class);
+    method.setAccessible(true);
+    assertEquals(records.getLast().getLsn(), method.invoke(storage, wal, first, context));
+  }
+
+  private static List<WriteableWALRecord> replayRecords(int units, int pairs, long fileA,
+      long fileB) {
+    var records = new ArrayList<WriteableWALRecord>();
+    var previousLsns = new LogSequenceNumber[] {
+        new LogSequenceNumber(-1, -1), new LogSequenceNumber(-1, -1)};
+    var changes = mock(WALChanges.class);
+    for (int i = 0; i < units; i++) {
+      int file = i % 2;
+      long fileId = file == 0 ? fileA : fileB;
+      long unit = i + 1;
+      records.add(new AtomicUnitStartRecord(false, unit));
+      if (i < 2) {
+        records.add(new PageAllocatedWALRecord(0, fileId, unit));
+      }
+      for (int j = 0; j < pairs; j++) {
+        var operation = new TestPageOperation(0, fileId, unit, previousLsns[file], j);
+        records.add(operation);
+        var operationLsn = new LogSequenceNumber(1, records.size());
+        records.add(new UpdatePageRecord(0, fileId, unit, changes, operationLsn));
+        previousLsns[file] = new LogSequenceNumber(1, records.size());
+      }
+      records.add(new AtomicUnitEndRecord(unit, false, null));
+    }
+    return records;
   }
 
   /**
