@@ -629,11 +629,15 @@ public abstract class IndexOneValue extends IndexAbstract {
         txStream,
         backedStream
             .map(
-                (entry) -> calculateTxIndexEntryCollated(
-                    requestedKeys ? entry.first() : getCollatingValue(entry.first()),
-                    // Range iterators walk only ordinary changes. A stored null row
-                    // owns the null-key result unless this is a requested-key scan.
-                    entry.second(), indexChanges, !requestedKeys && entry.first() == null))
+                (entry) -> {
+                  // Range iterators walk only ordinary changes. A stored null row
+                  // owns the null-key result unless this is a requested-key scan.
+                  var backedRowOwnsNullKeyResult = !requestedKeys && entry.first() == null;
+                  var collatedKey =
+                      requestedKeys ? entry.first() : getCollatingValue(entry.first());
+                  return calculateTxIndexEntryCollated(
+                      collatedKey, entry.second(), indexChanges, backedRowOwnsNullKeyResult);
+                })
             .filter(Objects::nonNull),
         comparator);
   }
