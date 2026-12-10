@@ -367,6 +367,15 @@ public final class GremlinPlanCache
     return null;
   }
 
+  /** Discard only the stale pair that this run observed, not a concurrent replacement. */
+  void discardRootUnion(RootRidUnionRecogniser.Key key,
+      GremlinTranslationTemplate.RootRidUnion pair) {
+    var entry = translationCache.getIfPresent(key);
+    if (entry != null && entry.value == pair) {
+      translationCache.asMap().remove(key, entry);
+    }
+  }
+
   @Nullable GremlinTranslationTemplate putTranslationInternal(
       Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
       CacheScope scope) {

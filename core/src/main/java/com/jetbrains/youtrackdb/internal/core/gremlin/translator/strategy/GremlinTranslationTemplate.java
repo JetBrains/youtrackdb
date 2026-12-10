@@ -23,6 +23,11 @@ import org.apache.tinkerpop.gremlin.structure.Element;
  */
 sealed interface GremlinTranslationTemplate {
 
+  /** Two detached templates in execution order. Each uses its own local binding at slot zero. */
+  record RootRidUnion(InternalExecutionPlan left, InternalExecutionPlan right)
+      implements GremlinTranslationTemplate {
+  }
+
   /** Shared decline payload; the cache gives each publication its own holder. */
   Decline DECLINE = new Decline();
 

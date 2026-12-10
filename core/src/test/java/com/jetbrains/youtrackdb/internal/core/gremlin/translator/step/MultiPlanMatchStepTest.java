@@ -339,6 +339,36 @@ public class MultiPlanMatchStepTest {
     verify(c3.plan, times(1)).close();
   }
 
+  @Test
+  public void dedupDeliversLeftRowBeforeOpeningFailingRightPlanAndClosesBoth() {
+    var raw = rawVertex();
+    var left = child(ListStream.of(identityRow(raw, RID.of(1, 1))));
+    var right = child(ListStream.of());
+    when(right.plan.start()).thenThrow(new IllegalStateException("right load failed"));
+    var step = elementStepWithOps(List.of(new PostConcatOp.Dedup()), left, right);
+
+    assertThat(rawEntityOf(step.processNextStart().get())).isSameAs(raw);
+    verify(right.plan, never()).start();
+    assertThatExceptionOfType(IllegalStateException.class)
+        .isThrownBy(step::processNextStart).withMessage("right load failed");
+    verify(left.plan).close();
+    verify(right.plan).close();
+  }
+
+  @Test
+  public void dedupKeepsRowsAtTheSamePositionInDifferentCollections() {
+    var leftVertex = rawVertex();
+    var rightVertex = rawVertex();
+    var left = child(ListStream.of(identityRow(leftVertex, RID.of(1, 7))));
+    var right = child(ListStream.of(identityRow(rightVertex, RID.of(2, 7))));
+    var step = elementStepWithOps(List.of(new PostConcatOp.Dedup()), left, right);
+
+    assertThat(rawEntityOf(step.processNextStart().get())).isSameAs(leftVertex);
+    assertThat(rawEntityOf(step.processNextStart().get())).isSameAs(rightVertex);
+    assertThatExceptionOfType(NoSuchElementException.class).isThrownBy(step::processNextStart);
+    step.close();
+  }
+
   // ---- Close lifecycle ----
 
   /**
