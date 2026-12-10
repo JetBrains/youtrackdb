@@ -9993,6 +9993,7 @@ public abstract class AbstractStorage
       RecoveryPageContext recoveryContext) throws IOException {
     final var atLeastOnePageUpdate = new ModifiableBoolean();
     final var replayDeletions = new ReplayDeletions(writeAheadLog);
+    final var confirmedReplayFiles = new IntOpenHashSet();
     final var cursor = new RecoveryWALCursor(writeAheadLog);
 
     long recordsProcessed = 0;
@@ -10027,7 +10028,7 @@ public abstract class AbstractStorage
               if (atomicUnit != null) {
                 atomicUnit.add(walRecord);
                 restoreAtomicUnit(atomicUnit, atLeastOnePageUpdate, recoveryContext,
-                    replayDeletions);
+                    replayDeletions, confirmedReplayFiles);
                 lastUpdatedLSN = walRecord.getLsn();
               }
             }
@@ -10258,14 +10259,16 @@ public abstract class AbstractStorage
       final ModifiableBoolean atLeastOnePageUpdate, RecoveryPageContext recoveryContext)
       throws IOException {
     // Standalone replay has no WAL to read forward and retains its existing fallback behavior.
-    restoreAtomicUnit(atomicUnit, atLeastOnePageUpdate, recoveryContext, null);
+    restoreAtomicUnit(atomicUnit, atLeastOnePageUpdate, recoveryContext, null,
+        new IntOpenHashSet());
   }
 
   private void restoreAtomicUnit(final List<WALRecord> atomicUnit,
       final ModifiableBoolean atLeastOnePageUpdate, RecoveryPageContext recoveryContext,
-      ReplayDeletions replayDeletions) throws IOException {
+      ReplayDeletions replayDeletions, IntOpenHashSet confirmedReplayFiles) throws IOException {
     assert atomicUnit.getLast() instanceof AtomicUnitEndRecord;
-    final var declaredAllocationPages = scanDeclaredAllocationPages(atomicUnit, replayDeletions);
+    final var declaredAllocationPages =
+        scanDeclaredAllocationPages(atomicUnit, replayDeletions, confirmedReplayFiles);
     if (recoveryContext != null) {
       // A fuzzy-checkpoint WAL cut can leave only the tail of a committed unit. Its
       // allocations do not prove that earlier page changes remain in WAL.
@@ -10291,7 +10294,8 @@ public abstract class AbstractStorage
           readCache.releaseFromWrite(entry, writeCache, true);
         }
       }
-      applyAtomicUnitRecords(atomicUnit, atLeastOnePageUpdate, recoveryContext, replayDeletions);
+      applyAtomicUnitRecords(atomicUnit, atLeastOnePageUpdate, recoveryContext, replayDeletions,
+          confirmedReplayFiles);
     } finally {
       if (recoveryContext != null) {
         recoveryContext.setDeclaredPages(null);
@@ -10303,11 +10307,12 @@ public abstract class AbstractStorage
   // Package-private so replay tests can check the allocation map without reflection.
   Map<Integer, TreeMap<Long, LogSequenceNumber>> scanDeclaredAllocationPages(
       final List<WALRecord> atomicUnit) throws IOException {
-    return scanDeclaredAllocationPages(atomicUnit, null);
+    return scanDeclaredAllocationPages(atomicUnit, null, new IntOpenHashSet());
   }
 
   private Map<Integer, TreeMap<Long, LogSequenceNumber>> scanDeclaredAllocationPages(
-      final List<WALRecord> atomicUnit, ReplayDeletions replayDeletions) throws IOException {
+      final List<WALRecord> atomicUnit, ReplayDeletions replayDeletions,
+      IntOpenHashSet confirmedReplayFiles) throws IOException {
     final Map<Integer, TreeMap<Long, LogSequenceNumber>> declaredAllocationPages = new TreeMap<>();
     // Scan the whole unit before any redo. Allocation records may follow the
     // page operations that require their pages, including a pending file create.
@@ -10318,7 +10323,8 @@ public abstract class AbstractStorage
         if (deletedNonDurableFileIds.contains(internalId)) {
           continue;
         }
-        if (!ensureFileForReplay(atomicUnit, fileId, allocation.getLsn(), replayDeletions)) {
+        if (!ensureFileForReplay(atomicUnit, fileId, internalId, allocation.getLsn(),
+            replayDeletions, confirmedReplayFiles)) {
           continue;
         }
         declaredAllocationPages.computeIfAbsent(internalId, ignored -> new TreeMap<>())
@@ -10330,52 +10336,54 @@ public abstract class AbstractStorage
 
   private void applyAtomicUnitRecords(final List<WALRecord> atomicUnit,
       final ModifiableBoolean atLeastOnePageUpdate, RecoveryPageContext recoveryContext,
-      ReplayDeletions replayDeletions) throws IOException {
+      ReplayDeletions replayDeletions, IntOpenHashSet confirmedReplayFiles) throws IOException {
     for (final var walRecord : atomicUnit) {
       if (recoveryContext != null) {
         recoveryContext.setCurrentRecord(walRecord.getLsn());
       }
       switch (walRecord) {
-        case FileDeletedWALRecord fileDeletedWALRecord -> {
-          // Skip WAL records for files deleted during crash recovery (non-durable files)
-          if (deletedNonDurableFileIds.contains(
-              writeCache.internalFileId(fileDeletedWALRecord.getFileId()))) {
+        case FileDeletedWALRecord deletion -> {
+          final long fileId = deletion.getFileId();
+          final int internalId = writeCache.internalFileId(fileId);
+          if (deletedNonDurableFileIds.contains(internalId)) {
             continue;
           }
-          if (writeCache.exists(fileDeletedWALRecord.getFileId())) {
-            var fileName = writeCache.fileNameById(fileDeletedWALRecord.getFileId());
-            readCache.deleteFile(fileDeletedWALRecord.getFileId(), writeCache);
+          if (writeCache.exists(fileId)) {
+            final var fileName = writeCache.fileNameById(fileId);
+            // Invalidate before the call in case the file changes and the call throws.
+            confirmedReplayFiles.remove(internalId);
+            readCache.deleteFile(fileId, writeCache);
             forgetOpenPageFailures(fileName);
           }
         }
-        case FileCreatedWALRecord fileCreatedCreatedWALRecord -> {
-          // Skip re-creating non-durable files that were deleted during crash recovery
-          if (deletedNonDurableFileIds.contains(
-              writeCache.internalFileId(fileCreatedCreatedWALRecord.getFileId()))) {
+        case FileCreatedWALRecord creation -> {
+          final long fileId = creation.getFileId();
+          final int internalId = writeCache.internalFileId(fileId);
+          if (deletedNonDurableFileIds.contains(internalId)) {
             continue;
           }
-          if (!writeCache.exists(fileCreatedCreatedWALRecord.getFileName())) {
-            readCache.addFile(
-                fileCreatedCreatedWALRecord.getFileName(),
-                fileCreatedCreatedWALRecord.getFileId(),
-                writeCache);
-            forgetOpenPageFailures(fileCreatedCreatedWALRecord.getFileName());
+          if (!writeCache.exists(creation.getFileName())) {
+            confirmedReplayFiles.remove(internalId);
+            readCache.addFile(creation.getFileName(), fileId, writeCache);
+            forgetOpenPageFailures(creation.getFileName());
           }
         }
         case UpdatePageRecord updatePageRecord -> {
           var fileId = updatePageRecord.getFileId();
+          final int internalId = writeCache.internalFileId(fileId);
 
           // Skip page updates for non-durable files deleted during crash recovery
-          if (deletedNonDurableFileIds.contains(writeCache.internalFileId(fileId))) {
+          if (deletedNonDurableFileIds.contains(internalId)) {
             continue;
           }
 
-          if (!ensureFileForReplay(atomicUnit, fileId, walRecord.getLsn(), replayDeletions)) {
+          if (!ensureFileForReplay(atomicUnit, fileId, internalId, walRecord.getLsn(),
+              replayDeletions, confirmedReplayFiles)) {
             continue;
           }
 
           final var pageIndex = updatePageRecord.getPageIndex();
-          fileId = writeCache.externalFileId(writeCache.internalFileId(fileId));
+          fileId = writeCache.externalFileId(internalId);
 
           // loadOrAddForWrite is total on disk (delegates to WriteCache.loadOrAdd which
           // gap-fills any intermediate pages between currentSize and recordedPageIdx); WAL
@@ -10425,18 +10433,20 @@ public abstract class AbstractStorage
         }
         case PageOperation pageOp -> {
           var fileId = pageOp.getFileId();
+          final int internalId = writeCache.internalFileId(fileId);
 
           // Skip page updates for non-durable files deleted during crash recovery
-          if (deletedNonDurableFileIds.contains(writeCache.internalFileId(fileId))) {
+          if (deletedNonDurableFileIds.contains(internalId)) {
             continue;
           }
 
-          if (!ensureFileForReplay(atomicUnit, fileId, walRecord.getLsn(), replayDeletions)) {
+          if (!ensureFileForReplay(atomicUnit, fileId, internalId, walRecord.getLsn(),
+              replayDeletions, confirmedReplayFiles)) {
             continue;
           }
 
           final var pageIndex = pageOp.getPageIndex();
-          fileId = writeCache.externalFileId(writeCache.internalFileId(fileId));
+          fileId = writeCache.externalFileId(internalId);
 
           // loadOrAddForWrite is total on disk (delegates to WriteCache.loadOrAdd which
           // gap-fills any intermediate pages between currentSize and recordedPageIdx); WAL
@@ -10518,10 +10528,12 @@ public abstract class AbstractStorage
   /**
    * Resolves the file referenced by a page change, or skips a change whose missing file is deleted
    * later. The caller checks non-durable file exclusions first. Incremental-backup replay has no
-   * non-durable files and uses an empty exclusion set.
+   * non-durable files and uses an empty exclusion set. Materializing or restoring a file does not
+   * confirm it. The next change checks its presence before remembering it.
    *
    * <ol>
-   *   <li><b>Existing file.</b> Return true without consulting deletion evidence.</li>
+   *   <li><b>Existing file.</b> Return true on a remembered answer or a physical check.
+   *       Do not consult deletion evidence.</li>
    *   <li><b>Pending-create consult.</b> Scan the current unit for a matching
    *       {@link FileCreatedWALRecord}, comparing internal file ids because backup restore rewrites
    *       external high bits. If its file name is absent, materialize the file through
@@ -10538,12 +10550,17 @@ public abstract class AbstractStorage
    * @return true if the file exists or was materialized, false if the caller must skip the change
    */
   private boolean ensureFileForReplay(final List<WALRecord> atomicUnit, final long fileId,
-      LogSequenceNumber position, ReplayDeletions replayDeletions) throws IOException {
+      int internalId, LogSequenceNumber position, ReplayDeletions replayDeletions,
+      IntOpenHashSet confirmedReplayFiles) throws IOException {
+    // Backup replay can supply different external ids for the same internal file.
+    if (confirmedReplayFiles.contains(internalId)) {
+      return true;
+    }
     if (writeCache.exists(fileId)) {
+      confirmedReplayFiles.add(internalId);
       return true;
     }
 
-    final var internalId = writeCache.internalFileId(fileId);
     for (final var record : atomicUnit) {
       // The !exists(name) guard before addFile is the same idiom the FileCreatedWALRecord replay
       // branch uses: it assumes the name's nameIdMap entry and its physical file are consistent.
