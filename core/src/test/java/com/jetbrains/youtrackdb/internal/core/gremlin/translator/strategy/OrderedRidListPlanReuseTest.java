@@ -701,7 +701,7 @@ public class OrderedRidListPlanReuseTest extends GraphBaseTest {
     int bindingCount = stored.bindingCount() + (fault == ListHitFault.BINDING_COUNT ? 1 : 0);
     var candidate = new GremlinTranslationTemplate.Translate(shared, stored.boundaryAlias(),
         stored.outputType(), stored.returnClass(), shaping, bindingCount, List.copyOf(layout),
-        PlainPlanDecision.rejected(PlainPlanDecision.Reason.PLAIN, null), slot, descriptor);
+        PlainPlanDecision.rejected(PlainPlanDecision.Reason.PLAIN, null), slot, null, descriptor);
     assertThat(cache.putTranslationInternal(warm.key, candidate, db, scope)).isSameAs(candidate);
     var errors = GremlinTranslationMetrics.of(db).getErrors();
     var hit = new Probe(true);
@@ -773,7 +773,7 @@ public class OrderedRidListPlanReuseTest extends GraphBaseTest {
           var value = new GremlinTranslationTemplate.Translate(mock(InternalExecutionPlan.class),
               "seed", BoundaryOutputType.ELEMENT, Vertex.class, ResultShaping.NONE, 1, List.of(),
               PlainPlanDecision.rejected(PlainPlanDecision.Reason.INPUT_SHAPE, null),
-              0, RuntimeRidStart.forList("seed", "Page", 0, 2));
+              0, null, RuntimeRidStart.forList("seed", "Page", 0, 2));
           small.putTranslationInternal("seed", value, db,
               new GremlinToMatchStrategy.CacheScope(small.getGeneration(), true, db));
           assertThat(small.listCount(true)).isOne();
@@ -822,7 +822,8 @@ public class OrderedRidListPlanReuseTest extends GraphBaseTest {
             var replacement = new GremlinTranslationTemplate.Translate(
                 mock(InternalExecutionPlan.class), seed.boundaryAlias(), seed.outputType(),
                 seed.returnClass(), seed.shaping(), seed.bindingCount(), seed.hasContributions(),
-                seed.decision(), seed.runtimeRidSlot(), seed.runtimeRidList());
+                seed.decision(), seed.runtimeRidSlot(), seed.fixedEndRequest(),
+                seed.runtimeRidList());
             assertThat(small.putTranslationInternal("seed", replacement, db, scope))
                 .isSameAs(replacement);
             assertThat(updates.get()).as("resident list replacement updates").isOne();
@@ -1019,7 +1020,8 @@ public class OrderedRidListPlanReuseTest extends GraphBaseTest {
     assertThat(List.of(template.getClass().getRecordComponents())
         .stream().map(java.lang.reflect.RecordComponent::getName).toList())
         .containsExactly("planTemplate", "boundaryAlias", "outputType", "returnClass", "shaping",
-            "bindingCount", "hasContributions", "decision", "runtimeRidSlot", "runtimeRidList");
+            "bindingCount", "hasContributions", "decision", "runtimeRidSlot", "fixedEndRequest",
+            "runtimeRidList");
     assertThat(plan.prettyPrint(0, 2)).doesNotContain(a.toString(), b.toString());
     var parameters = plan.getContext().getInputParameters();
     assertThat(parameters == null || !parameters.containsKey(template.runtimeRidSlot())).isTrue();

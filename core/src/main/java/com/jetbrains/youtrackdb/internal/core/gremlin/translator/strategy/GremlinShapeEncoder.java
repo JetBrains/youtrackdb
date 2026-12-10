@@ -4,6 +4,7 @@ import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndMatchRequest;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLPositionalParameter;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -73,6 +74,8 @@ class GremlinShapeEncoder {
 
   List<NativeHasOperands> nativeOperands;
   boolean orderedExpandAbsent;
+  // Set while emitting a requested shape, before harvesting its RID binding.
+  @Nullable FixedEndMatchRequest fixedEndRequest;
   int propertyMapBulkingCapacity;
 
   GremlinShapeExtractor.Extraction extraction() {
@@ -297,6 +300,25 @@ class GremlinShapeEncoder {
 
   @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart() {
     return runtimeRidStart;
+  }
+
+  void appendChildrenExclusion(ChildrenExclusion exclusion, boolean keepMissing) {
+    fixedEndRequest = exclusion.request();
+    appendToken("children-exclusion/v1");
+    appendToken("oim", keepMissing ? "1" : "0");
+    appendToken("sort", exclusion.sortProperty());
+    appendToken("candidate", fixedEndRequest.candidateClass());
+    for (var hop : fixedEndRequest.hops()) {
+      appendToken("direction", hop.direction().name());
+      appendToken("edge", hop.edgeLabel());
+      appendToken("reached", hop.nodeClass());
+    }
+    deferHarvest(() -> {
+      runtimeRidSlot = fixedEndRequest.slot();
+      bindParam(exclusion.parent());
+    });
+    orderedExpandAbsent = true;
+    nativeOperands = List.of();
   }
 
   void appendRuntimeRidStart() {

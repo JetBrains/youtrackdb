@@ -456,6 +456,34 @@ public class GremlinPlanFingerprintTest {
             + ";RM:0000;BS:00000000;PK:;AP:;MO:;RI:;EK:;RD:;OS:;LS:");
   }
 
+  @Test
+  public void ordinaryAndRuntimeStartKeysMatchTrackStartBytes() {
+    var sql = parse("MATCH {class: V, as:a, where:(score > ?)}.out('Edge'){as:b}, "
+        + "NOT {as:a}.in('Other'){as:c, where:(kind = ?)} RETURN b SKIP ?");
+    var positive = sql.getMatchExpressions().getFirst();
+    var pattern = new Pattern();
+    pattern.addExpression(positive);
+    var input = MatchPlanInputs.builder(pattern).aliasClasses(Map.of("a", "V"))
+        .aliasFilters(Map.of("a", positive.getOrigin().getFilter()))
+        .matchExpressions(sql.getMatchExpressions())
+        .notMatchExpressions(sql.getNotMatchExpressions())
+        .returnItems(sql.getReturnItems()).returnAliases(sql.getReturnAliases())
+        .returnNestedProjections(sql.getReturnNestedProjections()).skip(sql.getSkip()).build();
+    var withLimit = parse("MATCH {as:a} RETURN a LIMIT 7").getLimit();
+    assertThat(GremlinPlanFingerprint.fingerprint(input.toBuilder().limit(withLimit).build(),
+        ResultShaping.NONE)).contains(";L:8: LIMIT 7;");
+    // Full ordinary key sampled from the fingerprint renderer at 3925cf0d21.
+    var expected = "P:1:a1:V01:b0:0;E:1:a1:b19:.out(\"Edge\"){as: b};F:1:a12:score > null"
+        + "|promotedPresence=;M:59:{class: V, as: a, where: (score > null)}.out(\"Edge\"){as: b}"
+        + ";N:58:{as: a}.in(\"Other\"){as: c, where: (kind = \"$g2m_slot_1$\")};X:;R:1:b--"
+        + ";G:;O:;U:;L:;S:10: SKIP null;D:false;RM:0000;BS:00000000;PK:;AP:;MO:;RI:;EK:;RD:;OS:;LS:";
+    assertThat(GremlinPlanFingerprint.fingerprint(input, ResultShaping.NONE)).isEqualTo(expected);
+    var runtimeStart = input.toBuilder()
+        .runtimeRidStarts(Map.of("a", new RuntimeRidStart("a", "V", 3))).build();
+    assertThat(GremlinPlanFingerprint.fingerprint(runtimeStart, ResultShaping.NONE))
+        .isEqualTo(expected + ";RS:1:a1:V1:3");
+  }
+
   /** The descriptor adds a collision-safe section and does not encode a bound RID value. */
   @Test
   public void runtimeStart_distinguishesPresenceSlotClassAndAlias() {

@@ -132,7 +132,7 @@ public final class GremlinPlanCache
     runtimeRidStartEnabled = enabled;
   }
 
-  /** Observe-only seam at the real planner boundary. It may count or throw, not supply a plan. */
+  /** Observe-only seam at the planner boundary. Closed fixed-end requests pass no raw inputs. */
   @Nullable volatile BiConsumer<MatchPlanInputs, BasicCommandContext> beforeUncachedPlanning;
 
   /**

@@ -4,6 +4,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOu
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.PostConcatOp;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.sql.ResolvedOrderByNullsPlacement;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndMatchRequest;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.MatchPlanInputs;
 import java.util.List;
 import java.util.Map;
@@ -11,6 +12,7 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.structure.Element;
+import org.apache.tinkerpop.gremlin.structure.Vertex;
 
 /**
  * Facade that turns a fully-recognized TinkerPop traversal into the MATCH plan inputs the
@@ -103,10 +105,8 @@ final class GremlinToMatchTranslator {
    * boundary step. Most translations are still single-plan, but union can carry several {@link
    * ChildPlan}s that the strategy builds and splices into one {@code MultiPlanMatchStep}.
    *
-   * <p>Single-plan and multi-plan are mutually exclusive shapes: exactly one of {@code inputs} and
-   * {@code childPlans} is populated, which the compact constructor enforces. Build through {@link
-   * #singlePlan} or {@link #multiPlan} rather than the canonical constructor — the factories name
-   * which shape they produce and fill the other shape's components in.
+   * <p>A translation carries ordinary inputs, a closed fixed-end request, or an ordered child
+   * list. The named factories fill in the fields for each shape.
    *
    * @param inputs the assembled MATCH plan inputs handed to {@code MatchExecutionPlanner} for a
    *     single-plan translation, or {@code null} for a multi-plan translation
@@ -133,6 +133,7 @@ final class GremlinToMatchTranslator {
    *     checks, valueMap list wrapping, group-map accumulation, singleton-map unwrapping, elementMap
    *     token keys); {@link ResultShaping#NONE} for the element path
    * @param userLabelAliases immutable label bindings exported by this walk for union-fork checks
+   * @param fixedEndRequest closed fixed-end exclusion plan, or {@code null} on other routes
    */
   record TranslationResult(
       @Nullable MatchPlanInputs inputs,
@@ -145,12 +146,31 @@ final class GremlinToMatchTranslator {
       boolean cacheEligible,
       @Nonnull ResultShaping shaping,
       @Nonnull List<HasBindingContext.Contribution> hasContributions,
-      @Nonnull Map<String, String> userLabelAliases) {
+      @Nonnull Map<String, String> userLabelAliases,
+      @Nullable FixedEndMatchRequest fixedEndRequest) {
+
+    static TranslationResult fixedEnd(FixedEndMatchRequest request, Object parent) {
+      return new TranslationResult(null, List.of(), List.of(), FixedEndMatchRequest.CANDIDATE_ALIAS,
+          BoundaryOutputType.ELEMENT, Vertex.class, Map.of(request.slot(), parent), true,
+          ResultShaping.NONE, List.of(), Map.of(), request);
+    }
 
     /** Label bindings belong to the fork that produced this result, not its parent walk. */
     TranslationResult withUserLabelAliases(Map<String, String> aliases) {
       return new TranslationResult(inputs, childPlans, postConcatOps, boundaryAlias, outputType,
-          returnClass, inputParameters, cacheEligible, shaping, hasContributions, aliases);
+          returnClass, inputParameters, cacheEligible, shaping, hasContributions, aliases,
+          fixedEndRequest);
+    }
+
+    /** Ordinary translation with exported label bindings. */
+    TranslationResult(
+        MatchPlanInputs inputs, List<ChildPlan> childPlans, List<PostConcatOp> postConcatOps,
+        String boundaryAlias, BoundaryOutputType outputType, Class<? extends Element> returnClass,
+        Map<Object, Object> inputParameters, boolean cacheEligible, ResultShaping shaping,
+        List<HasBindingContext.Contribution> hasContributions,
+        Map<String, String> userLabelAliases) {
+      this(inputs, childPlans, postConcatOps, boundaryAlias, outputType, returnClass,
+          inputParameters, cacheEligible, shaping, hasContributions, userLabelAliases, null);
     }
 
     /** Compatibility constructor for callers without exported label bindings. */
@@ -160,7 +180,7 @@ final class GremlinToMatchTranslator {
         Map<Object, Object> inputParameters, boolean cacheEligible, ResultShaping shaping,
         List<HasBindingContext.Contribution> hasContributions) {
       this(inputs, childPlans, postConcatOps, boundaryAlias, outputType, returnClass,
-          inputParameters, cacheEligible, shaping, hasContributions, Map.of());
+          inputParameters, cacheEligible, shaping, hasContributions, Map.of(), null);
     }
 
     /** Compatibility constructor for tests and callers with no recorded has contributions. */
@@ -199,8 +219,20 @@ final class GremlinToMatchTranslator {
       postConcatOps = List.copyOf(postConcatOps);
       hasContributions = List.copyOf(hasContributions);
       userLabelAliases = Map.copyOf(userLabelAliases);
-      boolean singlePlan = inputs != null;
+      boolean singlePlan = inputs != null || fixedEndRequest != null;
       boolean multiPlan = !childPlans.isEmpty();
+      if (fixedEndRequest != null) {
+        if (inputs != null || outputType != BoundaryOutputType.ELEMENT
+            || returnClass != Vertex.class
+            || shaping != ResultShaping.NONE
+            || !FixedEndMatchRequest.CANDIDATE_ALIAS.equals(boundaryAlias)
+            || !hasContributions.isEmpty() || !userLabelAliases.isEmpty()
+            || inputParameters.size() != 1
+            || !inputParameters.containsKey(fixedEndRequest.slot())) {
+          throw new IllegalArgumentException("A fixed-end translation takes only its RID binding");
+        }
+        inputParameters = Map.copyOf(inputParameters);
+      }
       if (singlePlan == multiPlan) {
         throw new IllegalArgumentException(
             "TranslationResult must carry either one plan input or an ordered child plan list.");
@@ -223,7 +255,7 @@ final class GremlinToMatchTranslator {
     TranslationResult withShaping(ResultShaping replacement) {
       return new TranslationResult(inputs, childPlans, postConcatOps, boundaryAlias, outputType,
           returnClass, inputParameters, cacheEligible, replacement, hasContributions,
-          userLabelAliases);
+          userLabelAliases, fixedEndRequest);
     }
 
     /**
