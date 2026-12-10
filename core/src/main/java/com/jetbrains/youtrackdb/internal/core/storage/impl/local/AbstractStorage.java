@@ -497,6 +497,11 @@ public abstract class AbstractStorage
   protected final ScalableRWLock stateLock;
 
   protected volatile StorageConfiguration configuration;
+  private volatile StorageRecordCache recordCache;
+
+  @Nullable public final StorageRecordCache getRecordCache() {
+    return recordCache;
+  }
 
   // Published when configuration is created or loaded, including after a restore.
   private volatile int recordedMaxIndexKeySize;
@@ -1110,9 +1115,15 @@ public abstract class AbstractStorage
 
           atomicOperationsManager.executeInsideAtomicOperation(this::checkRidBagsPresence);
           openPureAdditionRanges(contextConfiguration);
-          status = STATUS.OPEN;
-          startStaleTransactionMonitor();
-          migration.countDown();
+          recordCache = StorageRecordCache.open(configuration, contextConfiguration);
+          try {
+            status = STATUS.OPEN;
+            startStaleTransactionMonitor();
+            migration.countDown();
+          } catch (Throwable failure) {
+            retireRecordCacheOnClose();
+            throw failure;
+          }
         } finally {
           stateLock.writeLock().unlock();
         }
@@ -1666,11 +1677,19 @@ public abstract class AbstractStorage
 
   @Override
   public void create(final ContextConfiguration contextConfiguration) {
-
     try {
       stateLock.writeLock().lock();
       try {
-        doCreate(contextConfiguration);
+        var previousCache = recordCache;
+        try {
+          doCreate(contextConfiguration);
+        } catch (Throwable failure) {
+          // A rejected create must not detach the cache of an existing opening.
+          if (recordCache != previousCache) {
+            retireRecordCacheOnClose();
+          }
+          throw failure;
+        }
       } catch (final java.lang.InterruptedException e) {
         throw BaseException.wrapException(
             new StorageException(name, "Storage creation was interrupted"), e, name);
@@ -1790,6 +1809,7 @@ public abstract class AbstractStorage
           linkCollectionsBTreeManager.load(atomicOperation);
 
           openPureAdditionRanges(contextConfiguration);
+          recordCache = StorageRecordCache.open(configuration, contextConfiguration);
           status = STATUS.OPEN;
           startStaleTransactionMonitor();
 
@@ -9504,6 +9524,7 @@ public abstract class AbstractStorage
         }
       }
 
+      retireRecordCacheOnClose();
       stopStaleTransactionMonitor();
       closePureAdditionRanges();
       preCloseSteps();
@@ -9617,6 +9638,15 @@ public abstract class AbstractStorage
     });
   }
 
+  /** Detaches the cache while the caller holds the storage state write lock. */
+  protected final void retireRecordCacheOnClose() {
+    var cache = recordCache;
+    recordCache = null;
+    if (cache != null) {
+      cache.disableUntilOpen();
+    }
+  }
+
   private void doShutdownOnDelete() {
     if (status == STATUS.CLOSED) {
       return;
@@ -9632,6 +9662,7 @@ public abstract class AbstractStorage
     }
 
     status = STATUS.CLOSING;
+    retireRecordCacheOnClose();
     try {
       if (!isInError()) {
         preCloseSteps();

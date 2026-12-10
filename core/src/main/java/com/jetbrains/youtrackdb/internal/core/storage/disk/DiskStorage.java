@@ -469,7 +469,16 @@ public class DiskStorage extends AbstractStorage {
     try {
       stateLock.writeLock().lock();
       try {
-        doCreate(contextConfiguration, sourceFormat);
+        var previousCache = getRecordCache();
+        try {
+          doCreate(contextConfiguration, sourceFormat);
+        } catch (Throwable failure) {
+          // A rejected create must not detach the cache of an existing opening.
+          if (getRecordCache() != previousCache) {
+            retireRecordCacheOnClose();
+          }
+          throw failure;
+        }
       } finally {
         stateLock.writeLock().unlock();
       }

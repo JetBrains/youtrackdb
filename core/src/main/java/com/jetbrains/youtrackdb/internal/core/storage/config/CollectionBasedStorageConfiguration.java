@@ -1057,6 +1057,14 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     }
   }
 
+  // Record cache overrides are stored as database properties, not as shared context values.
+  private static boolean skipsStoredContext(GlobalConfiguration key) {
+    return key == GlobalConfiguration.STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS
+        || key == GlobalConfiguration.STORAGE_RECORD_CACHE_ENABLED
+        || key == GlobalConfiguration.STORAGE_RECORD_CACHE_MAX_WEIGHT
+        || key == GlobalConfiguration.STORAGE_RECORD_CACHE_EXPIRY_SECONDS;
+  }
+
   private void updateConfigurationProperty(AtomicOperation atomicOperation) {
     final List<byte[]> entries = new ArrayList<>(8);
     var totalSize = 0;
@@ -1068,7 +1076,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     int storedCount = 0;
     for (final var k : configuration.getContextKeys()) {
       final var cfg = GlobalConfiguration.findByKey(k);
-      if (cfg == GlobalConfiguration.STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS) {
+      if (skipsStoredContext(cfg)) {
         continue;
       }
       storedCount++;
@@ -1119,7 +1127,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       pos += getSerializedStringSize(property, pos);
 
       final var cfg = GlobalConfiguration.findByKey(key);
-      if (cfg == GlobalConfiguration.STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS) {
+      if (skipsStoredContext(cfg)) {
         continue;
       }
       if (cfg != null) {
