@@ -2,10 +2,12 @@ package com.jetbrains.youtrackdb.internal.core.storage.cache.local;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeTrue;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -16,9 +18,18 @@ import static org.mockito.Mockito.verify;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.internal.DbTestBase;
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock;
+import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
+import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
+import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
+import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLog;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogNoOP;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
@@ -29,17 +40,29 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import org.apache.commons.io.FileUtils;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.function.ThrowingRunnable;
 import org.junit.rules.TemporaryFolder;
 
 public class WOWCacheLogicalFileStateTest {
@@ -297,6 +320,7 @@ public class WOWCacheLogicalFileStateTest {
       assertNull(table.live(name, id));
       assertTrue(table.deleted(id));
       table.reserve(name, id);
+      assertNull(table.live(name, id));
       assertFalse(table.deleted(id));
       table.clear();
       assertFalse(table.reserved(id));
@@ -425,6 +449,801 @@ public class WOWCacheLogicalFileStateTest {
         }
       }
     }
+  }
+
+  // Booking, misses, existing-file admission, repeated resolution and reopen never notify.
+  @Test
+  public void creationRosterNotifiesOnlyForNewDirectoryEntries() throws Exception {
+    withStandaloneCache(cache -> {
+      var notifications = new java.util.ArrayList<Integer>();
+      try (var maps = StorageBirthTestSupport.poisonSessionMaps(cache);
+          var observer = cache.observePhysicalCreation(id -> {
+            notifications.add(id);
+            var identity = PageFileIdentity.decode(id);
+            try {
+              assertEquals(0, Files.size(cache.getRootDirectory()
+                  .resolve(PageFileNames.layout28DiskName(identity))));
+            } catch (IOException e) {
+              throw new java.io.UncheckedIOException(e);
+            }
+          })) {
+        for (int route = 0; route < 1; route++) {
+          var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9082 + route);
+          var name = PageFileNames.layout28(identity);
+          long id = cache.externalFileId(identity.internalId());
+          cache.bookFileId(name, id, false);
+          assertEquals(route, notifications.size());
+          assertFalse(cache.admitExpectedFile(identity));
+          cache.addFile(name, id);
+          assertEquals(route, notifications.size());
+          assertPending(cache, identity, false);
+          storeAndFlushPage(cache, id, 123);
+          assertEquals(route + 1, notifications.size());
+          assertEquals(Integer.valueOf(identity.internalId()), notifications.get(route));
+          assertTrue(cache.admitExpectedFile(identity));
+          assertThrows(StorageException.class, () -> cache.addFile(name, id));
+          assertEquals(route + 1, notifications.size());
+        }
+        cache.close();
+        cache.loadRegisteredFiles();
+        assertTrue(cache.admitExpectedFile(
+            new PageFileIdentity(PageFileRole.RECORD_DATA, 9082)));
+        assertEquals(1, notifications.size());
+      }
+    });
+  }
+
+  // Every map variant can be unreadable without affecting layout 28 open or close.
+
+  // Both entry kinds reject unadmitted leftovers and paths that appear after booking.
+  @Test
+  public void freshCreationRefusesExistingPathsWithoutChangingBytes() throws Exception {
+    withStandaloneCache(cache -> {
+      var map = cache.getRootDirectory().resolve("name_id_map_v3.cm");
+      Files.createDirectory(map);
+      try (var ignored = StorageBirthTestSupport.poisonSessionMaps(cache)) {
+        for (boolean booked : new boolean[] {false, true}) {
+          var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, booked ? 9074 : 9073);
+          var name = PageFileNames.layout28(identity);
+          long id = cache.externalFileId(identity.internalId());
+          if (booked) {
+            assertEquals(id, cache.bookFileId(name, id, false));
+          }
+          var disk = cache.getRootDirectory().resolve(PageFileNames.layout28DiskName(identity));
+          byte[] bytes = {1, 4, 9};
+          Files.write(disk, bytes);
+          assertThrows(StorageException.class, () -> cache.addFile(name, id));
+          assertThrows(StorageException.class, () -> cache.addFile(name));
+          assertThrows(StorageException.class, () -> cache.bookFileId(name));
+          org.junit.Assert.assertArrayEquals(bytes, Files.readAllBytes(disk));
+          assertFalse(cache.exists(id));
+          assertEquals(booked, cache.logicalFiles().reserved(identity.internalId()));
+        }
+      }
+      Files.delete(map);
+    });
+  }
+
+  // Neither booking form may treat a dangling link as an absent layout 31 path.
+  @Test
+  public void layout31BookingRejectsDanglingLinkWithoutChangingIt() throws Exception {
+    withStandaloneCache(cache -> {
+      final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9075);
+      final var name = PageFileNames.layout28(identity);
+      final var id = cache.externalFileId(identity.internalId());
+      final var path = cache.getRootDirectory().resolve(PageFileNames.layout28DiskName(identity));
+      final var target = Path.of("missing");
+      Files.createSymbolicLink(path, target);
+      try {
+        assertThrows(StorageException.class, () -> cache.bookFileId(name));
+        assertThrows(StorageException.class, () -> cache.bookFileId(name, id, false));
+        assertNull(cache.registeredFileId(name));
+        assertEquals(target, Files.readSymbolicLink(path));
+      } finally {
+        Files.delete(path);
+      }
+    });
+  }
+
+  // A link that appears after booking must be refused before constructing a file handle.
+  @Test
+  public void layout31RegistrationRejectsDanglingLinkBeforeConstructingHandle() throws Exception {
+    withStandaloneCache(cache -> {
+      final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9076);
+      final var name = PageFileNames.layout28(identity);
+      final var path = cache.getRootDirectory().resolve(PageFileNames.layout28DiskName(identity));
+      final var target = Path.of("missing");
+      final var registeringCache = spy(cache);
+      final var id = registeringCache.bookFileId(name);
+      Files.createSymbolicLink(path, target);
+      try {
+        assertThrows(java.nio.file.FileAlreadyExistsException.class,
+            () -> registeringCache.addFile(name, id));
+        verify(registeringCache, never()).createFileHandle(name, identity.internalId());
+        assertEquals(target, Files.readSymbolicLink(path));
+        assertEquals(Integer.valueOf(-identity.internalId()), cache.registeredFileId(name));
+      } finally {
+        Files.delete(path);
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void layout31RegistrationPreservesAccessDeniedFromPathLookup() throws Exception {
+    withStandaloneCache(cache -> {
+      final var root = cache.getRootDirectory();
+      assumeTrue(Files.getFileAttributeView(root, PosixFileAttributeView.class) != null);
+      final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9077);
+      final var name = PageFileNames.layout28(identity);
+      final var id = cache.bookFileId(name);
+      final var path = root.resolve(PageFileNames.layout28DiskName(identity));
+      final var original = Files.getPosixFilePermissions(root);
+      final var withoutSearch = new HashSet<>(original);
+      withoutSearch.removeAll(List.of(PosixFilePermission.OWNER_EXECUTE,
+          PosixFilePermission.GROUP_EXECUTE, PosixFilePermission.OTHERS_EXECUTE));
+      Files.write(path, new byte[] {42});
+      try {
+        Files.setPosixFilePermissions(root, withoutSearch);
+        boolean denied = false;
+        try {
+          Files.readAttributes(path, BasicFileAttributes.class);
+        } catch (AccessDeniedException expected) {
+          denied = true;
+        }
+        assumeTrue("The test process must not bypass directory search permissions", denied);
+        assertThrows(AccessDeniedException.class, () -> cache.addFile(name, id));
+        assertNull(cache.logicalFiles().live(identity.internalId()));
+      } finally {
+        Files.setPosixFilePermissions(root, original);
+        Files.delete(path);
+      }
+    });
+  }
+
+  // Exclusive creation refuses a path that wins the race, without opening or shrinking it.
+  @Test
+  public void exclusiveCreateNeverFallsBackToOpeningAnExistingFile() throws Exception {
+    var file = mock(com.jetbrains.youtrackdb.internal.core.storage.fs.File.class);
+    var failure = new java.nio.file.FileAlreadyExistsException("raced");
+    org.mockito.Mockito.doThrow(failure).when(file).create();
+    var create = WOWCache.class.getDeclaredMethod("createFile",
+        com.jetbrains.youtrackdb.internal.core.storage.fs.File.class,
+        boolean.class, boolean.class);
+    create.setAccessible(true);
+    var thrown = assertThrows(java.lang.reflect.InvocationTargetException.class,
+        () -> create.invoke(null, file, true, true));
+    org.junit.Assert.assertSame(failure, thrown.getCause());
+    verify(file, never()).exists();
+    verify(file, never()).open();
+    verify(file, never()).shrink(0);
+  }
+
+  // After a cold reopen, expected admission leaves maps empty. Adding the same live identity
+  // must fail before truncating its present bytes or publishing map evidence.
+  @Test
+  public void addFileRejectsAdmittedLiveIdentityWithoutTruncatingBytes() throws Exception {
+    withStandaloneCache(cache -> {
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9043);
+      var name = PageFileNames.layout28(identity);
+      var id = cache.externalFileId(identity.internalId());
+      cache.close();
+      cache.loadRegisteredFiles();
+      var map = cache.getRootDirectory().resolve("name_id_map_v3.cm");
+      var disk = map.getParent().resolve(PageFileNames.layout28DiskName(identity));
+      var bytes = new byte[cache.pageSize()];
+      java.util.Arrays.fill(bytes, (byte) 43);
+      Files.write(disk, bytes);
+      assertTrue(cache.admitExpectedFile(identity));
+      assertTrue(snapshot(cache, "nameIdMap").isEmpty());
+      var failure = assertThrows(StorageException.class, () -> cache.addFile(name, id));
+      assertTrue(failure.getMessage().contains("already exists"));
+      org.junit.Assert.assertArrayEquals(bytes, Files.readAllBytes(disk));
+      assertEquals(1, cache.logicalFiles().live(identity.internalId()).logicalExtent());
+      assertFalse(Files.exists(map));
+    });
+  }
+
+  // No mutation runs between the two lifecycle operations.
+  @Test
+  public void openAndCloseNeverAccessAnyNameIdMapVariant() throws Exception {
+    withStandaloneCache(cache -> {
+      var directory = cache.getRootDirectory();
+      cache.close();
+      var maps = List.of("name_id_map.cm", "name_id_map_v2.cm", "name_id_map_v3.cm",
+          "name_id_map_v2_backup.cm", "name_id_map_v3_t.cm");
+      for (var map : maps) {
+        Files.createDirectory(directory.resolve(map));
+      }
+      cache.loadRegisteredFiles();
+      assertTrue(cache.files().isEmpty());
+      for (var map : maps) {
+        assertTrue(Files.isDirectory(directory.resolve(map)));
+      }
+      cache.close();
+      for (var map : maps) {
+        assertTrue(Files.isDirectory(directory.resolve(map)));
+        Files.delete(directory.resolve(map));
+      }
+      cache.loadRegisteredFiles();
+    });
+  }
+
+  // Session maps cannot redirect admission. Expected admission preserves present bytes on retry.
+  @Test
+  public void admissionIgnoresSessionMapsAndSupportsPartialRetry() throws Exception {
+    withStandaloneCache(cache -> {
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9042);
+      var map = cache.getRootDirectory().resolve("name_id_map_v3.cm");
+      var disk = map.getParent().resolve(PageFileNames.layout28DiskName(identity));
+      var bytes = new byte[cache.pageSize()];
+      java.util.Arrays.fill(bytes, (byte) 42);
+      Files.write(disk, bytes);
+      Files.createDirectory(map);
+      for (int pass = 0; pass < 2; pass++) {
+        assertAbsent(cache, identity);
+        try (var ignored = StorageBirthTestSupport.poisonSessionMaps(cache)) {
+          assertTrue(cache.admitExpectedFile(identity));
+          assertTrue(cache.admitExpectedFile(identity));
+          var state = cache.logicalFiles().live(identity.internalId());
+          assertEquals(identity, state.identity());
+          assertTrue(state.diskPresent());
+          assertFalse(state.nonDurable());
+          assertEquals(1, state.logicalExtent());
+          assertEquals(1, state.diskExtent());
+          assertOracle(cache);
+        }
+        org.junit.Assert.assertArrayEquals(bytes, Files.readAllBytes(disk));
+        cache.close();
+        cache.loadRegisteredFiles();
+      }
+      Files.delete(map);
+    });
+  }
+
+  // Expected-file admission opens only the computed path and never appends map evidence.
+  // A second pass preserves allocation state. Missing paths neither create nor publish files.
+  @Test
+  public void expectedAdmissionIsMapFreePresentOnlyAndIdempotent() throws Exception {
+    withStandaloneCache(cache -> {
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9040);
+      var absent = new PageFileIdentity(PageFileRole.RECORD_DATA, 9041);
+      var name = PageFileNames.layout28(identity);
+      var id = cache.externalFileId(identity.internalId());
+      var mapPath = cache.getRootDirectory().resolve("name_id_map_v3.cm");
+      assertFalse(Files.exists(mapPath));
+      var disk = mapPath.getParent().resolve(PageFileNames.layout28DiskName(identity));
+      var bytes = new byte[cache.pageSize()];
+      java.util.Arrays.fill(bytes, (byte) 17);
+      Files.write(disk, bytes);
+      assertTrue(cache.admitExpectedFile(identity));
+      assertEquals(id, cache.loadFile(name));
+      var state = cache.logicalFiles().live(identity.internalId());
+      assertEquals(1, state.logicalExtent());
+      assertEquals(1, state.diskExtent());
+      assertTrue(state.diskPresent());
+      state.extents().allocateThrough(3);
+      assertTrue(cache.admitExpectedFile(identity));
+      assertEquals(3, cache.logicalFiles().live(identity.internalId()).logicalExtent());
+      assertFalse(cache.admitExpectedFile(absent));
+      assertAbsent(cache, absent);
+      assertFalse(Files.exists(mapPath.getParent()
+          .resolve(PageFileNames.layout28DiskName(absent))));
+      org.junit.Assert.assertArrayEquals(bytes, Files.readAllBytes(disk));
+      assertFalse(Files.exists(mapPath));
+      assertOracle(cache);
+      cache.close();
+      assertFalse(Files.exists(mapPath));
+      cache.loadRegisteredFiles();
+      // Only the expected identity can supply this file on the second admission.
+      assertAbsent(cache, identity);
+      assertTrue(cache.admitExpectedFile(identity));
+      assertEquals(1, cache.logicalFiles().live(identity.internalId()).logicalExtent());
+    });
+  }
+
+  // Every force path includes all materialized live files even without map mirrors.
+  @Test
+  public void forceSetsUseLogicalDiskPresenceWithoutMaps() throws Exception {
+    withStandaloneCache(cache -> {
+      var field = WOWCache.class.getDeclaredField("files");
+      field.setAccessible(true);
+      @SuppressWarnings("unchecked")
+      var handles = (ClosableLinkedContainer<Long,
+          com.jetbrains.youtrackdb.internal.core.storage.fs.File>) field.get(cache);
+      var observed =
+          new java.util.ArrayList<com.jetbrains.youtrackdb.internal.core.storage.fs.File>();
+      for (int component = 9050; component < 9052; component++) {
+        var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, component);
+        long id = cache.externalFileId(identity.internalId());
+        createAndAdmitEmptyFile(cache, identity);
+        var handle = org.mockito.Mockito.spy(handles.remove(id));
+        handles.add(id, handle);
+        observed.add(handle);
+      }
+      assertEquals(2, cache.files().size());
+      var fsync = WOWCache.class.getDeclaredField("callFsync");
+      fsync.setAccessible(true);
+      fsync.set(cache, true);
+      var namesField = WOWCache.class.getDeclaredField("nameIdMap");
+      var idsField = WOWCache.class.getDeclaredField("idNameMap");
+      namesField.setAccessible(true);
+      idsField.setAccessible(true);
+      @SuppressWarnings("unchecked")
+      var names = (Map<String, Integer>) namesField.get(cache);
+      @SuppressWarnings("unchecked")
+      var ids = (Map<Integer, String>) idsField.get(cache);
+      var savedNames = new HashMap<>(names);
+      var savedIds = new HashMap<>(ids);
+      try {
+        names.clear();
+        ids.clear();
+        cache.flush();
+        for (var handle : observed) {
+          org.mockito.Mockito.verify(handle).synch();
+          org.mockito.Mockito.clearInvocations(handle);
+        }
+        cache.syncDataFiles();
+        for (var handle : observed) {
+          org.mockito.Mockito.verify(handle).synch();
+          org.mockito.Mockito.clearInvocations(handle);
+        }
+        forceOnFlushExecutor(cache);
+        for (var handle : observed) {
+          org.mockito.Mockito.verify(handle).synch();
+        }
+        cache.close();
+        for (var handle : observed) {
+          assertFalse(handle.isOpen());
+        }
+        savedNames.clear();
+        savedIds.clear();
+      } finally {
+        names.putAll(savedNames);
+        ids.putAll(savedIds);
+      }
+    });
+  }
+
+  // A stale disk-present state with no owned handle must not crash terminal close.
+  @Test
+  public void closeToleratesDiskPresentLogicalStateWithoutHandle() throws Exception {
+    withStandaloneCache(cache -> {
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9059);
+      cache.logicalFiles().register(PageFileNames.layout28(identity), identity.internalId(), false);
+      cache.close();
+      assertTrue(cache.logicalFiles().inventory().isEmpty());
+    });
+  }
+
+  // Log-open failure before file admission leaves no logical state. Cleanup is idempotent,
+  // and a retry can explicitly admit the preserved file. Closing that inventory releases its handle.
+  @Test
+  public void failedRegistryLoadCleanupClearsLogicalState() throws Exception {
+    withStandaloneCache(cache -> {
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9022);
+      var name = PageFileNames.layout28(identity);
+      createAndAdmitEmptyFile(cache, identity);
+      assertLive(cache, identity, false);
+      cache.close();
+      assertTrue(snapshot(cache.logicalFiles(), "states").isEmpty());
+      var logField = WOWCache.class.getDeclaredField("doubleWriteLog");
+      logField.setAccessible(true);
+      var originalLog = logField.get(cache);
+      var failingLog = mock(DoubleWriteLog.class);
+      var failure = new IOException("Injected log open failure before file admission");
+      doAnswer(invocation -> {
+        assertNull(cache.logicalFiles().live(identity.internalId()));
+        throw failure;
+      }).when(failingLog).open(org.mockito.ArgumentMatchers.anyString(),
+          org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(),
+          org.mockito.ArgumentMatchers.anyInt());
+      try {
+        logField.set(cache, failingLog);
+        assertEquals(failure, assertThrows(IOException.class, cache::loadRegisteredFiles));
+        assertNull(cache.logicalFiles().live(name, identity.internalId()));
+        var handlesField = WOWCache.class.getDeclaredField("files");
+        handlesField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        var handles = (ClosableLinkedContainer<Long, ?>) handlesField.get(cache);
+        cache.close();
+        assertTrue(snapshot(cache.logicalFiles(), "states").isEmpty());
+        assertNull(handles.get(cache.externalFileId(identity.internalId())));
+        cache.close();
+        assertTrue(snapshot(cache.logicalFiles(), "states").isEmpty());
+      } finally {
+        logField.set(cache, originalLog);
+      }
+      cache.loadRegisteredFiles();
+      assertAbsent(cache, identity);
+      assertTrue(cache.admitExpectedFile(identity));
+      assertLive(cache, identity, false);
+      var handlesField = WOWCache.class.getDeclaredField("files");
+      handlesField.setAccessible(true);
+      @SuppressWarnings("unchecked")
+      var handles = (ClosableLinkedContainer<Long,
+          com.jetbrains.youtrackdb.internal.core.storage.fs.File>) handlesField.get(cache);
+      var handle = handles.get(cache.externalFileId(identity.internalId()));
+      cache.close();
+      assertFalse(handle.isOpen());
+      assertNull(handles.get(cache.externalFileId(identity.internalId())));
+      cache.loadRegisteredFiles();
+      assertTrue(cache.admitExpectedFile(identity));
+      assertLive(cache, identity, false);
+    });
+  }
+
+  // Map corruption cannot change visible inventory, lookup, verification or force sets.
+  @Test
+  public void logicalReadersIgnoreMapsAndInventoryIsImmutable() throws Exception {
+    withStandaloneCache(cache -> {
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9040);
+      var name = PageFileNames.layout28(identity);
+      var id = cache.externalFileId(identity.internalId());
+      createAndAdmitEmptyFile(cache, identity);
+      var reserved = new PageFileIdentity(PageFileRole.RECORD_DATA, 9041);
+      cache.bookFileId(PageFileNames.layout28(reserved),
+          cache.externalFileId(reserved.internalId()), false);
+      var pending = new PageFileIdentity(PageFileRole.RECORD_DATA, 9042);
+      cache.logicalFiles().register(PageFileNames.layout28(pending), pending.internalId(),
+          false, 0, 0, false);
+      var privateIdentity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9043);
+      assertThrows(StorageException.class,
+          () -> cache.addFile("private.pcl", cache.externalFileId(privateIdentity.internalId())));
+      var inventory = cache.files();
+      assertFalse(inventory.containsKey("private.pcl"));
+      assertFalse(cache.exists("private.pcl"));
+      assertFalse(cache.exists(cache.externalFileId(privateIdentity.internalId())));
+      assertEquals(2, inventory.size());
+      assertThrows(UnsupportedOperationException.class, inventory::clear);
+      assertFalse(cache.exists(PageFileNames.layout28(reserved)));
+      assertFalse(cache.exists(cache.externalFileId(reserved.internalId())));
+      assertEquals(-1, cache.fileIdByName(PageFileNames.layout28(reserved)));
+      var namesField = WOWCache.class.getDeclaredField("nameIdMap");
+      var idsField = WOWCache.class.getDeclaredField("idNameMap");
+      namesField.setAccessible(true);
+      idsField.setAccessible(true);
+      @SuppressWarnings("unchecked")
+      var names = (Map<String, Integer>) namesField.get(cache);
+      @SuppressWarnings("unchecked")
+      var ids = (Map<Integer, String>) idsField.get(cache);
+      var savedNames = new HashMap<>(names);
+      var savedIds = new HashMap<>(ids);
+      try {
+        names.clear();
+        ids.clear();
+        names.put("map-only.pcl", 123456);
+        names.put("map-only-deletion.pcl", -123457);
+        assertEquals(inventory.keySet(),
+            new HashSet<>(cache.files().keySet()));
+        assertEquals(java.util.Set.of(PageFileNames.layout28(reserved)),
+            new HashSet<>(cache.deletedFiles()));
+        assertEquals(inventory, cache.files());
+        assertEquals(id, cache.fileIdByName(name));
+        assertEquals(Integer.valueOf(identity.internalId()), cache.registeredFileId(name));
+        assertTrue(cache.exists(name));
+        assertTrue(cache.exists(id));
+        assertEquals(id, cache.loadFile(name));
+        assertEquals(name, cache.fileNameById(id));
+        assertEquals(PageFileNames.layout28DiskName(identity), cache.nativeFileNameById(id));
+        assertEquals(cache.externalFileId(pending.internalId()),
+            cache.loadFile(PageFileNames.layout28(pending)));
+        assertTrue(cache.exists(PageFileNames.layout28(pending)));
+        assertTrue(cache.exists(cache.externalFileId(pending.internalId())));
+        var verification = new StringBuilder();
+        assertEquals(0, cache.checkStoredPages(verification::append).length);
+        assertTrue(verification.toString().contains(name));
+        cache.flush();
+        cache.syncDataFiles();
+      } finally {
+        names.putAll(savedNames);
+        ids.putAll(savedIds);
+        // Restore fixture evidence and discard the synthetic pending identity.
+        cache.logicalFiles().forget(pending.internalId());
+        names.remove(name);
+        ids.remove(identity.internalId());
+      }
+    });
+  }
+
+  // A handle cannot override an explicit disk-absent logical state during force or verification.
+  @Test
+  public void diskAbsentLogicalStateWithHandleIsNotForcedOrVerified() throws Exception {
+    withStandaloneCache(cache -> {
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9062);
+      var name = PageFileNames.layout28(identity);
+      long id = cache.externalFileId(identity.internalId());
+      createAndAdmitEmptyFile(cache, identity);
+      var field = WOWCache.class.getDeclaredField("files");
+      field.setAccessible(true);
+      @SuppressWarnings("unchecked")
+      var handles = (ClosableLinkedContainer<Long,
+          com.jetbrains.youtrackdb.internal.core.storage.fs.File>) field.get(cache);
+      var handle = org.mockito.Mockito.spy(handles.remove(id));
+      handles.add(id, handle);
+      // Model a new disk-absent lifetime while retaining a handle to expose bad routing.
+      cache.logicalFiles().forget(identity.internalId());
+      cache.logicalFiles().register(name, identity.internalId(), false, 0, 0, false);
+      var fsync = WOWCache.class.getDeclaredField("callFsync");
+      fsync.setAccessible(true);
+      fsync.set(cache, true);
+      cache.syncDataFiles();
+      org.mockito.Mockito.verify(handle, org.mockito.Mockito.never()).synch();
+      var verification = new StringBuilder();
+      assertEquals(0, cache.checkStoredPages(verification::append).length);
+      assertFalse(verification.toString().contains(name));
+      cache.logicalFiles().register(name, identity.internalId(), false, 0, 0, true);
+    });
+  }
+
+  // Layout 31 ignores positive and deleted aliases from a map-backed cache.
+  @Test
+  public void openIgnoresPositiveAliasesAndNegativeEvidence() throws Exception {
+    var directory = folder.newFolder().toPath();
+    var id = new AtomicLong();
+    var backingFile = new AtomicReference<Path>();
+    withStandaloneCache(directory, StorageFormat.LAYOUT_29, cache -> {
+      long aliasId = cache.addFile("alias.pcl");
+      id.set(aliasId);
+      backingFile.set(directory.resolve(cache.nativeFileNameById(aliasId)));
+      assertTrue(Files.exists(backingFile.get()));
+    });
+    withStandaloneCache(directory, StorageFormat.LAYOUT_31, cache -> {
+      assertTrue(cache.files().isEmpty());
+      var handles = snapshot(cache, "idNameMap");
+      assertTrue(handles.isEmpty());
+      assertFalse(cache.exists(id.get()));
+      assertFalse(cache.exists("alias.pcl"));
+    });
+    withStandaloneCache(directory, StorageFormat.LAYOUT_29, cache -> {
+      cache.deleteFile(id.get());
+      assertFalse(Files.exists(backingFile.get()));
+    });
+    withStandaloneCache(directory, StorageFormat.LAYOUT_31, cache -> {
+      assertFalse(cache.deletedFiles().contains("alias.pcl"));
+      assertTrue(cache.files().isEmpty());
+    });
+  }
+
+  // A missing alias backing file admits neither a handle nor logical seeding evidence.
+  @Test
+  public void missingAliasBackingFileAdmitsNoLogicalEvidence() throws Exception {
+    var directory = folder.newFolder().toPath();
+    var id = new AtomicLong();
+    var backingFile = new AtomicReference<Path>();
+    withStandaloneCache(directory, StorageFormat.LAYOUT_29, cache -> {
+      long aliasId = cache.addFile("missing-alias.pcl");
+      id.set(aliasId);
+      backingFile.set(directory.resolve(cache.nativeFileNameById(aliasId)));
+    });
+    Files.delete(backingFile.get());
+    withStandaloneCache(directory, StorageFormat.LAYOUT_31, cache -> {
+      long aliasId = id.get();
+      assertFalse(cache.deletedFiles().contains("missing-alias.pcl"));
+      assertTrue(cache.files().keySet().isEmpty());
+      assertTrue(cache.files().isEmpty());
+      assertFalse(cache.exists("missing-alias.pcl"));
+      assertFalse(cache.exists(aliasId));
+      assertEquals(-1, cache.fileIdByName("missing-alias.pcl"));
+      assertTrue(snapshot(cache.logicalFiles(), "states").isEmpty());
+      var handlesField = WOWCache.class.getDeclaredField("files");
+      handlesField.setAccessible(true);
+      @SuppressWarnings("unchecked")
+      var handles = (ClosableLinkedContainer<Long,
+          com.jetbrains.youtrackdb.internal.core.storage.fs.File>) handlesField.get(cache);
+      assertNull(handles.get(aliasId));
+    });
+  }
+
+  private static void forceOnFlushExecutor(WOWCache cache) throws Exception {
+    var force = WOWCache.class.getDeclaredMethod("fsyncFiles", long.class);
+    force.setAccessible(true);
+    YouTrackDBEnginesManager.instance().getWowCacheFlushExecutor().submit(() -> {
+      force.invoke(cache, 1L);
+      return null;
+    }).get(10, TimeUnit.SECONDS);
+  }
+
+  private static void createAndAdmitEmptyFile(WOWCache cache, PageFileIdentity identity)
+      throws IOException {
+    Files.createFile(cache.getRootDirectory().resolve(PageFileNames.layout28DiskName(identity)));
+    assertTrue(cache.admitExpectedFile(identity));
+  }
+
+  private static void storeAndFlushPage(WOWCache cache, long id, long marker) throws IOException {
+    var page = cache.loadOrAdd(id, 0, false);
+    var stamp = page.acquireExclusiveLock();
+    try {
+      page.getBuffer().putLong(64, marker);
+      cache.store(id, 0, page);
+    } finally {
+      page.releaseExclusiveLock(stamp);
+      page.decrementReadersReferrer();
+    }
+    cache.flush(id);
+  }
+
+  // Isolate cache lifecycle failures from storage-owned read pages and background checkpointing.
+  private void withStandaloneCache(CacheAction action) throws Exception {
+    var path = Path.of(DbTestBase.getBaseDirectoryPathStr(getClass()) + "-failed-open");
+    try {
+      withStandaloneCache(path, StorageFormat.LAYOUT_31, action);
+    } finally {
+      FileUtils.deleteDirectory(path.toFile());
+    }
+  }
+
+  private static void withStandaloneCache(Path path, StorageFormat format, CacheAction action)
+      throws Exception {
+    YouTrackDBEnginesManager.startUp(false);
+    Files.createDirectories(path);
+    var pool = new ByteBufferPool(4096);
+    var io = Executors.newCachedThreadPool();
+    try {
+      var wal = new CASDiskWriteAheadLog("logical", path, path,
+          ContextConfiguration.WAL_DEFAULT_NAME, 12000, 128, null, null,
+          Integer.MAX_VALUE, Integer.MAX_VALUE, 25, true, Locale.US,
+          -1, 1000, false, false, true, 10);
+      try {
+        var cache = new WOWCache(4096, false, pool, wal, new DoubleWriteLogNoOP(),
+            0, 10000, 128L * 4096, path, "logical", new ClosableLinkedContainer<>(128),
+            1, ContextConfiguration.DOUBLE_WRITE_LOG_DEFAULT_NAME,
+            ChecksumMode.StoreAndVerify, null, null, false, io);
+        // Preserve the assertion failure if terminal cleanup also fails.
+        try (AutoCloseable ignored = cache::close) {
+          cache.setStorageFormat(format);
+          if (format == StorageFormat.LAYOUT_31) {
+            try (var maps = StorageBirthTestSupport.poisonSessionMaps(cache)) {
+              cache.loadRegisteredFiles();
+            }
+          } else {
+            cache.loadRegisteredFiles();
+          }
+          action.run(cache);
+        }
+      } finally {
+        wal.delete();
+      }
+    } finally {
+      io.shutdownNow();
+      assertTrue(io.awaitTermination(10, TimeUnit.SECONDS));
+      pool.clear();
+    }
+  }
+
+  @FunctionalInterface
+  private interface CacheAction {
+    void run(WOWCache cache) throws Exception;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static <K, V> Map<K, V> snapshot(Object owner, String fieldName) throws Exception {
+    var field = owner.getClass().getDeclaredField(fieldName);
+    field.setAccessible(true);
+    return new HashMap<>((Map<K, V>) field.get(owner));
+  }
+
+  // All registration overloads reject aliases and mismatched identities without mutation.
+  @Test
+  public void nonCanonicalRegistrationsFailBeforeMutation() throws Exception {
+    withStandaloneCache(cache -> {
+      var a = new PageFileIdentity(PageFileRole.RECORD_DATA, 9010);
+      var b = new PageFileIdentity(PageFileRole.RECORD_DATA, 9011);
+      var name = PageFileNames.layout28(a);
+      var id = cache.externalFileId(a.internalId());
+      var wrongId = cache.externalFileId(b.internalId());
+      cache.bookFileId(name, id, false);
+      for (ThrowingRunnable registration : List.<ThrowingRunnable>of(
+          () -> cache.addFile(name, wrongId),
+          () -> cache.addFile(name, wrongId, true),
+          () -> cache.bookFileId(name, wrongId, false),
+          () -> cache.bookFileId(name, wrongId, true),
+          () -> cache.addFile("alias.pcl"),
+          () -> cache.addFile("alias.pcl", wrongId),
+          () -> cache.addFile("alias.pcl", wrongId, true),
+          () -> cache.bookFileId("alias.pcl"),
+          () -> cache.bookFileId("alias.pcl", wrongId, false),
+          () -> cache.bookFileId("alias.pcl", wrongId, true))) {
+        assertRejectedUnchanged(cache, registration);
+        assertReserved(cache, a);
+      }
+    });
+  }
+
+  private static void assertRejectedUnchanged(WOWCache cache, ThrowingRunnable registration)
+      throws Exception {
+    var names = snapshot(cache, "nameIdMap");
+    var ids = snapshot(cache, "idNameMap");
+    var states = snapshot(cache.logicalFiles(), "states");
+    var path = cache.getRootDirectory().resolve("name_id_map_v3.cm");
+    var registry = Files.exists(path) ? Files.readAllBytes(path) : null;
+    java.util.Set<Path> files;
+    try (var entries = Files.list(path.getParent())) {
+      files = entries.collect(java.util.stream.Collectors.toSet());
+    }
+    assertThrows(StorageException.class, registration);
+    assertEquals(names, snapshot(cache, "nameIdMap"));
+    assertEquals(ids, snapshot(cache, "idNameMap"));
+    assertEquals(states, snapshot(cache.logicalFiles(), "states"));
+    org.junit.Assert.assertArrayEquals(registry,
+        Files.exists(path) ? Files.readAllBytes(path) : null);
+    try (var entries = Files.list(path.getParent())) {
+      assertEquals(files, entries.collect(java.util.stream.Collectors.toSet()));
+    }
+    assertOracle(cache);
+  }
+
+  // The oracle compares complete live sets, not just the identity used by the current step.
+  private static void assertOracle(WOWCache cache) {
+    try {
+      Map<Integer, LogicalPageFileTable.State> states = snapshot(cache.logicalFiles(), "states");
+      var visible = new HashMap<String, Long>();
+      states.forEach((id, state) -> {
+        if (state.kind() == LogicalPageFileTable.Kind.LIVE) {
+          visible.put(PageFileNames.layout28(state.identity()), cache.externalFileId(id));
+        }
+      });
+      assertEquals(visible, cache.files());
+      for (var state : states.values()) {
+        var name = PageFileNames.layout28(state.identity());
+        var live = state.kind() == LogicalPageFileTable.Kind.LIVE;
+        assertEquals(live, cache.exists(name));
+        assertEquals(visible.getOrDefault(name, -1L).longValue(), cache.fileIdByName(name));
+        assertEquals(live, cache.exists(cache.externalFileId(state.identity().internalId())));
+      }
+    } catch (Exception e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  private static void assertAbsent(WOWCache cache, PageFileIdentity identity) {
+    var name = PageFileNames.layout28(identity);
+    assertFalse(cache.files().containsKey(name));
+    assertFalse(cache.exists(name));
+    assertFalse(cache.exists(cache.externalFileId(identity.internalId())));
+    assertEquals(-1, cache.fileIdByName(name));
+    assertNull(cache.logicalFiles().live(PageFileNames.layout28(identity), identity.internalId()));
+    assertFalse(cache.logicalFiles().reserved(identity.internalId()));
+    assertFalse(cache.logicalFiles().deleted(identity.internalId()));
+    assertOracle(cache);
+  }
+
+  private static void assertDeleted(WOWCache cache, PageFileIdentity identity) {
+    assertNull(cache.logicalFiles().live(PageFileNames.layout28(identity), identity.internalId()));
+    assertFalse(cache.logicalFiles().reserved(identity.internalId()));
+    assertTrue(cache.logicalFiles().deleted(identity.internalId()));
+    assertOracle(cache);
+  }
+
+  private static void assertReserved(WOWCache cache, PageFileIdentity identity) {
+    assertOracle(cache);
+    assertFalse(cache.logicalFiles().deleted(identity.internalId()));
+    assertNull(cache.logicalFiles().live(PageFileNames.layout28(identity), identity.internalId()));
+    assertTrue(cache.logicalFiles().reserved(identity.internalId()));
+  }
+
+  private static void assertPending(WOWCache cache, PageFileIdentity identity,
+      boolean nonDurable) {
+    assertLive(cache, identity, nonDurable, false);
+  }
+
+  private static void assertLive(WOWCache cache, PageFileIdentity identity, boolean nonDurable) {
+    assertLive(cache, identity, nonDurable, true);
+  }
+
+  private static void assertLive(WOWCache cache, PageFileIdentity identity, boolean nonDurable,
+      boolean diskPresent) {
+    assertOracle(cache);
+    assertFalse(cache.logicalFiles().reserved(identity.internalId()));
+    assertFalse(cache.logicalFiles().deleted(identity.internalId()));
+    var state = cache.logicalFiles().live(PageFileNames.layout28(identity), identity.internalId());
+    assertNotNull(state);
+    assertEquals(identity, state.identity());
+    assertEquals(diskPresent, state.diskPresent());
+    assertEquals(nonDurable, state.nonDurable());
+    assertEquals(0, state.logicalExtent());
+    assertEquals(0, state.diskExtent());
+    assertEquals(Integer.valueOf(identity.internalId()),
+        cache.registeredFileId(PageFileNames.layout28(identity)));
   }
 
   private void assertEmptyFileCommits(DatabaseType engine, StorageFormat format) throws Exception {

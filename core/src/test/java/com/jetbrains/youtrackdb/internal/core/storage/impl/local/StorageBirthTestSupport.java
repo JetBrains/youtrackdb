@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local;
 
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -18,6 +19,27 @@ import java.util.function.Consumer;
 public final class StorageBirthTestSupport {
 
   private StorageBirthTestSupport() {
+  }
+
+  /** Rejects even transient session-map access until the caller closes this scope. */
+  public static AutoCloseable poisonSessionMaps(WOWCache cache) throws Exception {
+    var fields = new java.lang.reflect.Field[2];
+    var originals = new Object[2];
+    var names = new String[] {"nameIdMap", "idNameMap"};
+    for (int i = 0; i < fields.length; i++) {
+      var field = WOWCache.class.getDeclaredField(names[i]);
+      field.setAccessible(true);
+      fields[i] = field;
+      originals[i] = field.get(cache);
+      field.set(cache, org.mockito.Mockito.mock(field.getType(), invocation -> {
+        throw new AssertionError("Unexpected session-map access: " + invocation.getMethod());
+      }));
+    }
+    return () -> {
+      for (int i = 0; i < fields.length; i++) {
+        fields[i].set(cache, originals[i]);
+      }
+    };
   }
 
   /** Selects one birth layout for one manager and database on the current thread. */
