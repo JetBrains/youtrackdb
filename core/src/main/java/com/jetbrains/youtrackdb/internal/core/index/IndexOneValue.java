@@ -629,6 +629,13 @@ public abstract class IndexOneValue extends IndexAbstract {
   @Override
   public IndexOneValue put(FrontendTransaction transaction, Object key,
       final Identifiable value) {
+    refreshForFreshWork(transaction);
+    stagePut(transaction, key, value);
+    return this;
+  }
+
+  @Override
+  public void stagePut(FrontendTransaction transaction, Object key, Identifiable value) {
     final var rid = (RecordIdInternal) value.getIdentity();
 
     if (!rid.isValidPosition()) {
@@ -639,9 +646,7 @@ public abstract class IndexOneValue extends IndexAbstract {
     }
     key = getCollatingValue(key);
 
-    transaction.addIndexEntry(
-        this, super.getName(), FrontendTransactionIndexChanges.OPERATION.PUT, key,
-        value.getIdentity());
-    return this;
+    transaction.stageIndexEntry(
+        this, super.getName(), FrontendTransactionIndexChanges.OPERATION.PUT, key, rid);
   }
 }

@@ -357,9 +357,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       readMinimumCollections(atomicOperation);
       recalculateLocale();
 
-      // Access the cache directly instead of going through getProperty() which
-      // would try to acquire the read lock, causing a deadlock with the write lock
-      // already held by this method (ScalableRWLock is non-reentrant).
+      // The caller holds write mode, so the preloaded cache needs no extra read hold.
       @SuppressWarnings("unchecked")
       final var properties = (Map<String, String>) cache.get(PROPERTIES);
       validation = properties != null
@@ -380,8 +378,8 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   }
 
   /**
-   * Requires configuration to agree with the admitted image layout. The preloaded cache avoids
-   * reentering the write lock. Missing versions are invalid. No disagreement repairs either source.
+   * Requires configuration to agree with the admitted image layout. The preloaded cache needs no
+   * extra lock hold. Missing versions are invalid. No disagreement repairs either source.
    */
   private void checkStorageLayoutVersionConsistency() {
     final var version = (Integer) cache.get(VERSION_PROPERTY);
@@ -456,8 +454,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   /// Reads the minimumCollections property from the cache and applies it.
   /// Called while the write lock is already held (from load()), so it accesses
   /// the configuration field directly instead of going through lock-acquiring
-  /// methods (setMinimumCollections/getContextConfiguration) to avoid deadlock
-  /// with the non-reentrant ScalableRWLock.
+  /// methods. setMinimumCollections takes non-reentrant write mode. Read mode is reentrant.
   private void readMinimumCollections(AtomicOperation atomicOperation) {
     if (containsProperty(MINIMUM_COLLECTIONS_PROPERTY, atomicOperation)) {
       var minimumCollections = readIntProperty(MINIMUM_COLLECTIONS_PROPERTY);
