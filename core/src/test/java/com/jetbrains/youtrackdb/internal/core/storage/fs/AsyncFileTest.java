@@ -136,6 +136,28 @@ public class AsyncFileTest {
   }
 
   @Test
+  public void physicalCreationNotifiesOnceButOpenAndCollisionDoNotNotify() throws Exception {
+    var notifications = new AtomicInteger();
+    var file = new AsyncFile(buildDirectoryPath, 1, false, executor, STORAGE_NAME, false,
+        () -> {
+          Assert.assertTrue(Files.isRegularFile(buildDirectoryPath));
+          notifications.incrementAndGet();
+        });
+    try {
+      file.create();
+      Assert.assertEquals(1, notifications.get());
+      file.close();
+      file.open();
+      Assert.assertEquals(1, notifications.get());
+      file.close();
+      Assert.assertThrows(java.nio.file.FileAlreadyExistsException.class, file::create);
+      Assert.assertEquals(1, notifications.get());
+    } finally {
+      file.close();
+    }
+  }
+
+  @Test
   public void testWrite() throws Exception {
     final AsyncFile file =
         new AsyncFile(buildDirectoryPath, 1, false, executor, STORAGE_NAME);

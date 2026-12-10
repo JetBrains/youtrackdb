@@ -22,6 +22,7 @@ import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.LogRecordCollector;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
+import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedException;
 import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
 import com.jetbrains.youtrackdb.internal.common.directmemory.DirectMemoryAllocator;
 import com.jetbrains.youtrackdb.internal.common.directmemory.DirectMemoryAllocator.Intention;
@@ -30,6 +31,7 @@ import com.jetbrains.youtrackdb.internal.common.directmemory.PageFramePool;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
+import com.jetbrains.youtrackdb.internal.core.exception.WriteCacheException;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
@@ -39,6 +41,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogNoOP;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.IOResult;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
@@ -60,46 +63,1198 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RunnableFuture;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import org.junit.After;
 import org.junit.AfterClass;
 import org.junit.Before;
 import org.junit.BeforeClass;
+import org.junit.ClassRule;
+import org.junit.Rule;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
+import org.junit.function.ThrowingRunnable;
+import org.junit.rules.TestRule;
+import org.junit.runner.Description;
+import org.junit.runner.JUnitCore;
+import org.junit.runner.Request;
+import org.junit.runner.RunWith;
+import org.junit.runner.notification.Failure;
+import org.junit.runners.BlockJUnit4ClassRunner;
+import org.junit.runners.model.FrameworkMethod;
+import org.junit.runners.model.InitializationError;
+import org.junit.runners.model.Statement;
+import org.junit.runners.model.TestTimedOutException;
+import org.mockito.AdditionalAnswers;
 import org.mockito.Mockito;
 
 /**
- * Smoke coverage for {@link WOWCache#loadOrAdd} and its three branches
- * (load existing / one-page extend / multi-page gap-fill).
- *
- * <p>Each test exercises the new total cache primitive against a real {@link WOWCache}
- * over a temporary on-disk storage. The tests are intentionally narrow ("does each branch
- * fire and return a usable {@code CachePointer}?") rather than exhaustive; comprehensive
- * cache-coverage tests, multi-thread stress, eviction/flush races, and non-durable
- * extension all land in a follow-up dedicated test track.
- *
- * <p><b>Coverage scope note.</b> The defensive load-branch totality fallback
- * (return-magic-stamped-empty-buffer when {@code loadFileContent} returns {@code null})
- * cannot be exercised in this test class without a test seam (a custom
- * {@code loadFileContent} override or reflection on internal state). Exercising the dead
- * branch is therefore deferred to the dedicated cache-coverage test track that introduces
- * the necessary seams.
+ * Disk-backed controls for ordinary WOWCache page loading, file lifecycle, and flush behavior.
+ * Fixtures that simulate pending I/O do not submit real I/O against the observed buffers.
  */
 // The fixture changes process-global file access flags.
 @Category(SequentialTest.class)
+@RunWith(WOWCacheLoadOrAddTest.FixtureRunner.class)
 public class WOWCacheLoadOrAddTest {
+
+  /** Applies each annotated body deadline where JUnit applies it, inside setup and teardown. */
+  public static final class FixtureRunner extends BlockJUnit4ClassRunner {
+
+    private final SharedFixtureGuard guard;
+
+    public FixtureRunner(Class<?> type) throws InitializationError {
+      this(type, sharedFixture);
+    }
+
+    private FixtureRunner(Class<?> type, SharedFixtureGuard guard) throws InitializationError {
+      super(type);
+      this.guard = guard;
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    protected Statement withPotentialTimeout(FrameworkMethod method, Object test, Statement body) {
+      final long millis = method.getAnnotation(Test.class).timeout();
+      return millis <= 0 ? body : guard.deadline(body, millis, TimeUnit.MILLISECONDS);
+    }
+  }
+
+  /**
+   * Same-JVM ownership of the shared path and buffer pool. A reported deadline, a user whose
+   * exit is not confirmed, or an unverified teardown abandons the fixture until the JVM exits.
+   */
+  private static final class SharedFixtureGuard {
+
+    private enum Use {
+      IDLE, OWNED, ABANDONED
+    }
+
+    // One atomic value orders a reported deadline against the start of every reclamation.
+    private final AtomicReference<Use> use = new AtomicReference<>(Use.IDLE);
+    // One flag per submitted task that is still inside its work. A waiter that gives up sets it.
+    private final Set<AtomicBoolean> delegates = ConcurrentHashMap.newKeySet();
+
+    Statement classScope(Statement base) {
+      return statement(() -> {
+        assertSame("Previous test still owns the shared cache fixture", Use.IDLE, use.get());
+        base.evaluate();
+      });
+    }
+
+    Statement lifecycle(Statement base, BooleanSupplier reclaimed) {
+      return statement(() -> {
+        // Reserve on the runner thread, before any worker starts.
+        assertTrue("Previous test still owns the shared cache fixture",
+            use.compareAndSet(Use.IDLE, Use.OWNED));
+        try {
+          base.evaluate();
+        } finally {
+          // Only a verified teardown returns the fixture. Any other exit keeps it for good.
+          if (!reclaimed.getAsBoolean() || !use.compareAndSet(Use.OWNED, Use.IDLE)) {
+            abandon();
+          }
+        }
+      });
+    }
+
+    /**
+     * Reports a timeout at the boundary and deadline of JUnit's {@code FailOnTimeout}, but never
+     * interrupts the worker. The fixture is abandoned before the failure unwinds, so a teardown
+     * that follows on the reporting thread does not start.
+     */
+    Statement deadline(Statement base, long timeout, TimeUnit unit) {
+      return statement(() -> {
+        final var started = new CountDownLatch(1);
+        final var task = new FutureTask<Throwable>(() -> {
+          started.countDown();
+          try {
+            base.evaluate();
+            return null;
+          } catch (Throwable failure) {
+            return failure;
+          }
+        });
+        final var worker = new Thread(task, deadlineWorker(timeout, unit));
+        worker.setDaemon(true);
+        worker.start();
+        final Throwable failure;
+        try {
+          started.await();
+          failure = task.get(timeout, unit);
+        } catch (InterruptedException interrupted) {
+          // The worker can be anywhere in the fixture.
+          abandon();
+          throw interrupted;
+        } catch (TimeoutException expired) {
+          abandon();
+          final var timedOut = new TestTimedOutException(timeout, unit);
+          timedOut.setStackTrace(worker.getStackTrace());
+          throw timedOut;
+        }
+        if (failure != null) {
+          throw failure;
+        }
+      });
+    }
+
+    /** Starts a reclamation of a fixture resource. A reclamation that started may finish. */
+    <T> T reclaim(T resource) {
+      assertTrue("Unsettled test work may still use the shared cache fixture",
+          delegates.stream().noneMatch(AtomicBoolean::get));
+      assertSame("Shared cache fixture ownership is not confirmed", Use.OWNED, use.get());
+      return resource;
+    }
+
+    /** Tells teardown whether it may start. An abandoned fixture keeps every resource. */
+    boolean mayTearDown() {
+      if (use.get() == Use.OWNED && !delegates.isEmpty()) {
+        abandon();
+        throw new AssertionError("Delegated test work still owns the shared cache fixture");
+      }
+      // The deadline or the failed join already reported an abandoned fixture.
+      return use.get() == Use.OWNED;
+    }
+
+    /** Joins a fixture user. Without a confirmed exit nothing it may use is reclaimed. */
+    boolean exited(Thread user, long millis) {
+      try {
+        user.join(millis);
+      } catch (InterruptedException interrupted) {
+        Thread.currentThread().interrupt();
+      }
+      final boolean exited = !user.isAlive();
+      if (!exited) {
+        abandon();
+      }
+      return exited;
+    }
+
+    void abandon() {
+      use.set(Use.ABANDONED);
+    }
+
+    /** A cached pool that tracks each submitted task until its work exits. */
+    ExecutorService executor() {
+      return new ThreadPoolExecutor(0, Integer.MAX_VALUE, 60, TimeUnit.SECONDS,
+          new SynchronousQueue<>()) {
+        @Override
+        protected <T> RunnableFuture<T> newTaskFor(Runnable task, T value) {
+          return newTaskFor(Executors.callable(task, value));
+        }
+
+        @Override
+        protected <T> RunnableFuture<T> newTaskFor(Callable<T> work) {
+          final var unsettled = new AtomicBoolean();
+          delegates.add(unsettled);
+          return new FutureTask<>(() -> {
+            try {
+              return work.call();
+            } finally {
+              delegates.remove(unsettled);
+            }
+          }) {
+            @Override
+            public T get(long timeout, TimeUnit unit)
+                throws InterruptedException, ExecutionException, TimeoutException {
+              try {
+                return super.get(timeout, unit);
+              } catch (InterruptedException | TimeoutException gaveUp) {
+                // The waiter stopped waiting without proof that the work stopped.
+                unsettled.set(true);
+                throw gaveUp;
+              }
+            }
+          };
+        }
+      };
+    }
+
+    /** Clearing the pool frees every frame, so it needs the idle fixture for itself. */
+    void clearIfIdle(Runnable clear) {
+      if (use.compareAndSet(Use.IDLE, Use.OWNED)) {
+        clear.run();
+        use.compareAndSet(Use.OWNED, Use.IDLE);
+      }
+    }
+  }
+
+  private static String deadlineWorker(long timeout, TimeUnit unit) {
+    return "Time-limited test, reported after " + timeout + " " + unit;
+  }
+
+  // Every test-initiated reclamation of a fixture resource in this class starts here.
+  private static <T> T reclaim(T resource) {
+    return sharedFixture.reclaim(resource);
+  }
+
+  private static Statement statement(ThrowingRunnable action) {
+    return new Statement() {
+      @Override
+      public void evaluate() throws Throwable {
+        action.run();
+      }
+    };
+  }
+
+  // The marker body budget in milliseconds. The marker lifecycle budget is three times as long.
+  private static final long MARKER_DEADLINE = 300;
+
+  /** Latches and markers for one run of {@link MarkerFixture}. No path, cache or native memory. */
+  private static final class Markers {
+
+    private final SharedFixtureGuard guard;
+    private final String hold;
+    private final CountDownLatch held = new CountDownLatch(1);
+    private final CountDownLatch resume = new CountDownLatch(1);
+    private final List<String> steps = new CopyOnWriteArrayList<>();
+    private final Map<String, Thread> threads = new ConcurrentHashMap<>();
+    private AssertionError bodyFailure;
+    private IOException cleanupFailure;
+    private Thread helper;
+
+    private Markers(SharedFixtureGuard guard, String hold) {
+      this.guard = guard;
+      this.hold = hold;
+    }
+
+    // Records a step and its thread. The held step waits here. An interrupt would end the wait
+    // without the finished marker.
+    private void step(String name) throws InterruptedException {
+      threads.put(name, Thread.currentThread());
+      steps.add(name);
+      if (name.equals(hold)) {
+        held.countDown();
+        resume.await();
+        steps.add(name + " finished");
+      }
+    }
+
+    private void body() throws Exception {
+      try {
+        step("body");
+        if (bodyFailure != null) {
+          throw bodyFailure;
+        }
+      } finally {
+        // Body-local cleanup, as in the cache tests. It follows the helper join.
+        if (helper == null || guard.exited(helper, 1)) {
+          guard.reclaim(this).step("bodyCleanup");
+        }
+      }
+    }
+  }
+
+  /** A marker-only test class. The real runner and guard give it the real lifecycle phases. */
+  public static final class MarkerFixture {
+
+    private static volatile Markers run;
+    private volatile boolean reclaimed;
+
+    @Rule(order = Integer.MIN_VALUE)
+    public final TestRule lifecycle = (base, description) -> run.guard.lifecycle(
+        description.getMethodName().startsWith("lifecycle")
+            ? run.guard.deadline(base, 3 * MARKER_DEADLINE, TimeUnit.MILLISECONDS) : base,
+        () -> this.reclaimed);
+
+    @Before
+    public void setUp() throws Exception {
+      run.step("setUp");
+      run.guard.reclaim(run).step("setUpCleanup");
+    }
+
+    @After
+    public void tearDown() throws Exception {
+      if (run.guard.mayTearDown()) {
+        run.step("tearDown");
+        if (run.cleanupFailure != null) {
+          throw run.cleanupFailure;
+        }
+        reclaimed = true;
+      }
+    }
+
+    @Test
+    public void untimed() throws Exception {
+      run.body();
+    }
+
+    @Test(timeout = MARKER_DEADLINE)
+    public void body() throws Exception {
+      run.body();
+    }
+
+    @Test
+    public void lifecycle() throws Exception {
+      run.body();
+    }
+
+    @Test(timeout = MARKER_DEADLINE)
+    public void lifecycleAndBody() throws Exception {
+      run.body();
+    }
+  }
+
+  // Runs one marker method through the real runner and returns what JUnit reported for it.
+  private static List<Throwable> runMarker(String method, Markers markers) throws Exception {
+    MarkerFixture.run = markers;
+    final var result = new JUnitCore().run(
+        Request.runner(new FixtureRunner(MarkerFixture.class, markers.guard))
+            .filterWith(Description.createTestDescription(MarkerFixture.class, method)));
+    assertEquals(1, result.getRunCount());
+    return result.getFailures().stream().map(Failure::getException).toList();
+  }
+
+  // Holds one step of a marker method and checks what JUnit reports while the worker is still
+  // alive. Then lets the worker finish and checks that its exit reopened nothing.
+  private static Markers assertReportedDeadline(String method, String hold, long millis,
+      List<String> stepsAtReport) throws Exception {
+    final var markers = new Markers(new SharedFixtureGuard(), hold);
+    try {
+      final var failures = runMarker(method, markers);
+      assertEquals(1, failures.size());
+      final var timeout = (TestTimedOutException) failures.get(0);
+      assertEquals(millis, timeout.getTimeout());
+      assertEquals(TimeUnit.MILLISECONDS, timeout.getTimeUnit());
+      final var worker = markers.threads.get(hold);
+      assertTrue("The reported deadline must leave the worker running", worker.isAlive());
+      assertFalse("The reported deadline must not interrupt the worker", worker.isInterrupted());
+      assertEquals(stepsAtReport, markers.steps);
+      assertAbandoned(markers.guard);
+    } finally {
+      markers.resume.countDown();
+    }
+    joinReader(markers.threads.get(hold), 5_000);
+    // The held step finished without an interrupt, and the late worker started nothing new.
+    final var stepsAfterExit = new ArrayList<>(stepsAtReport);
+    stepsAfterExit.add(hold + " finished");
+    assertEquals(stepsAfterExit, markers.steps);
+    assertAbandoned(markers.guard);
+    return markers;
+  }
+
+  // Later methods, a later class run, new reclamation and the pool clear must all be refused.
+  private static void assertAbandoned(SharedFixtureGuard guard) {
+    final var touched = new AtomicBoolean();
+    final var next = statement(() -> touched.set(true));
+    assertEquals("Previous test still owns the shared cache fixture",
+        assertThrows(AssertionError.class, guard.lifecycle(next, () -> true)::evaluate)
+            .getMessage());
+    assertThrows(AssertionError.class, guard.classScope(next)::evaluate);
+    assertThrows(AssertionError.class, () -> guard.reclaim(touched));
+    assertFalse(guard.mayTearDown());
+    guard.clearIfIdle(() -> touched.set(true));
+    assertFalse("An abandoned fixture must stay untouched", touched.get());
+  }
+
+  // The deadline wins. JUnit reports each budget at its own phase while the uninterrupted worker
+  // is still held. The late worker then starts no cleanup, and its exit reopens nothing.
+  @Test
+  public void reportedDeadlineBarsReclamationAndReuseEvenAfterLateExit() throws Exception {
+    final var runner = Thread.currentThread();
+    final var started = List.of("setUp", "setUpCleanup", "body");
+    // Annotation only: setup stays on the runner and teardown is refused there.
+    var run = assertReportedDeadline("body", "body", MARKER_DEADLINE, started);
+    assertSame(runner, run.threads.get("setUp"));
+    assertNotSame(runner, run.threads.get("body"));
+    // Lifecycle only: one worker runs setup and the body. Its own teardown is refused later.
+    run = assertReportedDeadline("lifecycle", "body", 3 * MARKER_DEADLINE, started);
+    assertNotSame(runner, run.threads.get("setUp"));
+    assertSame(run.threads.get("setUp"), run.threads.get("body"));
+    // Both: the body budget expires first, inside the lifecycle worker.
+    run = assertReportedDeadline("lifecycleAndBody", "body", MARKER_DEADLINE, started);
+    assertNotSame(runner, run.threads.get("setUp"));
+    assertNotSame(run.threads.get("setUp"), run.threads.get("body"));
+    // Both: a stall outside the body gets the lifecycle budget. Setup cleanup is refused later.
+    assertReportedDeadline("lifecycleAndBody", "setUp", 3 * MARKER_DEADLINE, List.of("setUp"));
+  }
+
+  // Cleanup wins. A reclamation that started before the deadline finishes without an interrupt,
+  // in the body and in teardown. Its completion does not return the fixture.
+  @Test
+  public void reportedDeadlineLetsStartedCleanupFinishWithoutReopeningTheFixture()
+      throws Exception {
+    assertReportedDeadline("body", "bodyCleanup", MARKER_DEADLINE,
+        List.of("setUp", "setUpCleanup", "body", "bodyCleanup"));
+    assertReportedDeadline("lifecycle", "tearDown", 3 * MARKER_DEADLINE,
+        List.of("setUp", "setUpCleanup", "body", "bodyCleanup", "tearDown"));
+  }
+
+  // Without an expired deadline or an unconfirmed user, every method form runs all phases and a
+  // verified teardown returns the fixture, also after an ordinary assertion failure.
+  @Test
+  public void verifiedTeardownReturnsTheFixtureAfterSuccessOrOrdinaryFailure() throws Exception {
+    final var guard = new SharedFixtureGuard();
+    final var all = List.of("setUp", "setUpCleanup", "body", "bodyCleanup", "tearDown");
+    for (final var method : List.of("untimed", "body", "lifecycle", "lifecycleAndBody")) {
+      final var failing = new Markers(guard, null);
+      failing.bodyFailure = new AssertionError("body failed");
+      assertEquals(List.of(failing.bodyFailure), runMarker(method, failing));
+      assertEquals(all, failing.steps);
+      final var passing = new Markers(guard, null);
+      assertEquals(List.of(), runMarker(method, passing));
+      assertEquals(all, passing.steps);
+      if (method.equals("untimed")) {
+        assertEquals(Set.of(Thread.currentThread()), Set.copyOf(passing.threads.values()));
+      }
+    }
+    final var cleared = new AtomicBoolean();
+    guard.clearIfIdle(() -> cleared.set(true));
+    assertTrue("An idle fixture must allow the pool clear", cleared.get());
+  }
+
+  // An ordinary failing method whose helper outlives its join reclaims nothing, in its body or
+  // in teardown, and keeps its own failure. The helper's later exit does not reopen the fixture.
+  @Test
+  public void failedOrInterruptedReaderJoinBlocksFixtureReuseAndClearing() throws Throwable {
+    final var allowExit = new CompletableFuture<Void>();
+    final var reader = Thread.ofPlatform().daemon().start(allowExit::join);
+    final var markers = new Markers(new SharedFixtureGuard(), null);
+    final var interrupted = new SharedFixtureGuard();
+    try {
+      markers.helper = reader;
+      markers.bodyFailure = new AssertionError("body failed");
+      assertEquals(List.of(markers.bodyFailure), runMarker("untimed", markers));
+      assertEquals(List.of("setUp", "setUpCleanup", "body"), markers.steps);
+      assertAbandoned(markers.guard);
+      // An interrupted join proves no more than an expired one.
+      Thread.currentThread().interrupt();
+      assertFalse(interrupted.exited(reader, 5_000));
+      assertTrue("The join must keep the interrupt", Thread.interrupted());
+      assertAbandoned(interrupted);
+    } finally {
+      Thread.interrupted();
+      allowExit.complete(null);
+      joinReader(reader, 5_000);
+    }
+    assertAbandoned(markers.guard);
+    assertAbandoned(interrupted);
+    // A confirmed exit keeps the fixture usable.
+    final var confirmed = new SharedFixtureGuard();
+    assertTrue(confirmed.exited(reader, 1));
+    confirmed.lifecycle(statement(() -> assertSame(reader, confirmed.reclaim(reader))),
+        () -> true).evaluate();
+  }
+
+  // A teardown that fails is not a verified cleanup. JUnit keeps the body failure first, and
+  // the fixture is not returned. The same holds for a fixture executor that does not stop.
+  @Test
+  public void unverifiedTeardownKeepsTheBodyFailureFirstAndBarsReuse() throws Exception {
+    final var markers = new Markers(new SharedFixtureGuard(), null);
+    markers.bodyFailure = new AssertionError("body failed");
+    markers.cleanupFailure = new IOException("unlink failed");
+    assertEquals(List.of(markers.bodyFailure, markers.cleanupFailure),
+        runMarker("untimed", markers));
+    assertEquals(List.of("setUp", "setUpCleanup", "body", "bodyCleanup", "tearDown"),
+        markers.steps);
+    assertAbandoned(markers.guard);
+
+    final var executor = mock(ExecutorService.class);
+    when(executor.awaitTermination(SHUTDOWN_TIMEOUT, TimeUnit.MILLISECONDS))
+        .thenReturn(false).thenThrow(new InterruptedException("wait interrupted"));
+    try {
+      for (final boolean interruptedWait : new boolean[] {false, true}) {
+        assertEquals("Fixture executor did not terminate",
+            assertThrows(AssertionError.class, () -> stop(executor)).getMessage());
+        assertEquals(interruptedWait, Thread.interrupted());
+      }
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  // An interrupted controller cannot tell where its worker is. The worker that continues setup
+  // later finds the fixture abandoned and reclaims nothing.
+  @Test
+  public void interruptedControllerAbandonsTheFixtureBeforeTheLateWorkerReclaims()
+      throws Exception {
+    final var markers = new Markers(new SharedFixtureGuard(), "setUp");
+    final var runner = Thread.currentThread();
+    final var interrupter = Thread.ofPlatform().daemon().start(new FutureTask<Void>(() -> {
+      markers.held.await();
+      runner.interrupt();
+      return null;
+    }));
+    try {
+      final var failures = runMarker("lifecycle", markers);
+      assertEquals(1, failures.size());
+      assertTrue(failures.get(0) instanceof InterruptedException);
+      assertTrue(markers.threads.get("setUp").isAlive());
+      assertEquals(List.of("setUp"), markers.steps);
+      assertAbandoned(markers.guard);
+    } finally {
+      Thread.interrupted();
+      markers.resume.countDown();
+      joinReader(interrupter, 5_000);
+    }
+    joinReader(markers.threads.get("setUp"), 5_000);
+    assertEquals(List.of("setUp", "setUp finished"), markers.steps);
+    assertAbandoned(markers.guard);
+  }
+
+  // Submitted work that a waiter gave up on blocks body cleanup until that work exits. Work
+  // that still runs at teardown abandons the fixture, and its later exit does not reopen it.
+  @Test
+  public void unsettledOrRunningDelegateBlocksReclamationAndTeardown() throws Throwable {
+    final var guard = new SharedFixtureGuard();
+    final var executor = guard.executor();
+    final var allowFirst = new CountDownLatch(1);
+    final var allowSecond = new CountDownLatch(1);
+    try {
+      guard.lifecycle(statement(() -> {
+        final var first = executor.submit(() -> allowFirst.await(1, TimeUnit.MINUTES));
+        // Running work alone does not block a reclamation. Tests reclaim beside held callers.
+        assertSame(guard, guard.reclaim(guard));
+        assertThrows(TimeoutException.class, () -> first.get(1, TimeUnit.MILLISECONDS));
+        assertEquals("Unsettled test work may still use the shared cache fixture",
+            assertThrows(AssertionError.class, () -> guard.reclaim(guard)).getMessage());
+        allowFirst.countDown();
+        assertTrue(first.get(5, TimeUnit.SECONDS));
+        assertSame(guard, guard.reclaim(guard));
+        assertTrue(guard.mayTearDown());
+
+        executor.submit(() -> allowSecond.await(1, TimeUnit.MINUTES));
+        assertEquals("Delegated test work still owns the shared cache fixture",
+            assertThrows(AssertionError.class, guard::mayTearDown).getMessage());
+      }), () -> true).evaluate();
+    } finally {
+      allowFirst.countDown();
+      allowSecond.countDown();
+      stop(executor);
+    }
+    assertAbandoned(guard);
+  }
+
+  private static void joinReader(Thread reader, long timeoutMillis) throws InterruptedException {
+    reader.join(timeoutMillis);
+    assertFalse("Reader did not terminate", reader.isAlive());
+  }
+
+  @Test
+  public void ordinaryCloseReportsTheSameErrorAndKeepsTheOpenHandle() throws Exception {
+    var path = prepareOrdinaryFileForAdoption();
+    var before = Files.readAllBytes(path);
+    var channel = ordinaryAdoptionChannel(path);
+    var failure = new LinkageError("injected channel close failure");
+    var caller = Thread.currentThread();
+    doAnswer(call -> {
+      assertSame(caller, Thread.currentThread());
+      throw failure;
+    }).when(channel).close();
+    try (var opens = mockStatic(AsynchronousFileChannel.class)) {
+      opens.when(() -> AsynchronousFileChannel.open(path,
+          Set.of(StandardOpenOption.READ, StandardOpenOption.WRITE), asyncFileExecutor))
+          .thenReturn(channel);
+      long fileId = wowCache.loadFile(AUX);
+      var handle = files.get(fileId);
+      var openCount = files.openFilesCount();
+      try {
+        assertSame(failure, assertThrows(LinkageError.class, () -> wowCache.close(fileId, true)));
+        assertSame(handle, files.get(fileId));
+        assertTrue(handle.isOpen());
+        assertEquals(openCount, files.openFilesCount());
+        assertArrayEquals(before, Files.readAllBytes(path));
+      } finally {
+        Mockito.doNothing().when(channel).close();
+      }
+    }
+  }
+
+  @Test
+  public void ordinaryNamedAdoptionLeavesTheHandleOpenAndUnownedOnFailureBeforeInsertion()
+      throws Exception {
+    verifyOrdinaryNamedAdoptionFailure(false);
+  }
+
+  @Test
+  public void ordinaryNamedAdoptionLeavesTheHandleOpenAndOwnedOnFailureAfterInsertion()
+      throws Exception {
+    verifyOrdinaryNamedAdoptionFailure(true);
+  }
+
+  private void verifyOrdinaryNamedAdoptionFailure(boolean afterInsertion) throws Exception {
+    wowCache.close();
+    files = Mockito.spy(new ClosableLinkedContainer<Long, File>(1024));
+    wowCache = newCache();
+    wowCache.loadRegisteredFiles();
+    var path = prepareOrdinaryFileForAdoption();
+    var before = Files.readAllBytes(path);
+    var channel = ordinaryAdoptionChannel(path);
+    int internalId = -wowCache.registeredFileId(AUX);
+    long fileId = wowCache.externalFileId(internalId);
+    int openCount = files.openFilesCount();
+    var failure = new IllegalStateException("injected container insertion failure");
+    var opened = new AtomicReference<File>();
+    doAnswer(call -> {
+      opened.set(call.getArgument(1));
+      if (afterInsertion) {
+        call.callRealMethod();
+      }
+      throw failure;
+    }).when(files).add(eq(fileId), any(File.class));
+    try (var opens = mockStatic(AsynchronousFileChannel.class)) {
+      opens.when(() -> AsynchronousFileChannel.open(path,
+          Set.of(StandardOpenOption.READ, StandardOpenOption.WRITE), asyncFileExecutor))
+          .thenReturn(channel);
+      assertSame(failure, assertThrows(IllegalStateException.class, () -> wowCache.loadFile(AUX)));
+      var handle = opened.get();
+      assertNotNull(handle);
+      assertTrue(handle.isOpen());
+      if (afterInsertion) {
+        assertSame(handle, files.get(fileId));
+      } else {
+        assertNull(files.get(fileId));
+      }
+      assertEquals(openCount + (afterInsertion ? 1 : 0), files.openFilesCount());
+      assertEquals(Integer.valueOf(-internalId), wowCache.registeredFileId(AUX));
+      assertArrayEquals(before, Files.readAllBytes(path));
+      verify(channel, times(0)).close();
+    } finally {
+      // The map does not own either failed registration. Reclaim both handles explicitly.
+      files.remove(fileId);
+      if (opened.get() != null) {
+        opened.get().close();
+      }
+      Files.deleteIfExists(path);
+    }
+  }
+
+  @Test
+  public void ordinaryShrinkPropagatesTheSameErrorFromPhysicalTruncate() throws Exception {
+    verifyOrdinaryTruncateFailure(new LinkageError("injected channel truncate error"));
+  }
+
+  @Test
+  public void ordinaryShrinkPropagatesTheSameIOExceptionFromPhysicalTruncate() throws Exception {
+    verifyOrdinaryTruncateFailure(new IOException("injected channel truncate failure"));
+  }
+
+  private void verifyOrdinaryTruncateFailure(Throwable failure) throws Exception {
+    var path = prepareOrdinaryFileForAdoption();
+    var before = Files.readAllBytes(path);
+    wowCache.pauseBackgroundFlush();
+    long fileId = wowCache.loadFile(AUX);
+    var handle = files.get(fileId);
+    var readCache = new LockFreeReadCache(bufferPool, 1024L * PAGE_SIZE, PAGE_SIZE);
+    var channelField = AsyncFile.class.getDeclaredField("fileChannel");
+    channelField.setAccessible(true);
+    var originalChannel = channelField.get(handle);
+    var channel = ordinaryAdoptionChannel(path);
+    var caller = Thread.currentThread();
+    var target = 2L * PAGE_SIZE;
+    when(channel.truncate(target)).thenAnswer(call -> {
+      assertSame(caller, Thread.currentThread());
+      throw failure;
+    });
+    try {
+      storeOrdinaryImage(fileId, 2, 42);
+      var tail = readCache.loadForRead(fileId, 2, wowCache, false);
+      readCache.releaseFromRead(tail);
+
+      // Model a retained DWL append with a failed data write and no outstanding I/O.
+      installOrdinaryRetentionProbe();
+      var wrapper = mock(File.class, AdditionalAnswers.delegatesTo(handle));
+      Mockito.doThrow(new IOException("injected write failure")).when(wrapper)
+          .write(Mockito.anyList());
+      files.remove(fileId);
+      try {
+        files.add(fileId, wrapper);
+        assertThrows(WriteCacheException.class, () -> wowCache.flush(fileId));
+      } finally {
+        files.remove(fileId);
+        files.add(fileId, handle);
+      }
+      var retained = (PageRetentionState) cacheField("pageRetentionState");
+      assertTrue(retained.hasRetainedContents(fileId));
+
+      channelField.set(handle, channel);
+      assertEquals(3L * PAGE_SIZE, handle.getFileSize());
+      assertSame(failure, assertThrows(failure.getClass(),
+          () -> readCache.shrinkFile(fileId, target, wowCache)));
+      assertEquals(target, handle.getFileSize());
+      assertArrayEquals(before, Files.readAllBytes(path));
+      verify(channel).truncate(target);
+      assertTrue(ordinaryCachedPages().isEmpty());
+      assertTrue(retained.hasRetainedContents(fileId));
+      assertSame(tail, readCache.getCacheEntryOptimistic(fileId, 2));
+    } finally {
+      channelField.set(handle, originalChannel);
+      readCache.clear();
+    }
+  }
+
+  private Path prepareOrdinaryFileForAdoption() throws IOException {
+    var internalId = 123456;
+    wowCache.bookFileId(AUX, internalId, false);
+    var path = storagePath.resolve("ytdb-p28-collection-42-free-space-map_123456.fsm");
+    return Files.write(path, new byte[3 * PAGE_SIZE]);
+  }
+
+  private static AsynchronousFileChannel ordinaryAdoptionChannel(Path path) throws IOException {
+    var channel = mock(AsynchronousFileChannel.class);
+    when(channel.size()).thenReturn(Files.size(path));
+    return channel;
+  }
+
+  @Test
+  public void interruptedOrdinaryPageLoadReturnsBeforeCompletionWithoutReturningFrame()
+      throws Exception {
+    assertOrdinaryInterruptedRead(false);
+  }
+
+  @Test
+  public void interruptedOrdinaryVerificationReturnsItsBufferBeforeCompletionOnReopenedFile()
+      throws Exception {
+    assertOrdinaryInterruptedRead(true);
+  }
+
+  private void assertOrdinaryInterruptedRead(boolean verifyStorage) throws Exception {
+    var fileId = wowCache.addFile(FILE_NAME);
+    wowCache.pauseBackgroundFlush();
+    wowCache.loadOrAdd(fileId, 0, false).decrementReadersReferrer();
+    wowCache.flush(fileId);
+    if (verifyStorage) {
+      var fresh = files.get(fileId);
+      wowCache.close();
+      files = new ClosableLinkedContainer<>(1024);
+      wowCache = newCache();
+      wowCache.loadRegisteredFiles();
+      wowCache.pauseBackgroundFlush();
+      assertEquals(fileId, wowCache.fileIdByName(FILE_NAME));
+      assertNotSame(fresh, files.get(fileId));
+    }
+    var handle = files.get(fileId);
+    assertEquals(PAGE_SIZE, handle.getUnderlyingFileSize());
+    var channelField = AsyncFile.class.getDeclaredField("fileChannel");
+    channelField.setAccessible(true);
+    var originalChannel = channelField.get(handle);
+    var poolField = WOWCache.class.getDeclaredField("pageFramePool");
+    poolField.setAccessible(true);
+    var originalPool = poolField.get(wowCache);
+    var allocator = new DirectMemoryAllocator();
+    var frames = Mockito.spy(new PageFramePool(PAGE_SIZE, allocator, 1));
+    var buffers = mock(ByteBufferPool.class, AdditionalAnswers.delegatesTo(bufferPool));
+    var channel = mock(AsynchronousFileChannel.class);
+    var interruption = new InterruptedException("injected read wait interruption");
+    var lateFailure = new IOException("simulated late completion failure");
+    // The pending future models completion without submitting any I/O on the native buffer.
+    var read = Mockito.spy(new FutureTask<Integer>(() -> {
+      throw lateFailure;
+    }));
+    Mockito.doAnswer(call -> {
+      Thread.currentThread().interrupt();
+      assertTrue(Thread.interrupted());
+      throw interruption;
+    }).when(read).get();
+    when(channel.read(any(ByteBuffer.class), eq(0L))).thenReturn(read);
+
+    try {
+      channelField.set(handle, channel);
+      poolField.set(wowCache, frames);
+      setCacheField("bufferPool", buffers);
+      assertFalse(Thread.currentThread().isInterrupted());
+      var failure = assertThrows(ThreadInterruptedException.class, () -> {
+        if (verifyStorage) {
+          wowCache.checkStoredPages(null);
+        } else {
+          var loaded = wowCache.loadIfPresent(fileId, 0, false);
+          if (loaded != null) {
+            loaded.decrementReadersReferrer();
+          }
+        }
+      });
+      assertSame(interruption, failure.getCause());
+      assertFalse(Thread.currentThread().isInterrupted());
+      assertEquals(0, failure.getSuppressed().length);
+      assertFalse("The read should still be pending after the caller returns", read.isDone());
+      verify(read).get();
+      verify(channel).read(any(ByteBuffer.class), eq(0L));
+      verify(frames, times(verifyStorage ? 0 : 1))
+          .acquire(true, Intention.LOAD_PAGE_FROM_DISK);
+      verify(frames, times(0)).release(any(PageFrame.class));
+      verify(buffers, times(verifyStorage ? 1 : 0)).release(any());
+
+      read.run();
+      assertTrue(read.isDone());
+      var completion = assertThrows(ExecutionException.class, () -> read.get(0, TimeUnit.SECONDS));
+      assertSame(lateFailure, completion.getCause());
+    } finally {
+      Thread.interrupted();
+      read.run();
+      channelField.set(reclaim(handle), originalChannel);
+      poolField.set(wowCache, originalPool);
+      setCacheField("bufferPool", bufferPool);
+      // This fixture owns the acquired frame on the failed fresh load.
+      reclaim(frames).clear();
+      allocator.checkMemoryLeaks();
+    }
+  }
+
+  @Test
+  public void ordinaryDropUnlinksImmediatelyAndPublishesNegativeRegistration() throws Exception {
+    wowCache.pauseBackgroundFlush();
+    var id = wowCache.addFile(AUX, 123456);
+    var path = storagePath.resolve(wowCache.nativeFileNameById(id));
+    var handle = files.get(id);
+    assertTrue(Files.exists(path));
+
+    wowCache.deleteFile(id);
+
+    assertFalse(Files.exists(path));
+    assertFalse(handle.isOpen());
+    assertNull(files.get(id));
+    assertEquals(Integer.valueOf(-wowCache.internalFileId(id)), wowCache.registeredFileId(AUX));
+  }
+
+  @Test
+  public void ordinaryDeleteReturnsOnInterruptionBeforeTheQueuedUnlinkFinishes() throws Exception {
+    wowCache.pauseBackgroundFlush();
+    var id = wowCache.addFile(AUX, 123456);
+    var path = storagePath.resolve(wowCache.nativeFileNameById(id));
+    var entered = new CountDownLatch(1);
+    var resume = new CountDownLatch(1);
+    var caller = new AtomicReference<Thread>();
+    var cache = Mockito.spy(wowCache);
+    doAnswer(call -> {
+      assertNotSame(caller.get(), Thread.currentThread());
+      entered.countDown();
+      assertTrue(resume.await(10, TimeUnit.SECONDS));
+      return call.callRealMethod();
+    }).when(cache).executeDeleteFile(id);
+    // Keep the spy as the fixture owner since Mockito copies mutable cache fields.
+    wowCache = cache;
+    var deletion = asyncFileExecutor.submit(() -> {
+      caller.set(Thread.currentThread());
+      var error = assertThrows(ThreadInterruptedException.class, () -> cache.deleteFile(id));
+      assertEquals("File data removal was interrupted", error.getMessage());
+      assertTrue(error.getCause() instanceof InterruptedException);
+      assertFalse(Thread.currentThread().isInterrupted());
+    });
+    try {
+      assertTrue(entered.await(10, TimeUnit.SECONDS));
+      caller.get().interrupt();
+      deletion.get(10, TimeUnit.SECONDS);
+      assertTrue(Files.exists(path));
+      assertTrue(cache.exists(id));
+    } finally {
+      resume.countDown();
+      try {
+        deletion.get(10, TimeUnit.SECONDS);
+      } finally {
+        try {
+          awaitOrdinaryFlushExecutor();
+        } catch (InterruptedException | ExecutionException | TimeoutException failure) {
+          sharedFixture.abandon();
+          throw failure;
+        }
+      }
+    }
+    assertFalse(Files.exists(path));
+    assertFalse(cache.exists(id));
+  }
+
+  @Test
+  public void ordinaryCloseRunsOnCallerAndKeepsTheClosedRegistration() throws Exception {
+    wowCache.pauseBackgroundFlush();
+    var id = wowCache.addFile(FILE_NAME);
+    var original = files.remove(id);
+    var handle = Mockito.spy(original);
+    files.add(id, handle);
+    var caller = Thread.currentThread();
+    doAnswer(call -> {
+      assertSame(caller, Thread.currentThread());
+      return call.callRealMethod();
+    }).when(handle).close();
+
+    wowCache.close(id, false);
+
+    verify(handle).close();
+    assertSame(handle, files.get(id));
+    assertFalse(handle.isOpen());
+    assertEquals(0, files.openFilesCount());
+    assertEquals(id, wowCache.fileIdByName(FILE_NAME));
+  }
+
+  @Test
+  public void ordinaryDirectRegistrationReusesTheHandleAndHonorsMapDeletion() throws Exception {
+    wowCache.pauseBackgroundFlush();
+    var id = wowCache.addFile(AUX, 123456);
+    var path = storagePath.resolve(wowCache.nativeFileNameById(id));
+    var handle = files.get(id);
+    assertEquals(0L, Files.size(path));
+    assertEquals(id, wowCache.loadFile(AUX));
+    assertSame(handle, files.get(id));
+    assertEquals(1, files.openFilesCount());
+
+    wowCache.deleteFile(id);
+    assertThrows(StorageException.class, () -> wowCache.loadFile(AUX));
+    assertEquals(AUX, wowCache.restoreFileById(id));
+    assertEquals(id, wowCache.loadFile(AUX));
+    assertNotSame(handle, files.get(id));
+    assertEquals(1, files.openFilesCount());
+    assertEquals(0L, Files.size(path));
+  }
+
+  @Test
+  public void failedOrdinaryOpenSizeCheckClosesTheChannelAndAllowsNamedRetry() throws Exception {
+    var path = prepareOrdinaryFileForAdoption();
+    var expected = new byte[PAGE_SIZE];
+    expected[0] = 42;
+    Files.write(path, expected);
+    var failure = new IOException("injected channel size failure");
+    var channel = mock(AsynchronousFileChannel.class);
+    when(channel.size()).thenThrow(failure);
+    int internal = -wowCache.registeredFileId(AUX);
+    long id = wowCache.externalFileId(internal);
+    try (var opens = mockStatic(AsynchronousFileChannel.class)) {
+      opens.when(() -> AsynchronousFileChannel.open(path,
+          Set.of(StandardOpenOption.READ, StandardOpenOption.WRITE), asyncFileExecutor))
+          .thenReturn(channel);
+      assertSame(failure, assertThrows(StorageException.class, () -> wowCache.loadFile(AUX))
+          .getCause());
+      verify(channel).close();
+    }
+    assertNull(files.get(id));
+    assertEquals(0, files.openFilesCount());
+    assertEquals(Integer.valueOf(-internal), wowCache.registeredFileId(AUX));
+    assertArrayEquals(expected, Files.readAllBytes(path));
+
+    assertEquals(id, wowCache.loadFile(AUX));
+    assertEquals(1, wowCache.getFilledUpTo(id));
+    var loaded = wowCache.loadOrAdd(id, 0, false);
+    try {
+      assertEquals(42, loaded.getBuffer().get(0));
+    } finally {
+      loaded.decrementReadersReferrer();
+    }
+  }
+
+  @Test
+  public void ordinaryRegisteredLookupDoesNotRemeasureTheOwnedHandle() throws Exception {
+    var id = wowCache.addFile(FILE_NAME);
+    var handle = Mockito.spy(files.remove(id));
+    files.add(id, handle);
+    Mockito.doThrow(new IOException("unexpected size measurement")).when(handle)
+        .getUnderlyingFileSize();
+
+    assertEquals(id, wowCache.loadFile(FILE_NAME));
+    assertSame(handle, files.get(id));
+    assertTrue(handle.isOpen());
+    assertEquals(1, files.openFilesCount());
+    verify(handle, times(0)).getUnderlyingFileSize();
+  }
+
+  @Test
+  public void selectedAndFullOrdinaryFlushForceAnOpenHandleEvenWithoutCachedPages()
+      throws Exception {
+    wowCache.pauseBackgroundFlush();
+    var id = wowCache.addFile(FILE_NAME);
+    var handle = Mockito.spy(files.remove(id));
+    files.add(id, handle);
+    setCacheField("callFsync", true);
+    assertTrue(ordinaryCachedPages().isEmpty());
+
+    wowCache.flush(id);
+    verify(handle).synch();
+    wowCache.flush();
+    verify(handle, times(2)).synch();
+  }
+
+  @Test
+  public void emptyOrdinaryFlushSkipsMissingContainerHandleWithoutLatching() throws Exception {
+    wowCache.pauseBackgroundFlush();
+    var id = wowCache.addFile(FILE_NAME);
+    var handle = files.remove(id);
+    try {
+      assertNotNull(handle);
+      assertTrue(ordinaryCachedPages().isEmpty());
+      assertEquals(id, wowCache.fileIdByName(FILE_NAME));
+      for (boolean fsync : new boolean[] {true, false}) {
+        setCacheField("callFsync", fsync);
+        wowCache.flush(id);
+        wowCache.flush();
+        assertNull(cacheField("flushError"));
+      }
+    } finally {
+      files.add(id, handle);
+    }
+  }
+
+  @Test
+  public void ordinaryShrinkDropsOnlyWriteCacheTailAndFlushWritesThePrefix() throws Exception {
+    wowCache.pauseBackgroundFlush();
+    var id = wowCache.addFile(FILE_NAME);
+    storeOrdinaryImage(id, 0, 31);
+    storeOrdinaryImage(id, 1, 32);
+    awaitOrdinaryFlushExecutor();
+    assertEquals(2, ordinaryCachedPages().size());
+
+    assertTrue(wowCache.shrinkFile(id, PAGE_SIZE));
+    assertEquals(Set.of(new PageKey(wowCache.internalFileId(id), 0)),
+        ordinaryCachedPages().keySet());
+    assertEquals(PAGE_SIZE, files.get(id).getUnderlyingFileSize());
+
+    wowCache.flush(id);
+    assertTrue(ordinaryCachedPages().isEmpty());
+    assertOrdinaryImage(id, 0, 31);
+  }
+
+  @Test
+  public void ordinaryMultiFileFlushDrainsStartedCompletionsAndCanRetry() throws Exception {
+    wowCache.pauseBackgroundFlush();
+    var first = wowCache.addFile(FILE_NAME);
+    var second = wowCache.addFile("other.tst");
+    storeOrdinaryImage(first, 0, 101);
+    storeOrdinaryImage(second, 0, 202);
+    awaitOrdinaryFlushExecutor();
+    installOrdinaryRetentionProbe();
+    var failure = new IllegalStateException("injected completion failure");
+    var started = new AtomicInteger();
+    var drained = new AtomicInteger();
+    var originals = new TreeMap<Long, File>();
+    try {
+      for (long id : new long[] {first, second}) {
+        var original = files.remove(id);
+        originals.put(id, original);
+        var wrapper = mock(File.class, AdditionalAnswers.delegatesTo(original));
+        doAnswer(call -> {
+          // There is no OS I/O in this arm. D must still await both submitted results.
+          started.incrementAndGet();
+          return (IOResult) () -> {
+            assertEquals(2, started.get());
+            if (drained.incrementAndGet() == 1) {
+              throw failure;
+            }
+          };
+        }).when(wrapper).write(Mockito.anyList());
+        files.add(id, wrapper);
+      }
+
+      var reported = assertThrows(WriteCacheException.class, () -> wowCache.flush());
+      assertSame(failure, reported.getCause().getCause());
+      assertEquals(2, drained.get());
+      var retained = (PageRetentionState) cacheField("pageRetentionState");
+      assertTrue(retained.hasRetainedContents(first));
+      assertTrue(retained.hasRetainedContents(second));
+      assertOrdinaryImage(first, 0, 101);
+      assertOrdinaryImage(second, 0, 202);
+      assertNull(cacheField("flushError"));
+    } finally {
+      for (var entry : originals.entrySet()) {
+        files.remove(entry.getKey());
+        files.add(entry.getKey(), entry.getValue());
+      }
+    }
+    wowCache.flush();
+    assertTrue(ordinaryCachedPages().isEmpty());
+    var retained = (PageRetentionState) cacheField("pageRetentionState");
+    assertFalse(retained.hasRetainedContents(first));
+    assertFalse(retained.hasRetainedContents(second));
+    assertOrdinaryImage(first, 0, 101);
+    assertOrdinaryImage(second, 0, 202);
+  }
+
+  @Test
+  public void ordinaryNonDurableWriteFailureKeepsTheImageForRetryWithoutNotifyingListeners()
+      throws Exception {
+    wowCache.pauseBackgroundFlush();
+    var id = wowCache.addFile(FILE_NAME, wowCache.bookFileId(FILE_NAME), true);
+    storeOrdinaryImage(id, 0, 728);
+    awaitOrdinaryFlushExecutor();
+    var original = files.remove(id);
+    var wrapper = mock(File.class, AdditionalAnswers.delegatesTo(original));
+    var observed = new ArrayList<Throwable>();
+    BackgroundExceptionListener throwing = error -> {
+      throw new IllegalStateException("injected listener failure");
+    };
+    BackgroundExceptionListener observer = observed::add;
+    wowCache.addBackgroundExceptionListener(throwing);
+    wowCache.addBackgroundExceptionListener(observer);
+    try {
+      Mockito.doThrow(new IOException("ordinary write failure")).when(wrapper)
+          .write(Mockito.anyList());
+      files.add(id, wrapper);
+
+      wowCache.flush(id);
+      verify(wrapper).write(Mockito.anyList());
+      verify(wrapper, times(0)).create();
+      assertTrue(observed.isEmpty());
+      assertNull(cacheField("flushError"));
+      assertOrdinaryImage(id, 0, 728);
+    } finally {
+      files.remove(id);
+      files.add(id, original);
+      wowCache.removeBackgroundExceptionListener(throwing);
+      wowCache.removeBackgroundExceptionListener(observer);
+    }
+    wowCache.flush(id);
+    assertNull(cacheField("flushError"));
+    assertTrue(ordinaryCachedPages().isEmpty());
+    assertOrdinaryImage(id, 0, 728);
+  }
+
+  private void installOrdinaryRetentionProbe() throws ReflectiveOperationException, IOException {
+    var dwl = Mockito.spy(new DoubleWriteLogNoOP());
+    when(dwl.write(any(), any(), any())).thenReturn(new DoubleWriteLog.AppendResult(3L, false, 0));
+    setCacheField("doubleWriteLog", dwl);
+  }
+
+  private void storeOrdinaryImage(long id, int pageIndex, int value) throws IOException {
+    var pointer = wowCache.loadOrAdd(id, pageIndex, false);
+    try {
+      pointer.getBuffer().putInt(DurablePage.NEXT_FREE_POSITION, value);
+      wowCache.store(id, pageIndex, pointer);
+    } finally {
+      pointer.decrementReadersReferrer();
+    }
+  }
+
+  private void assertOrdinaryImage(long id, int pageIndex, int value) throws IOException {
+    var pointer = wowCache.loadIfPresent(id, pageIndex, false);
+    assertNotNull(pointer);
+    try {
+      assertEquals(value, pointer.getBuffer().getInt(DurablePage.NEXT_FREE_POSITION));
+    } finally {
+      pointer.decrementReadersReferrer();
+    }
+  }
+
+  private Map<?, ?> ordinaryCachedPages() throws ReflectiveOperationException {
+    return (Map<?, ?>) cacheField("writeCachePages");
+  }
+
+  private Object cacheField(String name) throws ReflectiveOperationException {
+    var field = WOWCache.class.getDeclaredField(name);
+    field.setAccessible(true);
+    return field.get(wowCache);
+  }
+
+  private void awaitOrdinaryFlushExecutor()
+      throws InterruptedException, ExecutionException, TimeoutException {
+    wowCache.submitPauseBarrier().get(10, TimeUnit.SECONDS);
+  }
 
   private enum EmptyFileOrigin {
     NEW, LEFTOVER_WITH_SUPPLIED_ID, LEFTOVER_WITH_BOOKED_ID
@@ -482,7 +1637,25 @@ public class WOWCacheLoadOrAddTest {
   private static Path storagePath;
   private static String storageName;
   private static final ByteBufferPool bufferPool = new ByteBufferPool(PAGE_SIZE);
+  private static final SharedFixtureGuard sharedFixture = new SharedFixtureGuard();
 
+  @ClassRule
+  public static final TestRule sharedFixtureClass =
+      (base, description) -> sharedFixture.classScope(base);
+
+  @Rule(order = Integer.MIN_VALUE)
+  public final TestRule sharedFixtureLifecycle = (base, description) -> {
+    var bounded = switch (description.getMethodName()) {
+      case "interruptedOrdinaryPageLoadReturnsBeforeCompletionWithoutReturningFrame",
+          "interruptedOrdinaryVerificationReturnsItsBufferBeforeCompletionOnReopenedFile",
+          "ordinaryDeleteReturnsOnInterruptionBeforeTheQueuedUnlinkFinishes" ->
+          sharedFixture.deadline(base, 90, TimeUnit.SECONDS);
+      default -> base;
+    };
+    return sharedFixture.lifecycle(bounded, () -> this.fixtureReclaimed);
+  };
+
+  private volatile boolean fixtureReclaimed;
   private CASDiskWriteAheadLog writeAheadLog;
   private WOWCache wowCache;
   private ClosableLinkedContainer<Long, File> files;
@@ -506,7 +1679,7 @@ public class WOWCacheLoadOrAddTest {
   @AfterClass
   public static void afterClass() {
     try {
-      bufferPool.clear();
+      sharedFixture.clearIfIdle(bufferPool::clear);
     } finally {
       GlobalConfiguration.STORAGE_EXCLUSIVE_FILE_ACCESS.setValue(previousExclusiveFileAccess);
       GlobalConfiguration.FILE_LOCK.setValue(previousFileLock);
@@ -515,7 +1688,7 @@ public class WOWCacheLoadOrAddTest {
 
   @Before
   public void setUp() throws Exception {
-    cleanUp();
+    reclaim(this).cleanUp();
 
     Files.createDirectories(storagePath);
     files = new ClosableLinkedContainer<>(1024);
@@ -541,7 +1714,7 @@ public class WOWCacheLoadOrAddTest {
             false,
             true,
             10);
-    asyncFileExecutor = Executors.newCachedThreadPool();
+    asyncFileExecutor = sharedFixture.executor();
     wowCache = newCache();
     wowCache.loadRegisteredFiles();
   }
@@ -574,7 +1747,10 @@ public class WOWCacheLoadOrAddTest {
 
   @After
   public void tearDown() throws Exception {
-    cleanUp();
+    if (sharedFixture.mayTearDown()) {
+      cleanUp();
+      fixtureReclaimed = true;
+    }
   }
 
   private void cleanUp() throws IOException {
@@ -590,28 +1766,26 @@ public class WOWCacheLoadOrAddTest {
       // Shut down the cached-thread-pool we passed into the WOWCache so each test method
       // does not leak non-daemon AsyncFile worker threads. WOWCache.delete already drains
       // pending work above; this only frees the underlying threads.
-      asyncFileExecutor.shutdownNow();
-      try {
-        asyncFileExecutor.awaitTermination(SHUTDOWN_TIMEOUT, TimeUnit.MILLISECONDS);
-      } catch (final InterruptedException e) {
-        Thread.currentThread().interrupt();
-      }
+      stop(asyncFileExecutor);
       asyncFileExecutor = null;
     }
-    if (storagePath != null && Files.exists(storagePath)) {
+    if (storagePath != null && !Files.notExists(storagePath)) {
       try (var stream = Files.walk(storagePath)) {
-        stream
-            .sorted(java.util.Comparator.reverseOrder())
-            .forEach(
-                p -> {
-                  try {
-                    Files.deleteIfExists(p);
-                  } catch (IOException e) {
-                    // best-effort cleanup
-                  }
-                });
+        for (var path : stream.sorted(java.util.Comparator.reverseOrder()).toList()) {
+          Files.deleteIfExists(path);
+        }
       }
     }
+  }
+
+  private static void stop(ExecutorService executor) {
+    executor.shutdownNow();
+    try {
+      executor.awaitTermination(SHUTDOWN_TIMEOUT, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+    assertTrue("Fixture executor did not terminate", executor.isTerminated());
   }
 
   private void overwritePage(long fileId, byte[] contents) throws IOException {
