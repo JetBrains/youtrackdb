@@ -37,6 +37,7 @@ import java.util.Set;
 public class FrontendTransactionIndexChangesPerKey {
 
   /* internal */ static final int SET_ADD_THRESHOLD = 8;
+  private static final int DISTINCT_INSERTIONS_TO_REJECT_COMMIT = 2;
 
   public final Object key;
   private final FrontendTransactionIndexChangesList entries;
@@ -183,15 +184,9 @@ public class FrontendTransactionIndexChangesPerKey {
   }
 
   private Iterable<TransactionIndexEntry> interpretAsUnique() {
-    if (entries.size() < 2) {
+    // Zero or one request is already reduced.
+    if (entries.size() <= 1) {
       return new ArrayList<>(entries);
-    }
-
-    if (entries.size() == 2 && entries.get(0).operation == OPERATION.PUT) {
-      var second = entries.get(1);
-      if (second.operation == OPERATION.REMOVE && second.value != null) {
-        return swap(entries);
-      }
     }
 
     // Recording has already applied cancellation. Only a whole-key removal can
@@ -220,8 +215,7 @@ public class FrontendTransactionIndexChangesPerKey {
     var insertionCount = 0;
     for (var entry : insertions) {
       changes.add(entry);
-      if (++insertionCount == 2) {
-        // Two distinct insertions are enough to reject the commit.
+      if (++insertionCount == DISTINCT_INSERTIONS_TO_REJECT_COMMIT) {
         break;
       }
     }
@@ -448,14 +442,6 @@ public class FrontendTransactionIndexChangesPerKey {
       result.add(interpretation);
       return result;
     }
-  }
-
-  private static Iterable<TransactionIndexEntry> swap(List<TransactionIndexEntry> list) {
-    assert list.size() == 2;
-    final List<TransactionIndexEntry> result = new ArrayList<TransactionIndexEntry>(2);
-    result.add(list.get(1));
-    result.add(list.get(0));
-    return result;
   }
 
   /**
