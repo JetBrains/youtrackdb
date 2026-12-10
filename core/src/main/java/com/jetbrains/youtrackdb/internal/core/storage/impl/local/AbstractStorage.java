@@ -9582,6 +9582,9 @@ public abstract class AbstractStorage
     }
 
     collection.delete(atomicOperation);
+    if (recordCache != null) {
+      atomicOperation.stageRecordCacheRetire();
+    }
 
     collectionMap.remove(collection.getName().toLowerCase(Locale.ROOT));
     collections.set(collectionId, null);

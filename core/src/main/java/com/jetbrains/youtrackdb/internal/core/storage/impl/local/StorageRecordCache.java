@@ -214,10 +214,20 @@ public final class StorageRecordCache {
     }
   }
 
+  private volatile Runnable retireTestHook;
+
+  void setRetireTestHook(@Nullable Runnable hook) {
+    retireTestHook = hook;
+  }
+
   public void retire() {
     try {
       var generation = current.get();
       if (generation != null) {
+        var hook = retireTestHook;
+        if (hook != null) {
+          hook.run();
+        }
         // A concurrent retirement or disable already detached this generation if the CAS loses.
         current.compareAndSet(generation, newGeneration());
       }

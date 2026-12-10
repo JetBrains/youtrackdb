@@ -177,6 +177,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   @Nullable private IndexCountDeltaHolder indexCountDeltas;
   @Nullable private Map<RecordId, RecordCacheWrite> recordCacheWrites;
   private boolean recordCacheWriteFailed;
+  private boolean retireRecordCacheOnOutcome;
 
   // Edge snapshot: references to storage-wide shared indexes (never null).
   private final ConcurrentSkipListMap<EdgeSnapshotKey, LinkBagValue> sharedEdgeSnapshotIndex;
@@ -1894,15 +1895,24 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   }
 
   @Override
+  public void stageRecordCacheRetire() {
+    // Do not allocate or call the cache while the collection registry is changing.
+    retireRecordCacheOnOutcome = true;
+  }
+
+  @Override
   public void finishRecordCacheWrites(AbstractStorage storage, CommitResult result) {
     var writes = recordCacheWrites;
-    var failed = recordCacheWriteFailed;
-    if (writes == null && !failed && result != CommitResult.IN_DOUBT) {
+    var retireDrop = retireRecordCacheOnOutcome;
+    var retire = recordCacheWriteFailed || retireDrop;
+    if (writes == null && !retire && result != CommitResult.IN_DOUBT) {
       return;
     }
     recordCacheWrites = null;
     recordCacheWriteFailed = false;
-    if (result == CommitResult.ROLLED_BACK) {
+    retireRecordCacheOnOutcome = false;
+    // Drop repair can fail to register the old collection again after rollback.
+    if (result == CommitResult.ROLLED_BACK && !retireDrop) {
       return;
     }
 
@@ -1914,7 +1924,8 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       }
       if (result == CommitResult.IN_DOUBT) {
         cache.disableUntilOpen();
-      } else if (failed) {
+      } else if (retire) {
+        // The discarded generation includes every key affected by the record writes.
         cache.retire();
       } else {
         for (var write : writes.entrySet()) {

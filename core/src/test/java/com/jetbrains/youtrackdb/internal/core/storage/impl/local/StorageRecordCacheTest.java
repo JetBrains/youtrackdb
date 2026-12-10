@@ -450,6 +450,22 @@ public class StorageRecordCacheTest {
   }
 
   @Test
+  public void zeroNumericOptionsAllowCacheOpenButNegativeSavedOptionsLeaveItOff() {
+    for (var key : new GlobalConfiguration[] {
+        STORAGE_RECORD_CACHE_MAX_WEIGHT, STORAGE_RECORD_CACHE_EXPIRY_SECONDS}) {
+      var context = new ContextConfiguration();
+      context.setValue(STORAGE_RECORD_CACHE_ENABLED, true);
+      context.setValue(key, 100L);
+      var storage = mock(StorageConfiguration.class);
+      when(storage.getProperty(key.getKey())).thenReturn("0");
+      assertNotNull("Zero is valid for " + key.getKey(), StorageRecordCache.open(storage, context));
+      when(storage.getProperty(key.getKey())).thenReturn("-1");
+      assertNull("A negative saved option must not fall back to the open context",
+          StorageRecordCache.open(storage, context));
+    }
+  }
+
+  @Test
   public void shutdownAndDeleteDetachAndDisableTheCacheEvenForCallersHoldingIt() {
     var path = directory.getRoot().getAbsolutePath();
     var credential =

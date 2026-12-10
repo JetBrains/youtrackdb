@@ -2799,6 +2799,9 @@ public class DiskStorage extends AbstractStorage {
   public void restoreFromBackup(Path backupDirectory, String expectedUUID) {
     try (var prepared = prepareBackupChain(name, backupDirectory, expectedUUID)) {
       restoreFromPreparedBackupChain(prepared);
+    } catch (Throwable failure) {
+      retireRecordCacheForRestore();
+      throw failure;
     }
   }
 
@@ -2808,6 +2811,17 @@ public class DiskStorage extends AbstractStorage {
     try (var prepared =
         prepareBackupChain(name, ibuFilesSupplier, ibuInputStreamSupplier, expectedUUID)) {
       restoreFromPreparedBackupChain(prepared);
+    } catch (Throwable failure) {
+      // A supplier can throw a checked exception even if its signature does not declare one.
+      retireRecordCacheForRestore();
+      throw failure;
+    }
+  }
+
+  private void retireRecordCacheForRestore() {
+    var cache = getRecordCache();
+    if (cache != null) {
+      cache.retire();
     }
   }
 
@@ -3145,7 +3159,17 @@ public class DiskStorage extends AbstractStorage {
    */
   @Override
   public void restoreFromPreparedBackupChain(PreparedBackupChain chain) {
-    chain.checkPageSize(configuration == null ? null : configuration.getContextConfiguration());
+    try {
+      chain.checkPageSize(configuration == null ? null : configuration.getContextConfiguration());
+      restorePreparedBackupChainWithStateLock(chain);
+    } catch (Throwable failure) {
+      // This also covers a failure to acquire the write lock or to release it.
+      retireRecordCacheForRestore();
+      throw failure;
+    }
+  }
+
+  private void restorePreparedBackupChainWithStateLock(PreparedBackupChain chain) {
     stateLock.writeLock().lock();
     try {
       final var aesKeyEncoded =
@@ -3166,56 +3190,66 @@ public class DiskStorage extends AbstractStorage {
                 + " in place into target layout version " + getStorageFormat().layoutVersion());
       }
 
-      // A restored image never shares its storage lineage with the backup source. A storage
-      // lineage is the identifier of the ancestry of one storage image. The production restore
-      // path creates a fresh target. The birth publication of that fresh target already
-      // generates a random storage identity and a random storage lineage. The call below is
-      // therefore a no-operation for the production restore path, because the target already
-      // carries the restore-in-progress lifecycle state. The call serves an in-place restore
-      // into an already active storage, which only a test performs today.
-      beginLineageReplacement();
-      // Keep the target's open-time setting. No proof survives a lineage replacement.
-      clearPureAdditionRanges();
-      var result = preprocessingIncrementalRestore();
-      for (var ibuFilePair : chain.units()) {
-        var ibuPath = ibuFilePair.left();
-
-        try (var inputStream = Files.newInputStream(ibuPath)) {
-          try (var bufferedInputStream = new BufferedInputStream(inputStream)) {
-            var isFullBackup = ibuFilePair.rightBoolean();
-            restoreFromIncrementalBackup(
-                result.charset,
-                result.locale,
-                result.contextConfiguration,
-                aesKey,
-                bufferedInputStream,
-                isFullBackup);
-          }
-        }
-      }
-
-      var backupLastTxId = chain.lastTxId();
-      if (backupLastTxId >= 0 && backupLastTxId >= getIdGen().getLastId()) {
-        getIdGen().advanceToAtLeast(
-            requireUsableOperationIdFloor(backupLastTxId, "backup restore"));
-      }
-
-      postProcessIncrementalRestore(result.contextConfiguration);
-      // Track 24 restore order. The restore target reaches the active lifecycle state only
-      // after the validation of the restored content and after the durability barrier over
-      // that content. A failed validation therefore leaves the restore-in-progress state, and
-      // the destructive restart entry accepts that state.
-      validateRestoredContent(chain.sourceFormat());
-      barrierWhileCallerOwnsStateLock();
-      // Capture after the barrier because histogram and index flushing can issue operations.
-      activateRestoredBootstrapSnapshot();
-      dropStaleIndexLifecycles();
+      // Lookups do not take the state lock. Detach old metadata before the first mutation.
+      retireRecordCacheForRestore();
+      restoreAdmittedBackupChain(chain, aesKey);
     } catch (IOException e) {
       throw BaseException.wrapException(
           new StorageException(name, "Error during restore from backup"), e, name);
     } finally {
+      // A rejected restore still clears the old generation. After replay, this also clears
+      // markers that readers can place without taking the state lock.
+      retireRecordCacheForRestore();
       stateLock.writeLock().unlock();
     }
+  }
+
+  private void restoreAdmittedBackupChain(PreparedBackupChain chain, byte[] aesKey)
+      throws IOException {
+    // A restored image never shares its storage lineage with the backup source. A storage
+    // lineage is the identifier of the ancestry of one storage image. The production restore
+    // path creates a fresh target. The birth publication of that fresh target already
+    // generates a random storage identity and a random storage lineage. The call below is
+    // therefore a no-operation for the production restore path, because the target already
+    // carries the restore-in-progress lifecycle state. The call serves an in-place restore
+    // into an already active storage, which only a test performs today.
+    beginLineageReplacement();
+    // Keep the target's open-time setting. No proof survives a lineage replacement.
+    clearPureAdditionRanges();
+    var result = preprocessingIncrementalRestore();
+    for (var ibuFilePair : chain.units()) {
+      var ibuPath = ibuFilePair.left();
+
+      try (var inputStream = Files.newInputStream(ibuPath)) {
+        try (var bufferedInputStream = new BufferedInputStream(inputStream)) {
+          var isFullBackup = ibuFilePair.rightBoolean();
+          restoreFromIncrementalBackup(
+              result.charset,
+              result.locale,
+              result.contextConfiguration,
+              aesKey,
+              bufferedInputStream,
+              isFullBackup);
+        }
+      }
+    }
+
+    var backupLastTxId = chain.lastTxId();
+    if (backupLastTxId >= 0 && backupLastTxId >= getIdGen().getLastId()) {
+      getIdGen().advanceToAtLeast(
+          requireUsableOperationIdFloor(backupLastTxId, "backup restore"));
+    }
+
+    postProcessIncrementalRestore(result.contextConfiguration);
+    // Track 24 restore order. The restore target reaches the active lifecycle state only
+    // after the validation of the restored content and after the durability barrier over
+    // that content. A failed validation therefore leaves the restore-in-progress state, and
+    // the destructive restart entry accepts that state.
+    validateRestoredContent(chain.sourceFormat());
+    barrierWhileCallerOwnsStateLock();
+    // Capture after the barrier because histogram and index flushing can issue operations.
+    activateRestoredBootstrapSnapshot();
+    dropStaleIndexLifecycles();
   }
 
   /**

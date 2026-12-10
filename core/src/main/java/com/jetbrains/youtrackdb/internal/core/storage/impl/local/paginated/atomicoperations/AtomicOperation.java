@@ -35,6 +35,8 @@ public interface AtomicOperation {
 
   void markRecordCacheWriteFailed();
 
+  void stageRecordCacheRetire();
+
   void finishRecordCacheWrites(AbstractStorage storage, CommitResult result);
 
   @Nonnull
