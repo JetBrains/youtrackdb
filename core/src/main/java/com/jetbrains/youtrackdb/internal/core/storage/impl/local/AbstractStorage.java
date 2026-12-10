@@ -147,6 +147,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation.RecordCacheEffect;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.operationsfreezer.FreezeKind;
@@ -7585,6 +7586,8 @@ public abstract class AbstractStorage
     }
   }
 
+  // Callers that write records of registered collections must stage the cache effects through
+  // the storage. Direct collection writes do not stage them.
   @Override
   public final Set<StorageCollection> getCollectionInstances() {
     try {
@@ -8913,6 +8916,33 @@ public abstract class AbstractStorage
     }
   }
 
+  // The test hook runs inside cache failure containment and never runs with the switch off.
+  private volatile Consumer<RID> recordCacheWriteTestHook;
+
+  void setRecordCacheWriteTestHook(@Nullable Consumer<RID> hook) {
+    recordCacheWriteTestHook = hook;
+  }
+
+  void stageRecordCacheWrite(AtomicOperation operation, RID rid, byte type,
+      boolean remove, boolean contentChanged) {
+    try {
+      if (getRecordCache() == null) {
+        return;
+      }
+      var hook = recordCacheWriteTestHook;
+      if (hook != null) {
+        hook.accept(rid);
+      }
+      var effect = remove ? RecordCacheEffect.REMOVE
+          : contentChanged ? RecordCacheEffect.CONTENT : RecordCacheEffect.VERSION;
+      operation.stageRecordCacheWrite(new RecordId(rid), effect, type);
+    } catch (Throwable failure) {
+      // Keep applying record changes. Only the outcome can retire the cache.
+      operation.markRecordCacheWriteFailed();
+      StorageRecordCache.reportWriteFailure(failure);
+    }
+  }
+
   private PhysicalPosition doCreateRecord(
       final AtomicOperation atomicOperation,
       final RecordIdInternal rid,
@@ -8941,6 +8971,8 @@ public abstract class AbstractStorage
       throw DatabaseException.wrapException(
           new StorageException(name, "Error during creation of record"), e, name);
     }
+
+    stageRecordCacheWrite(atomicOperation, rid, recordType, true, false);
 
     if (logger.isDebugEnabled()) {
       LogManager.instance()
@@ -9008,6 +9040,8 @@ public abstract class AbstractStorage
             rid.getCollectionPosition(), atomicOperation);
       }
 
+      stageRecordCacheWrite(atomicOperation, rid, recordType, false, updateContent);
+
       if (logger.isDebugEnabled()) {
         LogManager.instance()
             .debug(this, "Updated record %s v.%s size=%d", logger, rid, newRecordVersion,
@@ -9050,6 +9084,7 @@ public abstract class AbstractStorage
       }
 
       collection.deleteRecord(atomicOperation, ppos.collectionPosition);
+      stageRecordCacheWrite(atomicOperation, rid, (byte) 0, true, false);
 
       if (logger.isDebugEnabled()) {
         LogManager.instance().debug(this, "Deleted record %s v.%s", logger, rid, version);

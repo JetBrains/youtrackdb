@@ -52,9 +52,7 @@ public final class StorageRecordCache {
 
     @Override
     public int hashCode() {
-      // Mix the fields independently so dense positions across collections do not cluster.
-      return Integer.rotateLeft(HashCommon.mix(collection), 16)
-          ^ Long.hashCode(HashCommon.mix(position));
+      return hashRecordId(collection, position);
     }
 
     @Override
@@ -63,6 +61,12 @@ public final class StorageRecordCache {
       var result = Integer.compare(collection, other.collection);
       return result != 0 ? result : Long.compare(position, other.position);
     }
+  }
+
+  /** Mixes the fields independently for both cached and staged record IDs. */
+  public static int hashRecordId(int collection, long position) {
+    return Integer.rotateLeft(HashCommon.mix(collection), 16)
+        ^ Long.hashCode(HashCommon.mix(position));
   }
 
   private record Generation(Object epoch, Cache<CacheKey, Item> cache) {
@@ -198,7 +202,7 @@ public final class StorageRecordCache {
         (key, item) -> item instanceof StorageRecordCacheEntry entry ? next.apply(entry) : null));
   }
 
-  /** Removes either an entry or a marker on a delete. */
+  /** Removes either an entry or a marker. */
   public void remove(RecordId id) {
     try {
       modify(generation -> generation.cache.asMap().computeIfPresent(new CacheKey(id),
@@ -237,9 +241,16 @@ public final class StorageRecordCache {
     logFailure(this, failure);
   }
 
-  @SuppressWarnings("SystemOut") // Best-effort fallback if the log manager is unavailable.
+  public static void reportWriteFailure(Throwable failure) {
+    logFailure(StorageRecordCache.class, "Storage record cache writer failed", failure);
+  }
+
   private static void logFailure(Object source, Throwable failure) {
-    var message = "Retired storage record cache after failure";
+    logFailure(source, "Retired storage record cache after failure", failure);
+  }
+
+  @SuppressWarnings("SystemOut") // Best-effort fallback if the log manager is unavailable.
+  private static void logFailure(Object source, String message, Throwable failure) {
     try {
       LogManager.instance().error(source, message, failure);
     } catch (Throwable loggingFailure) {

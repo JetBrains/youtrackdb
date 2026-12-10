@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations;
 
+import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.index.engine.HistogramDeltaHolder;
 import com.jetbrains.youtrackdb.internal.core.index.engine.IndexCountDeltaHolder;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
@@ -25,6 +26,16 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
 public interface AtomicOperation {
+
+  enum RecordCacheEffect {
+    CONTENT, VERSION, REMOVE
+  }
+
+  void stageRecordCacheWrite(RecordId id, RecordCacheEffect effect, byte type);
+
+  void markRecordCacheWriteFailed();
+
+  void finishRecordCacheWrites(AbstractStorage storage, CommitResult result);
 
   @Nonnull
   AtomicOperationsSnapshot getAtomicOperationsSnapshot();
