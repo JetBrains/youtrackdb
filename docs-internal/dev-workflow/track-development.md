@@ -58,13 +58,26 @@ Slate uses about 400 counted lines per track. Five tracks are about 2,000 counte
 
 - If you need more than five tracks, a split is mandatory. Propose a valid split. If you cannot
   find one, explain why to the user. Ask how to proceed. Record that decision.
-- If you need five tracks or fewer, use your judgment. Propose a split only if you judge it
-  beneficial.
+
+For five tracks or fewer, look for a smaller part that can merge into `develop` on its own.
+Propose a valid split if at least one of these conditions applies to that part:
+
+- The smaller part adds new value to the application by itself.
+- Merging the smaller part early prevents merge conflicts with other work.
+
+New value to the application is a change that a user of the application can observe or use.
+Examples include new functionality, a corrected defect, and better performance.
+A smaller part with only tests, refactoring, or documentation does not add new value to the
+application.
+
+Include the smaller part and the remaining work as separate sub-issues.
+If you find no smaller part that meets these requirements, do not propose a split.
 
 For every split, follow the steps in the next section.
 
 Record the result in the research log as a typed `decision` entry, even if you do not propose a
-split. Include your estimate. For five tracks or fewer, explain your judgment.
+split. Include your estimate. For five tracks or fewer, name the split conditions that apply.
+If none applies, state that in the entry.
 See Slate's [Session handoff and the research log](../../.pi/npm/node_modules/ytdb-slate/docs/track-workflow.md#session-handoff-and-the-research-log).
 
 ### Propose and create sub-issues
@@ -80,6 +93,20 @@ that depends on it with `is required for`. Each sub-issue needs a self-contained
 State its goal and scope in that description.
 
 The sub-issues must cover every goal of the parent. Do no implementation work on the parent itself.
+
+A feature flag is a configuration setting that keeps new behavior turned off by default.
+For every split, give a sub-issue a feature flag only if behavior that the sub-issue change
+introduces meets at least one of the conditions below. The feature flag controls that behavior.
+For both conditions, use the code that would result from merging the sub-issue change you assess
+into `develop`.
+
+- The behavior is not compatible with the rest of that code.
+- The behavior includes incomplete functionality. That functionality cannot work with the rest
+  of that code without breaking existing database functionality or guarantees.
+
+Use the same comparison for the behavior the flag controls when you decide whether to keep it.
+Keep a feature flag only while at least one of these conditions holds. Remove the feature flag
+in the same sub-issue change that makes both conditions false.
 
 An approved split makes each sub-issue a separate Slate change. Each sub-issue is a complete
 user request. Each needs its own solution approval, one draft pull request, and final acceptance.
@@ -110,7 +137,9 @@ final acceptance. Defer the goal check if any other sub-issue lacks a
 `decision` entry in the research log. Name each unresolved sub-issue in that entry.
 
 If every other sub-issue has a resolved `State`, check whether the finished sub-issues and the
-current change meet every goal of the parent.
+current change meet every goal of the parent. A feature flag belongs to exactly the parent goals
+that need behavior the flag keeps turned off. Count each of those goals as unmet while the
+feature flag exists.
 
 If any goal remains unmet, use [Propose and create sub-issues](#propose-and-create-sub-issues)
 for the work that remains. For a check before final acceptance, report the result in the change
