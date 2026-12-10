@@ -1244,12 +1244,25 @@ public abstract class IndexAbstract implements Index {
   public boolean doRemove(DatabaseSessionEmbedded session, AbstractStorage storage,
       Object key, RID rid)
       throws InvalidIndexEngineIdException {
-    return doRemove(storage, key, session);
+    if (!isUnique()) {
+      return doRemove(storage, key, session);
+    }
+    var tx = session.getActiveTransaction();
+    return withOwnedEngine(current -> storage.removeUniqueIndexEntry(
+        current.engineIdentifier(), current.engineReference(), key, rid, tx.getAtomicOperation()));
   }
 
   @Override
   public boolean remove(FrontendTransaction transaction, Object key, final Identifiable rid) {
     key = getCollatingValue(key);
+    if (rid != null && isUnique()) {
+      var definition = getDefinition();
+      var keySize = key instanceof CompositeKey compositeKey ? compositeKey.getKeys().size() : 1;
+      // Keys of different lengths can share a transaction bucket when their common fields match.
+      if (definition != null && keySize != definition.getParamCount()) {
+        return false;
+      }
+    }
     transaction.addIndexEntry(this, getName(), OPERATION.REMOVE, key, rid);
     return true;
   }

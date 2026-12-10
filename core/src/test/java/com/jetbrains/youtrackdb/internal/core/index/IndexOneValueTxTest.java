@@ -2,18 +2,35 @@ package com.jetbrains.youtrackdb.internal.core.index;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
+import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
+import com.jetbrains.youtrackdb.internal.core.id.TombstoneRID;
+import com.jetbrains.youtrackdb.internal.core.index.engine.IndexHistogramManager;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeSingleValueIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation.ComponentLockMode;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionIndexChanges.OPERATION;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 import org.junit.Before;
 import org.junit.Test;
@@ -57,6 +74,459 @@ public class IndexOneValueTxTest extends DbTestBase {
       e.setProperty("name", key);
     }
     session.commit();
+  }
+
+  @Test
+  public void wrongOwnerRemovalPreservesHolderForAllReadShapesAndCommit() {
+    verifyRequests("alpha", "alpha", "alpha", "-beta", "-gamma", "-delta");
+  }
+
+  @Test
+  public void namedRemovalClearsTheHolderWhenItIsLast() {
+    verifyRequests("alpha", null, null, "-beta", "-alpha");
+  }
+
+  @Test
+  public void namedRemovalClearsTheHolderWhenItIsFirst() {
+    verifyRequests("alpha", null, null, "-alpha", "-beta");
+  }
+
+  @Test
+  public void wrongOwnerRemovalDoesNotMakeRoomForAConflictingInsertion() {
+    verifyRequests("alpha", "gamma", "alpha", "-beta", "+gamma");
+  }
+
+  @Test
+  public void latestInsertionIsVisibleBeforeDuplicateCommitRestoresTheHolder() {
+    verifyRequests("alpha", "delta", "alpha", "-alpha", "+beta", "+delta");
+  }
+
+  @Test
+  public void removingTheHolderAmongSeveralRemovalsAllowsAReplacement() {
+    verifyRequests("alpha", "beta", "beta", "-beta", "-alpha", "+beta");
+  }
+
+  @Test
+  public void wholeKeyRemovalDiscardsEarlierInsertions() {
+    verifyRequests("missing", null, null, "+alpha", "+beta", "-*");
+  }
+
+  @Test
+  public void wholeKeyRemovalOverridesEarlierNamedRemoval() {
+    verifyRequests("alpha", null, null, "-beta", "-*");
+  }
+
+  @Test
+  public void namedRemovalAfterWholeKeyRemovalDoesNotHideUnrelatedInsertion() {
+    verifyRequests("alpha", "gamma", "gamma", "-*", "-beta", "+gamma");
+  }
+
+  @Test
+  public void keyOnlyRemovalStillClearsTheHolder() {
+    verifyRequests("alpha", null, null, "-*");
+  }
+
+  @Test
+  public void removeAndReinsertTheSameHolderKeepsIt() {
+    verifyRequests("alpha", "alpha", "alpha", "-alpha", "+alpha");
+  }
+
+  @Test
+  public void wholeIndexClearDropsTheStartingHolderAndKeepsTheLaterInsertion() {
+    verifyRequests("alpha", "beta", "beta", "clear", "+beta");
+  }
+
+  @Test
+  public void binaryKeyReplacementIsVisibleOnceInEachRangeDirection() {
+    var clazz = session.createClass("BinaryReplacement");
+    clazz.createProperty("val", PropertyType.BINARY);
+    clazz.createIndex("BinaryReplacementIdx", SchemaClass.INDEX_TYPE.UNIQUE, "val");
+    var index = session.getSharedContext().getIndexManager().getIndex("BinaryReplacementIdx");
+    var key = new byte[] {1, 2};
+    session.begin();
+    var old = session.newEntity("BinaryReplacement");
+    old.setProperty("val", key.clone());
+    session.commit();
+
+    session.begin();
+    var replacement = session.newEntity("BinaryReplacement");
+    replacement.setProperty("val", key.clone());
+    session.getActiveTransaction().preProcessRecordsAndExecuteCallCallbacks();
+    // The pending insertion owns the key even while the snapshot still has a holder.
+    try (var entries = index.streamEntriesBetween(session, key, true, key, true, true)) {
+      assertEquals(List.of(replacement.getIdentity()), entries.map(RawPair::second).toList());
+    }
+    session.load(old.getIdentity()).delete();
+
+    assertReads(index, key, List.of(replacement.getIdentity()));
+    session.commit();
+    session.begin();
+    assertReads(index, key, List.of(replacement.getIdentity()));
+    session.rollback();
+  }
+
+  @Test
+  public void namedRemovalChecksTheNullKeyHolderBeforeChangingEngineState() throws Exception {
+    var clazz = session.createClass("NullableHolder");
+    clazz.createProperty("val", PropertyType.INTEGER);
+    clazz.createIndex("NullableHolderIdx", "UNIQUE", null, Map.of("ignoreNullValues", false),
+        new String[] {"val"});
+    var index = session.getSharedContext().getIndexManager().getIndex("NullableHolderIdx");
+    var storage = session.getStorage();
+    var engine = (BTreeSingleValueIndexEngine) storage.getIndexEngine(index.getIndexId());
+    var history = storage.subIndexSnapshot(engine.getFileBaseId());
+
+    session.begin();
+    var holder = session.newEntity("NullableHolder");
+    session.commit();
+    var holderRid = holder.getIdentity();
+    var other = capturedRidForCommittedKey("beta");
+    var histogram = mock(IndexHistogramManager.class);
+    var original = engine.getHistogramManager();
+    var historySize = history.allEntries().size();
+    engine.setHistogramManager(histogram);
+    try {
+      session.begin();
+      index.remove(session.getActiveTransaction(), null, other);
+      session.commit();
+
+      assertEquals(1, engine.getTotalCount(null));
+      assertEquals(1, engine.getNullCount(null));
+      assertEquals(historySize, history.allEntries().size());
+      verifyNoInteractions(histogram);
+      session.begin();
+      assertEquals(holderRid, index.get(session, null));
+      index.remove(session.getActiveTransaction(), null, other);
+      try (var records = index.getNullKeyRids(session, true)) {
+        assertEquals(List.of(holderRid), records.toList());
+      }
+      index.remove(session.getActiveTransaction(), null, holderRid);
+      session.commit();
+      assertEquals(0, engine.getNullCount(null));
+
+      // Even a request that names the old holder cannot remove its tombstone again.
+      var nullKey = new CompositeKey((Object) null);
+      var marker = rawIndexEntry(engine, nullKey);
+      assertTrue(marker.second() instanceof TombstoneRID);
+      assertEquals(holderRid, marker.second().getIdentity());
+      var afterRemoval = history.allEntries().size();
+      clearInvocations(histogram);
+      session.begin();
+      index.remove(session.getActiveTransaction(), null, holderRid);
+      session.commit();
+
+      var remaining = rawIndexEntry(engine, nullKey);
+      assertTrue(remaining.second() instanceof TombstoneRID);
+      assertEquals(marker, remaining);
+      assertEquals(afterRemoval, history.allEntries().size());
+      assertEquals(0, engine.getTotalCount(null));
+      assertEquals(0, engine.getNullCount(null));
+      verifyNoInteractions(histogram);
+    } finally {
+      engine.setHistogramManager(original);
+    }
+  }
+
+  @Test
+  public void nullKeyReplacementAppearsOnceInRangesThatIncludeTheStoredNullRow() {
+    var clazz = session.createClass("NullableRangeHolder");
+    clazz.createProperty("val", PropertyType.INTEGER);
+    clazz.createIndex("NullableRangeHolderIdx", "UNIQUE", null,
+        Map.of("ignoreNullValues", false), new String[] {"val"});
+    var index = session.getSharedContext().getIndexManager().getIndex("NullableRangeHolderIdx");
+    var replacement = capturedRidForCommittedKey("beta");
+    var other = capturedRidForCommittedKey("gamma");
+    session.begin();
+    var holder = session.newEntity("NullableRangeHolder");
+    session.newEntity("NullableRangeHolder").setProperty("val", 5);
+    session.commit();
+
+    session.begin();
+    var tx = session.getActiveTransaction();
+    index.remove(tx, null, holder.getIdentity());
+    index.put(tx, null, replacement);
+    index.put(tx, 5, other);
+    try (var records = index.getNullKeyRids(session, true)) {
+      assertEquals(List.of(replacement), records.toList());
+    }
+    for (var ascending : List.of(true, false)) {
+      try (var entries = index.streamEntriesBetween(session, null, true, 10, true, ascending)) {
+        assertEquals("between ascending=" + ascending, List.of(replacement),
+            entries.filter(entry -> entry.first() == null).map(RawPair::second).toList());
+      }
+      try (var entries = index.streamEntriesMinor(session, 10, true, ascending)) {
+        assertEquals("minor ascending=" + ascending, List.of(replacement),
+            entries.filter(entry -> entry.first() == null).map(RawPair::second).toList());
+      }
+    }
+    session.rollback();
+  }
+
+  @Test
+  public void namedRemovalCannotRemoveAHoldersCompositeKeyByPrefix() throws Exception {
+    var holder = createCompositeHolder();
+    var index = session.getSharedContext().getIndexManager().getIndex("CompositeHolderIdx");
+    var fullKey = new CompositeKey("prefix", "suffix");
+    var prefix = new CompositeKey("prefix");
+    var storage = session.getStorage();
+    var engine = (BTreeSingleValueIndexEngine) storage.getIndexEngine(index.getIndexId());
+    var history = storage.subIndexSnapshot(engine.getFileBaseId());
+    var before = rawIndexEntry(engine, fullKey);
+    assertEquals(holder, before.second());
+    var nullCount = engine.getNullCount(null);
+    var historySize = history.allEntries().size();
+    var histogram = mock(IndexHistogramManager.class);
+    var original = engine.getHistogramManager();
+    engine.setHistogramManager(histogram);
+    try {
+      session.begin();
+      index.remove(session.getActiveTransaction(), prefix, holder);
+      assertEquals("exact read after prefix removal", holder, index.get(session, fullKey));
+      session.commit();
+      session.begin();
+      assertEquals(holder, index.get(session, fullKey));
+      session.rollback();
+
+      assertEquals("null count after the prefix request commits",
+          nullCount, engine.getNullCount(null));
+
+      // The engine must enforce exact keys even when the caller bypasses recording.
+      var oversizedKey = new CompositeKey("prefix", "suffix", "extra");
+      for (var key : List.of(prefix, oversizedKey)) {
+        storage.getAtomicOperationsManager().executeInsideAtomicOperation(
+            op -> assertFalse(engine.remove(op, key, holder)));
+        assertEquals("null count after direct removal of " + key,
+            nullCount, engine.getNullCount(null));
+        var after = rawIndexEntry(engine, fullKey);
+        assertEquals(before.second().getClass(), after.second().getClass());
+        assertEquals(before, after);
+        assertEquals(1, engine.getTotalCount(null));
+        assertEquals(historySize, history.allEntries().size());
+        verifyNoInteractions(histogram);
+      }
+    } finally {
+      engine.setHistogramManager(original);
+    }
+  }
+
+  @Test
+  public void directNamedRemovalLocksBeforeScanningButKeyOnlyRemovalDoesNot() throws Exception {
+    var index = session.getSharedContext().getIndexManager().getIndex(IDX_NAME);
+    var storage = session.getStorage();
+    var engine = (BTreeSingleValueIndexEngine) storage.getIndexEngine(index.getIndexId());
+    var wrongHolder = capturedRidForCommittedKey("beta");
+    var treeField = rawIndexTreeField();
+    var tree = rawIndexTree(engine);
+    var scanProbe = spy(tree);
+    treeField.set(engine, scanProbe);
+    try {
+      for (var named : List.of(true, false)) {
+        var key = named ? "alpha" : "missing";
+        var rawKey = new CompositeKey(key);
+        storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
+          assertNull("no commit prelock", op.lockedObjectMode(tree.getLockName()));
+          doAnswer(call -> {
+            assertEquals("operation lock at raw scan for named=" + named,
+                named ? ComponentLockMode.EXCLUSIVE : null,
+                op.lockedObjectMode(tree.getLockName()));
+            return call.callRealMethod();
+          }).when(scanProbe).iterateEntriesBetween(eq(rawKey), eq(true), eq(rawKey),
+              eq(true), eq(true), any());
+
+          assertFalse(named ? engine.remove(op, key, wrongHolder) : engine.remove(op, key));
+          verify(scanProbe).iterateEntriesBetween(rawKey, true, rawKey, true, true, op);
+        });
+      }
+    } finally {
+      treeField.set(engine, tree);
+    }
+  }
+
+  private static java.lang.reflect.Field rawIndexTreeField() throws ReflectiveOperationException {
+    var field = BTreeSingleValueIndexEngine.class.getDeclaredField("sbTree");
+    field.setAccessible(true);
+    return field;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static BTree<CompositeKey> rawIndexTree(BTreeSingleValueIndexEngine engine)
+      throws ReflectiveOperationException {
+    return (BTree<CompositeKey>) rawIndexTreeField().get(engine);
+  }
+
+  private RawPair<CompositeKey, RID> rawIndexEntry(
+      BTreeSingleValueIndexEngine engine, CompositeKey key) throws Exception {
+    var tree = rawIndexTree(engine);
+    return session.getStorage().getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
+      try (var rows = tree.iterateEntriesBetween(key, true, key, true, true, op)) {
+        var entries = rows.toList();
+        assertEquals("exactly one raw entry for " + key, 1, entries.size());
+        return entries.getFirst();
+      }
+    });
+  }
+
+  @Test
+  public void prefixRemovalCannotBorrowTheKeyOfAnEarlierWrongHolderRemoval() {
+    var holder = createCompositeHolder();
+    var other = capturedRidForCommittedKey("beta");
+    var index = session.getSharedContext().getIndexManager().getIndex("CompositeHolderIdx");
+    var fullKey = new CompositeKey("prefix", "suffix");
+    session.begin();
+    index.remove(session.getActiveTransaction(), fullKey, other);
+    index.remove(session.getActiveTransaction(), new CompositeKey("prefix"), holder);
+    session.commit();
+    session.begin();
+    assertEquals("holder after commit", holder, index.get(session, fullKey));
+    session.rollback();
+  }
+
+  @Test
+  public void prefixRemovalCannotSwallowALaterExactHolderRemoval() {
+    var holder = createCompositeHolder();
+    var index = session.getSharedContext().getIndexManager().getIndex("CompositeHolderIdx");
+    var fullKey = new CompositeKey("prefix", "suffix");
+    session.begin();
+    index.remove(session.getActiveTransaction(), new CompositeKey("prefix"), holder);
+    index.remove(session.getActiveTransaction(), fullKey, holder);
+    session.commit();
+    session.begin();
+    assertNull("holder after exact removal commits", index.get(session, fullKey));
+    session.rollback();
+  }
+
+  @Test
+  public void oversizedRemovalCannotBorrowTheKeyOfAnEarlierWrongHolderRemoval() {
+    var holder = createCompositeHolder();
+    var other = capturedRidForCommittedKey("beta");
+    var index = session.getSharedContext().getIndexManager().getIndex("CompositeHolderIdx");
+    var fullKey = new CompositeKey("prefix", "suffix");
+    session.begin();
+    index.remove(session.getActiveTransaction(), fullKey, other);
+    index.remove(session.getActiveTransaction(), new CompositeKey("prefix", "suffix", "extra"),
+        holder);
+    session.commit();
+    session.begin();
+    assertEquals("holder after commit", holder, index.get(session, fullKey));
+    session.rollback();
+  }
+
+  @Test
+  public void oversizedRemovalCannotSwallowALaterExactHolderRemoval() {
+    var holder = createCompositeHolder();
+    var index = session.getSharedContext().getIndexManager().getIndex("CompositeHolderIdx");
+    var fullKey = new CompositeKey("prefix", "suffix");
+    session.begin();
+    index.remove(session.getActiveTransaction(), new CompositeKey("prefix", "suffix", "extra"),
+        holder);
+    index.remove(session.getActiveTransaction(), fullKey, holder);
+    session.commit();
+    session.begin();
+    assertNull("holder after exact removal commits", index.get(session, fullKey));
+    session.rollback();
+  }
+
+  @Test
+  public void oversizedRemovalDoesNotHideTheExactHolderInsideTheTransaction() {
+    var holder = createCompositeHolder();
+    var index = session.getSharedContext().getIndexManager().getIndex("CompositeHolderIdx");
+    var fullKey = new CompositeKey("prefix", "suffix");
+    session.begin();
+    index.remove(session.getActiveTransaction(), new CompositeKey("prefix", "suffix", "extra"),
+        holder);
+    assertEquals("exact read after oversized removal", holder, index.get(session, fullKey));
+    session.rollback();
+  }
+
+  @Test
+  public void exactCompositeKeyWithANullFieldCanRemoveItsHolder() {
+    var clazz = session.createClass("NullableCompositeHolder");
+    clazz.createProperty("a", PropertyType.STRING);
+    clazz.createProperty("b", PropertyType.STRING);
+    clazz.createIndex("NullableCompositeHolderIdx", "UNIQUE", null,
+        Map.of("ignoreNullValues", false), new String[] {"a", "b"});
+    var index = session.getSharedContext().getIndexManager().getIndex("NullableCompositeHolderIdx");
+    var fullKey = new CompositeKey("prefix", null);
+    session.begin();
+    var holder = session.newEntity("NullableCompositeHolder");
+    holder.setProperty("a", "prefix");
+    session.commit();
+
+    session.begin();
+    assertEquals(holder.getIdentity(), index.get(session, fullKey));
+    assertTrue(index.remove(session.getActiveTransaction(), fullKey, holder.getIdentity()));
+    assertNull(index.get(session, fullKey));
+    session.commit();
+    session.begin();
+    assertNull(index.get(session, fullKey));
+    session.rollback();
+  }
+
+  private RID createCompositeHolder() {
+    var clazz = session.createClass("CompositeHolder");
+    clazz.createProperty("a", PropertyType.STRING);
+    clazz.createProperty("b", PropertyType.STRING);
+    clazz.createIndex("CompositeHolderIdx", SchemaClass.INDEX_TYPE.UNIQUE, "a", "b");
+    session.begin();
+    var holder = session.newEntity("CompositeHolder");
+    holder.setProperty("a", "prefix");
+    holder.setProperty("b", "suffix");
+    session.commit();
+    return holder.getIdentity();
+  }
+
+  // The request names refer to persisted records, independently of the key under test.
+  private void verifyRequests(String key, String readKey, String committedKey, String... requests) {
+    session.begin();
+    var index = session.getSharedContext().getIndexManager().getIndex(IDX_NAME);
+    var tx = session.getActiveTransaction();
+    var expectedRead = (RID) (readKey == null ? null : index.get(session, readKey));
+    var expectedCommit = (RID) (committedKey == null ? null : index.get(session, committedKey));
+    for (var request : requests) {
+      if (request.equals("clear")) {
+        tx.addIndexEntry(index, IDX_NAME, OPERATION.CLEAR, null, null);
+      } else if (request.equals("-*")) {
+        index.remove(tx, key);
+      } else {
+        RID rid;
+        try (var records = index.getRidsIgnoreTx(session, request.substring(1))) {
+          rid = records.findFirst().orElseThrow();
+        }
+        if (request.startsWith("+")) {
+          index.put(tx, key, rid);
+        } else {
+          index.remove(tx, key, rid);
+        }
+      }
+    }
+    if (readKey != null) {
+      assertNotNull("record for " + readKey, expectedRead);
+    }
+    if (committedKey != null) {
+      assertNotNull("record for " + committedKey, expectedCommit);
+    }
+    assertReads(index, key, Stream.ofNullable(expectedRead).toList());
+    if (readKey != null && committedKey != null && !readKey.equals(committedKey)) {
+      assertNotEquals("duplicate fixture must use distinct RIDs", expectedRead, expectedCommit);
+      assertThrows(RecordDuplicatedException.class, session::commit);
+    } else {
+      session.commit();
+    }
+    session.begin();
+    assertReads(index, key, Stream.ofNullable(expectedCommit).toList());
+    session.rollback();
+  }
+
+  private void assertReads(Index index, Object key, List<RID> expected) {
+    assertEquals("point read", expected.stream().findFirst().orElse(null), index.get(session, key));
+    for (var ascending : List.of(true, false)) {
+      try (var entries = index.streamEntries(session, List.of(key), ascending)) {
+        assertEquals("requested keys", expected, entries.map(RawPair::second).toList());
+      }
+      try (var entries = index.streamEntriesBetween(session, key, true, key, true, ascending)) {
+        assertEquals("range read", expected, entries.map(RawPair::second).toList());
+      }
+    }
   }
 
   /** The final RID remove cancels only the PUT after the barrier, in reads and at commit. */

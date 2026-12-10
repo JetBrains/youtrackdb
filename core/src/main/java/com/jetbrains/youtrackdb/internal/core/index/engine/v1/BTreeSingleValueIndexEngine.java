@@ -58,6 +58,7 @@ public final class BTreeSingleValueIndexEngine
    */
   private final int fileBaseId;
   private final AbstractStorage storage;
+  private int userKeySize;
   @Nullable private volatile IndexHistogramManager histogramManager;
 
   // Approximate count of visible index entries, used by the query optimizer for
@@ -142,11 +143,12 @@ public final class BTreeSingleValueIndexEngine
   public void create(@Nonnull AtomicOperation atomicOperation, IndexEngineData data) {
     try {
       final var sbTypes = calculateTypes(data.getKeyTypes());
+      userKeySize = data.getKeySize();
       sbTree.create(
           atomicOperation,
           new IndexMultiValuKeySerializer(),
           sbTypes,
-          data.getKeySize() + 1);
+          userKeySize + 1);
       approximateIndexEntriesCount.set(0);
       approximateNullCount.set(0);
     } catch (IOException e) {
@@ -234,13 +236,13 @@ public final class BTreeSingleValueIndexEngine
     assert data.getFileBaseId() == fileBaseId
         : "engine constructed for fileBaseId " + fileBaseId + " but loaded with "
             + data.getFileBaseId();
-    var keySize = data.getKeySize();
+    userKeySize = data.getKeySize();
     var keyTypes = data.getKeyTypes();
     final var sbTypes = calculateTypes(keyTypes);
 
     // Load under the file-base-id stem the component was constructed with — never the index
     // name, which keys no file.
-    sbTree.load(AbstractStorage.indexEngineFileStem(fileBaseId), keySize + 1, sbTypes,
+    sbTree.load(AbstractStorage.indexEngineFileStem(fileBaseId), userKeySize + 1, sbTypes,
         new IndexMultiValuKeySerializer(), atomicOperation);
     if (checkDataFiles) {
       ((BTree<?>) sbTree).checkDataFileAtOpen(atomicOperation, name);
@@ -272,11 +274,25 @@ public final class BTreeSingleValueIndexEngine
 
   @Override
   public boolean remove(@Nonnull AtomicOperation atomicOperation, Object key) {
+    return removeInternal(atomicOperation, key, null);
+  }
+
+  @Override
+  public boolean remove(@Nonnull AtomicOperation atomicOperation, Object key, @Nonnull RID holder) {
+    return removeInternal(atomicOperation, key, Objects.requireNonNull(holder));
+  }
+
+  private boolean removeInternal(
+      AtomicOperation atomicOperation, Object key, @Nullable RID holder) {
     try {
       var compositeKey = convertToCompositeKeyDefensive(key);
+      // The B-tree scan accepts prefixes. Only a full user key can name an exact entry.
+      if (holder != null && compositeKey.getKeys().size() != userKeySize) {
+        return false;
+      }
 
       boolean removed = VersionedIndexOps.doVersionedRemove(
-          sbTree, indexesSnapshot, atomicOperation, compositeKey, id, key == null);
+          sbTree, indexesSnapshot, atomicOperation, compositeKey, id, key == null, holder);
 
       if (removed) {
         var mgr = histogramManager;

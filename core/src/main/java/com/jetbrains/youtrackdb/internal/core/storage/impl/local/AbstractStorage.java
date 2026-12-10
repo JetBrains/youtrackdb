@@ -6729,6 +6729,22 @@ public abstract class AbstractStorage
     ((V1IndexEngine) engine).put(atomicOperation, key, value);
   }
 
+  public boolean removeUniqueIndexEntry(
+      int indexId, @Nullable IndexEngineReference expectedReference,
+      Object key, @Nonnull RID holder, @Nonnull AtomicOperation atomicOperation)
+      throws InvalidIndexEngineIdException {
+    try {
+      var engine = engineForDereference(extractInternalId(indexId), expectedReference);
+      return ((SingleValueIndexEngine) engine).remove(atomicOperation, key, holder);
+    } catch (final InvalidIndexEngineIdException exception) {
+      throw logAndPrepareForRethrow(exception);
+    } catch (final RuntimeException exception) {
+      throw logAndPrepareForRethrow(exception);
+    } catch (final Error error) {
+      throw logAndPrepareForRethrow(error);
+    }
+  }
+
   public boolean removeRidIndexEntry(
       int indexId, @Nullable IndexEngineReference expectedReference,
       final Object key, final RID value, @Nonnull AtomicOperation atomicOperation)
