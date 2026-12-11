@@ -173,9 +173,26 @@ public class LocalPaginatedStorageRestoreFromWALAndAddAdditionalRecords {
     Files.walkFileTree(
         testStoragePath,
         new SimpleFileVisitor<Path>() {
+          private boolean isStartupMetadata(Path file) {
+            return file.endsWith("dirty.fl") || file.endsWith("dirty.flb");
+          }
+
+          @Override
+          public FileVisitResult visitFileFailed(Path file, IOException exc) throws IOException {
+            // The live backup can disappear before the walker reads its attributes.
+            if (isStartupMetadata(file)) {
+              return FileVisitResult.CONTINUE;
+            }
+            throw exc;
+          }
+
           @Override
           public FileVisitResult visitFile(Path file, BasicFileAttributes attrs)
               throws IOException {
+            // Omit startup metadata to request WAL recovery.
+            if (isStartupMetadata(file)) {
+              return FileVisitResult.CONTINUE;
+            }
             var fileToCopy = copyTo.resolve(testStoragePath.relativize(file));
             if (fileToCopy.endsWith(
                 "baseLocalPaginatedStorageRestoreFromWALAndAddAdditionalRecords.wmr")) {
@@ -247,10 +264,6 @@ public class LocalPaginatedStorageRestoreFromWALAndAddAdditionalRecords {
                       .getParent()
                       .resolve(
                           "testLocalPaginatedStorageRestoreFromWALAndAddAdditionalRecords.8.wal");
-            }
-
-            if (fileToCopy.endsWith("dirty.fl")) {
-              return FileVisitResult.CONTINUE;
             }
 
             Files.copy(file, fileToCopy);
