@@ -193,13 +193,21 @@ public final class BTreeMultiValueIndexEngine
 
   @Override
   public void delete(@Nonnull AtomicOperation atomicOperation) {
+    var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexDelete();
     try {
-      clearSVTree(atomicOperation);
-      // Retain regular and null-key history for failed-DROP reconstruction under
-      // the same file base id. Low-water-mark eviction reclaims it after readers finish.
-      svTree.delete(atomicOperation);
-      nullTree.delete(atomicOperation);
-      var mgr = histogramManager;
+      try {
+        clearSVTree(atomicOperation);
+        // Retain regular and null-key history for failed-DROP reconstruction under
+        // the same file base id. Low-water-mark eviction reclaims it after readers finish.
+        svTree.delete(atomicOperation);
+        nullTree.delete(atomicOperation);
+      } catch (IOException | RuntimeException | Error failure) {
+        if (withdraw != null) {
+          withdraw.run();
+        }
+        throw failure;
+      }
       if (mgr != null) {
         mgr.deleteStatsFile(atomicOperation);
       }
@@ -427,9 +435,17 @@ public final class BTreeMultiValueIndexEngine
 
   @Override
   public void close() {
-    svTree.close();
-    nullTree.close();
     var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexClose();
+    try {
+      svTree.close();
+      nullTree.close();
+    } catch (RuntimeException | Error failure) {
+      if (withdraw != null) {
+        withdraw.run();
+      }
+      throw failure;
+    }
     if (mgr != null) {
       mgr.closeStatsFile();
     }

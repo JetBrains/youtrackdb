@@ -6,15 +6,16 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import com.jetbrains.youtrackdb.internal.DbTestBase;
-import com.jetbrains.youtrackdb.internal.core.index.IndexAbstract;
+import com.jetbrains.youtrackdb.internal.core.index.IndexEngineTestSupport;
 import com.jetbrains.youtrackdb.internal.core.index.engine.IndexHistogramManager;
-import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeMultiValueIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 import org.junit.Assert;
 import org.junit.Test;
 
@@ -209,7 +210,7 @@ public class AnalyzeIndexStatementExecutionTest extends DbTestBase {
   }
 
   @Test
-  public void analyzeWhileBackgroundRebalanceInProgress_waitsAndReturnsRefreshed()
+  public void analyzeWhileScanIsRunningWaitsAndReturnsItsOwnScan()
       throws Exception {
     // Given: an index with enough data to have a histogram
     var className = "AnalyzeConcurrent";
@@ -226,90 +227,52 @@ public class AnalyzeIndexStatementExecutionTest extends DbTestBase {
     }
     session.commit();
 
-    // Force initial histogram build so we have a baseline
-    var firstResult = session.execute("ANALYZE INDEX " + indexName);
-    assertTrue(firstResult.hasNext());
-    firstResult.next();
-    firstResult.close();
-
-    // Get the histogram manager via reflection to simulate a background
-    // rebalance in progress
-    var idx = session.getSharedContext().getIndexManager().getIndex(indexName);
-    int indexId =
-        com.jetbrains.youtrackdb.internal.core.index.IndexEngineTestSupport.externalIdentifier(idx);
-    var storageField = IndexAbstract.class.getDeclaredField("storage");
-    storageField.setAccessible(true);
-    var storage = storageField.get(idx);
-    var getEngineMethod = storage.getClass().getMethod("getIndexEngine", int.class);
-    var engine = (BTreeIndexEngine) getEngineMethod.invoke(storage, indexId);
+    var engine = (BTreeMultiValueIndexEngine) IndexEngineTestSupport.engine(session, indexName);
     var manager = engine.getHistogramManager();
-
-    // Set rebalanceInProgress=true to simulate an ongoing background rebalance
-    var rebalanceField =
-        IndexHistogramManager.class.getDeclaredField("rebalanceInProgress");
-    rebalanceField.setAccessible(true);
-    var rebalanceFlag = (AtomicBoolean) rebalanceField.get(manager);
-    rebalanceFlag.set(true);
-
-    var analyzeError = new AtomicReference<Exception>();
-    var analyzeDone = new CountDownLatch(1);
-    Thread analyzeThread = null;
-    try {
-      // Launch ANALYZE INDEX on a separate thread — it should wait for
-      // the rebalance to complete via waitForRebalanceAndReturn()
-      analyzeThread = new Thread(() -> {
+    var releaseFirstScan = new CountDownLatch(1);
+    var scanning = new CountDownLatch(1);
+    var firstScanEnded = new CountDownLatch(1);
+    var scans = new AtomicInteger();
+    var waitHook = IndexHistogramManager.class.getDeclaredMethod(
+        "setBeforeAnalyzeWaitForTest", Runnable.class);
+    waitHook.setAccessible(true);
+    waitHook.invoke(manager, (Runnable) releaseFirstScan::countDown);
+    manager.setKeyStreamSupplier(op -> {
+      int scan = scans.incrementAndGet();
+      if (scan == 1) {
+        scanning.countDown();
         try {
-          // Activate session on this thread (required for embedded DB)
-          session.activateOnCurrentThread();
-          var result = session.execute("ANALYZE INDEX " + indexName);
+          assertTrue(releaseFirstScan.await(10, TimeUnit.SECONDS));
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+          throw new AssertionError(e);
+        }
+        return IntStream.range(0, 200).mapToObj(key -> (Object) key)
+            .onClose(firstScanEnded::countDown);
+      }
+      assertEquals("ANALYZE must not start before the first scan closes", 0,
+          firstScanEnded.getCount());
+      return IntStream.range(0, 50).mapToObj(key -> (Object) key);
+    });
+    try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+      var first = executor.submit(manager::analyzeIndex);
+      try {
+        assertTrue(scanning.await(10, TimeUnit.SECONDS));
+        try (var result = session.execute("ANALYZE INDEX " + indexName)) {
           assertTrue(result.hasNext());
           var row = result.next();
-          // Should return a valid snapshot from the cache
           assertEquals("analyze index", row.getProperty("operation"));
-          assertNotNull(row.getProperty("totalCount"));
-          result.close();
-        } catch (Exception e) {
-          analyzeError.set(e);
-        } finally {
-          analyzeDone.countDown();
+          assertEquals(200L, (long) (Long) row.getProperty("totalCount"));
+          assertEquals(50L, (long) (Long) row.getProperty("distinctCount"));
         }
-      });
-      analyzeThread.start();
-
-      // Wait for the analyze thread to enter the poll loop inside
-      // waitForRebalanceAndReturn(), where it calls Thread.sleep(100).
-      // Poll the thread state instead of using a fixed sleep — this is
-      // deterministic regardless of CI load.
-      long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
-      while (System.nanoTime() < deadline) {
-        var state = analyzeThread.getState();
-        if (state == Thread.State.TIMED_WAITING) {
-          break; // thread is in Thread.sleep(100) inside the poll loop
-        }
-        Thread.onSpinWait();
+      } finally {
+        releaseFirstScan.countDown();
       }
-
-      // Clear the rebalance flag — the analyze call detects this and returns
-      rebalanceFlag.set(false);
-
-      // Then: ANALYZE INDEX completes within a reasonable time
-      assertTrue(
-          "ANALYZE INDEX should complete after rebalance flag is cleared",
-          analyzeDone.await(10, TimeUnit.SECONDS));
-
-      if (analyzeError.get() != null) {
-        throw analyzeError.get();
-      }
+      assertEquals(200L, first.get(10, TimeUnit.SECONDS).stats().distinctCount());
+      assertEquals(2, scans.get());
     } finally {
-      // Always restore the flag and join the thread to prevent
-      // afterTest() from racing with an active analyze thread
-      rebalanceFlag.set(false);
-      if (analyzeThread != null) {
-        analyzeThread.interrupt();
-        analyzeThread.join(5000);
-      }
-      // Re-activate session on the main thread for afterTest() cleanup
-      session.activateOnCurrentThread();
+      waitHook.invoke(manager, (Object) null);
+      manager.setKeyStreamSupplier(engine::rawKeyStreamForHistogram);
     }
   }
 }
