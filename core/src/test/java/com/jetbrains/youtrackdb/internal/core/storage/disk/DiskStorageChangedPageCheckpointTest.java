@@ -4,6 +4,7 @@ import static com.jetbrains.youtrackdb.internal.core.storage.cache.local.Changed
 import static com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker.CheckpointOutcome.NO_SAVE;
 import static com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker.CheckpointOutcome.PREFLIGHT_UNAVAILABLE;
 import static com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker.CheckpointOutcome.SAVED;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -37,6 +38,7 @@ import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock;
 import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
@@ -44,6 +46,7 @@ import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.engine.Engine;
+import com.jetbrains.youtrackdb.internal.core.exception.WriteCacheException;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
@@ -54,7 +57,14 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTra
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.StartupPerformanceFixture;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.TrackerPerformanceProbe;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageStartupMetadata;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
@@ -77,6 +87,8 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -89,6 +101,7 @@ import java.util.Random;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -2398,22 +2411,119 @@ public class DiskStorageChangedPageCheckpointTest {
   /** A registry-load failure must close the constructed cache before releasing metadata. */
   @Test
   public void registryLoadFailureClosesUnpublishedCacheBeforeMetadata() throws Exception {
-    assertRegistryLoadFailure(false);
+    for (var format : StorageFormat.values()) {
+      assertRegistryLoadFailure(format, false);
+    }
   }
 
   /** Failed partial-cache close must retain metadata while the WAL still closes. */
   @Test
   public void registryLoadFailureRetainsMetadataWhenPartialCacheCloseFails() throws Exception {
-    assertRegistryLoadFailure(true);
+    for (var format : StorageFormat.values()) {
+      assertRegistryLoadFailure(format, true);
+    }
   }
 
-  private void assertRegistryLoadFailure(boolean failClose) throws Exception {
-    var created = createObservedStorage();
+  /** Immediate drop removes the physical file without closing another storage's handle. */
+  @Test
+  public void ordinaryDropUnlinksFileAndKeepsOtherStorageHandle() throws Exception {
+    for (var format : StorageFormat.values()) {
+      var target = createSelectedStorage("drop-target-" + format.layoutVersion(), format);
+      var other = createSelectedStorage("drop-control-" + format.layoutVersion(), format);
+      var targetCache = (WOWCache) target.getWriteCache();
+      var otherCache = (WOWCache) other.getWriteCache();
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 10_000);
+      String name = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(identity)
+          : "drop.bin";
+      long targetId = targetCache.addFile(name, targetCache.externalFileId(identity.internalId()));
+      long otherId = otherCache.addFile(name, otherCache.externalFileId(identity.internalId()));
+      var targetPath =
+          targetCache.getRootDirectory().resolve(targetCache.nativeFileNameById(targetId));
+      var otherPath = otherCache.getRootDirectory().resolve(otherCache.nativeFileNameById(otherId));
+      @SuppressWarnings("unchecked")
+      var handles = (ClosableLinkedContainer<Long, File>) field(DiskStorage.class, target, "files");
+      var otherHandle = handles.get(otherId);
+      assertNotNull(otherHandle);
+      assertTrue(Files.exists(targetPath));
+
+      target.getReadCache().deleteFile(targetId, targetCache);
+
+      assertFalse(Files.exists(targetPath));
+      assertFalse(targetCache.exists(targetId));
+      assertNull(handles.get(targetId));
+      manager.drop(target.getName());
+      assertTrue(Files.exists(otherPath));
+      assertSame(otherHandle, handles.get(otherId));
+      assertTrue(otherHandle.isOpen());
+      otherHandle.getFileSize();
+    }
+  }
+
+  /** A refused direct drop detaches the closed handle but publishes no deletion. */
+  @Test(timeout = 60_000)
+  public void ordinaryDirectDropRefusalLeavesFileAndLiveRegistration() throws Exception {
+    for (var format : StorageFormat.values()) {
+      var storage = createSelectedStorage("refused-drop-" + format.layoutVersion(), format);
+      var cache = (WOWCache) storage.getWriteCache();
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 10_000);
+      var name = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(identity)
+          : "drop.bin";
+      long id = cache.addFile(name, cache.externalFileId(identity.internalId()), true);
+      var path = cache.getRootDirectory().resolve(cache.nativeFileNameById(id));
+      @SuppressWarnings("unchecked")
+      var handles = (ClosableLinkedContainer<Long, File>) field(DiskStorage.class, storage,
+          "files");
+      var handle = spy((AsyncFile) handles.remove(id));
+      var refusal = new AccessDeniedException(path.toString());
+      doAnswer(call -> {
+        handle.close();
+        throw refusal;
+      }).doCallRealMethod().when(handle).delete();
+      handles.add(id, handle);
+      try {
+        var failure = assertThrows(WriteCacheException.class,
+            () -> storage.getReadCache().deleteFile(id, cache));
+        verify(handle).delete();
+        assertTrue(failure.getCause() instanceof ExecutionException);
+        assertSame(refusal, failure.getCause().getCause());
+        assertFalse(handle.isOpen());
+        assertNull(handles.get(id));
+        assertTrue(Files.isRegularFile(path));
+        assertEquals(Integer.valueOf(identity.internalId()), cache.registeredFileId(name));
+        assertTrue(cache.isNonDurable(id));
+      } finally {
+        // Restore the detached handle so the test owns cleanup even if a witness fails.
+        if (handles.get(id) == null && Files.exists(path)) {
+          handle.open();
+          handles.add(id, handle);
+        }
+      }
+      storage.getReadCache().deleteFile(id, cache);
+      assertFalse(Files.exists(path));
+      assertFalse(cache.exists(id));
+      assertFalse(cache.isNonDurable(id));
+    }
+  }
+
+  private DiskStorage createSelectedStorage(String name, StorageFormat format) throws Exception {
+    try (var birth = StorageBirthTestSupport.selectBirthFormat(manager, name, format)) {
+      var created = createObservedStorage(name);
+      assertEquals(format, created.getStorageFormat());
+      return created;
+    }
+  }
+
+  private void assertRegistryLoadFailure(StorageFormat format, boolean failClose) throws Exception {
+    var created = createSelectedStorage("blocked-map-" + format.layoutVersion(), format);
     created.close(null, true);
+    clearInvocations(created);
     var directory = (Path) field(DiskStorage.class, created, "storagePath");
     var registry = directory.resolve("name_id_map_v3.cm");
-    Files.delete(registry);
+    var savedRegistry = Files.move(registry, directory.resolve("saved-map"));
     Files.createDirectory(registry);
+    var marker = registry.resolve("untouched");
+    var markerBytes = new byte[] {2, 7, 1, 8};
+    Files.write(marker, markerBytes);
     var steps = new ArrayList<String>();
     var earlierCache = created.getWriteCache();
     var actualReadCache = created.getReadCache();
@@ -2442,7 +2552,17 @@ public class DiskStorageChangedPageCheckpointTest {
     try {
       var failure = assertThrows(RuntimeException.class,
           () -> created.open(new ContextConfiguration()));
+      var cause = (Throwable) failure;
+      while (cause != null && !(cause instanceof FileSystemException fs
+          && registry.toString().equals(fs.getFile()))) {
+        cause = cause.getCause();
+      }
+      assertNotNull(format + " must fail at its name/ID map: " + failure, cause);
+      assertEquals(format, created.getStorageFormat());
       assertEquals(failClose ? List.of("cache") : List.of("cache", "metadata"), steps);
+      verify(created, never()).verifyStartupHistory();
+      assertTrue(Files.isDirectory(registry));
+      assertArrayEquals(markerBytes, Files.readAllBytes(marker));
       if (failClose) {
         assertTrue(Arrays.asList(failure.getCause().getSuppressed()).contains(closeFailure));
         try (var channel = FileChannel.open(directory.resolve("dirty.fl"),
@@ -2457,7 +2577,9 @@ public class DiskStorageChangedPageCheckpointTest {
         actualReadCache.closeStorage(partialCache[0]);
       }
       ((StorageStartupMetadata) field(DiskStorage.class, created, "startupMetadata")).close();
+      Files.delete(marker);
       Files.delete(registry);
+      Files.move(savedRegistry, registry);
     }
   }
 

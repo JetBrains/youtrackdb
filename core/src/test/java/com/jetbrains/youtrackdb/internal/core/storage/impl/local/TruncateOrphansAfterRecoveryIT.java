@@ -38,6 +38,9 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
+import com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkCollectionsBTreeManagerShared;
+import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeKey;
+import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.LinkBagValue;
 import com.jetbrains.youtrackdb.internal.core.tx.Transaction;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -799,33 +802,32 @@ public class TruncateOrphansAfterRecoveryIT {
     var config = makeConfig(checksumMode);
     var directoryPath = DbTestBase.getBaseDirectoryPath(getClass());
     youTrackDB = (YouTrackDBImpl) YourTracks.instance(directoryPath, config);
-    youTrackDB.create(TruncateOrphansAfterRecoveryIT.class.getSimpleName(),
-        DatabaseType.DISK,
-        new LocalUserCredential("admin", "admin", PredefinedLocalRole.ADMIN));
+    var databaseName = TruncateOrphansAfterRecoveryIT.class.getSimpleName();
+    try (var ignored =
+        StorageBirthTestSupport.selectBirthFormat(youTrackDB, databaseName,
+            StorageFormat.LAYOUT_29)) {
+      youTrackDB.create(databaseName, DatabaseType.DISK,
+          new LocalUserCredential("admin", "admin", PredefinedLocalRole.ADMIN));
+    }
 
     String nativeFileName;
     int pageSize;
     Path storagePath;
-    try (var session = youTrackDB.open(TruncateOrphansAfterRecoveryIT.class.getSimpleName(),
-        "admin", "admin", YouTrackDBConfig.builder().fromApacheConfiguration(config).build())) {
-      // Creating a class allocates a cluster, which in turn creates the per-cluster SLBB
-      // via AbstractStorage.doAddCollection. No edges / link-bags are needed here — the
-      // pristine SLBB carries the EP-and-root two-page footprint the recovery pass
-      // dispatches against, which is exactly the surface we want to exercise.
-      session.getMetadata().getSchema().createClass("GrbOrphans");
+    try (var session = youTrackDB.open(databaseName, "admin", "admin",
+        YouTrackDBConfig.builder().fromApacheConfiguration(config).build())) {
+      var collectionId = session.getMetadata().getSchema().createClass("GrbOrphans", 1)
+          .getCollectionIds()[0];
       var storage = (DiskStorage) session.getStorage();
       var wowCache = (WOWCache) storage.getWriteCache();
-      // SLBB files use a fixed prefix unrelated to the class name — see
-      // LinkCollectionsBTreeManagerShared.FILE_NAME_PREFIX = "global_collection_" and
-      // FILE_EXTENSION = ".grb". Picking the first match is sufficient: the per-collection
-      // truncate is independent and the manager iterates internally in undefined order.
-      var grbFileName = wowCache.files().keySet().stream()
-          .filter(name -> name.startsWith("global_collection_") && name.endsWith(".grb"))
-          .findFirst()
-          .orElseThrow(() -> new AssertionError(
-              "No .grb file in the file map; SLBB component appears not to have been"
-                  + " created for the new cluster"));
-      var fileId = wowCache.fileIdByName(grbFileName);
+      var trees =
+          (LinkCollectionsBTreeManagerShared) storage.getLinkCollectionsBtreeCollectionManager();
+      // The first link writes the metadata and root pages of this collection's link bag tree.
+      var fileId = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
+        var tree = trees.getComponentByCollectionId(collectionId, op);
+        tree.put(op, new EdgeKey(7, collectionId, 1, 0),
+            new LinkBagValue(1, collectionId, 1, false));
+        return tree.getFileId();
+      });
       nativeFileName = wowCache.nativeFileNameById(fileId);
       pageSize = wowCache.pageSize();
       storagePath = storage.getStoragePath();
@@ -834,6 +836,7 @@ public class TruncateOrphansAfterRecoveryIT {
 
     var grbPath = storagePath.resolve(nativeFileName).toFile();
     long sizeBeforeFabrication = grbPath.length();
+    assertThat(sizeBeforeFabrication).isEqualTo(2L * pageSize);
     fabricator.fabricate(grbPath, pageSize, ORPHAN_PAGE_COUNT);
     long sizeAfterFabrication = grbPath.length();
     assertThat(sizeAfterFabrication)

@@ -50,6 +50,17 @@ public class StorageComponentPageFileIdentityTest {
   // All lifecycle helpers must send the exact role name and storage-qualified id to the operation.
   @Test
   public void roleAwareHandlesValidatePresenceOpenCreationAndDeletion() throws IOException {
+    assertRoleAwareHandles();
+  }
+
+  // Layout 31 uses the same role names, IDs and identity checks as layout 30.
+  @Test
+  public void layout31HandlesValidatePresenceOpenCreationAndDeletion() throws IOException {
+    when(storage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_31);
+    assertRoleAwareHandles();
+  }
+
+  private void assertRoleAwareHandles() throws IOException {
     var component = new Component(PageFileRole.CONFIG_DATA);
     var identity = identity(PageFileRole.CONFIG_DATA);
     var name = "ytdb-p28-configuration-0-data.cd";

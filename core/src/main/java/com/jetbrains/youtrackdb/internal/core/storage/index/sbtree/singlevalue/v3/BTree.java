@@ -43,6 +43,9 @@ import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.Bi
 import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailedException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters.Outcome;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
@@ -60,6 +63,7 @@ import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -103,8 +107,10 @@ import javax.annotation.Nullable;
  */
 public final class BTree<K> extends StorageComponent implements CellBTreeSingleValue<K> {
 
-  private static final int SPLITERATOR_CACHE_SIZE =
+  private static final int REFILL_PAGE_LIMIT = 8;
+  static final int SPLITERATOR_CACHE_SIZE =
       GlobalConfiguration.INDEX_CURSOR_PREFETCH_SIZE.getValueAsInteger();
+  private static final int HISTOGRAM_REFILL_ENTRY_LIMIT = 1_000;
   // Cached per-instance in create()/load() instead of reading from
   // GlobalConfiguration on every put(). Cannot be a static final because
   // the value depends on DISK_CACHE_PAGE_SIZE which is set by
@@ -148,6 +154,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   }
 
   private final FormatPolicy formatPolicy;
+  private final boolean lockedRefills;
 
   public BTree(
       @Nonnull final String name,
@@ -161,6 +168,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
       FormatPolicy formatPolicy, AbstractStorage storage) {
     super(storage, name, dataFileExtension, name + dataFileExtension, true);
     this.formatPolicy = formatPolicy;
+    this.lockedRefills = false;
     this.dataIdentity = null;
     this.nullIdentity = null;
     acquireExclusiveLock();
@@ -195,6 +203,14 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   public BTree(String name, String dataFileExtension, String nullFileExtension,
       AbstractStorage storage, BinarySerializerFactory serializerFactory,
       PageFileIdentity dataIdentity, PageFileIdentity nullIdentity, FormatPolicy formatPolicy) {
+    this(name, dataFileExtension, nullFileExtension, storage, serializerFactory, dataIdentity,
+        nullIdentity, formatPolicy, false);
+  }
+
+  public BTree(String name, String dataFileExtension, String nullFileExtension,
+      AbstractStorage storage, BinarySerializerFactory serializerFactory,
+      PageFileIdentity dataIdentity, PageFileIdentity nullIdentity, FormatPolicy formatPolicy,
+      boolean lockedRefills) {
     super(storage, name, dataFileExtension,
         dataIdentity == null ? name + dataFileExtension : PageFileNames.layout28(dataIdentity),
         true);
@@ -204,6 +220,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     this.dataIdentity = dataIdentity;
     this.nullIdentity = nullIdentity;
     this.formatPolicy = formatPolicy;
+    this.lockedRefills = lockedRefills;
     acquireExclusiveLock();
     try {
       this.serializerFactory = serializerFactory;
@@ -2509,6 +2526,29 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
         atomicOperation);
   }
 
+  @Override
+  public Stream<RawPair<K, RID>> iterateEntriesMajorLocked(
+      K key, boolean inclusive, boolean ascSortOrder, AtomicOperation op) {
+    if (!ascSortOrder) {
+      return StreamSupport.stream(iterateEntriesMajorDesc(key, inclusive, op, true), false);
+    }
+    return iterateEntriesMajorAscLocked(key, inclusive, op, SPLITERATOR_CACHE_SIZE);
+  }
+
+  @Override
+  public Stream<RawPair<K, RID>> iterateEntriesMajorLockedForHistogram(
+      K key, boolean inclusive, AtomicOperation op) {
+    return iterateEntriesMajorAscLocked(key, inclusive, op, HISTOGRAM_REFILL_ENTRY_LIMIT);
+  }
+
+  private Stream<RawPair<K, RID>> iterateEntriesMajorAscLocked(
+      K key, boolean inclusive, AtomicOperation op, int refillEntryLimit) {
+    key = keySerializer.preprocess(serializerFactory, key, (Object[]) keyTypes);
+    return StreamSupport.stream(new SpliteratorForward<>(this,
+        enhanceCompositeKeyMajorAsc(key, inclusive), null, inclusive, false, op, true,
+        refillEntryLimit), false);
+  }
+
   /**
    * Creates a forward cursor for a statistics build. The guard runs under the shared lock at
    * the first fetch and every refill, but not while the cursor returns buffered entries.
@@ -2523,11 +2563,16 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
 
   private Spliterator<RawPair<K, RID>> iterateEntriesMajorDesc(K key, final boolean inclusive,
       AtomicOperation atomicOperation) {
+    return iterateEntriesMajorDesc(key, inclusive, atomicOperation, false);
+  }
+
+  private Spliterator<RawPair<K, RID>> iterateEntriesMajorDesc(K key, boolean inclusive,
+      AtomicOperation atomicOperation, boolean lockedScan) {
     key = keySerializer.preprocess(serializerFactory, key, (Object[]) keyTypes);
     key = enhanceCompositeKeyMajorDesc(key, inclusive);
 
     return new SpliteratorBackward<>(this, key, null, inclusive, false,
-        atomicOperation);
+        atomicOperation, lockedScan);
   }
 
   private K enhanceCompositeKeyMajorAsc(K key, final boolean inclusive) {
@@ -3281,20 +3326,18 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     LOWEST_BOUNDARY
   }
 
-  public void fetchBackwardNextCachePortion(SpliteratorBackward<K> iter,
-      @Nonnull AtomicOperation atomicOperation) {
-    final K lastKey;
-    if (iter.getDataCache().isEmpty()) {
-      lastKey = null;
-    } else {
-      lastKey = iter.getDataCache().getLast().first();
+  void fetchBackwardNextCachePortion(SpliteratorBackward<K> iter,
+      AtomicOperation atomicOperation, boolean lockedScan) {
+    var outcome = tryCachePortion(iter, atomicOperation, lockedScan);
+    RefillOutcomeCounters.record(outcome);
+    if (outcome == Outcome.SUCCESS) {
+      return;
     }
-
     iter.getDataCache().clear();
     iter.setCacheIterator(Collections.emptyIterator());
 
     try {
-      fetchBackwardCachePortionInner(iter, atomicOperation, lastKey);
+      fetchBackwardCachePortionInner(iter, atomicOperation);
     } catch (final IOException e) {
       throw BaseException.wrapException(
           new CellBTreeSingleValueV3Exception("Error during entity iteration", this), e,
@@ -3303,87 +3346,358 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   }
 
   private void fetchBackwardCachePortionInner(SpliteratorBackward<K> iter,
-      AtomicOperation atomicOperation, K lastKey) throws IOException {
-    // Cursor fetch methods mutate spliterator state and have no optimistic variant,
-    // so we acquire the shared lock directly rather than using
-    // executeOptimisticStorageRead (which could retry with corrupted state).
+      AtomicOperation atomicOperation) throws IOException {
     acquireSharedLock();
     try {
-      doFetchBackwardCachePortion(iter, atomicOperation, lastKey);
+      doFetchBackwardCachePortion(iter, atomicOperation);
     } finally {
       releaseSharedLock();
     }
   }
 
   private void doFetchBackwardCachePortion(SpliteratorBackward<K> iter,
-      AtomicOperation atomicOperation, K lastKey) throws IOException {
+      AtomicOperation atomicOperation) throws IOException {
     if (isUninitialised(atomicOperation, false)) {
       return;
     }
-    if (iter.getPageIndex() > -1) {
-      if (readKeysFromBucketsBackward(atomicOperation, iter)) {
-        return;
+    var continuation = iter.getContinuation();
+    if (continuation != null && readKeysFromBucketsBackward(atomicOperation, iter,
+        continuation.pageIndex(), continuation.itemIndex(), continuation.key())) {
+      return;
+    }
+    if (continuation == null && iter.getToKey() == null) {
+      var start = lastItem(atomicOperation);
+      if (start.isPresent()) {
+        var position = start.get();
+        readKeysFromBucketsBackward(atomicOperation, iter, (int) position.getPageIndex(),
+            position.getItemIndex(), null);
       }
+      return;
     }
 
-    if (iter.getDataCache().isEmpty()) {
-      if (lastKey == null) {
-        if (iter.getToKey() != null) {
-          final var searchResult = findBucket(iter.getToKey(), atomicOperation);
-          iter.setPageIndex((int) searchResult.getPageIndex());
-
-          if (searchResult.getItemIndex() >= 0) {
-            if (iter.isToKeyInclusive()) {
-              iter.setItemIndex(searchResult.getItemIndex());
-            } else {
-              iter.setItemIndex(searchResult.getItemIndex() - 1);
-            }
-          } else {
-            iter.setItemIndex(-searchResult.getItemIndex() - 2);
-          }
-        } else {
-          final var bucketSearchResult = lastItem(atomicOperation);
-          if (bucketSearchResult.isPresent()) {
-            final var searchResult = bucketSearchResult.get();
-            iter.setPageIndex((int) searchResult.getPageIndex());
-            iter.setItemIndex(searchResult.getItemIndex());
-          } else {
-            return;
-          }
-        }
-
-      } else {
-        final var bucketSearchResult = findBucket(lastKey, atomicOperation);
-
-        iter.setPageIndex((int) bucketSearchResult.getPageIndex());
-        if (bucketSearchResult.getItemIndex() >= 0) {
-          iter.setItemIndex(bucketSearchResult.getItemIndex() - 1);
-        } else {
-          iter.setItemIndex(-bucketSearchResult.getItemIndex() - 2);
-        }
-      }
-      iter.setLastLSN(null);
-      readKeysFromBucketsBackward(atomicOperation, iter);
-    }
+    var key = continuation == null ? iter.getToKey()
+        : keySerializer.deserializeNativeObject(serializerFactory, continuation.key(), 0);
+    var position = findBucket(key, atomicOperation);
+    int slot = backwardStartSlot(position.getItemIndex(),
+        continuation == null && iter.isToKeyInclusive());
+    readKeysFromBucketsBackward(atomicOperation, iter, (int) position.getPageIndex(), slot, null);
   }
 
   void fetchNextForwardCachePortion(SpliteratorForward<K> iter,
-      @Nonnull AtomicOperation atomicOperation) {
-    final var lastKey = prepareForwardCacheFetch(iter);
+      AtomicOperation atomicOperation, boolean lockedScan) {
+    var outcome = tryCachePortion(iter, atomicOperation, lockedScan);
+    RefillOutcomeCounters.record(outcome);
+    if (outcome == Outcome.SUCCESS) {
+      return;
+    }
+    prepareForwardCacheFetch(iter);
     try {
-      fetchForwardCachePortionInner(iter, atomicOperation, lastKey);
+      fetchForwardCachePortionInner(iter, atomicOperation);
     } catch (final IOException e) {
       throw forwardFetchError(e);
     }
   }
 
+  private Outcome tryCachePortion(RefillCursor<K> iter, AtomicOperation op,
+      boolean lockedScan) {
+    if (lockedScan || lockedRefills) {
+      return Outcome.LOCKED_SCAN_POLICY;
+    }
+    if (!op.isActive()) {
+      return Outcome.LOCKED_NO_ACTIVE_OPERATION;
+    }
+    if (!readCache.supportsOptimisticReads()) {
+      return Outcome.LOCKED_UNSUPPORTED_CACHE;
+    }
+    var scope = op.getOptimisticReadScope();
+    if (scope.isAttemptActive()) {
+      return Outcome.LOCKED_NESTED_ATTEMPT;
+    }
+    long id = fileId;
+    if (id == 0 || op.hasFileLifecycleChange(id)) {
+      return Outcome.LOCKED_FILE_NOT_READY;
+    }
+    if (isExclusiveOwner()) {
+      return Outcome.LOCKED_EXCLUSIVE_TREE_LOCK;
+    }
+
+    var binding = fileStates;
+    BTreeFileStates.File file = null;
+    Snapshot before = null;
+    if (formatPolicy == FormatPolicy.LAZY_PAGES) {
+      if (binding == null) {
+        return Outcome.LOCKED_FILE_NOT_READY;
+      }
+      file = binding.data();
+      before = file.snapshot();
+      if (file.id() != id || file.state(before) != State.INITIALISED) {
+        return Outcome.LOCKED_FILE_NOT_READY;
+      }
+    }
+
+    scope.beginAttempt(getApplyPhaseEpoch());
+    CursorContinuation next;
+    try {
+      next = iter.scanOptimistic(this, op, scope, id);
+      scope.validateOrThrow();
+      // Binding checks do not cover the apply-to-publication interval in YTDB-1915.
+      if (file != null && (binding != fileStates || before != file.snapshot())) {
+        return Outcome.FALLBACK_VALIDATION;
+      }
+      recordOptimisticAccesses(scope);
+    } catch (RefillRejected rejected) {
+      return rejected.outcome;
+    } catch (RuntimeException | AssertionError rejected) {
+      // Replay on the locked path to report errors from the actual operation view.
+      return Outcome.FALLBACK_VALIDATION;
+    } finally {
+      scope.endAttempt();
+    }
+
+    iter.publishStagedBatch(next);
+    return Outcome.SUCCESS;
+  }
+
+  private static final class RefillRejected extends RuntimeException {
+
+    private static final RefillRejected LOCAL_CHANGES =
+        new RefillRejected(Outcome.FALLBACK_LOCAL_CHANGES);
+    private static final RefillRejected READ_LIMIT =
+        new RefillRejected(Outcome.FALLBACK_PAGE_READ_LIMIT);
+
+    private final Outcome outcome;
+
+    private RefillRejected(Outcome outcome) {
+      super(null, null, false, false);
+      this.outcome = outcome;
+    }
+  }
+
+  CursorContinuation scanForwardOptimistic(SpliteratorForward<K> iter, AtomicOperation op,
+      OptimisticReadScope scope, long id) {
+    var page = iter.stagingPage();
+    var batch = iter.stageBatch();
+    var previous = iter.getContinuation();
+    var next = previous;
+    long pageIndex = previous == null ? ROOT_INDEX : previous.pageIndex();
+    boolean checkingHint = previous != null;
+    boolean seeking = true;
+    K seekKey = iter.getFromKey();
+    int depth = 0;
+    for (;;) {
+      // Only keyed root descent counts toward the same depth limit as findBucket.
+      if (!checkingHint && seeking && seekKey != null && ++depth > MAX_PATH_LENGTH) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+      var source = readRefillPage(op, scope, id, pageIndex);
+      page.readHeader(source, scope, true);
+
+      int slot = 0;
+      if (checkingHint) {
+        checkingHint = false;
+        if (!matchesRefillHint(page, source, scope, previous, -1)) {
+          seekKey = keySerializer.deserializeNativeObject(serializerFactory, previous.key(), 0);
+          pageIndex = ROOT_INDEX;
+          continue;
+        }
+        slot = previous.itemIndex();
+        seeking = false;
+      } else if (seeking) {
+        int found = seekKey == null ? -1 : findRefillSlot(page, source, scope, seekKey);
+        int insertion = forwardStartSlot(found, true);
+        if (!page.leaf) {
+          boolean right = found >= 0 || insertion == page.size;
+          pageIndex = page.child(source, scope, Math.min(insertion, page.size - 1), right);
+          continue;
+        }
+        slot = forwardStartSlot(found, previous == null && iter.isFromKeyInclusive());
+        seeking = false;
+      } else if (!page.leaf) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+
+      int firstSlot = slot;
+      boolean reachedBound = false;
+      for (; slot < page.size && batch.size() < SPLITERATOR_CACHE_SIZE; slot++) {
+        page.readKey(source, scope, slot, keySerializer, serializerFactory);
+        var key = page.key(keySerializer, serializerFactory);
+        if (pastForwardBound(iter, key)) {
+          reachedBound = true;
+          break;
+        }
+        batch.add(new RawPair<>(key, page.value()));
+      }
+      if (slot != firstSlot) {
+        // The bound probe overwrites the scratch holding the last accepted key.
+        if (reachedBound) {
+          page.readKey(source, scope, slot - 1, keySerializer, serializerFactory);
+        }
+        next = new CursorContinuation((int) pageIndex, slot, page.anchor());
+      }
+      if (reachedBound || batch.size() >= SPLITERATOR_CACHE_SIZE) {
+        return next;
+      }
+      pageIndex = page.sibling();
+      if (pageIndex == -1) {
+        return next;
+      }
+    }
+  }
+
+  CursorContinuation scanBackwardOptimistic(SpliteratorBackward<K> iter, AtomicOperation op,
+      OptimisticReadScope scope, long id) {
+    var page = iter.stagingPage();
+    var batch = iter.stageBatch();
+    var previous = iter.getContinuation();
+    var next = previous;
+    long pageIndex = previous == null ? ROOT_INDEX : previous.pageIndex();
+    boolean checkingHint = previous != null;
+    boolean seeking = true;
+    K seekKey = iter.getToKey();
+    int depth = 0;
+    for (;;) {
+      if (!checkingHint && seeking && seekKey != null && ++depth > MAX_PATH_LENGTH) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+      var source = readRefillPage(op, scope, id, pageIndex);
+      page.readHeader(source, scope, false);
+      int slot = page.size - 1;
+      if (checkingHint) {
+        checkingHint = false;
+        if (!matchesRefillHint(page, source, scope, previous, 1)) {
+          seekKey = keySerializer.deserializeNativeObject(serializerFactory, previous.key(), 0);
+          pageIndex = ROOT_INDEX;
+          continue;
+        }
+        slot = previous.itemIndex();
+        seeking = false;
+      } else if (seeking) {
+        if (!page.leaf) {
+          if (seekKey == null) {
+            pageIndex = page.child(source, scope, page.size - 1, true);
+          } else {
+            int found = findRefillSlot(page, source, scope, seekKey);
+            int insertion = found < 0 ? -found - 1 : found;
+            boolean right = found >= 0 || insertion == page.size;
+            pageIndex = page.child(source, scope, Math.min(insertion, page.size - 1), right);
+          }
+          continue;
+        }
+        if (seekKey != null) {
+          int found = findRefillSlot(page, source, scope, seekKey);
+          slot = backwardStartSlot(found, previous == null && iter.isToKeyInclusive());
+        }
+        seeking = false;
+      } else if (!page.leaf) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+
+      int firstSlot = slot;
+      boolean reachedBound = false;
+      for (; slot >= 0 && batch.size() < SPLITERATOR_CACHE_SIZE; slot--) {
+        page.readKey(source, scope, slot, keySerializer, serializerFactory);
+        var key = page.key(keySerializer, serializerFactory);
+        if (pastBackwardBound(iter, key)) {
+          reachedBound = true;
+          break;
+        }
+        batch.add(new RawPair<>(key, page.value()));
+      }
+      if (slot != firstSlot) {
+        if (reachedBound) {
+          // The bound probe overwrote the scratch holding the last accepted key.
+          page.readKey(source, scope, slot + 1, keySerializer, serializerFactory);
+        }
+        next = new CursorContinuation((int) pageIndex, slot, page.anchor());
+      }
+      if (reachedBound || batch.size() >= SPLITERATOR_CACHE_SIZE) {
+        return next;
+      }
+      // Keep the right page in the read set. A split on the left can change this link.
+      // Follow the link even when the rightmost leaf is empty.
+      pageIndex = page.sibling();
+      if (pageIndex == -1) {
+        return next;
+      }
+    }
+  }
+
+  private ByteBuffer readRefillPage(AtomicOperation op, OptimisticReadScope scope,
+      long id, long pageIndex) {
+    if (scope.count() == REFILL_PAGE_LIMIT) {
+      throw RefillRejected.READ_LIMIT;
+    }
+    if (pageIndex < ROOT_INDEX || pageIndex > Integer.MAX_VALUE) {
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+    if (op.hasChangesForPage(id, pageIndex)) {
+      throw RefillRejected.LOCAL_CHANGES;
+    }
+    return recordOptimisticPage(scope, id, pageIndex);
+  }
+
+  private boolean matchesRefillHint(CellBTreeSingleValueBucketV3.CursorPage page,
+      ByteBuffer source, OptimisticReadScope scope, CursorContinuation previous, int anchorOffset) {
+    int anchorSlot = previous.itemIndex() + anchorOffset;
+    if (!page.leaf || anchorSlot < 0 || anchorSlot >= page.size) {
+      return false;
+    }
+    page.readKey(source, scope, anchorSlot, keySerializer, serializerFactory);
+    return page.matches(previous.key());
+  }
+
+  private int findRefillSlot(CellBTreeSingleValueBucketV3.CursorPage page,
+      ByteBuffer source, OptimisticReadScope scope, K seekKey) {
+    int low = 0;
+    int high = page.size - 1;
+    while (low <= high) {
+      int mid = (low + high) >>> 1;
+      page.readKey(source, scope, mid, keySerializer, serializerFactory);
+      var key = page.key(keySerializer, serializerFactory);
+      int cmp = comparator.compare(key, seekKey);
+      if (cmp < 0) {
+        low = mid + 1;
+      } else if (cmp > 0) {
+        high = mid - 1;
+      } else {
+        return mid;
+      }
+    }
+    return -low - 1;
+  }
+
+  private static int forwardStartSlot(int found, boolean inclusive) {
+    return found < 0 ? -found - 1 : inclusive ? found : found + 1;
+  }
+
+  private static int backwardStartSlot(int found, boolean inclusive) {
+    return found < 0 ? -found - 2 : inclusive ? found : found - 1;
+  }
+
+  private boolean pastBackwardBound(SpliteratorBackward<K> iter, K key) {
+    if (iter.getFromKey() == null) {
+      return false;
+    }
+    int cmp = comparator.compare(key, iter.getFromKey());
+    return iter.isFromKeyInclusive() ? cmp < 0 : cmp <= 0;
+  }
+
+  private boolean pastForwardBound(SpliteratorForward<K> iter, K key) {
+    if (iter.getToKey() == null) {
+      return false;
+    }
+    int cmp = comparator.compare(key, iter.getToKey());
+    return iter.isToKeyInclusive() ? cmp > 0 : cmp >= 0;
+  }
+
   void fetchNextForwardCachePortionForHistogram(SpliteratorForward<K> iter,
       AtomicOperation atomicOperation, Runnable readGuard) {
+    RefillOutcomeCounters.record(Outcome.LOCKED_SCAN_POLICY);
     acquireSharedLock();
     try {
       readGuard.run();
-      final var lastKey = prepareForwardCacheFetch(iter);
-      doFetchForwardCachePortion(iter, atomicOperation, lastKey);
+      prepareForwardCacheFetch(iter);
+      doFetchForwardCachePortion(iter, atomicOperation);
     } catch (final IOException e) {
       throw forwardFetchError(e);
     } finally {
@@ -3391,12 +3705,9 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     }
   }
 
-  @Nullable private K prepareForwardCacheFetch(SpliteratorForward<K> iter) {
-    final var cache = iter.getDataCache();
-    final K lastKey = cache.isEmpty() ? null : cache.getLast().first();
-    cache.clear();
+  private void prepareForwardCacheFetch(SpliteratorForward<K> iter) {
+    iter.getDataCache().clear();
     iter.setCacheIterator(Collections.emptyIterator());
-    return lastKey;
   }
 
   private RuntimeException forwardFetchError(IOException e) {
@@ -3407,186 +3718,185 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   }
 
   private void fetchForwardCachePortionInner(SpliteratorForward<K> iter,
-      AtomicOperation atomicOperation, K lastKey) throws IOException {
-    // Cursor fetch methods mutate spliterator state and have no optimistic variant,
-    // so we acquire the shared lock directly rather than using
-    // executeOptimisticStorageRead (which could retry with corrupted state).
+      AtomicOperation atomicOperation) throws IOException {
     acquireSharedLock();
     try {
-      doFetchForwardCachePortion(iter, atomicOperation, lastKey);
+      doFetchForwardCachePortion(iter, atomicOperation);
     } finally {
       releaseSharedLock();
     }
   }
 
   private void doFetchForwardCachePortion(SpliteratorForward<K> iter,
-      AtomicOperation atomicOperation, K lastKey) throws IOException {
+      AtomicOperation atomicOperation) throws IOException {
     if (isUninitialised(atomicOperation, false)) {
       return;
     }
-    if (iter.getPageIndex() > -1) {
-      if (readKeysFromBucketsForward(atomicOperation, iter)) {
-        return;
+    var continuation = iter.getContinuation();
+    if (continuation != null && readKeysFromBucketsForward(atomicOperation, iter,
+        continuation.pageIndex(), continuation.itemIndex(), continuation.key())) {
+      return;
+    }
+    if (continuation == null && iter.getFromKey() == null) {
+      var start = firstItem(atomicOperation);
+      if (start.isPresent()) {
+        var position = start.get();
+        readKeysFromBucketsForward(atomicOperation, iter, (int) position.getPageIndex(),
+            position.getItemIndex(), null);
       }
+      return;
     }
 
-    if (iter.getDataCache().isEmpty()) {
-      if (lastKey == null) {
-        if (iter.getFromKey() != null) {
-          final var searchResult =
-              findBucket(iter.getFromKey(), atomicOperation);
-          iter.setPageIndex((int) searchResult.getPageIndex());
+    var key = continuation == null ? iter.getFromKey()
+        : keySerializer.deserializeNativeObject(serializerFactory, continuation.key(), 0);
+    var position = findBucket(key, atomicOperation);
+    int itemIndex = forwardStartSlot(position.getItemIndex(),
+        continuation == null && iter.isFromKeyInclusive());
+    readKeysFromBucketsForward(atomicOperation, iter, (int) position.getPageIndex(), itemIndex,
+        null);
+  }
 
-          if (searchResult.getItemIndex() >= 0) {
-            if (iter.isFromKeyInclusive()) {
-              iter.setItemIndex(searchResult.getItemIndex());
-            } else {
-              iter.setItemIndex(searchResult.getItemIndex() + 1);
-            }
-          } else {
-            iter.setItemIndex(-searchResult.getItemIndex() - 1);
-          }
-        } else {
-          final var bucketSearchResult = firstItem(atomicOperation);
-          if (bucketSearchResult.isPresent()) {
-            final var searchResult = bucketSearchResult.get();
-            iter.setPageIndex((int) searchResult.getPageIndex());
-            iter.setItemIndex(searchResult.getItemIndex());
-          } else {
-            return;
-          }
-        }
+  abstract static class RefillCursor<K> {
 
+    @Nullable CursorContinuation continuation;
+    List<RawPair<K, RID>> dataCache = new ArrayList<>();
+    private List<RawPair<K, RID>> stagedBatch;
+    private CellBTreeSingleValueBucketV3.CursorPage stagingPage;
+
+    abstract CursorContinuation scanOptimistic(BTree<K> tree, AtomicOperation op,
+        OptimisticReadScope scope, long id);
+
+    List<RawPair<K, RID>> stageBatch() {
+      if (stagedBatch == null) {
+        stagedBatch = new ArrayList<>();
       } else {
-        final var bucketSearchResult = findBucket(lastKey, atomicOperation);
-
-        iter.setPageIndex((int) bucketSearchResult.getPageIndex());
-        if (bucketSearchResult.getItemIndex() >= 0) {
-          iter.setItemIndex(bucketSearchResult.getItemIndex() + 1);
-        } else {
-          iter.setItemIndex(-bucketSearchResult.getItemIndex() - 1);
-        }
+        stagedBatch.clear();
       }
-      iter.setLastLSN(null);
-      readKeysFromBucketsForward(atomicOperation, iter);
+      return stagedBatch;
+    }
+
+    CellBTreeSingleValueBucketV3.CursorPage stagingPage() {
+      if (stagingPage == null) {
+        stagingPage = new CellBTreeSingleValueBucketV3.CursorPage();
+      }
+      return stagingPage;
+    }
+
+    void publishStagedBatch(CursorContinuation next) {
+      var previous = dataCache;
+      dataCache = stagedBatch;
+      stagedBatch = previous;
+      continuation = next;
     }
   }
 
-  private boolean readKeysFromBucketsForward(
-      AtomicOperation atomicOperation, SpliteratorForward<K> iter) throws IOException {
-    var cacheEntry = loadPageForRead(atomicOperation, fileId, iter.getPageIndex());
-    try {
-      var bucket = new CellBTreeSingleValueBucketV3<K>(cacheEntry);
-      if (iter.getLastLSN() == null || bucket.getLsn().equals(iter.getLastLSN())) {
-        while (true) {
-          var bucketSize = bucket.size();
-          if (iter.getItemIndex() >= bucketSize) {
-            iter.setPageIndex((int) bucket.getRightSibling());
-
-            if (iter.getPageIndex() < 0) {
-              return true;
-            }
-
-            iter.setItemIndex(0);
-            cacheEntry.close();
-
-            cacheEntry = loadPageForRead(atomicOperation, fileId, iter.getPageIndex());
-            bucket = new CellBTreeSingleValueBucketV3<>(cacheEntry);
-
-            bucketSize = bucket.size();
-          }
-
-          iter.setLastLSN(bucket.getLsn());
-
-          for (;
-              iter.getItemIndex() < bucketSize
-                  && iter.getDataCache().size() < SPLITERATOR_CACHE_SIZE;
-              iter.setItemIndex(iter.getItemIndex() + 1)) {
-            @SuppressWarnings("ObjectAllocationInLoop")
-            var entry =
-                bucket.getEntry(iter.getItemIndex(), keySerializer, serializerFactory);
-
-            if (iter.getToKey() != null) {
-              if (iter.isToKeyInclusive()) {
-                if (comparator.compare(entry.key, iter.getToKey()) > 0) {
-                  return true;
-                }
-              } else if (comparator.compare(entry.key, iter.getToKey()) >= 0) {
-                return true;
-              }
-            }
-
-            //noinspection ObjectAllocationInLoop
-            iter.getDataCache().add(new RawPair<>(entry.key, entry.value));
-          }
-
-          if (iter.getDataCache().size() >= SPLITERATOR_CACHE_SIZE) {
-            return true;
-          }
-        }
-      }
-    } finally {
-      cacheEntry.close();
-    }
-
-    return false;
+  // The position and the private snapshot are published together after a successful refill.
+  record CursorContinuation(int pageIndex, int itemIndex, byte[] key) {
   }
 
-  private boolean readKeysFromBucketsBackward(
-      AtomicOperation atomicOperation, SpliteratorBackward<K> iter) throws IOException {
-    var cacheEntry = loadPageForRead(atomicOperation, fileId, iter.getPageIndex());
-    try {
-      var bucket = new CellBTreeSingleValueBucketV3<K>(cacheEntry);
-      if (iter.getLastLSN() == null || bucket.getLsn().equals(iter.getLastLSN())) {
-        while (true) {
-          if (iter.getItemIndex() < 0) {
-            iter.setPageIndex((int) bucket.getLeftSibling());
+  // Only a leaf with the stored anchor directly adjacent to the saved slot proves continuation.
+  // Different encodings of comparator-equal keys can only cause a root search.
+  private boolean matchesContinuation(CellBTreeSingleValueBucketV3<K> bucket, int anchorIndex,
+      byte[] lastKey) {
+    return bucket.isLeaf() && anchorIndex >= 0 && anchorIndex < bucket.size()
+        && Arrays.equals(bucket.getRawKey(anchorIndex, keySerializer, serializerFactory), lastKey);
+  }
 
-            if (iter.getPageIndex() < 0) {
-              return true;
-            }
-
-            cacheEntry.close();
-
-            cacheEntry = loadPageForRead(atomicOperation, fileId, iter.getPageIndex());
-            bucket = new CellBTreeSingleValueBucketV3<>(cacheEntry);
-            final var bucketSize = bucket.size();
-            iter.setItemIndex(bucketSize - 1);
-          }
-
-          iter.setLastLSN(bucket.getLsn());
-
-          for (;
-              iter.getItemIndex() >= 0 && iter.getDataCache().size() < SPLITERATOR_CACHE_SIZE;
-              iter.setItemIndex(iter.getItemIndex() - 1)) {
-            @SuppressWarnings("ObjectAllocationInLoop")
-            var entry =
-                bucket.getEntry(iter.getItemIndex(), keySerializer, serializerFactory);
-
-            if (iter.getFromKey() != null) {
-              if (iter.isFromKeyInclusive()) {
-                if (comparator.compare(entry.key, iter.getFromKey()) < 0) {
-                  return true;
-                }
-              } else if (comparator.compare(entry.key, iter.getFromKey()) <= 0) {
-                return true;
-              }
-            }
-
-            //noinspection ObjectAllocationInLoop
-            iter.getDataCache().add(new RawPair<>(entry.key, entry.value));
-          }
-
-          if (iter.getDataCache().size() >= SPLITERATOR_CACHE_SIZE) {
-            return true;
-          }
+  private boolean readKeysFromBucketsForward(AtomicOperation atomicOperation,
+      SpliteratorForward<K> iter, int pageIndex, int itemIndex, @Nullable byte[] lastKey)
+      throws IOException {
+    CursorContinuation next = null;
+    var cache = iter.getDataCache();
+    int refillEntryLimit = iter.getRefillEntryLimit();
+    do {
+      try (var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
+        var bucket = new CellBTreeSingleValueBucketV3<K>(cacheEntry);
+        if (lastKey != null && !matchesContinuation(bucket, itemIndex - 1, lastKey)) {
+          return false;
         }
-      }
-    } finally {
-      cacheEntry.close();
-    }
+        lastKey = null;
+        int bucketSize = bucket.size();
+        int startIndex = itemIndex;
+        boolean reachedBound = false;
+        for (; itemIndex < bucketSize && cache.size() < refillEntryLimit; itemIndex++) {
+          @SuppressWarnings("ObjectAllocationInLoop")
+          var entry = bucket.getEntry(itemIndex, keySerializer, serializerFactory);
+          if (pastForwardBound(iter, entry.key)) {
+            reachedBound = true;
+            break;
+          }
 
-    return false;
+          //noinspection ObjectAllocationInLoop
+          cache.add(new RawPair<>(entry.key, entry.value));
+        }
+        // Keep the hint on the leaf that supplied the last key, even across empty siblings.
+        if (itemIndex != startIndex) {
+          //noinspection ObjectAllocationInLoop
+          next = new CursorContinuation(pageIndex, itemIndex,
+              bucket.getRawKey(itemIndex - 1, keySerializer, serializerFactory));
+        }
+        if (reachedBound || cache.size() >= refillEntryLimit) {
+          break;
+        }
+        pageIndex = (int) bucket.getRightSibling();
+      }
+      itemIndex = 0;
+    } while (pageIndex >= 0);
+    if (next != null) {
+      iter.setContinuation(next);
+    }
+    return true;
+  }
+
+  private boolean readKeysFromBucketsBackward(AtomicOperation atomicOperation,
+      SpliteratorBackward<K> iter, int pageIndex, int itemIndex, @Nullable byte[] lastKey)
+      throws IOException {
+    CursorContinuation next = null;
+    boolean enteringSibling = false;
+    var cache = iter.getDataCache();
+    do {
+      try (var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
+        var bucket = new CellBTreeSingleValueBucketV3<K>(cacheEntry);
+        if (lastKey != null && !matchesContinuation(bucket, itemIndex + 1, lastKey)) {
+          return false;
+        }
+        lastKey = null;
+        if (enteringSibling) {
+          itemIndex = bucket.size() - 1;
+        }
+        int startIndex = itemIndex;
+        boolean reachedBound = false;
+        for (; itemIndex >= 0 && cache.size() < SPLITERATOR_CACHE_SIZE; itemIndex--) {
+          @SuppressWarnings("ObjectAllocationInLoop")
+          var entry = bucket.getEntry(itemIndex, keySerializer, serializerFactory);
+          if (iter.getFromKey() != null) {
+            int comparison = comparator.compare(entry.key, iter.getFromKey());
+            if (iter.isFromKeyInclusive() ? comparison < 0 : comparison <= 0) {
+              reachedBound = true;
+              break;
+            }
+          }
+
+          //noinspection ObjectAllocationInLoop
+          cache.add(new RawPair<>(entry.key, entry.value));
+        }
+        // Keep the hint on the leaf that supplied the last key, even across empty siblings.
+        if (itemIndex != startIndex) {
+          //noinspection ObjectAllocationInLoop
+          next = new CursorContinuation(pageIndex, itemIndex,
+              bucket.getRawKey(itemIndex + 1, keySerializer, serializerFactory));
+        }
+        if (reachedBound || cache.size() >= SPLITERATOR_CACHE_SIZE) {
+          break;
+        }
+        pageIndex = (int) bucket.getLeftSibling();
+      }
+      enteringSibling = true;
+    } while (pageIndex >= 0);
+    if (next != null) {
+      iter.setContinuation(next);
+    }
+    return true;
   }
 
   // ---- Tombstone GC helpers (used during leaf page split) ----

@@ -58,13 +58,26 @@ Slate uses about 400 counted lines per track. Five tracks are about 2,000 counte
 
 - If you need more than five tracks, a split is mandatory. Propose a valid split. If you cannot
   find one, explain why to the user. Ask how to proceed. Record that decision.
-- If you need five tracks or fewer, use your judgment. Propose a split only if you judge it
-  beneficial.
+
+For five tracks or fewer, look for a smaller part that can merge into `develop` on its own.
+Propose a valid split if at least one of these conditions applies to that part:
+
+- The smaller part adds new value to the application by itself.
+- Merging the smaller part early prevents merge conflicts with other work.
+
+New value to the application is a change that a user of the application can observe or use.
+Examples include new functionality, a corrected defect, and better performance.
+A smaller part with only tests, refactoring, or documentation does not add new value to the
+application.
+
+Include the smaller part and the remaining work as separate sub-issues.
+If you find no smaller part that meets these requirements, do not propose a split.
 
 For every split, follow the steps in the next section.
 
 Record the result in the research log as a typed `decision` entry, even if you do not propose a
-split. Include your estimate. For five tracks or fewer, explain your judgment.
+split. Include your estimate. For five tracks or fewer, name the split conditions that apply.
+If none applies, state that in the entry.
 See Slate's [Session handoff and the research log](../../.pi/npm/node_modules/ytdb-slate/docs/track-workflow.md#session-handoff-and-the-research-log).
 
 ### Propose and create sub-issues
@@ -80,6 +93,20 @@ that depends on it with `is required for`. Each sub-issue needs a self-contained
 State its goal and scope in that description.
 
 The sub-issues must cover every goal of the parent. Do no implementation work on the parent itself.
+
+A feature flag is a configuration setting that keeps new behavior turned off by default.
+For every split, give a sub-issue a feature flag only if behavior that the sub-issue change
+introduces meets at least one of the conditions below. The feature flag controls that behavior.
+For both conditions, use the code that would result from merging the sub-issue change you assess
+into `develop`.
+
+- The behavior is not compatible with the rest of that code.
+- The behavior includes incomplete functionality. That functionality cannot work with the rest
+  of that code without breaking existing database functionality or guarantees.
+
+Use the same comparison for the behavior the flag controls when you decide whether to keep it.
+Keep a feature flag only while at least one of these conditions holds. Remove the feature flag
+in the same sub-issue change that makes both conditions false.
 
 An approved split makes each sub-issue a separate Slate change. Each sub-issue is a complete
 user request. Each needs its own solution approval, one draft pull request, and final acceptance.
@@ -110,7 +137,9 @@ final acceptance. Defer the goal check if any other sub-issue lacks a
 `decision` entry in the research log. Name each unresolved sub-issue in that entry.
 
 If every other sub-issue has a resolved `State`, check whether the finished sub-issues and the
-current change meet every goal of the parent.
+current change meet every goal of the parent. A feature flag belongs to exactly the parent goals
+that need behavior the flag keeps turned off. Count each of those goals as unmet while the
+feature flag exists.
 
 If any goal remains unmet, use [Propose and create sub-issues](#propose-and-create-sub-issues)
 for the work that remains. For a check before final acceptance, report the result in the change
@@ -127,40 +156,73 @@ The YTDB review charter lives in `docs-internal/agents/review-perspectives.md`.
 
 ## Pre-existing problems
 
-Before creating or linking a YTDB issue for a pre-existing problem, read the
-[issue tracking rules](issue-tracking.md).
+Read the [issue tracking rules](issue-tracking.md) before you create or link a
+YouTrackDB (YTDB) issue for a pre-existing problem.
 
 A pre-existing problem is a defect, a failing or unreliable test, or another fault. It already
 exists in the base branch state for the change. The current change did not introduce it.
 The pinned Slate package calls this a pre-existing defect.
 
-A pre-existing problem is a show-stopper if the change cannot meet an approved goal or pass a
-required check while the problem remains. The required checks are the compile gate, the related
-unit tests, the coverage gate, and required review.
+A pre-existing problem is a show-stopper if it prevents the change from meeting an approved goal.
+It is also a show-stopper if it prevents the change from passing a required check. The required
+checks are the compile gate, the related unit tests, the coverage gate, and required review.
 
-Writing or updating tests for the change's new or changed behavior is work for the current
-change, not a pre-existing problem. See § Deferred test authorship. A fault that already exists
-in a related test in the base branch state still counts as a pre-existing problem.
+Write or update tests for the new or changed behavior as part of the current change. That work
+is not a pre-existing problem. See [Deferred test authorship](#deferred-test-authorship).
+A fault in a related test still counts as a pre-existing problem if it exists in the base branch
+state for the change.
 
-When anyone finds a pre-existing problem that is not a show-stopper, track it in a separate
-YouTrackDB (YTDB) issue by default. Do not fix it in the current change under this disposition.
+The pinned Slate [common review policy](../../.pi/npm/node_modules/ytdb-slate/docs/review-common-policy.md)
+defines three severity levels: blocker, major, and minor. A minor problem has a limited scope
+and does not prevent the change from meeting its stated target. The orchestrator validates severity
+under Slate's [review rules](../../.pi/npm/node_modules/ytdb-slate/docs/review-rules.md#findings-and-output).
+Use the same severity scale when a worker reports a problem outside a review.
 
-For a pre-existing problem that is not a show-stopper, the user's standing answer to the Slate
-escalation is “create a tracked issue.” Under Slate's rules for reusing answers, the orchestrator
-uses that answer without asking again and creates the issue through a worker thread.
-The orchestrator records the escalation and its disposition in the research log.
-If the user gives a different explicit answer for a specific problem, use that answer for
-that problem.
+A documentation section starts at its heading and ends before the next heading of any level.
+For a problem in the text under a heading, use the nearest heading above the problem.
+
+For a pre-existing problem that is not a show-stopper, use the user's standing answers to the
+Slate escalation:
+
+- **Minor, in a part the change already modifies: “fix.”** The problem must lie in a method,
+  test method, or documentation section that the change already modifies for planned work or a
+  review fix. The orchestrator assigns a worker to fix the problem in the current change.
+  Include any edits the fix requires, even outside that part. For example, add a regression test
+  or update a link to a renamed heading. The fix must pass the same gates and reviews as the rest
+  of the change. Record the finding as `fixed` after verification.
+- **Every other minor problem: “waive.”** Do not fix the problem. Record the escalation disposition
+  `waive` as a user waiver in the override log. Record the finding disposition `ignored`. Add an
+  entry to the ignored-finding index. Keep both records only in the research log.
+- **Not minor: “create a tracked issue.”** The orchestrator creates a separate YTDB issue through
+  a worker thread. Do not fix the problem in the current change. The orchestrator records the
+  escalation, its disposition `create a tracked issue`, and the issue in the research log.
+
+Follow Slate's
+[Confirmation gate](../../.pi/npm/node_modules/ytdb-slate/docs/track-workflow.md#confirmation-gate)
+for reusing answers. Use the applicable standing answer without asking again. When an approved
+high-level design exists, a fix that covers something its approved goals do not list is a scope
+exception. The standing `fix` answer also selects “approve a non-goal and keep the work, with the
+reason recorded” for that exception. Record that decision and its reason in the research log
+before assigning the fix. Other Slate approvals and halt rules still apply.
+
+Under either minor standing answer, the orchestrator creates no issue. Record the escalation,
+its disposition, and the reason only in the research log.
+
+For all three standing answers, follow Slate's
+[Mandatory escalation set](../../.pi/npm/node_modules/ytdb-slate/docs/user-notes.md#mandatory-escalation-set)
+when you record an escalation.
 
 For a show-stopper, the orchestrator asks the user before any fix enters the current change.
 The user chooses a fix, a waiver, or a tracked issue under Slate's escalation rules. Create a
 separate issue only if the user chooses a tracked issue. Slate's scope and review rules also
-apply. The orchestrator asks the user if it is unclear whether a problem is pre-existing or
-whether it is a show-stopper.
+apply. If it is unclear whether a problem is pre-existing or a show-stopper, the orchestrator
+asks the user.
 
-Make each issue self-contained. State what the problem is, where it is, why it matters, and what
-a fix needs. The orchestrator lists every issue created under this section in the change
-package's summary.
+If the user gives a different explicit answer for a specific problem, use it for that problem.
+
+Make each issue self-contained. State what the problem is and where it occurs. Explain why it
+matters and what a fix needs. The orchestrator lists every issue created under this section in
+the change package summary.
 
 ## Merge and rebase conflict resolution
 

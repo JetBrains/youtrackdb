@@ -55,6 +55,15 @@ public class DirectMemoryOnlyDiskCacheTest {
         Integer.valueOf(cache.commitPageLimit()));
   }
 
+  @Test
+  public void readCacheDropDeletesImmediatelyByIdAndName() throws Exception {
+    long id = cache.addFile("drop.dat");
+    assertTrue(cache.exists(id));
+    cache.deleteFile(id, cache);
+    assertFalse(cache.exists(id));
+    assertFalse(cache.exists("drop.dat"));
+  }
+
   // ---------------------------------------------------------------------------
   // Identity / metadata
   // ---------------------------------------------------------------------------

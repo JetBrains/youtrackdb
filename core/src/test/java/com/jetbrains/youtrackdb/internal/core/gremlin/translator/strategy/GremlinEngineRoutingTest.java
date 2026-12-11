@@ -12,6 +12,7 @@ import com.jetbrains.youtrackdb.internal.LogRecordCollector;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.CacheScope;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
 import com.jetbrains.youtrackdb.internal.core.sql.OrderByNullsUtil;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
@@ -623,11 +624,11 @@ public class GremlinEngineRoutingTest extends GraphBaseTest {
       var plans = new ArrayList<InternalExecutionPlan>();
       var strategy = new GremlinToMatchStrategy(GremlinToMatchTranslator::translate,
           (session, translation, scope) -> {
-            var privateScope = new GremlinToMatchStrategy.CacheScope(scope.generation, false);
+            var privateScope = new CacheScope(scope.generation, false, session);
             var plan = spy(
                 GremlinToMatchStrategy.buildPlanEntry(session, translation, privateScope).value);
             plans.add(plan);
-            return new GremlinPlanCache.Entry<>(plan, scope.generation, shared);
+            return new GremlinPlanCache.Entry<>(plan, scope.generation, scope.view, shared);
           });
       var traversal = graph.traversal().V().hasLabel("RouteVertex").asAdmin();
       strategy.apply(traversal);
@@ -649,7 +650,7 @@ public class GremlinEngineRoutingTest extends GraphBaseTest {
     var cleanup = new IllegalStateException("cleanup failure");
     var strategy = new GremlinToMatchStrategy(GremlinToMatchTranslator::translate,
         (session, translation, scope) -> {
-          var privateScope = new GremlinToMatchStrategy.CacheScope(scope.generation, false);
+          var privateScope = new CacheScope(scope.generation, false, session);
           var plan =
               spy(GremlinToMatchStrategy.buildPlanEntry(session, translation, privateScope).value);
           doThrow(fatal).when(plan).getSteps();
@@ -886,7 +887,8 @@ public class GremlinEngineRoutingTest extends GraphBaseTest {
                 own.bindingCount(), own.hasContributions(),
                 PlainPlanDecision.rejected(Reason.NATIVE_PROOF_ERROR, null),
                 own.runtimeRidSlot());
-            GremlinPlanCache.putTranslation(key, competing, db, cache.getGeneration());
+            GremlinPlanCache.putTranslation(key, competing, db,
+                new CacheScope(cache.getGeneration(), true, db));
           };
         });
     try {

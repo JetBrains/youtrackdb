@@ -123,6 +123,13 @@ final class WalkerContext implements RecognitionContext {
   private boolean ridBearing;
 
   @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart;
+  @Nullable GremlinShapeEncoder.LinkTarget linkTarget;
+
+  @Override
+  public GremlinShapeEncoder.LinkTarget linkTarget() {
+    return linkTarget;
+  }
+
   @Nullable String runtimeStartAlias;
   int runtimeStartSlot = -1;
 
@@ -854,7 +861,7 @@ final class WalkerContext implements RecognitionContext {
       throw new IllegalStateException("Runtime RID start must bind exactly once");
     }
     runtimeStartSlot = nextParamSlot;
-    bindParam(runtimeRidStart.rid());
+    bindParam(runtimeRidStart.binding());
     runtimeStartAlias = alias;
   }
 

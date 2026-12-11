@@ -1,12 +1,18 @@
 
 package com.jetbrains.youtrackdb.internal.core.index;
 
+import static com.jetbrains.youtrackdb.internal.ConcurrencyDiagnostics.deadlineFromNow;
+import static com.jetbrains.youtrackdb.internal.ConcurrencyDiagnostics.remainingMillis;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.jetbrains.youtrackdb.internal.ConcurrencyDiagnostics;
+import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
@@ -22,13 +28,16 @@ import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Stream;
 import org.junit.Before;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 
 /**
  * Unit tests for {@link IndexesSnapshot} verifying snapshot isolation
@@ -77,6 +86,8 @@ import org.junit.Test;
  */
 public class IndexesSnapshotVisibilityFilterTest {
 
+  // Reserve time to write diagnostics before the 30-second JUnit timeout.
+  private static final long STRESS_WAIT_MILLIS = 25_000;
   private static final long INDEX_ID = 1L;
   private static final RID RID_20_0 = new RecordId(20, 0);
   private static final TombstoneRID TOMBSTONE_20_0 = new TombstoneRID(RID_20_0);
@@ -1433,7 +1444,9 @@ public class IndexesSnapshotVisibilityFilterTest {
    * {@code IndexesSnapshot} to verify that no reader ever observes a cross-key leak
    * (a RID belonging to a different key).
    */
+  // Run this stress test without competing test classes in the same process.
   @Test(timeout = 30_000)
+  @Category(SequentialTest.class)
   public void concurrent_addSnapshotPair_noCrossKeyLeak() throws Throwable {
     int writerCount = 4;
     int readerCount = 4;
@@ -1454,6 +1467,7 @@ public class IndexesSnapshotVisibilityFilterTest {
       keyNames[i] = "K" + i;
     }
 
+    long deadline = deadlineFromNow(STRESS_WAIT_MILLIS);
     // Writers: continuously addSnapshotPair for their own key with increasing versions.
     // Each writer's version range is disjoint: [wi*20000, wi*20000+19999].
     for (int w = 0; w < writerCount; w++) {
@@ -1522,10 +1536,8 @@ public class IndexesSnapshotVisibilityFilterTest {
           .start();
     }
 
-    latch.await();
-    if (error.get() != null) {
-      throw error.get();
-    }
+    awaitStressWorkers("concurrent_addSnapshotPair_noCrossKeyLeak", latch, error, deadline,
+        ConcurrencyDiagnostics::dumpThreads);
   }
 
   // ========================================================================
@@ -1549,7 +1561,9 @@ public class IndexesSnapshotVisibilityFilterTest {
    *       is empty.</li>
    * </ol>
    */
+  // Run this stress test without competing test classes in the same process.
   @Test(timeout = 30_000)
+  @Category(SequentialTest.class)
   public void concurrent_clear_vs_addSnapshotPair_counterNeverNegative() throws Throwable {
     int writerCount = 4;
     // Bounded iteration count per writer. Total entries: writerCount * iterationsPerWriter * 2.
@@ -1569,6 +1583,7 @@ public class IndexesSnapshotVisibilityFilterTest {
     // phase. Asserted > 0 after the test to verify the race was exercised.
     var clearCount = new AtomicInteger(0);
 
+    long deadline = deadlineFromNow(STRESS_WAIT_MILLIS);
     // Writers: each performs a fixed number of addSnapshotPair calls.
     for (int w = 0; w < writerCount; w++) {
       final int wi = w;
@@ -1636,10 +1651,8 @@ public class IndexesSnapshotVisibilityFilterTest {
         "clearer")
         .start();
 
-    latch.await();
-    if (error.get() != null) {
-      throw error.get();
-    }
+    awaitStressWorkers("concurrent_clear_vs_addSnapshotPair_counterNeverNegative", latch, error,
+        deadline, ConcurrencyDiagnostics::dumpThreads);
 
     // Verify the race was actually exercised: the clearer must have run at
     // least one clear() while writers were active.
@@ -1679,7 +1692,9 @@ public class IndexesSnapshotVisibilityFilterTest {
    * which tests cross-key isolation. This test probes the same keys writers
    * are updating to verify same-key correctness during partial state.
    */
+  // Run this stress test without competing test classes in the same process.
   @Test(timeout = 30_000)
+  @Category(SequentialTest.class)
   public void concurrent_addSnapshotPair_sameKey_partialWriteVisibility() throws Throwable {
     int writerCount = 4;
     int readerCount = 4;
@@ -1698,6 +1713,7 @@ public class IndexesSnapshotVisibilityFilterTest {
       keyNames[i] = "K" + i;
     }
 
+    long deadline = deadlineFromNow(STRESS_WAIT_MILLIS);
     // Writers: continuously addSnapshotPair for their own key with increasing
     // versions. Each writer's version range: [wi*20000, wi*20000+19999].
     for (int w = 0; w < writerCount; w++) {
@@ -1770,10 +1786,102 @@ public class IndexesSnapshotVisibilityFilterTest {
           .start();
     }
 
-    latch.await();
-    if (error.get() != null) {
-      throw error.get();
+    awaitStressWorkers("concurrent_addSnapshotPair_sameKey_partialWriteVisibility", latch, error,
+        deadline, ConcurrencyDiagnostics::dumpThreads);
+  }
+
+  private static void awaitStressWorkers(String method, CountDownLatch latch,
+      AtomicReference<Throwable> error, long deadline, Consumer<String> dumpThreads)
+      throws Throwable {
+    if (!latch.await(remainingMillis(deadline), TimeUnit.MILLISECONDS)) {
+      long unfinished = latch.getCount();
+      dumpThreads.accept("IndexesSnapshotVisibilityFilterTest." + method + ": worker wait expired");
+      var timeout = new AssertionError(method + ": worker wait expired with " + unfinished
+          + " unfinished workers. See deadlock-report.txt.");
+      // Signal the worker loops to stop only after the dump. Preserve any first worker error.
+      var workerError = error.compareAndExchange(null, timeout);
+      if (workerError != null) {
+        timeout.initCause(workerError);
+      }
+      throw timeout;
     }
+    var workerError = error.get();
+    if (workerError != null) {
+      throw workerError;
+    }
+  }
+
+  @Test(timeout = 5_000)
+  public void stressWorkerWaitExpiryDumpsBeforeSignalingStopAndFails() {
+    var error = new AtomicReference<Throwable>();
+    var dumpLabel = new AtomicReference<String>();
+    var failure = assertThrows(AssertionError.class,
+        () -> awaitStressWorkers("exampleStressTest", new CountDownLatch(2), error,
+            deadlineFromNow(1), label -> {
+              assertNull(error.get());
+              dumpLabel.set(label);
+            }));
+
+    assertEquals("IndexesSnapshotVisibilityFilterTest.exampleStressTest: worker wait expired",
+        dumpLabel.get());
+    assertEquals("exampleStressTest: worker wait expired with 2 unfinished workers."
+        + " See deadlock-report.txt.", failure.getMessage());
+    assertSame(failure, error.get());
+  }
+
+  @Test(timeout = 5_000)
+  public void stressWorkerWaitPreservesRecordedErrorOnCompletionAndExpiry() {
+    var workerError = new IllegalStateException("Worker failure");
+    var error = new AtomicReference<Throwable>(workerError);
+    var completed = assertThrows(IllegalStateException.class,
+        () -> awaitStressWorkers("exampleStressTest", new CountDownLatch(0), error,
+            deadlineFromNow(1), label -> {
+              throw new AssertionError("Completed workers do not need a dump");
+            }));
+    assertSame(workerError, completed);
+
+    var dumpLabel = new AtomicReference<String>();
+    var expired = assertThrows(AssertionError.class,
+        () -> awaitStressWorkers("exampleStressTest", new CountDownLatch(1), error,
+            deadlineFromNow(1), label -> {
+              assertSame(workerError, error.get());
+              dumpLabel.set(label);
+            }));
+    assertEquals("IndexesSnapshotVisibilityFilterTest.exampleStressTest: worker wait expired",
+        dumpLabel.get());
+    assertSame(workerError, expired.getCause());
+    assertSame(workerError, error.get());
+  }
+
+  @Test(timeout = 5_000)
+  public void stressWorkerWaitPreservesErrorRecordedDuringDump() {
+    var workerError = new IllegalStateException("Worker failure during dump");
+    var error = new AtomicReference<Throwable>();
+    var expired = assertThrows(AssertionError.class,
+        () -> awaitStressWorkers("exampleStressTest", new CountDownLatch(1), error,
+            deadlineFromNow(1), label -> error.set(workerError)));
+
+    assertSame(workerError, expired.getCause());
+    assertSame(workerError, error.get());
+  }
+
+  @Test(timeout = 5_000)
+  public void stressWorkerWaitReturnsWithoutDumpWhenTimedAwaitCompletesLatch() throws Throwable {
+    var latch = new CountDownLatch(1) {
+      @Override
+      public boolean await(long timeout, TimeUnit unit) throws InterruptedException {
+        // Complete the latch only when the helper calls the timed await.
+        countDown();
+        return super.await(timeout, unit);
+      }
+    };
+    var error = new AtomicReference<Throwable>();
+    awaitStressWorkers("exampleStressTest", latch, error, deadlineFromNow(25_000), label -> {
+      throw new AssertionError("Completed workers do not need a dump");
+    });
+
+    assertEquals(0, latch.getCount());
+    assertNull(error.get());
   }
 
   // ========================================================================

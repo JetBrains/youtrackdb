@@ -32,6 +32,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.security.SecurityUserImpl
 import com.jetbrains.youtrackdb.internal.core.metadata.sequence.DBSequence;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import com.jetbrains.youtrackdb.internal.core.schedule.ScheduledEvent;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -78,8 +79,8 @@ public class SchemaImmutableClass implements SchemaClassInternal {
   private final ImmutableSchema schema;
   // do not do it volatile it is already SAFE TO USE IT in MT mode.
   private final List<SchemaImmutableClass> superClasses;
-  // do not do it volatile it is already SAFE TO USE IT in MT mode.
-  private Collection<SchemaImmutableClass> subclasses;
+  private volatile List<SchemaImmutableClass> subclasses;
+  private volatile List<SchemaClass> allSubclasses;
   private boolean isVertexType;
   private boolean isEdgeType;
   private boolean function;
@@ -340,21 +341,42 @@ public class SchemaImmutableClass implements SchemaClassInternal {
 
   @Override
   public Collection<SchemaClass> getSubclasses() {
-    initBaseClasses();
-    return new ArrayList<>(subclasses);
+    return new ArrayList<>(directSubclasses());
   }
 
+  /** Returns the read-only list of distinct descendants in this snapshot. */
   @Override
   public Collection<SchemaClass> getAllSubclasses() {
-    initBaseClasses();
+    var result = allSubclasses;
+    if (result == null) {
+      synchronized (this) {
+        result = allSubclasses;
+        if (result == null) {
+          result = collectAllSubclasses();
+          allSubclasses = result;
+        }
+      }
+    }
+    return result;
+  }
 
-    final Set<SchemaClass> set = new HashSet<>(getSubclasses());
-
-    for (var c : subclasses) {
-      set.addAll(c.getAllSubclasses());
+  private List<SchemaClass> collectAllSubclasses() {
+    var children = directSubclasses();
+    if (children.isEmpty()) {
+      return List.of();
     }
 
-    return set;
+    // Walk direct links only. A query on this class does not fill descendant closure caches.
+    var pending = new ArrayDeque<>(children);
+    var visited = new HashSet<SchemaClass>(children);
+    while (!pending.isEmpty()) {
+      for (var child : pending.removeFirst().directSubclasses()) {
+        if (visited.add(child)) {
+          pending.addLast(child);
+        }
+      }
+    }
+    return List.copyOf(visited);
   }
 
   @Override
@@ -747,16 +769,19 @@ public class SchemaImmutableClass implements SchemaClassInternal {
     }
   }
 
-  private void initBaseClasses() {
-    if (subclasses == null) {
-      final List<SchemaImmutableClass> result = new ArrayList<>(
-          baseClassesNames.size());
+  private List<SchemaImmutableClass> directSubclasses() {
+    var result = subclasses;
+    if (result == null) {
+      var children = new ArrayList<SchemaImmutableClass>(baseClassesNames.size());
       for (var clsName : baseClassesNames) {
-        result.add((SchemaImmutableClass) schema.getClass(clsName));
+        children.add((SchemaImmutableClass) schema.getClass(clsName));
       }
 
+      // Racing readers can build equivalent lists without taking another class's monitor.
+      result = List.copyOf(children);
       subclasses = result;
     }
+    return result;
   }
 
   @Override

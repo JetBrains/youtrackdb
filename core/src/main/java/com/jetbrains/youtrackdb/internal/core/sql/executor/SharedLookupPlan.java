@@ -223,6 +223,12 @@ final class SharedLookupPlan extends SelectExecutionPlan {
   }
 
   @Override
+  public boolean hasTopLevelIndexFetch() {
+    // Inspect the shared chain directly. Diagnostic step inspection copies it.
+    return template.hasTopLevelIndexFetch();
+  }
+
+  @Override
   public @Nonnull List<ExecutionStep> getSteps() {
     return copy(ctx).getSteps();
   }

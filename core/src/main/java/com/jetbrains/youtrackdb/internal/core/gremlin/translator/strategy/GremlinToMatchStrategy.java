@@ -12,9 +12,15 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStr
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphCountStrategy;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphMatchStepStrategy;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphStepStrategy;
+import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBOrderCollationStrategy;
+import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBOrderNullsStrategy;
+import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBStandardOrderSemanticsStrategy;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ViewIdentity;
 import com.jetbrains.youtrackdb.internal.core.sql.ResolvedOrderByNullsPlacement;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.NativeStartEvidence;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndMatchRequest;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndPlanningException;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.MatchExecutionPlanner;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.MatchPlanInputs;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.PlainPlanDecision;
@@ -30,9 +36,11 @@ import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.step.branch.UnionStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversalStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.decoration.OptionsStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.strategy.verification.LambdaRestrictionStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -164,7 +172,8 @@ import org.slf4j.LoggerFactory;
  * a hit skips the walker entirely (splice from the stored template, or return immediately on a
  * cached decline). An extraction that cannot prove completeness never reads or writes that map.
  * Successful literal RID plans bypass both caches. Approved root walks bind a runtime RID start
- * and may use both caches. Declined RID walks may still cache their structural decline.
+ * and may use both caches. An approved link filter binds its target and may also use both caches.
+ * Declined RID walks may still cache their structural decline.
  * RID-free union siblings retain independent physical reuse. Schema transactions bypass both maps.
  * Generated type guards can be shared because the keys distinguish literal comparability blocks.
  * Per-walk predicate values bind as positional parameters and are installed on the boundary step
@@ -234,9 +243,10 @@ public final class GremlinToMatchStrategy
         Traversal.Admin<?, ?> traversal, @Nullable Boolean missing,
         ResolvedOrderByNullsPlacement nulls, @Nullable Boolean polymorphic,
         TranslationEnvironment environment,
-        @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart) {
+        @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart,
+        @Nullable GremlinShapeEncoder.LinkTarget linkTarget) {
       return GremlinStepWalker.production().walk(traversal, GremlinStepWalker.NO_CHILD_SCOPE,
-          missing, nulls, polymorphic, true, runtimeStart, environment);
+          missing, nulls, polymorphic, true, runtimeStart, environment, linkTarget);
     }
 
     @Nullable @Override
@@ -380,6 +390,13 @@ public final class GremlinToMatchStrategy
   // Package-private seam observes extraction through the whole strategy application.
   java.util.function.Consumer<GremlinShapeExtractor.Extraction> extractionObserver;
 
+  // Test-only seam to change the schema view after a valid list template lookup.
+  volatile Runnable afterListTranslationLookup;
+
+  // Install these probes on isolated test strategies only.
+  Runnable beforeRootUnionWalk;
+  java.util.function.Consumer<GremlinTranslationTemplate.RootRidUnion> afterRootUnionCopy;
+
   /** Production components with translation-map routing selected by an isolated test source. */
   static GremlinToMatchStrategy withTranslationCache(boolean enabled) {
     return new GremlinToMatchStrategy(PRODUCTION_TRANSLATOR, PRODUCTION_PLAN_BUILDER, enabled);
@@ -402,6 +419,11 @@ public final class GremlinToMatchStrategy
         LOGGER
             .debug("Gremlin runtime RID start refused. Retrying once with literal uncached input.");
         retryLiteral(traversal);
+      }
+    } catch (FixedEndPlanningException refusal) {
+      var session = YTDBStrategyUtil.resolveYtdbSession(traversal);
+      if (session != null) {
+        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
       }
     } catch (ReservedAliasException | ContradictoryOrderSemanticsException e) {
       // Deliberate input rejections must reach the caller instead of becoming native declines.
@@ -433,6 +455,11 @@ public final class GremlinToMatchStrategy
     // decline — re-applies must stay outside attempts. Fresh edge / non-vertex starts are product
     // gaps and count as declines; kill-switch / missing session already returned above.
     if (!hasVertexGraphStart(traversal)) {
+      if (traversal.getStartStep() instanceof UnionStep<?, ?> union
+          && applyRootRidUnion(traversal, union, session)) {
+        GremlinTranslationMetrics.of(session).recordSuccess();
+        return;
+      }
       if (containsBoundaryStep(traversal)) {
         return;
       }
@@ -462,6 +489,7 @@ public final class GremlinToMatchStrategy
       GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
       return;
     }
+    boolean possibleChildrenExclusion = false;
     for (Step<?, ?> step : traversal.getSteps()) {
       if (!RootStepAdmission.admits(step)) {
         // Validate explicit instructions without resolving execution settings or inspecting values.
@@ -471,22 +499,38 @@ public final class GremlinToMatchStrategy
         YTDBStrategyUtil.explicitNullPlacements(options);
         YTDBStrategyUtil.explicitPolymorphic(options);
         GremlinStepWalker.rejectReservedPrefixLabels(traversal.getSteps());
-        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
-        return;
+        possibleChildrenExclusion = ChildrenExclusion.couldMatch(traversal);
+        if (!possibleChildrenExclusion) {
+          GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+          return;
+        }
+        break;
       }
     }
     // Capture before any setting or metadata read can shape this call's keys or plans.
     var cache = GremlinPlanCache.instance(session);
-    cache.prepare(session);
+    if (!possibleChildrenExclusion) {
+      cache.prepare(session);
+    }
     var generation = cache.getInvalidationCounter();
     var runtimeStartEnabled = cache.isRuntimeRidStartEnabled();
     // ID-free buffered starts need no eligibility scan unless emission declines (for hasId).
-    var evaluateRuntimeStart = !populateTranslationCache || !cache.isEnabled()
-        || session.getTxSchemaState() != null
-        || ((GraphStep<?, ?>) traversal.getStartStep()).getIds().length > 0;
+    var evaluateRuntimeStart = !possibleChildrenExclusion && (!populateTranslationCache
+        || !cache.isEnabled() || session.getTxSchemaState() != null
+        || ((GraphStep<?, ?>) traversal.getStartStep()).getIds().length > 0);
     var runtimeStart = runtimeStartEnabled && evaluateRuntimeStart
         ? RuntimeRidStartEligibility.evaluate(traversal, true) : null;
     var eligible = session.getTxSchemaState() == null && cache.isEnabled();
+    var cacheScope = new CacheScope(generation, eligible, session);
+    // A children exclusion cannot be a RID list shape. Its recognizer checks for null IDs.
+    if (!possibleChildrenExclusion) {
+      int idCount = ((GraphStep<?, ?>) traversal.getStartStep()).getIds().length;
+      if (runtimeStartEnabled && eligible && idCount >= 2 && idCount <= 128) {
+        runtimeStart = RuntimeRidStartEligibility.evaluateList(
+            traversal, () -> session.getMetadata().getImmutableSchemaSnapshot());
+      }
+    }
+    boolean listStart = runtimeStart != null && runtimeStart.list() != null;
     // Resolve all order settings once for this compilation. The shape key below and the walk
     // further down both read these values. Two independent reads could straddle a runtime flip
     // and file a plan built under one setting under the other setting's key, in a cache that is
@@ -495,18 +539,37 @@ public final class GremlinToMatchStrategy
     var settings = YTDBStrategyUtil.translationSettings(
         environment.references().options, environment.references().standard, session);
     if (settings == null) {
+      if (possibleChildrenExclusion) {
+        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+      }
       return;
     }
     var orderIncludesMissingKey = settings.orderIncludesMissingKey();
     var orderByNullsPlacements = settings.nullPlacements();
     var polymorphic = settings.polymorphic();
+    var exclusion = possibleChildrenExclusion
+        ? ChildrenExclusion.recognize(traversal, environment, settings) : null;
+    if (possibleChildrenExclusion) {
+      if (exclusion == null) {
+        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+        return;
+      }
+      // A declined motif must not invalidate either cache. Keep the captured generation
+      // if preparation advances it, so a plan cannot be published under newer settings.
+      cache.prepare(session);
+    }
     var lease = populateTranslationCache && eligible ? GremlinShapeBuffer.acquire() : null;
+    var admitLinkTarget = eligible && translator == PRODUCTION_TRANSLATOR;
     try {
       GremlinShapeExtractor.Extraction extraction = null;
       GremlinShapeEncoder emitted = null;
-      if (lease == null) {
-        extraction = GremlinStepWalker.extractShape(traversal, session, orderIncludesMissingKey,
-            orderByNullsPlacements, polymorphic, environment, runtimeStart);
+      if (exclusion != null) {
+        emitted = lease == null ? new GremlinShapeEncoder(session.getSchema())
+            : new GremlinShapeEncoder(session.getSchema(), lease, null);
+        emitted.appendChildrenExclusion(exclusion, orderIncludesMissingKey);
+      } else if (lease == null) {
+        extraction = extractShape(traversal, session, orderIncludesMissingKey,
+            orderByNullsPlacements, polymorphic, environment, runtimeStart, admitLinkTarget);
       } else {
         try {
           GremlinShapeBuffer.count(counters -> counters.emissions++);
@@ -519,8 +582,8 @@ public final class GremlinToMatchStrategy
           if (runtimeStartEnabled && !evaluateRuntimeStart) {
             runtimeStart = RuntimeRidStartEligibility.evaluate(traversal, true);
           }
-          extraction = GremlinStepWalker.extractShape(traversal, session, orderIncludesMissingKey,
-              orderByNullsPlacements, polymorphic, environment, runtimeStart);
+          extraction = extractShape(traversal, session, orderIncludesMissingKey,
+              orderByNullsPlacements, polymorphic, environment, runtimeStart, admitLinkTarget);
         }
       }
       var metrics = GremlinTranslationMetrics.of(session);
@@ -528,59 +591,131 @@ public final class GremlinToMatchStrategy
         extraction = extraction == null ? emitted.extraction() : extraction;
         extractionObserver.accept(extraction);
       }
+      FixedEndMatchRequest request =
+          emitted == null ? extraction.fixedEndRequest() : emitted.fixedEndRequest;
       if (populateTranslationCache && eligible
           && (emitted == null ? extraction.complete() : emitted.complete())) {
         var lookupKey = emitted == null ? extraction.lookupKey() : emitted.lookupKey();
-        var cached = cache.getTranslationInternal(lookupKey, session, generation);
+        var cached = cache.getTranslationInternal(lookupKey, session, cacheScope);
+        if (cached instanceof GremlinTranslationTemplate.Translate translate) {
+          if (!java.util.Objects.equals(request, translate.fixedEndRequest())) {
+            cached = null;
+          } else if (request != null) {
+            extraction = extraction == null ? emitted.extraction() : extraction;
+            if (!matchingFixedEndLayout(extraction, translate.runtimeRidSlot(),
+                translate.bindingCount(), translate.hasContributions())) {
+              cached = null;
+            }
+          }
+        }
         if (cached != null && lookupKey instanceof GremlinShapeBuffer) {
           GremlinShapeBuffer.count(counters -> counters.hits++);
         }
-        if (cache.getGeneration() != generation) {
+        if (!cache.canUse(session, cacheScope)) {
           cached = null;
         }
-        if (cached instanceof GremlinTranslationTemplate.Decline) {
+        if (request == null && !listStart
+            && cached instanceof GremlinTranslationTemplate.Decline) {
+
           metrics.recordDeclineTraversal(traversal);
           return;
         }
         if (cached instanceof GremlinTranslationTemplate.Translate translate) {
           // Complete structural identity needs no MATCH bindings for a resident native decision.
-          if (translate.decision().plain() && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())
-              && cache.getGeneration() == generation) {
+          if (!listStart && translate.decision().plain()
+              && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())
+              && cache.canUse(session, cacheScope)) {
             metrics.recordRuleNative();
             return;
           }
-          extraction = extraction == null ? emitted.extraction() : extraction;
-          var boundShaping = extraction.runtimeRidSlot() == translate.runtimeRidSlot()
-              && extraction.bindings().size() == translate.bindingCount()
-              && matchingLayout(extraction.hasContributions(), translate.hasContributions())
-              && extraction.propertyMapBulkingCapacity()
-                  == translate.shaping().propertyMapBulkingCapacity()
-                      ? OrderedFilterBinding.fromExtraction(translate.shaping(), extraction) : null;
-          if (boundShaping != null && cache.getGeneration() == generation) {
-            spliceFromTranslationCache(traversal, translate, extraction.bindings(), boundShaping);
-            metrics.recordSuccess();
-            return;
+          if (listStart) {
+            var hook = afterListTranslationLookup;
+            if (hook != null) {
+              hook.run();
+            }
           }
-          // Invalidation can race binding harvest. Stale generations are ordinary misses.
-          if (boundShaping == null) {
-            reportAgreementFailure("Translation cache binding agreement failed", session);
+          extraction = extraction == null ? emitted.extraction() : extraction;
+          int runtimeSlot = extraction.runtimeRidSlot(); // Triggers deferred binding harvest.
+          // A stale list scope after harvest is a miss, even if the bindings disagree.
+          if (!listStart || cache.canUse(session, cacheScope)) {
+            var boundShaping = runtimeSlot == translate.runtimeRidSlot()
+                && (!listStart || matchingListHit(runtimeStart, extraction, translate, runtimeSlot))
+                && extraction.bindings().size() == translate.bindingCount()
+                && matchingLayout(extraction.hasContributions(), translate.hasContributions())
+                && extraction.propertyMapBulkingCapacity()
+                    == translate.shaping().propertyMapBulkingCapacity()
+                        ? OrderedFilterBinding.fromExtraction(translate.shaping(), extraction)
+                        : null;
+            // Check again after rebuilding shaping, before reporting or installing a boundary.
+            if ((listStart || boundShaping != null) && cache.canUse(session, cacheScope)) {
+              if (boundShaping != null) {
+                spliceFromTranslationCache(traversal, translate, extraction.bindings(),
+                    boundShaping);
+                metrics.recordSuccess();
+              } else {
+                reportAgreementFailure("Translation cache binding agreement failed", session);
+                retryLiteral(traversal);
+              }
+              return;
+            }
+            if (!listStart && boundShaping == null) {
+              reportAgreementFailure("Translation cache binding agreement failed", session);
+            }
           }
         }
       }
       extraction = extraction == null ? emitted.extraction() : extraction;
-      var translation =
-          translator.translate(traversal, orderIncludesMissingKey, orderByNullsPlacements,
-              polymorphic, environment, runtimeStart);
+      var translation = exclusion != null
+          ? GremlinToMatchTranslator.TranslationResult.fixedEnd(
+              exclusion.request(), exclusion.parent())
+          : translator.translate(traversal, orderIncludesMissingKey, orderByNullsPlacements,
+              polymorphic, environment, runtimeStart, extraction.encoder().linkTarget());
       if (translation == null) {
-        if (populateTranslationCache && eligible && extraction.complete()) {
+        if (request == null && !listStart && populateTranslationCache && eligible
+            && extraction.complete()) {
+
           GremlinPlanCache.putTranslation(
-              extraction.key(), new GremlinTranslationTemplate.Decline(), session, generation);
+              extraction.key(), new GremlinTranslationTemplate.Decline(), session, cacheScope);
         }
         metrics.recordDeclineTraversal(traversal);
         return;
       }
-      var cacheScope = new CacheScope(generation, eligible);
-      if (applyTranslation(traversal, session, translation, cacheScope, extraction, polymorphic)) {
+      if ((request != null || translation.fixedEndRequest() != null)
+          && (!java.util.Objects.equals(request, translation.fixedEndRequest())
+              || !matchingFixedEndLayout(extraction, request.slot(),
+                  translation.inputParameters().size(), translation.hasContributions()))) {
+        metrics.recordDeclineTraversal(traversal);
+        return;
+      }
+      GremlinPlanCache.Entry<InternalExecutionPlan> listPlan = null;
+      if (listStart) {
+        if (!cache.canUse(session, cacheScope)) {
+          retryLiteral(traversal);
+          return;
+        }
+        if (!matchingListStart(runtimeStart, extraction, translation)) {
+          reportAgreementFailure("Cold RID list binding agreement failed", session);
+          retryLiteral(traversal);
+          return;
+        }
+        listPlan = planBuilder.buildPlanEntry(session, translation, cacheScope);
+        // Keep cleanup responsibility until the view check permits handing off to applyTranslation.
+        boolean current = false;
+        try {
+          current = cache.canUse(session, cacheScope);
+        } finally {
+          if (!current && !listPlan.sharedPlanTemplate) {
+            listPlan.value.close();
+          }
+        }
+        if (!current) {
+          retryLiteral(traversal);
+          return;
+        }
+      }
+      if (applyTranslation(traversal, session, translation, cacheScope, extraction, polymorphic,
+          listPlan)) {
+
         metrics.recordSuccess();
       } else {
         metrics.recordRuleNative();
@@ -591,6 +726,172 @@ public final class GremlinToMatchStrategy
       }
     }
 
+  }
+
+  private boolean applyRootRidUnion(Traversal.Admin<?, ?> traversal,
+      UnionStep<?, ?> union,
+      DatabaseSessionEmbedded session) {
+    var shape = RootRidUnionRecogniser.recognise(traversal, union);
+    if (shape == null || RepeatDeclineStrategy.isVetoed(traversal)) {
+      return false;
+    }
+    var strategies = traversal.getStrategies();
+    // Leave the original order step in place for lambda verification.
+    // The plans copy native label, missing key, null placement, and collation rules.
+    if (strategies.getStrategy(LambdaRestrictionStrategy.class).isPresent()
+        || strategies.getStrategy(YTDBGraphStepStrategy.class).isEmpty()
+        || strategies.getStrategy(YTDBStandardOrderSemanticsStrategy.class).isEmpty()
+        || strategies.getStrategy(YTDBOrderNullsStrategy.class).isEmpty()
+        || strategies.getStrategy(YTDBOrderCollationStrategy.class).isEmpty()) {
+      return false;
+    }
+    var environment = TranslationEnvironment.resolve(traversal, session);
+    var refs = environment.references();
+    if (refs.requirements != null || refs.sack != null || !traversal.getSideEffects().isEmpty()) {
+      return false;
+    }
+    var cache = GremlinPlanCache.instance(session);
+    cache.prepare(session);
+    if (!cache.isRuntimeRidStartEnabled() || session.getTxSchemaState() != null) {
+      return false;
+    }
+    var scope = new CacheScope(cache.getInvalidationCounter(), true, session);
+    var settings = YTDBStrategyUtil.translationSettings(refs.options, refs.standard, session);
+    if (settings == null) {
+      return false;
+    }
+    var operands = shape.checkOperands(environment, settings);
+    if (operands == null || !cache.canUse(session, scope)) {
+      return false;
+    }
+    var key = populateTranslationCache && cache.isEnabled() ? shape.key(environment, settings)
+        : null;
+    var cached = key == null ? null : cache.getTranslationInternal(key, session, scope);
+    var pair = cached instanceof GremlinTranslationTemplate.RootRidUnion unionTemplate
+        ? unionTemplate : null;
+    List<InternalExecutionPlan> plans = null;
+    try {
+      if (pair != null) {
+        plans = new ArrayList<>(2);
+        plans.add(copySharedChild(session, pair.left(), Map.of(0, operands.left())));
+        plans.add(copySharedChild(session, pair.right(), Map.of(0, operands.right())));
+        if (afterRootUnionCopy != null) {
+          afterRootUnionCopy.accept(pair);
+        }
+      } else {
+        if (beforeRootUnionWalk != null) {
+          beforeRootUnionWalk.run();
+        }
+        var translation = shape.translate(traversal, environment, settings, operands);
+        if (translation == null || !cache.canUse(session, scope)) {
+          return false;
+        }
+        List<GremlinPlanCache.Entry<InternalExecutionPlan>> entries =
+            key == null ? null : new ArrayList<>(2);
+        plans = buildChildPlans(session, translation, scope, entries == null ? planBuilder
+            : (db, child, captured) -> {
+              var entry = planBuilder.buildPlanEntry(db, child, captured);
+              entries.add(entry);
+              return entry;
+            });
+        if (entries != null) {
+          var left = entries.getFirst();
+          var right = entries.getLast();
+          if (!isShareable(left, scope) || !isShareable(right, scope)) {
+            var rejected = plans;
+            plans = null;
+            releaseRootUnion(rejected);
+            return false;
+          }
+          if (cache.canUse(session, scope)) {
+            GremlinPlanCache.putTranslation(key,
+                new GremlinTranslationTemplate.RootRidUnion(left.value, right.value),
+                session, scope);
+          }
+        }
+      }
+      if (!cache.canUse(session, scope)) {
+        if (pair != null) {
+          cache.discardRootUnion(key, pair);
+        }
+        var rejected = plans;
+        plans = null;
+        releaseRootUnion(rejected);
+        return false;
+      }
+      RootRidUnionRecogniser.splice(traversal, plans);
+      return true;
+    } catch (RuntimeRidStartPlanningException refusal) {
+      // The union stays native as a whole when either branch cannot use a bound start.
+      if (plans != null) {
+        closePlans(plans, refusal);
+      }
+      if (refusal.getSuppressed().length != 0) {
+        throw new IllegalStateException("Could not release plans after a bound start refusal",
+            refusal);
+      }
+      return false;
+    } catch (RuntimeException | Error failure) {
+      if (plans != null) {
+        closePlans(plans, failure);
+      }
+      throw failure;
+    }
+  }
+
+  private static boolean isShareable(GremlinPlanCache.Entry<InternalExecutionPlan> entry,
+      CacheScope scope) {
+    return entry.sharedPlanTemplate && entry.generation == scope.generation
+        && entry.view == scope.view;
+  }
+
+  private static void releaseRootUnion(List<InternalExecutionPlan> plans) {
+    var failure = new IllegalStateException("Could not release unused union plans");
+    closePlans(plans, failure);
+    if (failure.getSuppressed().length != 0) {
+      throw failure;
+    }
+  }
+
+  private static GremlinShapeExtractor.Extraction extractShape(Traversal.Admin<?, ?> traversal,
+      DatabaseSessionEmbedded session, @Nullable Boolean missing,
+      ResolvedOrderByNullsPlacement nulls, @Nullable Boolean polymorphic,
+      TranslationEnvironment environment, @Nullable RuntimeRidStartEligibility.EligibleStart start,
+      boolean eligible) {
+    var encoder = new GremlinShapeEncoder(session.getSchema(), null, start);
+    encoder.admitLinkTarget = eligible;
+    return GremlinShapeExtractor.extract(GremlinStepWalker.PRODUCTION_RECOGNISERS,
+        GremlinStepWalker.TRANSPARENT_STEPS, traversal, missing, nulls, polymorphic, environment,
+        encoder);
+  }
+
+  private static boolean matchingListStart(RuntimeRidStartEligibility.EligibleStart admitted,
+      GremlinShapeExtractor.Extraction extraction,
+      GremlinToMatchTranslator.TranslationResult translation) {
+    if (translation.isMultiPlan() || extraction.runtimeListOwner() != admitted.startStep()) {
+      return false;
+    }
+    var alias = StartStepRecogniser.BOUNDARY_ALIAS;
+    var starts = requireInputs(translation).runtimeRidStarts();
+    var list = admitted.list();
+    // Both routes must nominate the one binding built from the entire written sequence.
+    // Equality of coordinates cannot prove that the slot belongs to this start.
+    int slot = extraction.runtimeRidSlot();
+    return slot >= 0 && starts.size() == 1
+        && RuntimeRidStart.forList(alias, admitted.listClass(), slot, list.size())
+            .equals(starts.get(alias))
+        && extraction.bindings().get(slot) == list
+        && translation.inputParameters().get(slot) == list;
+  }
+
+  private static boolean matchingListHit(RuntimeRidStartEligibility.EligibleStart admitted,
+      GremlinShapeExtractor.Extraction extraction, GremlinTranslationTemplate.Translate template,
+      int slot) {
+    var list = admitted.list();
+    return slot >= 0 && extraction.runtimeListOwner() == admitted.startStep()
+        && RuntimeRidStart.forList(StartStepRecogniser.BOUNDARY_ALIAS, admitted.listClass(),
+            slot, list.size()).equals(template.runtimeRidList())
+        && extraction.bindings().get(slot) == list;
   }
 
   /** The complete contribution boundary, gate, fold mode and every slot role must agree. */
@@ -608,6 +909,14 @@ public final class GremlinToMatchStrategy
             == extraction.runtimeRidSlot();
   }
 
+  private static boolean matchingFixedEndLayout(GremlinShapeExtractor.Extraction extraction,
+      int slot, int bindingCount, List<HasBindingContext.Contribution> contributions) {
+    return extraction.runtimeRidSlot() == slot && extraction.bindings().size() == bindingCount
+        && extraction.bindings().containsKey(slot)
+        && matchingLayout(extraction.hasContributions(), contributions)
+        && extraction.propertyMapBulkingCapacity() == 0;
+  }
+
   /** Fresh literal walk, with no lookup, publication, extraction or generation capture. */
   private void retryLiteral(Traversal.Admin<?, ?> traversal) {
     var session = resolveSessionIfEnabled(traversal);
@@ -618,12 +927,12 @@ public final class GremlinToMatchStrategy
         YTDBStrategyUtil.orderIncludesMissingKey(traversal),
         YTDBStrategyUtil.orderByNullsPlacements(traversal),
         YTDBStrategyUtil.isPolymorphic(traversal), (RuntimeRidStartEligibility.EligibleStart) null);
-    if (translation == null) {
+    if (translation == null || translation.fixedEndRequest() != null) {
       GremlinTranslationMetrics.of(session).recordDecline(stepShape(traversal));
       return;
     }
     var plan =
-        buildPlanUncached(session, requireInputs(translation), translation.inputParameters());
+        buildPlanUncached(session, translation);
     replaceAllStepsWithBoundary(traversal, plan, translation, false);
     GremlinTranslationMetrics.of(session).recordSuccess();
   }
@@ -772,13 +1081,15 @@ public final class GremlinToMatchStrategy
       DatabaseSessionEmbedded session,
       GremlinToMatchTranslator.TranslationResult translation,
       CacheScope cacheScope,
-      GremlinShapeExtractor.Extraction extraction, boolean polymorphic) {
+      GremlinShapeExtractor.Extraction extraction, boolean polymorphic,
+      @Nullable GremlinPlanCache.Entry<InternalExecutionPlan> listPlan) {
     if (translation.isMultiPlan()) {
       var plans = buildChildPlans(session, translation, cacheScope);
       replaceAllStepsWithBoundary(traversal, plans, translation);
       return true;
     }
-    var planned = planBuilder.buildPlanEntry(session, translation, cacheScope);
+    var planned = listPlan == null
+        ? planBuilder.buildPlanEntry(session, translation, cacheScope) : listPlan;
     InternalExecutionPlan plan = planned.value;
     var copyOnOpen = planned.sharedPlanTemplate;
     boolean transferred = false;
@@ -791,12 +1102,14 @@ public final class GremlinToMatchStrategy
       if (!absenceAgrees) {
         reportAgreementFailure("Ordered expand contradicts extraction absence", session);
       }
-      boolean retentionEligible = populateTranslationCache && cacheScope.eligible
-          && planned.generation == cacheScope.generation
+      boolean retentionEligible = populateTranslationCache
+          && cacheScope.eligible
+          && planned.generation == cacheScope.generation && planned.view == cacheScope.view
           && copyOnOpen && extraction.complete() && absenceAgrees;
       boolean bindingsAgree = false;
       if (retentionEligible) {
-        bindingsAgree = matchingRuntimeRidSlot(extraction, requireInputs(translation))
+        bindingsAgree = (translation.fixedEndRequest() != null
+            || matchingRuntimeRidSlot(extraction, requireInputs(translation)))
             && extraction.bindings().size() == translation.inputParameters().size()
             && matchingLayout(extraction.hasContributions(), translation.hasContributions())
             && extraction.propertyMapBulkingCapacity()
@@ -808,9 +1121,9 @@ public final class GremlinToMatchStrategy
       }
       var decision = PlainBoundaryClassifier.classify(plan, translation);
       // The structural pass traverses the whole plan before optional native planning.
-      boolean proofEligible = retentionEligible && bindingsAgree
+      boolean proofEligible = listPlan == null && retentionEligible && bindingsAgree
           && translation.cacheEligible() && polymorphic
-          && GremlinPlanCache.instance(session).getGeneration() == cacheScope.generation;
+          && GremlinPlanCache.instance(session).canUse(session, cacheScope);
       if (proofEligible && !decision.plain()) {
         var candidate = PlainBoundaryClassifier.classify(plan, translation, null, null, true);
         if (candidate.plain()
@@ -853,9 +1166,17 @@ public final class GremlinToMatchStrategy
                 OrderedFilterBinding.unbound(translation.shaping()),
                 translation.inputParameters().size(),
                 translation.hasContributions(),
-                decision, extraction.runtimeRidSlot()),
-            session, cacheScope.generation);
-        if (resident instanceof GremlinTranslationTemplate.Translate winner) {
+                decision, extraction.runtimeRidSlot(), translation.fixedEndRequest(),
+                listPlan == null ? null
+                    : requireInputs(translation).runtimeRidStarts()
+                        .get(StartStepRecogniser.BOUNDARY_ALIAS)),
+            session, cacheScope);
+        // Only the non-list path can use a resident decision to choose native execution.
+        if (listPlan == null && resident instanceof GremlinTranslationTemplate.Translate winner
+            && java.util.Objects.equals(winner.fixedEndRequest(), translation.fixedEndRequest())
+            && (winner.fixedEndRequest() == null || matchingFixedEndLayout(extraction,
+                winner.runtimeRidSlot(), winner.bindingCount(), winner.hasContributions()))) {
+
           decision = winner.decision();
           retainedDecision = true;
         }
@@ -871,7 +1192,8 @@ public final class GremlinToMatchStrategy
         decision = PlainPlanDecision.rejected(Reason.START_ACCESS, null);
       }
       // Publish before choosing native so the next invocation can reuse the same proof and plan.
-      if (decision.plain() && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())) {
+      if (listPlan == null && decision.plain()
+          && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())) {
         return false;
       }
       replaceAllStepsWithBoundary(traversal, plan, bound, copyOnOpen);
@@ -892,14 +1214,31 @@ public final class GremlinToMatchStrategy
     }
   }
 
-  /** Immutable cache permission and generation captured before extraction. */
+  /** Cache permission and metadata stamp captured before extraction. */
   static final class CacheScope {
     final long generation;
     final boolean eligible;
+    @Nullable final ViewIdentity view;
 
-    CacheScope(long generation, boolean eligible) {
+    CacheScope(long generation, boolean eligible, DatabaseSessionEmbedded session) {
       this.generation = generation;
       this.eligible = eligible;
+      this.view = eligible && session.getTxSchemaState() == null ? readView(session) : null;
+    }
+
+    private static ViewIdentity readView(DatabaseSessionEmbedded session) {
+      var metadata = session.getMetadata();
+      var pinned = metadata.getPinnedSchemaSnapshot();
+      return pinned == null ? metadata.getSchema().committedViewIdentity() : pinned.viewIdentity();
+    }
+
+    boolean currentView(DatabaseSessionEmbedded session) {
+      if (view == null || session.getTxSchemaState() != null) {
+        return false;
+      }
+      var pinned = session.getMetadata().getPinnedSchemaSnapshot();
+      return (pinned == null || pinned.viewIdentity() == view)
+          && view == session.getSharedContext().getSchema().currentViewIdentity();
     }
   }
 
@@ -924,23 +1263,26 @@ public final class GremlinToMatchStrategy
     var generation = cacheScope.generation;
     if (!cacheScope.eligible || session.getTxSchemaState() != null
         || !translation.cacheEligible()) {
-      return new GremlinPlanCache.Entry<>(
-          buildPlanUncached(session, requireInputs(translation), translation.inputParameters()),
-          generation);
+      return new GremlinPlanCache.Entry<>(buildPlanUncached(session, translation), generation);
     }
-    var inputs = requireInputs(translation);
-    var fingerprint = GremlinPlanFingerprint.fingerprint(inputs, translation.shaping());
+    var request = translation.fixedEndRequest();
+    var fingerprint = request == null
+        ? GremlinPlanFingerprint.fingerprint(requireInputs(translation), translation.shaping())
+        : request.physicalKey();
     var cache = GremlinPlanCache.instance(session);
-    var cached = cache.planEntry(fingerprint, session, generation);
+    var cached = cache.planEntry(fingerprint, session, cacheScope);
     if (cached != null) {
       return cached;
     }
-    var plan = buildPlanUncached(session, inputs, translation.inputParameters());
+    var plan = buildPlanUncached(session, translation);
     if (cache.getInvalidationCounter() == generation) {
-      cache.putInternal(fingerprint, plan, session, generation);
+      // Fixed-end requests have no MatchPlanInputs or runtime RID list start.
+      var listStart = request == null && requireInputs(translation).runtimeRidStarts().values()
+          .stream().anyMatch(start -> start.listLength() > 0);
+      cache.putInternal(fingerprint, plan, session, cacheScope, listStart);
     }
-    var stored =
-        session.getTxSchemaState() == null ? cache.peekEntry(fingerprint, generation) : null;
+    // A refused publication can still use a valid template another query stored for this key.
+    var stored = cache.peekEntry(fingerprint, session, cacheScope);
     if (stored != null) {
       plan.close();
       return stored;
@@ -948,18 +1290,24 @@ public final class GremlinToMatchStrategy
     return new GremlinPlanCache.Entry<>(plan, generation);
   }
 
+  private List<InternalExecutionPlan> buildChildPlans(DatabaseSessionEmbedded session,
+      GremlinToMatchTranslator.TranslationResult translation, CacheScope scope) {
+    return buildChildPlans(session, translation, scope, planBuilder);
+  }
+
   /**
    * Builds every child {@link InternalExecutionPlan} for a multi-plan translation inside the
-   * concurrent-DDL-guarded path (via {@link #planBuilder}), installs each child's positional
+   * captured schema scope, installs each child's positional
    * parameters onto that child's own context, and closes already-built children if a later child
    * throws. Each child is a single-plan translation: cache-eligible children hit {@link
-   * GremlinPlanCache} under their own fingerprint; RID-bearing children bypass. The multi-plan
-   * carrier itself is never one cache entry.
+   * GremlinPlanCache} under their own fingerprint. A root union also collects provenance for
+   * publishing its pair of detached templates.
    */
-  private List<InternalExecutionPlan> buildChildPlans(
+  private static List<InternalExecutionPlan> buildChildPlans(
       DatabaseSessionEmbedded session,
       GremlinToMatchTranslator.TranslationResult translation,
-      CacheScope cacheScope) {
+      CacheScope cacheScope,
+      MatchPlanBuilder builder) {
     var builtPlans = new ArrayList<InternalExecutionPlan>(translation.childPlans().size());
     try {
       for (var child : translation.childPlans()) {
@@ -978,28 +1326,33 @@ public final class GremlinToMatchStrategy
                 child.parameters(),
                 child.cacheEligible(),
                 translation.shaping());
-        var childEntry = planBuilder.buildPlanEntry(session, childTranslation, cacheScope);
+        var childEntry = builder.buildPlanEntry(session, childTranslation, cacheScope);
         var childPlan = childEntry.value;
         // Multi-plan boundaries own every child. Provenance survives invalidation after return.
         if (childEntry.sharedPlanTemplate) {
-          if (childPlan.getContext() instanceof BasicCommandContext context
-              && context.hasLocalVariableKeys()) {
-            throw new IllegalStateException("Shared MATCH template context contains variable keys");
-          }
-          var isolatedCtx = new BasicCommandContext(session);
-          isolatedCtx.setInputParameters(child.parameters());
-          childPlan = childPlan.copy(isolatedCtx);
+          childPlan = copySharedChild(session, childPlan, child.parameters());
         }
+        builtPlans.add(childPlan);
         if (!child.parameters().isEmpty()) {
           childPlan.getContext().setInputParameters(child.parameters());
         }
-        builtPlans.add(childPlan);
       }
       return List.copyOf(builtPlans);
     } catch (RuntimeException | Error e) {
       closePlans(builtPlans, e);
       throw e;
     }
+  }
+
+  private static InternalExecutionPlan copySharedChild(DatabaseSessionEmbedded session,
+      InternalExecutionPlan template, Map<Object, Object> parameters) {
+    if (template.getContext() instanceof BasicCommandContext context
+        && context.hasLocalVariableKeys()) {
+      throw new IllegalStateException("Shared MATCH template context contains variable keys");
+    }
+    var isolated = new BasicCommandContext(session);
+    isolated.setInputParameters(parameters);
+    return template.copy(isolated);
   }
 
   /**
@@ -1013,19 +1366,27 @@ public final class GremlinToMatchStrategy
    */
   private static InternalExecutionPlan buildPlanUncached(
       DatabaseSessionEmbedded session,
-      MatchPlanInputs inputs,
-      Map<Object, Object> inputParameters) {
+      GremlinToMatchTranslator.TranslationResult translation) {
     var ctx = new BasicCommandContext(session);
+    var observer = GremlinPlanCache.instance(session).beforeUncachedPlanning;
+    var request = translation.fixedEndRequest();
+    if (request != null) {
+      // The only binding is the parent. It belongs to the execution context, not planning.
+      if (observer != null) {
+        observer.accept(null, ctx);
+      }
+      return new MatchExecutionPlanner(request).createExecutionPlan(ctx, false, false);
+    }
+    var inputs = requireInputs(translation);
     // Runtime starts have no planner expression that reads their slot. Keep the storing RID
     // out of the planning context while retaining ordinary parameters needed by cost estimates.
-    var planningParameters = new LinkedHashMap<>(inputParameters);
+    var planningParameters = new LinkedHashMap<>(translation.inputParameters());
     for (var start : inputs.runtimeRidStarts().values()) {
       planningParameters.remove(start.parameterSlot());
     }
     if (!planningParameters.isEmpty()) {
       ctx.setInputParameters(planningParameters);
     }
-    var observer = GremlinPlanCache.instance(session).beforeUncachedPlanning;
     if (observer != null) {
       observer.accept(inputs, ctx);
     }
@@ -1185,6 +1546,16 @@ public final class GremlinToMatchStrategy
       return translate(traversal, orderIncludesMissingKey, nulls, polymorphic);
     }
 
+    @Nullable default GremlinToMatchTranslator.TranslationResult translate(
+        Traversal.Admin<?, ?> traversal, @Nullable Boolean missing,
+        ResolvedOrderByNullsPlacement nulls, @Nullable Boolean polymorphic,
+        TranslationEnvironment environment,
+        @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart,
+        @Nullable GremlinShapeEncoder.LinkTarget linkTarget) {
+      return translate(traversal, missing, nulls, polymorphic, environment, runtimeStart);
+    }
+
+    // Fixture translators can inspect the runtime start without handling link-target admission.
     @Nullable default GremlinToMatchTranslator.TranslationResult translate(
         Traversal.Admin<?, ?> traversal, @Nullable Boolean missing,
         ResolvedOrderByNullsPlacement nulls, @Nullable Boolean polymorphic,

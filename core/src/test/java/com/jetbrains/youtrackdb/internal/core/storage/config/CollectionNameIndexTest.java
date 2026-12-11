@@ -748,9 +748,6 @@ public class CollectionNameIndexTest {
   public void generatorSkipsRuntimeBeforeStoredOwnersAndKeepsLegacyBehavior() throws Exception {
     for (var type : DatabaseType.values()) {
       for (var format : StorageFormat.values()) {
-        if (format != StorageFormat.LAYOUT_29 && format != StorageFormat.LAYOUT_30) {
-          continue;
-        }
         try (var db = database(type, format)) {
           for (var i = 0; i < 4; i++) {
             db.session.addCollection("c_" + (10000 + i));
@@ -776,14 +773,14 @@ public class CollectionNameIndexTest {
             lock.writeLock().lock();
             try {
               counter.setInt(schema, 10000);
-              assertEquals(format == StorageFormat.LAYOUT_30 ? "c_10004" : "c_10003",
+              assertEquals(format != StorageFormat.LAYOUT_29 ? "c_10004" : "c_10003",
                   generate.invoke(schema, db.session));
-              assertEquals(format == StorageFormat.LAYOUT_30 ? 2 : 0,
+              assertEquals(format != StorageFormat.LAYOUT_29 ? 2 : 0,
                   calls(config, "readCollectionByName"));
             } finally {
               lock.writeLock().unlock();
             }
-            if (format == StorageFormat.LAYOUT_30) {
+            if (format != StorageFormat.LAYOUT_29) {
               db.operation(op -> {
                 config.updateCollection(op, entry(30000, "ownpending"));
                 assertTrue(db.storage().isCollectionNameStored("ownpending", op));
@@ -1214,9 +1211,17 @@ public class CollectionNameIndexTest {
 
   private static Field declared(Object target, String name) throws Exception {
     var type = target instanceof AbstractStorage ? AbstractStorage.class : target.getClass();
-    var result = type.getDeclaredField(name);
-    result.setAccessible(true);
-    return result;
+    // Cursor state can be declared on a superclass of the concrete spliterator.
+    while (type != null) {
+      try {
+        var result = type.getDeclaredField(name);
+        result.setAccessible(true);
+        return result;
+      } catch (NoSuchFieldException ignored) {
+        type = type.getSuperclass();
+      }
+    }
+    throw new NoSuchFieldException(name);
   }
 
   private static Object field(Object target, String name) throws Exception {

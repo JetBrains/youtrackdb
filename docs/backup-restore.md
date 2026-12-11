@@ -128,8 +128,9 @@ refers to the server host.
 A backup header of this release also records two semantic values:
 
 - The **database format** identifies the storage features and on-disk storage layout.
-  This build creates storage layout 29 by default and accepts exactly layouts 29 and 30.
-  Only tests select layout 30. Both layouts use a three-level free-space map.
+  This build creates storage layout 29 by default. Ordinary backup admission accepts only
+  layouts 29 and 30. Layouts 30 and 31 are test-only. In this version, layout 31 behaves like
+  layout 30 on disk, but ordinary backup admission does not accept layout 31.
   Export a database with an older layout using the older YouTrackDB version.
   Import the export with the new version. This build cannot restore a physical backup
   with an older layout.

@@ -9,9 +9,10 @@ of YouTrackDB and reimport it using the current one.").
 
 ## Storage layout admission
 
-This build creates storage layout 29 by default and accepts exactly layouts 29 and 30.
-Both layouts use a three-level free-space map. Only tests select layout 30.
-Layout 30 uses identity-owned page-file names.
+This build creates storage layout 29 by default and opens layouts 29, 30 and 31.
+All three layouts use a three-level free-space map. Layouts 30 and 31 are test-only.
+Both use identity-owned page-file names. In this version, layout 31 behaves like layout 30
+on disk. Ordinary backup admission accepts only layouts 29 and 30.
 
 This build refuses to open databases with older layouts.
 Export the database with the older YouTrackDB version.
