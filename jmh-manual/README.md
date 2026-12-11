@@ -1,6 +1,6 @@
 # Manual JMH benchmarks
 
-Run the benchmarks by hand. Normal builds compile them and run the refill smoke test.
+Run the benchmarks by hand. Normal builds compile them and run their unit tests.
 The build does not publish this module.
 
 ## Collection scan
@@ -409,3 +409,129 @@ its scored loop and miss refills from its last scored call.
 A reader that observes the start flag releases the writer once per iteration.
 The writer rate covers the time from when the writer begins work after release to the last
 writer commit counted before the stop signal.
+
+## Element property read benchmark
+
+`ElementPropertyReadBenchmark` uses the Java Microbenchmark Harness (JMH).
+It reads a scalar property through `property(name)`, `isPresent()` and `value()`.
+The `kind` parameter selects vertices or edges. Each fork runs one kind.
+The `size` parameter counts elements. Use one element, 96 for a shared workload,
+or 262144 for a working set larger than typical processor caches.
+
+The direct path uses the element's own entity, which the current session has loaded.
+The fallback path resolves an entity when the direct path cannot use one.
+A holder caches the resolved entity for one thread.
+
+| State | Work in the timed operation |
+| --- | --- |
+| `steadyRead`, `DIRECT` | Read an element whose own entity the worker loaded in the current transaction. |
+| `steadyRead`, `VALID_HOLDER` | Read a shared element with an unloaded own entity and a valid holder. This is the primary comparison. |
+| `steadyRead`, `RID_BUILT` | Read a shared element built from a record identifier (RID), using a valid holder. |
+| `firstReadInTransaction` | Read an unloaded element with a stale holder once in a fresh, open transaction. |
+| `firstReadControl` | Return a constant without a read in a fresh, open transaction. |
+| `oneReadPerTransaction` | Begin, read a shared element once, and roll back. |
+| `transactionControl` | Begin and roll back without a read. |
+| `scanNewElements` | Build one new element per RID and read each once in an open transaction. |
+| `scanControl` | Build the same wrappers without reading them. |
+| `firstReadOnNewThread` | Start a fresh platform thread, begin a transaction, read once, roll back and join. |
+| `newThreadControl` | Start a fresh platform thread, begin and roll back without a read, then join. |
+| `burstCleanup` | Read one element T times after T short-lived threads read it and exit. |
+| `burstCleanupControl` | Read a warmed element T times without a burst on that element. |
+
+Each steady worker reads many times in one transaction per iteration.
+Use `-t 1` for one reader or `-t 119` for the shared workload.
+Shared workers use the same element objects and separate transactions.
+The steady trial prints the worker thread identifiers (IDs) once at teardown.
+
+The custom executor assigns IDs above 127 with identical low seven bits.
+These IDs collide in tables indexed by those bits.
+Use one operation per batch for the single-shot methods.
+Trial setup does 20,000 first reads in separate transactions before either first-read method runs.
+The timed first read still starts in a fresh transaction with a stale holder.
+Trial setup also runs the burst read loop 20,000 times on a separate wrapper.
+The timed burst cleanup uses warmed read code and receives its own set of dead readers.
+
+Both scan methods pass each new wrapper to the JMH result consumer.
+Report both scores. Their difference estimates the cost of reading the new wrappers.
+
+For cleanup, setup joins all burst threads before it starts timing.
+It drops strong references to those threads and requests garbage collection.
+It waits for its own weak references to all T threads to enter a reference queue.
+This confirms collection without inspecting the engine queue.
+The timed reads allow the engine to drain its queue as its references arrive.
+
+The control uses a different wrapper for the same record and warms it in the same transaction.
+Use one JMH worker for the burst methods. Set T with `burstThreads`.
+
+### Working check
+
+Build the shaded Java archive and set `JAR` and `JAVA_OPTS` as in [Run](#run).
+Run from the repository root in Bash:
+
+```bash
+BENCH=ElementPropertyReadBenchmark
+EXECUTOR='com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark$CollidingExecutor'
+short=(-f 1 -wi 1 -w 1s -i 1 -r 1s -foe true)
+java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH" "${short[@]}" -t 1 -p size=3
+java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.steadyRead" "${short[@]}" -t 4 -p size=96 \
+  -p path=VALID_HOLDER,RID_BUILT -jvmArgsAppend "-Djmh.executor=CUSTOM -Djmh.executor.class=$EXECUTOR"
+java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.(oneReadPerTransaction|transactionControl)" \
+  "${short[@]}" -t 1 -p size=1 -prof gc
+```
+
+### Recorded run and noise
+
+Run on a dedicated server. Use the same commands and settings for each engine.
+Set `BENCH` and `EXECUTOR` as in the working check. Run in a fresh results directory for each engine.
+Use an absolute `JAR` path if you change directories.
+
+```bash
+record=(-f 5 -wi 5 -w 3s -i 10 -r 3s -foe true -rf json)
+java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH" "${record[@]}" -t 1 -p size=1 -rff element-single.json
+for method in steadyRead scanNewElements scanControl
+do
+  java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.$method" "${record[@]}" \
+    -t 1 -p size=96,262144 -rff "element-working-set-$method.json"
+done
+java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.steadyRead" "${record[@]}" \
+  -t 119 -p size=96 -p path=VALID_HOLDER,RID_BUILT -rff element-shared.json
+java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.steadyRead" "${record[@]}" \
+  -t 119 -p size=96 -p path=VALID_HOLDER,RID_BUILT -rff element-collisions.json \
+  -jvmArgsAppend "-Djmh.executor=CUSTOM -Djmh.executor.class=$EXECUTOR"
+java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.(oneReadPerTransaction|transactionControl)" \
+  "${record[@]}" -t 1 -p size=1 -prof gc -rff element-allocation.json
+```
+
+Measure noise separately for each state on the current code with at least five forks.
+Average each fork's iteration scores in `primaryMetric.rawData` to get its fork mean.
+Noise = (highest fork mean − lowest fork mean) / mean of the fork means.
+
+For a later engine, compare the two means of fork means.
+Divide their difference by the current code's mean of fork means.
+The later engine is faster or slower by more than the noise if the magnitude exceeds that noise.
+The direct-path margin is the larger of the noise of the direct-path state and 2 percent.
+
+The garbage collection profiler (`-prof gc`) reports `gc.alloc.rate.norm` in bytes per operation.
+One operation is one transaction in each of the two profiled methods.
+Report both values and subtract the control to estimate the read's allocation per transaction.
+
+### Retained heap per element
+
+Use a separate fork for the live heap dump. Do not use this fork for timing comparisons.
+Use a new absolute file path for each kind and reader count. For example:
+
+```bash
+DUMP_DIR=$(mktemp -d)
+java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.burstCleanup$" -p kind=VERTEX -p size=1 \
+  -p burstThreads=119 -t 1 -f 1 -wi 0 -i 1 -foe true \
+  -jvmArgsAppend "-DpropertyRead.heapDump=$DUMP_DIR/vertex-119.hprof"
+```
+
+Setup takes the dump after it joins T reader threads and before it releases them.
+This keeps their holders live without counting the thread objects as retained by the element.
+In Eclipse Memory Analyzer, find the `ElementPropertyReadBenchmark$Burst` instance.
+Compute the precise retained heap of its `afterBurst` and `baseline` fields separately.
+Both wrappers refer to the same record. Only `afterBurst` has had readers at dump time.
+
+Report its retained bytes per element and the difference from `baseline`.
+Repeat with `kind=EDGE` and a separate dump. Remove the dump files when finished.
