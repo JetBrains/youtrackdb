@@ -51,9 +51,12 @@ case "$mode" in
       printf '%s\n' 'No memory record is available.' 'Samples: 0' 'Failed samples: 0' 'Last sample: none'
     fi
     echo 'Kernel out-of-memory records:'
-    timeout -k 2s 5s sudo -n dmesg 2>/dev/null |
-      grep -Ei 'out of memory|oom[-_ ]kill|killed process' ||
-      echo 'No matching kernel records, or sudo or dmesg is unavailable.'
+    if kernel_log=$(timeout -k 2s 5s sudo -n dmesg 2>/dev/null); then
+      grep -Ei 'out of memory|oom[-_ ]kill|killed process' <<< "$kernel_log" ||
+        echo 'Read the kernel log and found no out-of-memory records.'
+    else
+      printf 'Could not read the kernel log (exit status %d).\n' "$?"
+    fi
     exit 0
     ;;
   *)
