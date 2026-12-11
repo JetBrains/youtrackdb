@@ -571,6 +571,7 @@ final class GremlinStepWalker {
       @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart,
       @Nullable TranslationEnvironment environment,
       @Nullable GremlinShapeEncoder.LinkTarget linkTarget) {
+    GremlinShapeBuffer.count(counters -> counters.stepWalks++);
     // Empty-traversal gate, before any per-step work. A step-less traversal has nothing to translate
     // and could never pin a boundary, so decline it here rather than let it fall through to the
     // terminator invariant below — an empty traversal is a normal shape, not a recogniser bug.

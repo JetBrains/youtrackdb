@@ -68,6 +68,7 @@ public class MatchStep extends AbstractExecutionStep {
 
   /** The scheduled edge traversal this step will execute. */
   protected final EdgeTraversal edge;
+  private final boolean readNeighbors;
 
   /**
    * @param context          the command execution context
@@ -75,9 +76,16 @@ public class MatchStep extends AbstractExecutionStep {
    * @param profilingEnabled whether to collect execution statistics
    */
   public MatchStep(CommandContext context, EdgeTraversal edge, boolean profilingEnabled) {
+    this(context, edge, profilingEnabled, false);
+  }
+
+  MatchStep(CommandContext context, EdgeTraversal edge, boolean profilingEnabled,
+      boolean readNeighbors) {
     super(context, profilingEnabled);
     assert MatchAssertions.checkNotNull(edge, "edge traversal");
+    assert !readNeighbors || !edge.out;
     this.edge = edge;
+    this.readNeighbors = readNeighbors;
   }
 
   /**
@@ -114,7 +122,7 @@ public class MatchStep extends AbstractExecutionStep {
       // edge.out (boolean) = forward direction; not to confuse with edge.edge.out (PatternNode)
       return new MatchEdgeTraverser(lastUpstreamRecord, edge);
     } else {
-      return new MatchReverseEdgeTraverser(lastUpstreamRecord, edge);
+      return new MatchReverseEdgeTraverser(lastUpstreamRecord, edge, readNeighbors);
     }
   }
 
@@ -274,6 +282,6 @@ public class MatchStep extends AbstractExecutionStep {
 
   @Override
   public ExecutionStep copy(CommandContext ctx) {
-    return new MatchStep(ctx, edge.copy(), profilingEnabled);
+    return new MatchStep(ctx, edge.copy(), profilingEnabled, readNeighbors);
   }
 }
