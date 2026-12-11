@@ -47,6 +47,24 @@ public interface WriteCache {
 
   long bookFileId(String fileName);
 
+  /** A booking and an idempotent release of only the reservation acquired by this call. */
+  record FileBooking(long fileId, Runnable release) {
+  }
+
+  /** Legacy and memory caches keep their existing session-scoped booking lifecycle. */
+  default FileBooking bookFileIdWithOwnership(String name, @Nullable Long suppliedId,
+      boolean reconstructAuxiliary) {
+    long booked = suppliedId == null ? bookFileId(name)
+        : bookFileId(name, suppliedId, reconstructAuxiliary);
+    return new FileBooking(booked, () -> {
+    });
+  }
+
+  /** Whether this cache uses logical page files without the name-id map. */
+  default boolean usesLogicalPageFiles() {
+    return false;
+  }
+
   /**
    * Books a positive supplied internal id without creating or changing a backing file.
    * The caller holds storage creation exclusion through insertion. Normal creation rejects
@@ -89,6 +107,12 @@ public interface WriteCache {
    * @return Id of registered file
    */
   long loadFile(String fileName) throws IOException;
+
+  /** Carries the complete creating-unit dependency. Legacy implementations keep eager routing. */
+  default long addFile(String fileName, long fileId, boolean nonDurable,
+      LogSequenceNumber creationLsn) throws IOException {
+    return addFile(fileName, fileId, nonDurable);
+  }
 
   long addFile(String fileName) throws IOException;
 
@@ -397,6 +421,15 @@ public interface WriteCache {
   long getExclusiveWriteCachePagesSize();
 
   void deleteFile(long fileId) throws IOException;
+
+  /**
+   * Applies a drop during commit. The position is the log sequence number of the end record
+   * of the dropping atomic unit. A null position requests immediate deletion. A non-null
+   * position hides the file in the layout 31 disk cache. Other caches delete immediately.
+   */
+  default void deleteFile(long fileId, LogSequenceNumber dropEndLsn) throws IOException {
+    deleteFile(fileId);
+  }
 
   /**
    * One-way shrink primitive: reduces the on-disk physical size of {@code fileId} to

@@ -9,7 +9,9 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assume.assumeTrue;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -17,10 +19,12 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
+import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock;
 import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
@@ -31,21 +35,33 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.exception.WriteCacheException;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLog;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogNoOP;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AtomicOperationIdGen;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.MemoryWriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
+import it.unimi.dsi.fastutil.ints.IntSet;
 import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -53,20 +69,27 @@ import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.commons.io.FileUtils;
 import org.junit.Rule;
 import org.junit.Test;
+import org.junit.experimental.categories.Category;
 import org.junit.function.ThrowingRunnable;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.ArgumentCaptor;
 
 public class WOWCacheLogicalFileStateTest {
 
@@ -757,6 +780,18 @@ public class WOWCacheLogicalFileStateTest {
       cache.deleteFile(id);
       assertDeleted(cache, identity);
       assertThrows(StorageException.class, () -> cache.bookFileId(name, id, false));
+      var owner = cache.bookFileIdWithOwnership(name, id, true);
+      var borrower = cache.bookFileIdWithOwnership(name, id, true);
+      borrower.release().run();
+      assertReserved(cache, identity);
+      owner.release().run();
+      assertAbsent(cache, identity);
+      var next = cache.bookFileIdWithOwnership(name, null, false);
+      owner.release().run();
+      assertReserved(cache, identity);
+      cache.addFile(name);
+      next.release().run();
+      assertPending(cache, identity, false);
     });
   }
 
@@ -1350,6 +1385,317 @@ public class WOWCacheLogicalFileStateTest {
       // Reinitialize the deleted registry so the shared fixture can close normally.
       cache.loadRegisteredFiles();
     });
+  }
+
+  // The commit returns with both lifetimes pending while the commitExecutor() thread is held.
+  @Category(SequentialTest.class)
+  @Test(timeout = 90_000)
+  public void layout31StandaloneCommitDoesNotWaitAndFirstWriteMaterializesEachDurability()
+      throws Exception {
+    withStandaloneAtomicOperations((cache, manager, wal) -> {
+      final var durable = new PageFileIdentity(PageFileRole.RECORD_DATA, 9060);
+      final var nonDurable = new PageFileIdentity(PageFileRole.RECORD_DATA, 9061);
+      final var identities = List.of(durable, nonDurable);
+      final var count = new AtomicInteger();
+      final var executor = (ScheduledThreadPoolExecutor) YouTrackDBEnginesManager.instance()
+          .getWowCacheFlushExecutor();
+      final var entered = new CountDownLatch(1);
+      final var release = new CountDownLatch(1);
+      final var worker = Executors.newSingleThreadExecutor();
+      try (var observation = cache.observePhysicalCreation(internalId -> {
+        if (internalId == durable.internalId() || internalId == nonDurable.internalId()) {
+          count.incrementAndGet();
+        }
+      })) {
+        executor.submit(() -> {
+        }).get(10, TimeUnit.SECONDS);
+        final var trackerField = WOWCache.class.getDeclaredField("changedPageTracker");
+        trackerField.setAccessible(true);
+        final var tracker = (ChangedPageTracker) trackerField.get(cache);
+        tracker.mark(durable.internalId(), 7);
+        assertTrue(trackedPages(tracker, durable.internalId()).contains(7L));
+        final var gate = executor.submit(() -> {
+          entered.countDown();
+          assertTrue(release.await(20, TimeUnit.SECONDS));
+          return null;
+        });
+        final List<WriteableWALRecord> records;
+        final LogSequenceNumber afterCommit;
+        try {
+          assertTrue(entered.await(10, TimeUnit.SECONDS));
+          final long submissionsBefore = executor.getTaskCount();
+          records = worker.submit(() -> {
+            manager.executeInsideAtomicOperation(op -> {
+              for (var identity : identities) {
+                long id = op.addFile(PageFileNames.layout28(identity), identity.equals(nonDurable));
+                initStatePage(op, id, identity.componentId());
+              }
+            });
+            var logged = ArgumentCaptor.forClass(WriteableWALRecord.class);
+            // The memory WAL assigns positions but retains no records for next().
+            verify(wal, atLeastOnce()).log(logged.capture());
+            return logged.getAllValues();
+          }).get(10, TimeUnit.SECONDS);
+          assertEquals("Commit must not submit work to the commitExecutor() thread",
+              submissionsBefore, executor.getTaskCount());
+          assertFalse("Registration must reset the prior lifetime's tracker marks",
+              trackedPages(tracker, durable.internalId()).contains(7L));
+          tracker.mark(durable.internalId(), 8);
+          afterCommit = records.getLast().getLsn();
+          assertNotNull(afterCommit);
+          assertEquals("Registration must retain the committing unit's end LSN", afterCommit,
+              cache.logicalFiles().live(durable.internalId()).creationLsn());
+          for (var identity : identities) {
+            var name = PageFileNames.layout28(identity);
+            long id = cache.externalFileId(identity.internalId());
+            assertEquals(id, cache.loadFile(name));
+            assertEquals(name, cache.fileNameById(id));
+            var state = cache.logicalFiles().live(identity.internalId());
+            assertEquals(identity.equals(nonDurable), state.nonDurable());
+            assertEquals(1, state.logicalExtent());
+            assertEquals(0, state.diskExtent());
+            assertFalse(state.diskPresent());
+            assertFalse(Files.exists(cache.getRootDirectory().resolve(
+                PageFileNames.layout28DiskName(identity))));
+          }
+          assertEquals(0, count.get());
+        } finally {
+          release.countDown();
+          gate.get(10, TimeUnit.SECONDS);
+        }
+
+        // Match the end record to the unit that logged this file's creation.
+        final var creation = records.stream().filter(FileCreatedWALRecord.class::isInstance)
+            .map(FileCreatedWALRecord.class::cast)
+            .filter(record -> record.getFileName().equals(PageFileNames.layout28(durable)))
+            .findFirst().orElseThrow();
+        final var endLsn = records.stream().filter(AtomicUnitEndRecord.class::isInstance)
+            .map(AtomicUnitEndRecord.class::cast)
+            .filter(record -> record.getOperationUnitId() == creation.getOperationUnitId())
+            .findFirst().orElseThrow().getLsn();
+        assertEquals(endLsn, afterCommit);
+
+        for (var identity : identities) {
+          long id = cache.externalFileId(identity.internalId());
+          worker.submit(() -> cache.flush(id)).get(10, TimeUnit.SECONDS);
+          var state = cache.logicalFiles().live(identity.internalId());
+          assertTrue(state.diskPresent());
+          assertEquals(1, state.diskExtent());
+          var image = Files.readAllBytes(cache.getRootDirectory().resolve(
+              PageFileNames.layout28DiskName(identity)));
+          assertEquals(cache.pageSize(), image.length);
+          // The state page stores its file size after two reserved integers.
+          final int payloadOffset = DurablePage.NEXT_FREE_POSITION + 2 * Integer.BYTES;
+          assertEquals(identity.componentId(), ByteBuffer.wrap(image)
+              .order(ByteOrder.nativeOrder()).getInt(payloadOffset));
+        }
+        assertEquals(2, count.get());
+        assertTrue("First write must preserve tracker marks from the current lifetime",
+            trackedPages(tracker, durable.internalId()).contains(8L));
+      } finally {
+        try {
+          worker.shutdownNow();
+          assertTrue(worker.awaitTermination(10, TimeUnit.SECONDS));
+          executor.submit(() -> {
+          }).get(10, TimeUnit.SECONDS);
+        } finally {
+          cache.resumeBackgroundFlush();
+        }
+      }
+    });
+  }
+
+  private static List<Long> trackedPages(ChangedPageTracker tracker, int id) throws IOException {
+    final var seal = tracker.beginBackup();
+    assertNotNull(seal);
+    try {
+      final var result = new ArrayList<Long>();
+      final var bitmap = tracker.candidateBitmap(seal, id);
+      if (bitmap != null) {
+        bitmap.forEachCandidate(9, result::add);
+      }
+      return result;
+    } finally {
+      tracker.mergeBack(seal);
+    }
+  }
+
+  // A newly added file is visible to its operation, but not to the cache until commit.
+  @Test
+  public void operationPrivateFileBecomesVisibleOnlyAfterCommit() throws Exception {
+    withStandaloneAtomicOperations((cache, manager, wal) -> {
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9058);
+      var name = PageFileNames.layout28(identity);
+      long id = cache.externalFileId(identity.internalId());
+      var before = cache.files();
+      manager.executeInsideAtomicOperation(op -> {
+        op.addFile(name, id, false, false);
+        initStatePage(op, id, 42);
+        assertTrue(op.isFileExists(name, id));
+        assertEquals(before, cache.files());
+        assertFalse(cache.exists(name));
+        assertFalse(cache.exists(id));
+      });
+      var after = new HashMap<>(before);
+      after.put(name, id);
+      assertEquals(after, cache.files());
+      assertTrue(cache.exists(name));
+      assertTrue(cache.exists(id));
+      assertEquals(id, cache.fileIdByName(name));
+      var end = org.mockito.ArgumentCaptor.forClass(AtomicUnitEndRecord.class);
+      verify(wal).log(end.capture());
+      var afterCommit = end.getValue().getLsn();
+      assertNotNull(afterCommit);
+      assertEquals("Registration must retain the committing unit's end LSN", afterCommit,
+          cache.logicalFiles().live(identity.internalId()).creationLsn());
+    });
+  }
+
+  @Test
+  public void layout31RollbackKeepsOnlyTheBookingItDidNotOwn() throws Exception {
+    withStandaloneAtomicOperations((cache, manager, wal) -> {
+      var owner = new PageFileIdentity(PageFileRole.RECORD_DATA, 9065);
+      var foreign = new PageFileIdentity(PageFileRole.FREE_SPACE_MAP, 9066);
+      var ownedName = PageFileNames.layout28(owner);
+      var borrowedName = PageFileNames.layout28(foreign);
+      long borrowedId = cache.externalFileId(foreign.internalId());
+      var registry = cache.getRootDirectory().resolve("non_durable_files.cm");
+      var foreignBooking = cache.bookFileIdWithOwnership(borrowedName, borrowedId, false);
+      try {
+        byte[] before = Files.exists(registry) ? Files.readAllBytes(registry) : null;
+        manager.executeInsideAtomicOperation(op -> {
+          initStatePage(op, op.addFile(ownedName, true), 1);
+          assertEquals(borrowedId, op.addFile(borrowedName, borrowedId, true, true));
+          initStatePage(op, borrowedId, 2);
+          op.rollbackInProgress();
+        });
+        assertAbsent(cache, owner);
+        assertReserved(cache, foreign);
+        for (var identity : List.of(owner, foreign)) {
+          assertFalse(cache.isNonDurable(cache.externalFileId(identity.internalId())));
+          assertFalse(Files.exists(cache.getRootDirectory().resolve(
+              PageFileNames.layout28DiskName(identity))));
+        }
+        assertArrayEquals(before, Files.exists(registry) ? Files.readAllBytes(registry) : null);
+      } finally {
+        foreignBooking.release().run();
+      }
+    });
+  }
+
+  @Test(timeout = 60_000)
+  public void layout31LateDanglingLinkRefusalReachesRealChangedPageCommit() throws Exception {
+    withStandaloneAtomicOperations((cache, manager, wal) -> {
+      final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9069);
+      final var name = PageFileNames.layout28(identity);
+      final var path = cache.getRootDirectory().resolve(PageFileNames.layout28DiskName(identity));
+      final var target = Path.of("missing");
+      try {
+        assertThrows(java.nio.file.FileAlreadyExistsException.class,
+            () -> manager.executeInsideAtomicOperation(op -> {
+              initStatePage(op, op.addFile(name, false), 42);
+              Files.createSymbolicLink(path, target);
+            }));
+        assertEquals(target, Files.readSymbolicLink(path));
+        assertNull(cache.logicalFiles().live(identity.internalId()));
+      } finally {
+        Files.deleteIfExists(path);
+      }
+    });
+  }
+
+  @Test
+  public void layout31RegistryFailureReachesRealCommitWithoutPublishingFile() throws Exception {
+    withStandaloneAtomicOperations((cache, manager, wal) -> {
+      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9068);
+      var name = PageFileNames.layout28(identity);
+      long id = cache.externalFileId(identity.internalId());
+      var registry = cache.getRootDirectory().resolve("non_durable_files.cm");
+      var path = cache.getRootDirectory().resolve(PageFileNames.layout28DiskName(identity));
+      var saved = WOWCache.class.getDeclaredField("savedNonDurableFileIds");
+      saved.setAccessible(true);
+      assertFalse(((IntSet) saved.get(cache)).contains(identity.internalId()));
+      Files.createDirectory(registry);
+      try {
+        var failure = assertThrows(IOException.class, () -> manager
+            .executeInsideAtomicOperation(op -> initStatePage(op, op.addFile(name, true), 42)));
+        assertTrue(failure.getMessage(), failure.getMessage().contains(registry.toString()));
+        assertNull(cache.logicalFiles().live(identity.internalId()));
+        assertFalse(cache.isNonDurable(id));
+        assertFalse(((IntSet) saved.get(cache)).contains(identity.internalId()));
+        assertFalse(Files.exists(path));
+      } finally {
+        Files.delete(registry);
+      }
+    });
+  }
+
+  private static void initStatePage(AtomicOperation op, long id, int size) throws IOException {
+    final var page = op.allocatePageForWrite(id, 0);
+    try {
+      new PaginatedCollectionStateV2(page).setFileSize(size);
+    } finally {
+      op.releasePageFromWrite(page);
+    }
+  }
+
+  @FunctionalInterface
+  private interface AtomicCacheAction {
+    void run(WOWCache cache, AtomicOperationsManager manager, MemoryWriteAheadLog wal)
+        throws Exception;
+  }
+
+  private void withStandaloneAtomicOperations(AtomicCacheAction action) throws Exception {
+    YouTrackDBEnginesManager.startUp(false);
+    var root = folder.newFolder().toPath();
+    var pool = new ByteBufferPool(4096);
+    var io = Executors.newCachedThreadPool();
+    var wal = spy(new MemoryWriteAheadLog());
+    // The memory WAL keeps no disk state, so its positions are safe for cache flushing.
+    doReturn(new LogSequenceNumber(0, Integer.MAX_VALUE)).when(wal).getFlushedLsn();
+    try {
+      var cache = new WOWCache(4096, false, pool, wal, new DoubleWriteLogNoOP(),
+          0, 10000, 128L * 4096, root, "logical", new ClosableLinkedContainer<>(128),
+          1, ContextConfiguration.DOUBLE_WRITE_LOG_DEFAULT_NAME,
+          ChecksumMode.StoreAndVerify, null, null, false, io);
+      var readCache = new LockFreeReadCache(pool, 64L * 1024 * 1024, 4096);
+      try (AutoCloseable ignored = () -> readCache.deleteStorage(cache)) {
+        cache.setStorageFormat(StorageFormat.LAYOUT_31);
+        cache.loadRegisteredFiles();
+        cache.pauseBackgroundFlush();
+        var storage = mock(AbstractStorage.class);
+        when(storage.getName()).thenReturn("logical");
+        when(storage.getId()).thenReturn(1);
+        when(storage.getIdGen()).thenReturn(new AtomicOperationIdGen());
+        when(storage.getWALInstance()).thenReturn(wal);
+        when(storage.getReadCache()).thenReturn(readCache);
+        when(storage.getWriteCache()).thenReturn(cache);
+        when(storage.getSharedSnapshotIndex()).thenReturn(new ConcurrentSkipListMap<>());
+        when(storage.getVisibilityIndex()).thenReturn(new ConcurrentSkipListMap<>());
+        when(storage.getSnapshotIndexSize()).thenReturn(new AtomicLong());
+        when(storage.getSharedEdgeSnapshotIndex()).thenReturn(new ConcurrentSkipListMap<>());
+        when(storage.getEdgeVisibilityIndex()).thenReturn(new ConcurrentSkipListMap<>());
+        when(storage.getEdgeSnapshotIndexSize()).thenReturn(new AtomicLong());
+        var manager = new AtomicOperationsManager(storage, new AtomicOperationsTable(100, 0));
+
+        // Supplied-id creation checks the real lock accessor through the end of commit.
+        var lock = new ScalableRWLock();
+        var lockField = AbstractStorage.class.getDeclaredField("stateLock");
+        lockField.setAccessible(true);
+        lockField.set(storage, lock);
+        doCallRealMethod().when(storage).isStateWriteLockedByCurrentThread();
+        lock.exclusiveLock();
+        try {
+          action.run(cache, manager, wal);
+        } finally {
+          lock.exclusiveUnlock();
+        }
+      }
+    } finally {
+      io.shutdownNow();
+      assertTrue(io.awaitTermination(10, TimeUnit.SECONDS));
+      pool.clear();
+    }
   }
 
   private void withStandaloneCache(CacheAction action) throws Exception {

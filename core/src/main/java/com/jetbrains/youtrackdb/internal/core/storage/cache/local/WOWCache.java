@@ -548,6 +548,11 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
+  @Override
+  public boolean usesLogicalPageFiles() {
+    return logicalFiles != null;
+  }
+
   LogicalPageFileTable logicalFiles() {
     return logicalFiles;
   }
@@ -1224,6 +1229,37 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
+  @Override
+  public FileBooking bookFileIdWithOwnership(String name, Long suppliedId,
+      boolean reconstructAuxiliary) {
+    if (!usesLogicalPageFiles()) {
+      return WriteCache.super.bookFileIdWithOwnership(name, suppliedId, reconstructAuxiliary);
+    }
+    filesLock.acquireWriteLock();
+    try {
+      int internalId = PageFileNames.parseLayout28(name).orElseThrow(
+          () -> new StorageException(storageName,
+              "Not a canonical layout 31 logical name: " + name))
+          .internalId();
+      var previous = logicalFiles.reservation(internalId);
+      long booked = suppliedId == null ? bookFileId(name)
+          : bookFileId(name, suppliedId, reconstructAuxiliary);
+      var owned = previous == null ? logicalFiles.reservation(internalId) : null;
+      return new FileBooking(booked, () -> {
+        if (owned != null) {
+          filesLock.acquireWriteLock();
+          try {
+            logicalFiles.releaseReservation(internalId, owned);
+          } finally {
+            filesLock.releaseWriteLock();
+          }
+        }
+      });
+    } finally {
+      filesLock.releaseWriteLock();
+    }
+  }
+
   private boolean hasOtherAliasForId(String fileName, int intId) {
     // Older registries can contain several negative aliases for one id.
     for (final var entry : nameIdMap.entrySet()) {
@@ -1534,6 +1570,12 @@ public final class WOWCache extends AbstractWriteCache
   @Override
   public long addFile(final String fileName, long fileId, final boolean nonDurable)
       throws IOException {
+    return addFile(fileName, fileId, nonDurable, null);
+  }
+
+  @Override
+  public long addFile(String fileName, long fileId, boolean nonDurable,
+      LogSequenceNumber creationLsn) throws IOException {
     filesLock.acquireWriteLock();
     try {
       checkForClose();
@@ -1550,7 +1592,7 @@ public final class WOWCache extends AbstractWriteCache
 
       if (logicalFiles != null) {
         validateLogicalRegistration(fileName, intId);
-        return registerPendingFile(fileName, intId, nonDurable);
+        return registerPendingFile(fileName, intId, nonDurable, creationLsn);
       }
       if (existingFileId != null && existingFileId >= 0) {
         if (existingFileId == intId) {
@@ -1638,8 +1680,8 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   // The caller holds filesLock for registration. The first changed-page write owns creation.
-  private long registerPendingFile(String name, int internalId, boolean nonDurable)
-      throws IOException {
+  private long registerPendingFile(String name, int internalId, boolean nonDurable,
+      LogSequenceNumber creationLsn) throws IOException {
     rejectHiddenFile(internalId);
     long externalId = composeFileId(id, internalId);
     if (logicalFiles.live(internalId) != null || files.get(externalId) != null) {
@@ -1677,7 +1719,7 @@ public final class WOWCache extends AbstractWriteCache
       changedPageTracker.resetFile(internalId);
     }
     logicalFiles.register(name, internalId, nonDurableFileIds.contains(internalId),
-        0, 0, false);
+        0, 0, false, creationLsn);
     return externalId;
   }
 
@@ -2904,6 +2946,7 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
+  @Override
   public void deleteFile(long fileId, @Nullable LogSequenceNumber dropEndLsn) throws IOException {
     if (logicalFiles == null || dropEndLsn == null) {
       deleteFile(fileId);
@@ -6059,13 +6102,23 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
+  LogicalPageFileTable.Extents lifetimeToken(int internalFileId) {
+    final var state = logicalFiles == null ? null : logicalFiles.state(internalFileId);
+    return state == null ? null : state.extents();
+  }
+
   void writeValidPageInFile(int internalFileId, int pageIndex) {
+    writeValidPageInFile(internalFileId, pageIndex, lifetimeToken(internalFileId));
+  }
+
+  void writeValidPageInFile(int internalFileId, int pageIndex,
+      LogicalPageFileTable.Extents token) {
     if (logicalFiles != null) {
       if (stopFlush || flushError != null) {
         return;
       }
       try {
-        writeMaterializedBlank(internalFileId, pageIndex);
+        writeMaterializedBlank(internalFileId, pageIndex, token);
       } catch (IOException | InterruptedException cause) {
         final var failure = BaseException.wrapException(
             new StorageException(storageName, "Error writing initial blank page"), cause,
@@ -6742,14 +6795,22 @@ public final class WOWCache extends AbstractWriteCache
   void beforeBlankPageLock() {
   }
 
-  private void writeMaterializedBlank(int internalId, int pageIndex)
-      throws IOException, InterruptedException {
+  private void writeMaterializedBlank(int internalId, int pageIndex,
+      LogicalPageFileTable.Extents token) throws IOException, InterruptedException {
+    // Reject obsolete work before inspecting the handle or coverage for the same ID.
+    final var current = logicalFiles.state(internalId);
+    if (current == null) {
+      throw logicalPageFileFailure("Missing live page-file registration " + internalId);
+    }
+    if (current.kind() != LogicalPageFileTable.Kind.LIVE || current.extents() != token) {
+      return;
+    }
     final var state = requireWriterFile(internalId);
     if (state == null || state.diskExtent() > pageIndex) {
       return;
     }
     if (!state.diskPresent()) {
-      if (!cachedPageCoverage.covers(internalId, pageIndex, state.extents())) {
+      if (!cachedPageCoverage.covers(internalId, pageIndex, token)) {
         throw logicalPageFileFailure("Pending blank has no covering changed image: " + internalId
             + ":" + pageIndex);
       }
@@ -6764,7 +6825,7 @@ public final class WOWCache extends AbstractWriteCache
       while (prefix <= pageIndex && initializeUncachedPage(internalId, prefix, entry.get())) {
         prefix++;
       }
-      logicalFiles.publishCompleted(internalId, state.extents(), prefix);
+      logicalFiles.publishCompleted(internalId, token, prefix);
     } finally {
       files.release(entry);
     }
