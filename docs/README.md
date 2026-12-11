@@ -11,6 +11,7 @@
 | [Database Migration Procedure](operator-migration-procedure.md) | Operator runbook for export/import format migration — exit-status gates, fresh-target discipline, failure handling, best-effort dumps, crash residue |
 | [Gremlin Order By and Missing Properties](gremlin-order-by.md) | How a global-scope Gremlin order treats a record that lacks the ordered property, the setting and the per-traversal override that restore standard order semantics, and one known limitation |
 | [Completion Listener Values](listener-completions.md) | Process-wide registration, Gremlin query and write-commit delivery, completion values and the Context dependency |
+| [Transaction Replay Limits](transaction-replay-limits.md) | When the database reruns transaction work and when the application must retry |
 | [Storage Record Cache](storage-record-cache.md) | How to configure the cache that a database storage maintains |
 | [Release Notes](release-notes.md) | Behavioral changes that affect an existing deployment, with the switch that restores each previous behavior |
 | [YQL Reference](yql/README.md) | Reference for the YouTrackDB Query Language (YQL) — commands, functions, methods, syntax, and MATCH traversals |

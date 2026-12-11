@@ -390,6 +390,17 @@ public class FrontendTransactionImpl implements
       final OPERATION iOperation,
       final Object key,
       final Identifiable value) {
+    index.refreshForFreshWork(this);
+    stageIndexEntry(index, iIndexName, iOperation, key, value);
+  }
+
+  @Override
+  public void stageIndexEntry(
+      final Index index,
+      final String iIndexName,
+      final OPERATION iOperation,
+      final Object key,
+      final Identifiable value) {
     // index changes are tracked on server in case of client-server deployment
     assert session.getStorage() instanceof AbstractStorage;
 

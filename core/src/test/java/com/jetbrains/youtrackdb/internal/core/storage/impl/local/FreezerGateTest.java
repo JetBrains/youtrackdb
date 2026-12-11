@@ -570,6 +570,34 @@ public class FreezerGateTest extends DbTestBase {
     assertTrue(session.getMetadata().getSchema().existsClass("AfterDoubleRelease"));
   }
 
+  @Test(timeout = 60_000)
+  public void writeOwnerCannotFreezeAndCanCommitAfterRejection() {
+    session.activateOnCurrentThread();
+    var storage = storage();
+    var manager = storage.getAtomicOperationsManager();
+    assertEquals(0, manager.registeredOperatorFreezeIdCount());
+    assertFalse(manager.isOperatorFreezeActive());
+    var writeLock = storage.stateLock.writeLock();
+    writeLock.lock();
+    try {
+      assertTrue(storage.stateLock.isWriteLockedByCurrentThread());
+      for (boolean throwException : new boolean[] {false, true}) {
+        var rejection = assertThrows(IllegalStateException.class,
+            () -> storage.freeze(session, throwException));
+        assertEquals("Cannot freeze storage while holding its state write lock",
+            rejection.getMessage());
+        assertEquals(0, manager.registeredOperatorFreezeIdCount());
+        assertFalse(manager.isOperatorFreezeActive());
+        assertFalse(storage.isInError());
+      }
+    } finally {
+      writeLock.unlock();
+    }
+
+    session.executeInTx(tx -> session.getMetadata().getSchema().createClass("AfterRejectedFreeze"));
+    assertTrue(session.getMetadata().getSchema().existsClass("AfterRejectedFreeze"));
+  }
+
   /**
    * The operator freeze-id bookkeeping across storage-level {@code freeze()}/{@code release()}
    * cycles: {@code freeze()} retains its registration's real id and {@code release()} releases

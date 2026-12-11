@@ -12,6 +12,7 @@ import com.jetbrains.youtrackdb.internal.core.sql.executor.ResultInternal;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
 import java.util.List;
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 
 /**
  * The **entry point** step for a MATCH pattern traversal — produces the initial set of
@@ -19,7 +20,7 @@ import javax.annotation.Nonnull;
  * <p>
  * ### Data source selection
  * <p>
- * The step obtains its records from one of two sources, checked in order:
+ * The step normally checks two sources in order. A fixed build root always uses its sub-plan.
  * <p>
  * 1. **Prefetched cache** — if the alias was eagerly loaded by a preceding
  *    {@link MatchPrefetchStep}, the cached results are read from the context variable
@@ -43,7 +44,7 @@ public class MatchFirstStep extends AbstractExecutionStep {
   /** The pattern node whose records this step produces. */
   private final PatternNode node;
 
-  private final ContextVariableReference prefetchedVariable;
+  @Nullable private final ContextVariableReference prefetchedVariable;
 
   /**
    * An optional sub-execution plan (typically a `SELECT` scan) used when no
@@ -91,12 +92,22 @@ public class MatchFirstStep extends AbstractExecutionStep {
       InternalExecutionPlan subPlan,
       boolean signalRidIndexOrder,
       boolean profilingEnabled) {
+    this(context, node, subPlan, signalRidIndexOrder, profilingEnabled, true);
+  }
+
+  static MatchFirstStep fixedSource(CommandContext context, PatternNode node,
+      InternalExecutionPlan source, boolean profilingEnabled) {
+    return new MatchFirstStep(context, node, source, false, profilingEnabled, false);
+  }
+
+  private MatchFirstStep(CommandContext context, PatternNode node, InternalExecutionPlan subPlan,
+      boolean signalRidIndexOrder, boolean profilingEnabled, boolean usePrefetch) {
     super(context, profilingEnabled);
     assert MatchAssertions.checkNotNull(node, "pattern node");
     assert MatchAssertions.checkNotEmpty(node.alias, "pattern node alias");
     this.node = node;
-    this.prefetchedVariable = new ContextVariableReference(
-        MatchPrefetchStep.PREFETCHED_MATCH_ALIAS_PREFIX + node.alias);
+    this.prefetchedVariable = usePrefetch ? new ContextVariableReference(
+        MatchPrefetchStep.PREFETCHED_MATCH_ALIAS_PREFIX + node.alias) : null;
     this.executionPlan = subPlan;
     this.signalRidIndexOrder = signalRidIndexOrder;
   }
@@ -127,7 +138,8 @@ public class MatchFirstStep extends AbstractExecutionStep {
     // Check whether the alias was prefetched by a MatchPrefetchStep
     @SuppressWarnings("unchecked")
     var matchedNodes =
-        (List<Result>) ctx.getVariableByReference(prefetchedVariable);
+        prefetchedVariable == null ? null
+            : (List<Result>) ctx.getVariableByReference(prefetchedVariable);
     if (matchedNodes != null) {
       data = ExecutionStream.resultIterator(matchedNodes.iterator());
     } else {
@@ -248,6 +260,7 @@ public class MatchFirstStep extends AbstractExecutionStep {
     }
 
     return new MatchFirstStep(
-        ctx, nodeCopy, executionPlanCopy, signalRidIndexOrder, profilingEnabled);
+        ctx, nodeCopy, executionPlanCopy, signalRidIndexOrder, profilingEnabled,
+        prefetchedVariable != null);
   }
 }

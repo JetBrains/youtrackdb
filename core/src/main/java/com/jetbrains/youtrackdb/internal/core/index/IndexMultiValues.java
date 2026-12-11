@@ -158,6 +158,13 @@ public abstract class IndexMultiValues extends IndexAbstract {
   @Override
   public IndexMultiValues put(FrontendTransaction transaction, Object key,
       final Identifiable singleValue) {
+    refreshForFreshWork(transaction);
+    stagePut(transaction, key, singleValue);
+    return this;
+  }
+
+  @Override
+  public void stagePut(FrontendTransaction transaction, Object key, Identifiable singleValue) {
     final var rid = (RecordIdInternal) singleValue.getIdentity();
 
     if (!rid.isValidPosition()) {
@@ -169,9 +176,8 @@ public abstract class IndexMultiValues extends IndexAbstract {
 
     key = getCollatingValue(key);
 
-    transaction.addIndexEntry(
+    transaction.stageIndexEntry(
         this, super.getName(), FrontendTransactionIndexChanges.OPERATION.PUT, key, singleValue);
-    return this;
   }
 
   @Override
@@ -196,6 +202,18 @@ public abstract class IndexMultiValues extends IndexAbstract {
     return withOwnedEngine(current -> storage.removeRidIndexEntry(
         current.engineIdentifier(), current.engineReference(), key, rid,
         transaction.getAtomicOperation()));
+  }
+
+  @Override
+  public void doPut(AbstractStorage storage, CommitBinding binding, Object key, RID rid,
+      AtomicOperation operation) {
+    storage.putRidIndexEntry(binding.engine(), key, rid, operation);
+  }
+
+  @Override
+  public boolean doRemove(AbstractStorage storage, CommitBinding binding, Object key, RID rid,
+      AtomicOperation operation) {
+    return storage.removeRidIndexEntry(binding.engine(), key, rid, operation);
   }
 
   @Override
