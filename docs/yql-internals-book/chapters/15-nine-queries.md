@@ -364,6 +364,8 @@ A distinct-key overflow falls back to the per-row probe (`HashJoinMatchStep.java
 per-row execution, which can be cheaper. Check eligibility, estimates, settings, and cache
 reuse before treating it as a poor plan.
 A small literal LIMIT can also favor per-row execution, as Chapter 13 explains.
+This MATCH statement does not use the [requested forward build](13-hash-joins.md#requested-forward-build-from-a-fixed-end)
+that the Gremlin children-link exclusion rule requests.
 
 ---
 

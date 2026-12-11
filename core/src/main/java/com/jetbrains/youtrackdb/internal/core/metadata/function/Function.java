@@ -239,9 +239,8 @@ public class Function extends IdentityWrapper {
 
   @Deprecated
   public Object execute(DatabaseSessionEmbedded session, final Map<Object, Object> iArgs) {
-    Object result;
-
-    while (true) {
+    final int maxAttempts = 10;
+    for (int attempt = 1;; attempt++) {
       try {
         if (callback != null) {
           return callback.call(iArgs);
@@ -255,14 +254,12 @@ public class Function extends IdentityWrapper {
                 .getCommandManager()
                 .getScriptExecutor(language);
 
-        result = session.computeInTx(transaction -> executor.execute(session, code, iArgs));
-
-        break;
-
-      } catch (NeedRetryException | RetryQueryException ignore) {
+        return session.computeInTx(transaction -> executor.execute(session, code, iArgs));
+      } catch (NeedRetryException | RetryQueryException failure) {
+        if (attempt == maxAttempts) {
+          throw failure;
+        }
       }
     }
-
-    return result;
   }
 }

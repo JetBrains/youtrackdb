@@ -28,6 +28,9 @@ final class PlainBoundaryClassifier {
     if (!translation.childPlans().isEmpty() || !translation.postConcatOps().isEmpty()) {
       return PlainPlanDecision.rejected(Reason.MULTI_PLAN, null);
     }
+    if (translation.fixedEndRequest() != null) {
+      return PlainPlanDecision.rejected(Reason.INPUT_SHAPE, null);
+    }
     var shape = translation.shaping();
     if (translation.outputType() == BoundaryOutputType.SCALAR || shape.accumulateMap()
         || shape.emitGroupEntries() || shape.emptyBarrier() || shape.rowDedupAlias() != null

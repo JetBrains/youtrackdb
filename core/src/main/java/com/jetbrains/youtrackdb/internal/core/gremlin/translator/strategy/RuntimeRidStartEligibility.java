@@ -300,12 +300,12 @@ final class RuntimeRidStartEligibility {
   }
 
   /** Descriptive fields cannot stand in for overridden native predicate or container behavior. */
-  private static boolean plainContainer(HasContainer container) {
+  static boolean plainContainer(HasContainer container) {
     return container.getClass() == HasContainer.class && container.getPredicate() != null
         && container.getPredicate().getClass() == P.class;
   }
 
-  private static boolean labelEquality(HasContainer container) {
+  static boolean labelEquality(HasContainer container) {
     return container.getPredicate().getBiPredicate() == Compare.eq
         && container.getPredicate().getValue() instanceof String label && !label.isBlank();
   }
@@ -353,15 +353,15 @@ final class RuntimeRidStartEligibility {
         && ((AbstractLambdaTraversal<?, ?>) child).getBypassTraversal() == null;
   }
 
-  private static boolean allowedPropertyKey(Traversal.Admin<?, ?> root,
-      ValueTraversal<?, ?> value) {
-    var keys = root.getStrategies().getStrategy(ProductiveByStrategy.class)
-        .map(ProductiveByStrategy::getProductiveKeys).orElse(null);
-    // Match WalkerContext.byModulatorIsProductive. Native order reads the bypass instead.
-    boolean wrapped = keys != null && (keys.isEmpty() || !keys.contains(value.getPropertyKey()));
+  enum OrderProductivity {
+    ABSENT, DECLARED_PRESENT, WRAPPED
+  }
+
+  private static boolean allowedPropertyKey(ValueTraversal<?, ?> value,
+      OrderProductivity productivity) {
     var bypass = value.getBypassTraversal();
-    if (!wrapped || bypass == null) {
-      return !wrapped && plainLambda(value, ValueTraversal.class);
+    if (productivity != OrderProductivity.WRAPPED || bypass == null) {
+      return productivity != OrderProductivity.WRAPPED && plainLambda(value, ValueTraversal.class);
     }
     if (bypass.getClass() != DefaultGraphTraversal.class
         || bypass.getSteps().size() != 1
@@ -377,25 +377,38 @@ final class RuntimeRidStartEligibility {
         && children.getLast().next() == null;
   }
 
-  private static boolean allowedOrder(Traversal.Admin<?, ?> root, OrderGlobalStep<?, ?> order) {
+  static boolean allowedOrder(Traversal.Admin<?, ?> root, OrderGlobalStep<?, ?> order) {
+    return checkedOrderProductivity(root, order) != null;
+  }
+
+  static @Nullable OrderProductivity checkedOrderProductivity(Traversal.Admin<?, ?> root,
+      OrderGlobalStep<?, ?> order) {
     // The translator resolves dropping missing keys from the strategy, not the step flag.
     if (order.isFilteringUnproductiveTraversers()
         != YTDBStrategyUtil.hasStandardOrderSemanticsStrategy(root)) {
-      return false;
+      return null;
     }
     var keys = order.getComparators();
     if (keys.size() < 1 || keys.size() > 2) {
-      return false;
+      return null;
     }
     var property = keys.getFirst();
-    // Translation reads the property key and strategy configuration, not the bypass.
-    if (property.getValue0().getClass() != ValueTraversal.class
-        || !allowedPropertyKey(root, (ValueTraversal<?, ?>) property.getValue0())
+    if (property.getValue0().getClass() != ValueTraversal.class) {
+      return null;
+    }
+    var value = (ValueTraversal<?, ?>) property.getValue0();
+    var productiveKeys = root.getStrategies().getStrategy(ProductiveByStrategy.class)
+        .map(ProductiveByStrategy::getProductiveKeys).orElse(null);
+    // Check the native bypass against the same decision the walker uses for this property.
+    var productivity = productiveKeys == null ? OrderProductivity.ABSENT
+        : productiveKeys.contains(value.getPropertyKey()) ? OrderProductivity.DECLARED_PRESENT
+            : OrderProductivity.WRAPPED;
+    if (!allowedPropertyKey(value, productivity)
         || (!Order.asc.equals(property.getValue1()) && !Order.desc.equals(property.getValue1()))) {
-      return false;
+      return null;
     }
     return keys.size() == 1
         || (plainLambda(keys.get(1).getValue0(), RecordIdSortKeyTraversal.class)
-            && keys.get(1).getValue1() == property.getValue1());
+            && keys.get(1).getValue1() == property.getValue1()) ? productivity : null;
   }
 }

@@ -3,6 +3,7 @@ package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.BoundaryOutputType;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.FixedEndMatchRequest;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.PlainPlanDecision;
 import java.util.List;
 import javax.annotation.Nonnull;
@@ -22,6 +23,11 @@ import org.apache.tinkerpop.gremlin.structure.Element;
  */
 sealed interface GremlinTranslationTemplate {
 
+  /** Two detached templates in execution order. Each uses its own local binding at slot zero. */
+  record RootRidUnion(InternalExecutionPlan left, InternalExecutionPlan right)
+      implements GremlinTranslationTemplate {
+  }
+
   /** Shared decline payload; the cache gives each publication its own holder. */
   Decline DECLINE = new Decline();
 
@@ -34,6 +40,7 @@ sealed interface GremlinTranslationTemplate {
    * The slot count and each contribution's gate, fold mode and ordered roles must agree before
    * rebinding the template with this invocation's MATCH and native-filter operands.
    * A list descriptor describes the slot without retaining its identifiers or binding.
+   * A fixed-end request describes a children-link exclusion build without retaining the parent.
    */
   record Translate(
       @Nonnull InternalExecutionPlan planTemplate,
@@ -45,6 +52,7 @@ sealed interface GremlinTranslationTemplate {
       @Nonnull List<HasBindingContext.Contribution> hasContributions,
       @Nonnull PlainPlanDecision decision,
       int runtimeRidSlot,
+      @Nullable FixedEndMatchRequest fixedEndRequest,
       @Nullable RuntimeRidStart runtimeRidList)
       implements GremlinTranslationTemplate {
 
@@ -54,7 +62,7 @@ sealed interface GremlinTranslationTemplate {
         List<HasBindingContext.Contribution> hasContributions, PlainPlanDecision decision,
         int runtimeRidSlot) {
       this(planTemplate, boundaryAlias, outputType, returnClass, shaping, bindingCount,
-          hasContributions, decision, runtimeRidSlot, null);
+          hasContributions, decision, runtimeRidSlot, null, null);
     }
 
     Translate(InternalExecutionPlan planTemplate, String boundaryAlias,

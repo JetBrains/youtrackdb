@@ -372,7 +372,7 @@ public class GremlinListShareLimitTest extends DbTestBase {
     return new GremlinTranslationTemplate.Translate(copy, "v", BoundaryOutputType.ELEMENT,
         Vertex.class, ResultShaping.NONE, 1, List.of(),
         PlainPlanDecision.rejected(PlainPlanDecision.Reason.START_ACCESS, null),
-        -1, RuntimeRidStart.forList("v", "V", 0, 2));
+        -1, null, RuntimeRidStart.forList("v", "V", 0, 2));
   }
 
   private CacheScope refreshView(GremlinPlanCache cache, CacheScope initial) {

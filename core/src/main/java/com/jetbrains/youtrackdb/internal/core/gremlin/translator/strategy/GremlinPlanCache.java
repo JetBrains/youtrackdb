@@ -132,7 +132,7 @@ public final class GremlinPlanCache
     runtimeRidStartEnabled = enabled;
   }
 
-  /** Observe-only seam at the real planner boundary. It may count or throw, not supply a plan. */
+  /** Observe-only seam at the planner boundary. Closed fixed-end requests pass no raw inputs. */
   @Nullable volatile BiConsumer<MatchPlanInputs, BasicCommandContext> beforeUncachedPlanning;
 
   /**
@@ -365,6 +365,15 @@ public final class GremlinPlanCache
     }
     translationMisses.increment();
     return null;
+  }
+
+  /** Discard only the stale pair that this run observed, not a concurrent replacement. */
+  void discardRootUnion(RootRidUnionRecogniser.Key key,
+      GremlinTranslationTemplate.RootRidUnion pair) {
+    var entry = translationCache.getIfPresent(key);
+    if (entry != null && entry.value == pair) {
+      translationCache.asMap().remove(key, entry);
+    }
   }
 
   @Nullable GremlinTranslationTemplate putTranslationInternal(

@@ -33,6 +33,7 @@ final class GremlinShapeBuffer implements GremlinShapeTokens, AutoCloseable {
     int extractions;
     int bindingMaps;
     int contributions;
+    int stepWalks;
   }
 
   static long finishHash(long hash) {
