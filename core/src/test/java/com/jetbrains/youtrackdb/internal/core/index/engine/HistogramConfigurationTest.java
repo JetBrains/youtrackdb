@@ -294,7 +294,7 @@ public class HistogramConfigurationTest {
     // Call the actual production scanAndBuild method
     var keys = IntStream.range(0, (int) nonNull).boxed()
         .map(i -> (Object) i);
-    var result = IndexHistogramManager.scanAndBuild(keys, nonNull, target);
+    var result = IndexHistogramManager.scanAndBuild(keys, target);
 
     assertNotNull(result);
     assertEquals(32, result.actualBucketCount);
@@ -309,15 +309,11 @@ public class HistogramConfigurationTest {
     int configBuckets =
         GlobalConfiguration.QUERY_STATS_HISTOGRAM_BUCKETS.getValueAsInteger();
     long nonNull = 100;
-    int target = Math.min(configBuckets,
-        (int) Math.floor(Math.sqrt(nonNull)));
-    target = Math.max(target,
-        IndexHistogramManager.MINIMUM_BUCKET_COUNT);
-
-    // Call the actual production scanAndBuild method
+    int target = IndexHistogramManager.targetBucketCount(configBuckets, nonNull, 0);
+    assertEquals(10, target);
     var keys = IntStream.range(0, (int) nonNull).boxed()
         .map(i -> (Object) i);
-    var result = IndexHistogramManager.scanAndBuild(keys, nonNull, target);
+    var result = IndexHistogramManager.scanAndBuild(keys, target);
 
     assertNotNull(result);
     assertEquals(10, result.actualBucketCount);

@@ -44,6 +44,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -52,7 +53,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 import javax.annotation.Nonnull;
@@ -171,6 +174,8 @@ public class IndexHistogramManager extends StorageComponent {
 
   /** Runs immediately before a publication remap. Tests use it to stage slot reuse. */
   @Nullable private volatile Runnable prePublicationTestHook;
+  @Nullable private volatile BiConsumer<Boolean, RebuildScan> rebuildScanListener;
+  private volatile LongSupplier rebuildScanClock = System::nanoTime;
 
   /**
    * Monotonic timestamp ({@link System#nanoTime()}) of last rebalance failure.
@@ -302,6 +307,18 @@ public class IndexHistogramManager extends StorageComponent {
 
   void setPrePublicationTestHook(@Nullable Runnable hook) {
     prePublicationTestHook = hook;
+  }
+
+  /** Test listener for completed scans. The first argument is true for ANALYZE INDEX. */
+  void setRebuildScanListener(@Nullable BiConsumer<Boolean, RebuildScan> listener) {
+    rebuildScanListener = listener;
+  }
+
+  void setRebuildScanClock(LongSupplier clock) {
+    rebuildScanClock = clock;
+  }
+
+  record RebuildScan(long beforeCount, long scannedCount, long scanNanos) {
   }
 
   boolean isDetached() {
@@ -884,7 +901,8 @@ public class IndexHistogramManager extends StorageComponent {
    * <p>Implements the equi-depth construction algorithm with:
    * <ul>
    *   <li>MCV tracking (one extra comparison per key transition)</li>
-   *   <li>Adaptive bucket count (sqrt cap + NDV cap)</li>
+   *   <li>Bucket target based on the square root of the scanned entry count.
+   *       The configured maximum and the serialization limit cap the target.</li>
    *   <li>Boundary truncation for variable-length keys (Strategy 1)</li>
    *   <li>Dynamic bucket count reduction if boundaries still exceed page
    *       space after truncation (Strategy 2)</li>
@@ -894,8 +912,9 @@ public class IndexHistogramManager extends StorageComponent {
    * @param op           atomic operation for page I/O
    * @param sortedKeys   non-null keys only (sorted by DefaultComparator).
    *                     The caller is responsible for closing this stream.
-   * @param totalCount   total entries including nulls (may be approximate —
-   *                     used only for bucket sizing and early-exit threshold)
+   * @param totalCount   total entries including nulls (may be approximate).
+   *                     The build uses this count for the early-exit check and the
+   *                     statistics snapshot.
    * @param nullCount    number of null entries (may be approximate)
    * @param keyFieldCnt  number of key fields (1 for simple, >1 for composite)
    * @return for the normal path: exact count of non-null keys consumed from the
@@ -938,12 +957,7 @@ public class IndexHistogramManager extends StorageComponent {
       effectiveKeys = sortedKeys;
     }
 
-    // Determine target bucket count (adaptive)
-    int targetBuckets =
-        GlobalConfiguration.QUERY_STATS_HISTOGRAM_BUCKETS.getValueAsInteger();
-    targetBuckets =
-        Math.min(targetBuckets, (int) Math.floor(Math.sqrt(nonNullCount)));
-    targetBuckets = Math.max(targetBuckets, MINIMUM_BUCKET_COUNT);
+    int configuredBuckets = GlobalConfiguration.QUERY_STATS_HISTOGRAM_BUCKETS.getValueAsInteger();
 
     // For multi-value indexes, create the HLL sketch before the scan so
     // scanAndBuild can populate it during the single pass over all keys.
@@ -957,8 +971,9 @@ public class IndexHistogramManager extends StorageComponent {
     }
 
     // Build histogram via single-pass scan (also populates HLL if non-null)
-    var result = scanAndBuild(
-        effectiveKeys, nonNullCount, targetBuckets, hll, hasher);
+    var scan = scanKeys(effectiveKeys, new RankGrid(candidateCapacity(configuredBuckets)),
+        hll, hasher);
+    var result = scan.build(targetBucketCount(configuredBuckets, scan.entryCount(), 0));
     if (result == null) {
       // Empty key stream (all entries are null) — stay in uniform mode.
       // distinctCount = 0 because there are no non-null keys.
@@ -968,11 +983,7 @@ public class IndexHistogramManager extends StorageComponent {
       return new PreparedHistogram(snapshot, 0);
     }
 
-    // Compute actual non-null count from scan (consistent with frequencies)
-    long scannedNonNull = 0;
-    for (int i = 0; i < result.actualBucketCount; i++) {
-      scannedNonNull += result.frequencies[i];
-    }
+    long scannedNonNull = scan.entryCount();
 
     // Apply boundary truncation and page budget check
     var fitResult = fitToPage(result, scannedNonNull);
@@ -1218,151 +1229,205 @@ public class IndexHistogramManager extends StorageComponent {
     }
   }
 
-  /**
-   * Single-pass equi-depth histogram construction from a sorted key stream.
-   * Overload without HLL population — for tests and single-value indexes.
-   *
-   * @param effectiveKeys sorted non-null effective keys (leading field for
-   *                      composite)
-   * @param nonNullCount  expected count of non-null entries
-   * @param targetBuckets target number of buckets
-   * @return the build result, or null if the key stream is empty
-   */
-  @Nullable static BuildResult scanAndBuild(
-      Stream<Object> effectiveKeys, long nonNullCount, int targetBuckets) {
-    return scanAndBuild(effectiveKeys, nonNullCount, targetBuckets, null, null);
+  // The bucket setting is a target. The grid may supply fewer cuts after a long equal-key
+  // run or when the target exceeds the number of retained candidates.
+  static int targetBucketCount(int configuredBuckets, long entryCount, long prevDistinct) {
+    int target = Math.min(configuredBuckets, (int) Math.sqrt(entryCount));
+    target = Math.min(target, EquiDepthHistogram.MAX_DESERIALIZE_BUCKET_COUNT);
+    if (prevDistinct > 0 && prevDistinct < target) {
+      target = (int) prevDistinct;
+    }
+    return Math.max(target, MINIMUM_BUCKET_COUNT);
   }
 
-  /**
-   * Functional interface for hashing a key into a long value for HLL.
-   * Injected to keep {@code scanAndBuild} static and testable without
-   * requiring a real serializer.
-   */
+  static int candidateCapacity(int configuredBuckets) {
+    return (int) Math.min(32L * Math.max(MINIMUM_BUCKET_COUNT, configuredBuckets), 16_384);
+  }
+
+  /** Builds with an explicit target for tests of the cut rule. */
+  @Nullable static BuildResult scanAndBuild(Stream<Object> keys, int targetBuckets) {
+    return scanAndBuild(keys, targetBuckets, null, null);
+  }
+
+  @Nullable static BuildResult scanAndBuild(Stream<Object> keys, int targetBuckets,
+      @Nullable HyperLogLogSketch hll, @Nullable KeyHasher hasher) {
+    return scanKeys(keys, new RankGrid(candidateCapacity(targetBuckets)), hll, hasher)
+        .build(targetBuckets);
+  }
+
   @FunctionalInterface
   interface KeyHasher {
     long hash(Object key);
   }
 
   /**
-   * Single-pass equi-depth histogram construction from a sorted key stream.
-   * When {@code hll} and {@code hasher} are non-null, each key is hashed
-   * and added to the HLL during the scan so that the sketch reflects the
-   * full index NDV after construction.
-   *
-   * @param effectiveKeys sorted non-null effective keys (leading field for
-   *                      composite)
-   * @param nonNullCount  expected count of non-null entries
-   * @param targetBuckets target number of buckets
-   * @param hll           optional HLL sketch to populate during the scan
-   * @param hasher        hash function for HLL; required when hll is non-null
-   * @return the build result, or null if the key stream is empty
+   * Retains the first key change at or after each rank-grid mark. One change may cover several
+   * marks. Rank zero holds the minimum key. The grid only coarsens when another candidate would
+   * overflow the capacity.
    */
-  @Nullable @SuppressWarnings("unchecked")
-  static BuildResult scanAndBuild(
-      Stream<Object> effectiveKeys, long nonNullCount, int targetBuckets,
+  static final class RankGrid {
+    private final int capacity;
+    private Comparable<?>[] keys = new Comparable<?>[0];
+    private long[] ranks = new long[0];
+    private long[] previousRanks = new long[0];
+    private long[] distinctCounts = new long[0];
+    private int size;
+    private long step = 1;
+
+    RankGrid(int capacity) {
+      this.capacity = capacity;
+    }
+
+    int allocatedSize() {
+      return keys.length;
+    }
+
+    long step() {
+      return step;
+    }
+
+    void offer(Comparable<?> key, long rank, long previousRank, long distinctCount) {
+      while (rank == 0 || crossesMark(rank, previousRank)) {
+        if (size == capacity) {
+          coarsen();
+          continue;
+        }
+        if (size == keys.length) {
+          int length = Math.min(capacity, Math.max(1, size * 2));
+          keys = Arrays.copyOf(keys, length);
+          ranks = Arrays.copyOf(ranks, length);
+          previousRanks = Arrays.copyOf(previousRanks, length);
+          distinctCounts = Arrays.copyOf(distinctCounts, length);
+        }
+        keys[size] = key;
+        ranks[size] = rank;
+        previousRanks[size] = previousRank;
+        distinctCounts[size] = distinctCount;
+        size++;
+        return;
+      }
+    }
+
+    private boolean crossesMark(long rank, long previousRank) {
+      // The power-of-two step lets us compare grid cells without dividing.
+      return (rank & -step) != (previousRank & -step);
+    }
+
+    private void coarsen() {
+      step *= 2;
+      int kept = 1;
+      // A coarser mark is also a finer mark. Retain a change exactly when the preceding
+      // run crosses a coarser mark, even if the change itself is not on that mark.
+      for (int i = 1; i < size; i++) {
+        if (crossesMark(ranks[i], previousRanks[i])) {
+          keys[kept] = keys[i];
+          ranks[kept] = ranks[i];
+          previousRanks[kept] = previousRanks[i];
+          distinctCounts[kept++] = distinctCounts[i];
+        }
+      }
+      Arrays.fill(keys, kept, size, null);
+      size = kept;
+    }
+  }
+
+  static KeyScan scanKeys(Stream<Object> effectiveKeys, RankGrid grid,
       @Nullable HyperLogLogSketch hll, @Nullable KeyHasher hasher) {
-    var boundaries = new Comparable<?>[targetBuckets + 1];
-    var frequencies = new long[targetBuckets];
-    var distinctCounts = new long[targetBuckets];
-
     var comparator = DefaultComparator.INSTANCE;
-
     long totalSeen = 0;
-    int currentBucket = 0;
-    long currentCount = 0;
-    long currentNDV = 0;
-    long totalDistinct = 0;
+    long distinctCount = 0;
     Comparable<?> prevKey = null;
-    boolean first = true;
-
-    // MCV tracking
     long currentRunLength = 0;
-    Comparable<?> mcvValue = null;
+    Comparable<?> mcv = null;
     long mcvFrequency = 0;
-
     var iterator = effectiveKeys.iterator();
+
     while (iterator.hasNext()) {
       var rawKey = iterator.next();
       var key = (Comparable<?>) rawKey;
-
-      // Populate HLL during the scan so it reflects the full index NDV.
       if (hll != null) {
         hll.add(hasher.hash(rawKey));
       }
 
-      if (first) {
-        boundaries[0] = key;
-        first = false;
-        prevKey = key;
-        totalSeen++;
-        currentCount++;
-        currentRunLength++;
-        currentNDV++;
-        totalDistinct++;
-        continue;
-      }
-
-      totalSeen++;
-
-      if (comparator.compare(key, prevKey) != 0) {
-        // Key transition: check MCV, maybe start new bucket
+      if (totalSeen == 0 || comparator.compare(key, prevKey) != 0) {
         if (currentRunLength > mcvFrequency) {
-          mcvValue = prevKey;
+          mcv = prevKey;
           mcvFrequency = currentRunLength;
         }
+        grid.offer(key, totalSeen, totalSeen - currentRunLength, distinctCount);
         currentRunLength = 0;
-
-        // Check if we should start a new bucket (cumulative threshold)
-        if (totalSeen * targetBuckets
-            >= (long) (currentBucket + 1) * nonNullCount
-            && currentBucket < targetBuckets - 1) {
-          boundaries[currentBucket + 1] = key; // lower bound of next bucket
-          frequencies[currentBucket] = currentCount;
-          distinctCounts[currentBucket] = currentNDV;
-          currentBucket++;
-          currentCount = 0;
-          currentNDV = 0;
-        }
-        currentNDV++;
-        totalDistinct++;
+        distinctCount++;
         prevKey = key;
       }
-      currentCount++;
+      totalSeen++;
       currentRunLength++;
     }
 
-    // Guard: empty key stream
-    if (first) {
-      return null;
-    }
-
-    // Final MCV check for the last run
     if (currentRunLength > mcvFrequency) {
-      mcvValue = prevKey;
+      mcv = prevKey;
       mcvFrequency = currentRunLength;
     }
+    return new KeyScan(grid, totalSeen, distinctCount, prevKey, mcv, mcvFrequency);
+  }
 
-    // Close last bucket
-    frequencies[currentBucket] = currentCount;
-    distinctCounts[currentBucket] = currentNDV;
-    boundaries[currentBucket + 1] = prevKey; // upper bound = max key
-    int actualBucketCount = currentBucket + 1;
+  record KeyScan(RankGrid grid, long entryCount, long distinctCount, Comparable<?> maxKey,
+      Comparable<?> mcv, long mcvFrequency) {
 
-    // Trim arrays to actual size if fewer buckets were used
-    if (actualBucketCount < targetBuckets) {
-      var trimmedBounds = new Comparable<?>[actualBucketCount + 1];
-      System.arraycopy(boundaries, 0, trimmedBounds, 0,
-          actualBucketCount + 1);
-      var trimmedFreqs = new long[actualBucketCount];
-      System.arraycopy(frequencies, 0, trimmedFreqs, 0, actualBucketCount);
-      var trimmedNDV = new long[actualBucketCount];
-      System.arraycopy(distinctCounts, 0, trimmedNDV, 0, actualBucketCount);
-      return new BuildResult(trimmedBounds, trimmedFreqs, trimmedNDV,
-          actualBucketCount, totalDistinct, mcvValue, mcvFrequency);
+    /**
+     * Builds equi-depth buckets from the scanned entry count and the retained key changes.
+     * With step one every key change is eligible. Coarser grids can provide fewer cuts after
+     * long runs of equal keys or when the target exceeds the available candidates.
+     * The 16,384-key limit counts candidate boundaries. The scan can retain two more keys:
+     * the most common key and the last key.
+     *
+     * <p>Before page fitting, the grid can shift a bucket's entry count from the ideal
+     * by at most about 6 percent plus one run of equal keys up to 512 target buckets.
+     * Above 512 target buckets the candidate limit stays at 16,384, so the grid's share
+     * of this bound grows in proportion to the target. It is about 12 percent at 1,024
+     * buckets and about 25 percent at 2,048 buckets.
+     */
+    @Nullable BuildResult build(int targetBuckets) {
+      if (entryCount == 0) {
+        return null;
+      }
+
+      int limit = Math.min(targetBuckets, grid.size);
+      var boundaries = new Comparable<?>[limit + 1];
+      var frequencies = new long[limit];
+      var distinctCounts = new long[limit];
+      boundaries[0] = grid.keys[0];
+      long lastRank = 0;
+      long lastDistinct = 0;
+      int bucket = 0;
+      long quotient = entryCount / targetBuckets;
+      long remainder = entryCount % targetBuckets;
+      for (int i = 1; i < grid.size && bucket < limit - 1; i++) {
+        long rank = grid.ranks[i];
+        long cut = bucket + 1L;
+        // Compare entries including the triggering key against ceil(cut * N / target).
+        // Split the calculation to avoid overflowing the product with N.
+        long threshold = cut * quotient + (cut * remainder + targetBuckets - 1) / targetBuckets;
+        if (rank + 1 >= threshold) {
+          long distinctBefore = grid.distinctCounts[i];
+          frequencies[bucket] = rank - lastRank;
+          distinctCounts[bucket] = distinctBefore - lastDistinct;
+          boundaries[++bucket] = grid.keys[i];
+          lastRank = rank;
+          lastDistinct = distinctBefore;
+        }
+      }
+      frequencies[bucket] = entryCount - lastRank;
+      distinctCounts[bucket] = distinctCount - lastDistinct;
+      int count = bucket + 1;
+      boundaries[count] = maxKey;
+      if (count < limit) {
+        boundaries = Arrays.copyOf(boundaries, count + 1);
+        frequencies = Arrays.copyOf(frequencies, count);
+        distinctCounts = Arrays.copyOf(distinctCounts, count);
+      }
+      return new BuildResult(boundaries, frequencies, distinctCounts, count, distinctCount, mcv,
+          mcvFrequency);
     }
-
-    return new BuildResult(boundaries, frequencies, distinctCounts,
-        actualBucketCount, totalDistinct, mcvValue, mcvFrequency);
   }
 
   /**
@@ -1831,24 +1896,7 @@ public class IndexHistogramManager extends StorageComponent {
         return null;
       }
 
-      // Adaptive bucket count
-      int targetBuckets =
-          GlobalConfiguration.QUERY_STATS_HISTOGRAM_BUCKETS
-              .getValueAsInteger();
-      if (nonNullCount > 0) {
-        targetBuckets = Math.min(targetBuckets,
-            (int) Math.floor(Math.sqrt(nonNullCount)));
-      }
-      // NDV cap: avoid over-allocation when distinct values are few.
-      // Use the previous snapshot's distinctCount as an upper bound.
-      // On the initial build this is 0 or unknown — skip (scan trims
-      // naturally). For single-value indexes distinctCount == nonNullCount,
-      // so this cap never fires (the sqrt cap already governs).
-      long prevDistinct = snapshot.stats().distinctCount();
-      if (prevDistinct > 0 && prevDistinct < targetBuckets) {
-        targetBuckets = (int) prevDistinct;
-      }
-      targetBuckets = Math.max(targetBuckets, MINIMUM_BUCKET_COUNT);
+      int configuredBuckets = GlobalConfiguration.QUERY_STATS_HISTOGRAM_BUCKETS.getValueAsInteger();
 
       // For multi-value indexes, create the HLL before the scan so it gets
       // populated during the single pass (same approach as buildHistogram).
@@ -1862,9 +1910,11 @@ public class IndexHistogramManager extends StorageComponent {
       // Scan sorted keys. A lightweight read-only atomic operation is created
       // on this thread for snapshot visibility and tsMin tracking, then
       // deactivated after the stream is consumed.
-      IndexHistogramManager.BuildResult result;
+      KeyScan scan;
       var atomicOp = storage.getAtomicOperationsManager().startAtomicOperation();
       try {
+        var scanClock = rebuildScanClock;
+        long start = scanClock.getAsLong();
         try (Stream<Object> keyStream = keyStreamSupplier.apply(atomicOp)) {
           Stream<Object> effectiveKeys;
           if (keyFieldCount > 1) {
@@ -1873,25 +1923,26 @@ public class IndexHistogramManager extends StorageComponent {
           } else {
             effectiveKeys = keyStream;
           }
-          result = scanAndBuild(
-              effectiveKeys, nonNullCount, targetBuckets, newHll, hasher);
+          scan = scanKeys(effectiveKeys, new RankGrid(candidateCapacity(configuredBuckets)),
+              newHll, hasher);
+          var record = new RebuildScan(
+              nonNullCount, scan.entryCount(), scanClock.getAsLong() - start);
+          logger.debug("Histogram scan for engine {}: {}", engineId, record);
+          var listener = rebuildScanListener;
+          if (listener != null) {
+            listener.accept(bypassMinSize, record);
+          }
         }
       } finally {
         atomicOp.deactivate();
       }
+      var result = scan.build(targetBucketCount(
+          configuredBuckets, scan.entryCount(), snapshot.stats().distinctCount()));
       if (result == null) {
         return null;
       }
 
-      // Use the actual scanned count (sum of frequencies) rather than the
-      // snapshot's nonNullCount. Under concurrent writes the snapshot counter
-      // and the B-tree contents can diverge, leading to nonNullCount !=
-      // sum(frequencies) in the resulting histogram.
-      long scannedNonNullCount = 0;
-      for (int i = 0; i < result.actualBucketCount; i++) {
-        scannedNonNullCount += result.frequencies[i];
-      }
-      var fitResult = fitToPage(result, scannedNonNullCount);
+      var fitResult = fitToPage(result, scan.entryCount());
       if (fitResult == null) {
         // Keep the earlier snapshot and bound repeated scans and warnings with
         // the same cooldown used for rebalance failures.

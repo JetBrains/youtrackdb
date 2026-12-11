@@ -34,6 +34,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyTyp
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import java.util.Locale;
 import java.util.Random;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -242,114 +243,122 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
     }
     session.commit();
     session.execute("ANALYZE INDEX " + indexName).close();
+    var manager = getHistogramManager(indexName);
+    var backgroundScans = captureBackgroundScans(manager);
+    IndexStatistics statsIncremental;
+    EquiDepthHistogram histogramIncremental;
+    long actualCount;
+    String scanSummary;
+    try {
+      // Stress phase: concurrent inserts and deletes
+      var errors = new AtomicReference<Exception>();
+      var stop = new AtomicBoolean(false);
+      var opsCount = new AtomicLong(0);
+      var latch = new CountDownLatch(NUM_WRITERS);
 
-    // Stress phase: concurrent inserts and deletes
-    var errors = new AtomicReference<Exception>();
-    var stop = new AtomicBoolean(false);
-    var opsCount = new AtomicLong(0);
-    var latch = new CountDownLatch(NUM_WRITERS);
-
-    for (int w = 0; w < NUM_WRITERS; w++) {
-      final int writerId = w;
-      new Thread(() -> {
-        var rng = new Random(writerId * 31L + System.nanoTime());
-        DatabaseSessionEmbedded localSession = null;
-        try {
-          localSession = openDatabase();
-          while (!stop.get()) {
-            try {
-              localSession.begin();
-              int batchSize = 10 + rng.nextInt(40);
-              for (int j = 0; j < batchSize; j++) {
-                if (rng.nextDouble() < 0.7) {
-                  // Insert
-                  var doc = localSession.newEntity(className);
-                  doc.setProperty("val", rng.nextInt(KEY_RANGE));
-                } else {
-                  // Delete a random record
-                  int targetVal = rng.nextInt(KEY_RANGE);
-                  localSession.command(
-                      "DELETE FROM " + className
-                          + " WHERE val = ? LIMIT 1",
-                      targetVal);
+      for (int w = 0; w < NUM_WRITERS; w++) {
+        final int writerId = w;
+        new Thread(() -> {
+          var rng = new Random(writerId * 31L + System.nanoTime());
+          DatabaseSessionEmbedded localSession = null;
+          try {
+            localSession = openDatabase();
+            while (!stop.get()) {
+              try {
+                localSession.begin();
+                int batchSize = 10 + rng.nextInt(40);
+                for (int j = 0; j < batchSize; j++) {
+                  if (rng.nextDouble() < 0.7) {
+                    // Insert
+                    var doc = localSession.newEntity(className);
+                    doc.setProperty("val", rng.nextInt(KEY_RANGE));
+                  } else {
+                    // Delete a random record
+                    int targetVal = rng.nextInt(KEY_RANGE);
+                    localSession.command(
+                        "DELETE FROM " + className
+                            + " WHERE val = ? LIMIT 1",
+                        targetVal);
+                  }
+                }
+                localSession.commit();
+                opsCount.addAndGet(batchSize);
+              } catch (Exception e) {
+                // Concurrent modification or other transient errors are expected
+                try {
+                  localSession.rollback();
+                } catch (Exception ignored) {
                 }
               }
-              localSession.commit();
-              opsCount.addAndGet(batchSize);
-            } catch (Exception e) {
-              // Concurrent modification or other transient errors are expected
-              try {
-                localSession.rollback();
-              } catch (Exception ignored) {
-              }
             }
+          } catch (Exception e) {
+            errors.compareAndSet(null, e);
+          } finally {
+            if (localSession != null && !localSession.isClosed()) {
+              localSession.close();
+            }
+            latch.countDown();
           }
-        } catch (Exception e) {
-          errors.compareAndSet(null, e);
-        } finally {
-          if (localSession != null && !localSession.isClosed()) {
-            localSession.close();
-          }
-          latch.countDown();
-        }
-      }, "stress-writer-" + writerId).start();
-    }
-
-    // Let the stress run for the configured duration
-    Thread.sleep(DURATION_SECONDS * 1000L);
-    stop.set(true);
-    assertTrue("All writers should finish within 30s after stop signal",
-        latch.await(30, TimeUnit.SECONDS));
-    if (errors.get() != null) {
-      throw errors.get();
-    }
-
-    System.out.println("[StressInt] Total operations: " + opsCount.get());
-
-    // ── Phase 1: verify INCREMENTAL stats (no ANALYZE) ──────────
-    session.activateOnCurrentThread();
-    var manager = getHistogramManager(indexName);
-    var statsIncremental = manager.getStatistics();
-    var histogramIncremental = manager.getHistogram();
-
-    // Ground truth: count actual entries via full scan
-    long actualCount;
-    try (var result = session.query(
-        "SELECT count(*) as cnt FROM " + className)) {
-      actualCount = ((Number) result.next().getProperty("cnt")).longValue();
-    }
-
-    // Incremental totalCount should match the actual DB count.
-    // The CHM-based delta path updates totalCount on every committed TX,
-    // so after all writers are stopped and their TXs committed/rolled back,
-    // the counter should be exact.
-    assertEquals(
-        "Incremental totalCount should match actual entry count "
-            + "(no ANALYZE)",
-        actualCount, statsIncremental.totalCount());
-
-    if (histogramIncremental != null) {
-      // nonNullCount is derived from scalar counters (totalCount - nullCount),
-      // while bucket frequencies are independently clamped to zero when deletes
-      // target pre-histogram entries. When drift occurs, freqSum <= nonNullCount.
-      long freqSumIncr = 0;
-      for (int i = 0; i < histogramIncremental.bucketCount(); i++) {
-        freqSumIncr += histogramIncremental.frequencies()[i];
+        }, "stress-writer-" + writerId).start();
       }
-      assertTrue(
-          "Incremental: freqSum (" + freqSumIncr
-              + ") should be <= nonNullCount ("
-              + histogramIncremental.nonNullCount()
-              + ") — clamping can reduce sum",
-          freqSumIncr <= histogramIncremental.nonNullCount());
 
-      System.out.println("[StressInt] Incremental nonNullCount: "
-          + histogramIncremental.nonNullCount()
-          + ", buckets: " + histogramIncremental.bucketCount());
+      // Let the stress run for the configured duration
+      Thread.sleep(DURATION_SECONDS * 1000L);
+      stop.set(true);
+      assertTrue("All writers should finish within 30s after stop signal",
+          latch.await(30, TimeUnit.SECONDS));
+      if (errors.get() != null) {
+        throw errors.get();
+      }
+
+      System.out.println("[StressInt] Total operations: " + opsCount.get());
+
+      // ── Phase 1: verify INCREMENTAL stats (no ANALYZE) ──────────
+      session.activateOnCurrentThread();
+      statsIncremental = manager.getStatistics();
+      histogramIncremental = manager.getHistogram();
+
+      // Ground truth: count actual entries via full scan
+      try (var result = session.query(
+          "SELECT count(*) as cnt FROM " + className)) {
+        actualCount = ((Number) result.next().getProperty("cnt")).longValue();
+      }
+
+      // Incremental totalCount should match the actual DB count.
+      // The CHM-based delta path updates totalCount on every committed TX,
+      // so after all writers are stopped and their TXs committed/rolled back,
+      // the counter should be exact.
+      assertEquals(
+          "Incremental totalCount should match actual entry count "
+              + "(no ANALYZE)",
+          actualCount, statsIncremental.totalCount());
+
+      if (histogramIncremental != null) {
+        // nonNullCount is derived from scalar counters (totalCount - nullCount),
+        // while bucket frequencies are independently clamped to zero when deletes
+        // target pre-histogram entries. When drift occurs, freqSum <= nonNullCount.
+        long freqSumIncr = 0;
+        for (int i = 0; i < histogramIncremental.bucketCount(); i++) {
+          freqSumIncr += histogramIncremental.frequencies()[i];
+        }
+        assertTrue(
+            "Incremental: freqSum (" + freqSumIncr
+                + ") should be <= nonNullCount ("
+                + histogramIncremental.nonNullCount()
+                + ") — clamping can reduce sum",
+            freqSumIncr <= histogramIncremental.nonNullCount());
+
+        System.out.println("[StressInt] Incremental nonNullCount: "
+            + histogramIncremental.nonNullCount()
+            + ", buckets: " + histogramIncremental.bucketCount());
+      }
+
+      // ── Phase 2: ANALYZE and compare with incremental ─────────
+      session.execute("ANALYZE INDEX " + indexName).close();
+    } finally {
+      manager.setRebuildScanListener(null);
+      scanSummary = summarizeBackgroundScans("StressInt", backgroundScans);
     }
-
-    // ── Phase 2: ANALYZE and compare with incremental ─────────
-    session.execute("ANALYZE INDEX " + indexName).close();
 
     var statsAnalyzed = manager.getStatistics();
     var histogramAnalyzed = manager.getHistogram();
@@ -404,7 +413,7 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
       // the real correctness guards; the overflow bucket is approximate by
       // design (incremental maintenance is approximate, ANALYZE is exact).
       assertFrequencyDeviation("StressInt",
-          histogramIncremental, histogramAnalyzed, 0.50, 3.00, 0.06, 0.10);
+          histogramIncremental, histogramAnalyzed, 0.50, 3.00, 0.06, 0.10, scanSummary);
 
       // ── Distribution check: histogram estimates vs actual counts ──
       // Random inserts in [0, 100K) → each quarter should hold ~25%.
@@ -484,98 +493,106 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
     }
     session.commit();
     session.execute("ANALYZE INDEX " + indexName).close();
+    var manager = getHistogramManager(indexName);
+    var backgroundScans = captureBackgroundScans(manager);
+    IndexStatistics statsIncr;
+    EquiDepthHistogram histIncr;
+    String scanSummary;
+    try {
+      // Stress phase
+      var stop = new AtomicBoolean(false);
+      var errors = new AtomicReference<Exception>();
+      var totalInserts = new AtomicLong(0);
+      var latch = new CountDownLatch(NUM_WRITERS);
 
-    // Stress phase
-    var stop = new AtomicBoolean(false);
-    var errors = new AtomicReference<Exception>();
-    var totalInserts = new AtomicLong(0);
-    var latch = new CountDownLatch(NUM_WRITERS);
-
-    for (int w = 0; w < NUM_WRITERS; w++) {
-      final int writerId = w;
-      new Thread(() -> {
-        var rng = new Random(writerId * 37L + System.nanoTime());
-        DatabaseSessionEmbedded localSession = null;
-        try {
-          localSession = openDatabase();
-          while (!stop.get()) {
-            try {
-              localSession.begin();
-              int batchSize = 20 + rng.nextInt(30);
-              for (int j = 0; j < batchSize; j++) {
-                localSession.newEntity(className)
-                    .setProperty("name", keys[zipfSample(cdf, rng)]);
-              }
-              localSession.commit();
-              totalInserts.addAndGet(batchSize);
-            } catch (Exception e) {
+      for (int w = 0; w < NUM_WRITERS; w++) {
+        final int writerId = w;
+        new Thread(() -> {
+          var rng = new Random(writerId * 37L + System.nanoTime());
+          DatabaseSessionEmbedded localSession = null;
+          try {
+            localSession = openDatabase();
+            while (!stop.get()) {
               try {
-                localSession.rollback();
-              } catch (Exception ignored) {
+                localSession.begin();
+                int batchSize = 20 + rng.nextInt(30);
+                for (int j = 0; j < batchSize; j++) {
+                  localSession.newEntity(className)
+                      .setProperty("name", keys[zipfSample(cdf, rng)]);
+                }
+                localSession.commit();
+                totalInserts.addAndGet(batchSize);
+              } catch (Exception e) {
+                try {
+                  localSession.rollback();
+                } catch (Exception ignored) {
+                }
               }
             }
+          } catch (Exception e) {
+            errors.compareAndSet(null, e);
+          } finally {
+            if (localSession != null && !localSession.isClosed()) {
+              localSession.close();
+            }
+            latch.countDown();
           }
-        } catch (Exception e) {
-          errors.compareAndSet(null, e);
-        } finally {
-          if (localSession != null && !localSession.isClosed()) {
-            localSession.close();
-          }
-          latch.countDown();
-        }
-      }, "stress-str-writer-" + writerId).start();
-    }
-
-    Thread.sleep(DURATION_SECONDS * 1000L);
-    stop.set(true);
-    assertTrue("All writers should finish",
-        latch.await(30, TimeUnit.SECONDS));
-    if (errors.get() != null) {
-      throw errors.get();
-    }
-
-    System.out.println("[StressStr] Total inserts: " + totalInserts.get());
-
-    // ── Phase 1: verify INCREMENTAL stats (no ANALYZE) ──────────
-    session.activateOnCurrentThread();
-    var manager = getHistogramManager(indexName);
-    var statsIncr = manager.getStatistics();
-
-    // Ground truth
-    long actualTotal;
-    try (var result = session.query(
-        "SELECT count(*) as cnt FROM " + className)) {
-      actualTotal = ((Number) result.next().getProperty("cnt")).longValue();
-    }
-
-    assertEquals(
-        "Incremental totalCount should match actual DB count (no ANALYZE)",
-        actualTotal, statsIncr.totalCount());
-
-    var histIncr = manager.getHistogram();
-    if (histIncr != null) {
-      // The MCV value from the initial ANALYZE (before the stress phase)
-      // should still be present — MCV is not updated incrementally, but
-      // the value persists in the snapshot.
-      System.out.println("[StressStr] Incremental MCV: " + histIncr.mcvValue()
-          + " (freq=" + histIncr.mcvFrequency() + ")");
-
-      // nonNullCount is derived from scalar counters (totalCount - nullCount),
-      // while bucket frequencies are independently clamped to zero when deletes
-      // target pre-histogram entries. When drift occurs, freqSum <= nonNullCount.
-      long freqSumIncr = 0;
-      for (int i = 0; i < histIncr.bucketCount(); i++) {
-        freqSumIncr += histIncr.frequencies()[i];
+        }, "stress-str-writer-" + writerId).start();
       }
-      assertTrue(
-          "Incremental: freqSum (" + freqSumIncr
-              + ") should be <= nonNullCount ("
-              + histIncr.nonNullCount() + ") — clamping can reduce sum",
-          freqSumIncr <= histIncr.nonNullCount());
-    }
 
-    // ── Phase 2: ANALYZE and compare with incremental ─────────
-    session.execute("ANALYZE INDEX " + indexName).close();
+      Thread.sleep(DURATION_SECONDS * 1000L);
+      stop.set(true);
+      assertTrue("All writers should finish",
+          latch.await(30, TimeUnit.SECONDS));
+      if (errors.get() != null) {
+        throw errors.get();
+      }
+
+      System.out.println("[StressStr] Total inserts: " + totalInserts.get());
+
+      // ── Phase 1: verify INCREMENTAL stats (no ANALYZE) ──────────
+      session.activateOnCurrentThread();
+      statsIncr = manager.getStatistics();
+
+      // Ground truth
+      long actualTotal;
+      try (var result = session.query(
+          "SELECT count(*) as cnt FROM " + className)) {
+        actualTotal = ((Number) result.next().getProperty("cnt")).longValue();
+      }
+
+      assertEquals(
+          "Incremental totalCount should match actual DB count (no ANALYZE)",
+          actualTotal, statsIncr.totalCount());
+
+      histIncr = manager.getHistogram();
+      if (histIncr != null) {
+        // The MCV value from the initial ANALYZE (before the stress phase)
+        // should still be present — MCV is not updated incrementally, but
+        // the value persists in the snapshot.
+        System.out.println("[StressStr] Incremental MCV: " + histIncr.mcvValue()
+            + " (freq=" + histIncr.mcvFrequency() + ")");
+
+        // nonNullCount is derived from scalar counters (totalCount - nullCount),
+        // while bucket frequencies are independently clamped to zero when deletes
+        // target pre-histogram entries. When drift occurs, freqSum <= nonNullCount.
+        long freqSumIncr = 0;
+        for (int i = 0; i < histIncr.bucketCount(); i++) {
+          freqSumIncr += histIncr.frequencies()[i];
+        }
+        assertTrue(
+            "Incremental: freqSum (" + freqSumIncr
+                + ") should be <= nonNullCount ("
+                + histIncr.nonNullCount() + ") — clamping can reduce sum",
+            freqSumIncr <= histIncr.nonNullCount());
+      }
+
+      // ── Phase 2: ANALYZE and compare with incremental ─────────
+      session.execute("ANALYZE INDEX " + indexName).close();
+    } finally {
+      manager.setRebuildScanListener(null);
+      scanSummary = summarizeBackgroundScans("StressStr", backgroundScans);
+    }
 
     var statsAnalyzed = manager.getStatistics();
     var histogram = manager.getHistogram();
@@ -599,7 +616,7 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
       // bucket keeps the strict relative bound (share path disabled
       // with 0.0).
       assertFrequencyDeviation("StressStr",
-          histIncr, histogram, 0.30, 0.30, 0.0, 0.05);
+          histIncr, histogram, 0.30, 0.30, 0.0, 0.05, scanSummary);
     }
 
     assertNotNull("MCV should be tracked", histogram.mcvValue());
@@ -701,92 +718,100 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
     }
     session.commit();
     session.execute("ANALYZE INDEX " + indexName).close();
+    var manager = getHistogramManager(indexName);
+    var backgroundScans = captureBackgroundScans(manager);
+    IndexStatistics statsIncr;
+    EquiDepthHistogram histIncr;
+    String scanSummary;
+    try {
+      // Stress phase
+      var stop = new AtomicBoolean(false);
+      var errors = new AtomicReference<Exception>();
+      var totalInserts = new AtomicLong(0);
+      var latch = new CountDownLatch(NUM_WRITERS);
 
-    // Stress phase
-    var stop = new AtomicBoolean(false);
-    var errors = new AtomicReference<Exception>();
-    var totalInserts = new AtomicLong(0);
-    var latch = new CountDownLatch(NUM_WRITERS);
-
-    for (int w = 0; w < NUM_WRITERS; w++) {
-      final int writerId = w;
-      new Thread(() -> {
-        var localRng = new Random(writerId * 41L + System.nanoTime());
-        DatabaseSessionEmbedded localSession = null;
-        try {
-          localSession = openDatabase();
-          while (!stop.get()) {
-            try {
-              localSession.begin();
-              int batchSize = 10 + localRng.nextInt(30);
-              for (int j = 0; j < batchSize; j++) {
-                localSession.newEntity(className)
-                    .setProperty("cat",
-                        categories[localRng.nextInt(NUM_CATEGORIES)]);
-              }
-              localSession.commit();
-              totalInserts.addAndGet(batchSize);
-            } catch (Exception e) {
+      for (int w = 0; w < NUM_WRITERS; w++) {
+        final int writerId = w;
+        new Thread(() -> {
+          var localRng = new Random(writerId * 41L + System.nanoTime());
+          DatabaseSessionEmbedded localSession = null;
+          try {
+            localSession = openDatabase();
+            while (!stop.get()) {
               try {
-                localSession.rollback();
-              } catch (Exception ignored) {
+                localSession.begin();
+                int batchSize = 10 + localRng.nextInt(30);
+                for (int j = 0; j < batchSize; j++) {
+                  localSession.newEntity(className)
+                      .setProperty("cat",
+                          categories[localRng.nextInt(NUM_CATEGORIES)]);
+                }
+                localSession.commit();
+                totalInserts.addAndGet(batchSize);
+              } catch (Exception e) {
+                try {
+                  localSession.rollback();
+                } catch (Exception ignored) {
+                }
               }
             }
+          } catch (Exception e) {
+            errors.compareAndSet(null, e);
+          } finally {
+            if (localSession != null && !localSession.isClosed()) {
+              localSession.close();
+            }
+            latch.countDown();
           }
-        } catch (Exception e) {
-          errors.compareAndSet(null, e);
-        } finally {
-          if (localSession != null && !localSession.isClosed()) {
-            localSession.close();
-          }
-          latch.countDown();
-        }
-      }, "stress-lowndv-writer-" + writerId).start();
-    }
-
-    Thread.sleep(DURATION_SECONDS * 1000L);
-    stop.set(true);
-    assertTrue("All writers should finish",
-        latch.await(30, TimeUnit.SECONDS));
-    if (errors.get() != null) {
-      throw errors.get();
-    }
-
-    System.out.println("[StressLowNdv] Total inserts: "
-        + totalInserts.get());
-
-    // ── Phase 1: verify INCREMENTAL stats (no ANALYZE) ──────────
-    session.activateOnCurrentThread();
-    var manager = getHistogramManager(indexName);
-    var statsIncr = manager.getStatistics();
-
-    // Ground truth
-    long actualCount;
-    try (var result = session.query(
-        "SELECT count(*) as cnt FROM " + className)) {
-      actualCount = ((Number) result.next().getProperty("cnt")).longValue();
-    }
-    assertEquals(
-        "Incremental totalCount should match actual (no ANALYZE)",
-        actualCount, statsIncr.totalCount());
-
-    var histIncr = manager.getHistogram();
-    if (histIncr != null) {
-      long freqSumIncr = 0;
-      for (int i = 0; i < histIncr.bucketCount(); i++) {
-        freqSumIncr += histIncr.frequencies()[i];
+        }, "stress-lowndv-writer-" + writerId).start();
       }
-      assertTrue(
-          "Incremental: freqSum (" + freqSumIncr
-              + ") should be <= nonNullCount ("
-              + histIncr.nonNullCount() + ") — clamping can reduce sum",
-          freqSumIncr <= histIncr.nonNullCount());
-      System.out.println("[StressLowNdv] Incremental nonNullCount: "
-          + histIncr.nonNullCount());
-    }
 
-    // ── Phase 2: ANALYZE and compare with incremental ─────────
-    session.execute("ANALYZE INDEX " + indexName).close();
+      Thread.sleep(DURATION_SECONDS * 1000L);
+      stop.set(true);
+      assertTrue("All writers should finish",
+          latch.await(30, TimeUnit.SECONDS));
+      if (errors.get() != null) {
+        throw errors.get();
+      }
+
+      System.out.println("[StressLowNdv] Total inserts: "
+          + totalInserts.get());
+
+      // ── Phase 1: verify INCREMENTAL stats (no ANALYZE) ──────────
+      session.activateOnCurrentThread();
+      statsIncr = manager.getStatistics();
+
+      // Ground truth
+      long actualCount;
+      try (var result = session.query(
+          "SELECT count(*) as cnt FROM " + className)) {
+        actualCount = ((Number) result.next().getProperty("cnt")).longValue();
+      }
+      assertEquals(
+          "Incremental totalCount should match actual (no ANALYZE)",
+          actualCount, statsIncr.totalCount());
+
+      histIncr = manager.getHistogram();
+      if (histIncr != null) {
+        long freqSumIncr = 0;
+        for (int i = 0; i < histIncr.bucketCount(); i++) {
+          freqSumIncr += histIncr.frequencies()[i];
+        }
+        assertTrue(
+            "Incremental: freqSum (" + freqSumIncr
+                + ") should be <= nonNullCount ("
+                + histIncr.nonNullCount() + ") — clamping can reduce sum",
+            freqSumIncr <= histIncr.nonNullCount());
+        System.out.println("[StressLowNdv] Incremental nonNullCount: "
+            + histIncr.nonNullCount());
+      }
+
+      // ── Phase 2: ANALYZE and compare with incremental ─────────
+      session.execute("ANALYZE INDEX " + indexName).close();
+    } finally {
+      manager.setRebuildScanListener(null);
+      scanSummary = summarizeBackgroundScans("StressLowNdv", backgroundScans);
+    }
 
     var stats = manager.getStatistics();
     var histogram = manager.getHistogram();
@@ -808,7 +833,7 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
       // the last bucket keeps the strict relative bound (share path
       // disabled with 0.0).
       assertFrequencyDeviation("StressLowNdv",
-          histIncr, histogram, 0.10, 0.10, 0.0, 0.03);
+          histIncr, histogram, 0.10, 0.10, 0.0, 0.03, scanSummary);
     }
 
     // Bucket count should be in a reasonable range. Equi-depth construction
@@ -1283,6 +1308,13 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
       double lastBucketMaxRelDeviation,
       double lastBucketMaxShareDeviation,
       double meanRelDeviation) {
+    assertFrequencyDeviation(label, incremental, analyzed, maxRelDeviation,
+        lastBucketMaxRelDeviation, lastBucketMaxShareDeviation, meanRelDeviation, "");
+  }
+
+  private static void assertFrequencyDeviation(String label, EquiDepthHistogram incremental,
+      EquiDepthHistogram analyzed, double maxRelDeviation, double lastBucketMaxRelDeviation,
+      double lastBucketMaxShareDeviation, double meanRelDeviation, String scanSummary) {
     if (incremental.bucketCount() != analyzed.bucketCount()) {
       System.out.println("[" + label + "] Bucket count changed ("
           + incremental.bucketCount() + " → "
@@ -1309,7 +1341,7 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
     if (lastBucketMaxShareDeviation > 0.0) {
       assertTrue("[" + label + "] Share path requires >1 bucket so the "
           + "relative and mean guards still police the non-overflow "
-          + "buckets; got " + n,
+          + "buckets; got " + n + scanSummary,
           n > 1);
     }
 
@@ -1337,7 +1369,7 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
             + " (limit " + lastBucketMaxRelDeviation + "), share "
             + String.format(Locale.US, "%.4f", shareDev) + " (|" + incr
             + "-" + exact + "|/" + total + ", limit "
-            + lastBucketMaxShareDeviation + ")",
+            + lastBucketMaxShareDeviation + ")" + scanSummary,
             relDev <= lastBucketMaxRelDeviation
                 || shareDev <= lastBucketMaxShareDeviation);
         // Excluded from the mean: the overflow bucket is not part of the
@@ -1349,7 +1381,7 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
           ? lastBucketMaxRelDeviation : maxRelDeviation;
       assertTrue("[" + label + "] Per-bucket relative deviation "
           + String.format(Locale.US, "%.4f", relDev) + " (bucket "
-          + i + ") exceeds threshold " + threshold,
+          + i + ") exceeds threshold " + threshold + scanSummary,
           relDev <= threshold);
 
       sumRelDev += relDev;
@@ -1374,8 +1406,45 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
 
     assertTrue("[" + label + "] Mean relative deviation "
         + String.format(Locale.US, "%.4f", meanDev)
-        + " exceeds threshold " + meanRelDeviation,
+        + " exceeds threshold " + meanRelDeviation + scanSummary,
         meanDev <= meanRelDeviation);
+  }
+
+  /**
+   * Capture through the final ANALYZE INDEX so a running background scan can report before the
+   * command returns.
+   */
+  private static ConcurrentLinkedQueue<IndexHistogramManager.RebuildScan> captureBackgroundScans(
+      IndexHistogramManager manager) {
+    var scans = new ConcurrentLinkedQueue<IndexHistogramManager.RebuildScan>();
+    manager.setRebuildScanListener((analyze, scan) -> {
+      if (!analyze) {
+        scans.add(scan);
+      }
+    });
+    return scans;
+  }
+
+  private static String summarizeBackgroundScans(String label,
+      ConcurrentLinkedQueue<IndexHistogramManager.RebuildScan> scans) {
+    int count = 0;
+    double largestRatio = 0;
+    long longestNanos = 0;
+    IndexHistogramManager.RebuildScan last = null;
+    for (var scan : scans) {
+      count++;
+      largestRatio = Math.max(largestRatio, (double) scan.scannedCount() / scan.beforeCount());
+      longestNanos = Math.max(longestNanos, scan.scanNanos());
+      last = scan;
+    }
+    String summary = "background scans=" + count + ", max scanned/before=" + largestRatio
+        + ", longest nanos=" + longestNanos + ", last=" + last + ", records=" + scans;
+    try {
+      System.out.println("[" + label + "] " + summary);
+    } catch (RuntimeException ignored) {
+      // A failure in the test output stream must not mask the workload failure.
+    }
+    return " (" + summary + ")";
   }
 
   // ═══════════════════════════════════════════════════════════════

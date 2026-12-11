@@ -712,7 +712,8 @@ public final class BTreeMultiValueIndexEngine
       return;
     }
 
-    // Use approximate count for bucket sizing, scan for exact count + keys.
+    // The input counts serve the early-exit check and the statistics snapshot.
+    // If the build scans the keys, it derives the exact non-null count and bucket sizes.
     long approxTotal = approximateIndexEntriesCount.get();
     long approxNull = approximateNullCount.get();
 

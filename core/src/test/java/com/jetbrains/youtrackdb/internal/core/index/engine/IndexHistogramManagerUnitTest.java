@@ -20,6 +20,7 @@
 
 package com.jetbrains.youtrackdb.internal.core.index.engine;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -60,6 +61,8 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.List;
+import java.util.Spliterator;
+import java.util.Spliterators;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -71,9 +74,11 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -2228,7 +2233,7 @@ public class IndexHistogramManagerUnitTest {
     var keys = java.util.stream.Stream.<Object>of(
         1, 1, 1, 2, 2, 2, 3);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 7, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     // key 1 has run length 3, key 2 has run length 3. Since the
@@ -2242,7 +2247,7 @@ public class IndexHistogramManagerUnitTest {
     // 100 entries [0..99], 4 buckets → ~25 per bucket
     var keys = IntStream.range(0, 100).boxed().map(i -> (Object) i);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     // Verify we got the expected bucket count
@@ -3161,16 +3166,290 @@ public class IndexHistogramManagerUnitTest {
   // ═══════════════════════════════════════════════════════════════════════
 
   @Test
+  public void backgroundScanSurplus_usesScannedCountForCutsAndRecordsBothCounts() {
+    var fixture = fixtureForScan(100, 10, 4);
+    var scans = new ArrayList<IndexHistogramManager.RebuildScan>();
+    fixture.manager.setRebuildScanListener((analyze, scan) -> {
+      assertFalse(analyze);
+      scans.add(scan);
+    });
+    fixture.manager.setKeyStreamSupplier(op -> distinctKeys(120));
+    runBackgroundScan(fixture);
+
+    var histogram = fixture.cache.get(fixture.engineId).histogram();
+    assertArrayEquals(new Object[] {0, 29, 59, 89, 119}, histogram.boundaries());
+    assertArrayEquals(new long[] {29, 30, 30, 31}, histogram.frequencies());
+    assertScan(scans, 100, 120);
+  }
+
+  @Test
+  public void analyzeShortfall_usesScannedCountForTargetAndCutsBelowAdmissionMinimum() {
+    var fixture = fixtureForScan(400, 500, 8);
+    var scans = new ArrayList<IndexHistogramManager.RebuildScan>();
+    fixture.manager.setRebuildScanListener((analyze, scan) -> {
+      assertTrue(analyze);
+      scans.add(scan);
+    });
+    fixture.manager.setKeyStreamSupplier(op -> distinctKeys(25));
+
+    var executor = new CapturingExecutor();
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    assertTrue(executor.submitted.isEmpty());
+    assertTrue(scans.isEmpty());
+
+    var histogram = fixture.manager.analyzeIndex().histogram();
+    assertArrayEquals(new Object[] {0, 4, 9, 14, 19, 24}, histogram.boundaries());
+    assertArrayEquals(new long[] {4, 5, 5, 5, 6}, histogram.frequencies());
+    assertScan(scans, 400, 25);
+  }
+
+  @Test
+  public void fillWithOneConfiguredBucket_sizesGridForTheFourBucketFloor() {
+    var fixture = fixtureForScan(1029, 10, 1);
+    var histogram = fixture.manager.prepareHistogram(distinctKeys(1029), 1029, 0, 1)
+        .snapshot().histogram();
+
+    assertArrayEquals(new Object[] {0, 272, 528, 784, 1028}, histogram.boundaries());
+    assertArrayEquals(new long[] {272, 256, 256, 245}, histogram.frequencies());
+  }
+
+  @Test
+  public void targetBucketCount_capsAtThePageReadersLimit() {
+    int limit = EquiDepthHistogram.MAX_DESERIALIZE_BUCKET_COUNT;
+    assertEquals(limit,
+        IndexHistogramManager.targetBucketCount(limit + 1, (limit + 1L) * (limit + 1L), 0));
+  }
+
+  @Test
+  public void backgroundScan_timesStreamOpeningThroughExhaustion() {
+    var fixture = fixtureForScan(100, 10, 4);
+    var scans = new ArrayList<IndexHistogramManager.RebuildScan>();
+    var events = new ArrayList<String>();
+    fixture.manager.setRebuildScanClock(() -> {
+      events.add("clock");
+      return events.size() == 1 ? 11 : 48;
+    });
+    fixture.manager.setRebuildScanListener((analyze, scan) -> scans.add(scan));
+    fixture.manager.setKeyStreamSupplier(op -> {
+      events.add("open");
+      var keys = new Spliterators.AbstractSpliterator<Object>(Long.MAX_VALUE, Spliterator.ORDERED) {
+        private int next;
+
+        @Override
+        public boolean tryAdvance(Consumer<? super Object> action) {
+          if (next == 100) {
+            events.add("exhausted");
+            return false;
+          }
+          action.accept(next++);
+          return true;
+        }
+      };
+      return StreamSupport.stream(keys, false);
+    });
+
+    runBackgroundScan(fixture);
+
+    assertScan(scans, 100, 100);
+    assertEquals(List.of("clock", "open", "exhausted", "clock"), events);
+    assertEquals(37, scans.getFirst().scanNanos());
+  }
+
+  @Test
+  public void emptyBackgroundScan_isRecordedButFillIsNot() {
+    var fixture = fixtureForScan(100, 10, 4);
+    var scans = new ArrayList<IndexHistogramManager.RebuildScan>();
+    fixture.manager.setRebuildScanListener((analyze, scan) -> scans.add(scan));
+    var filled = fixture.manager.prepareHistogram(distinctKeys(120), 100, 0, 1)
+        .snapshot().histogram();
+    assertArrayEquals(new Object[] {0, 29, 59, 89, 119}, filled.boundaries());
+    assertArrayEquals(new long[] {29, 30, 30, 31}, filled.frequencies());
+    assertTrue(scans.isEmpty());
+
+    fixture.manager.setKeyStreamSupplier(op -> Stream.empty());
+    runBackgroundScan(fixture);
+    assertScan(scans, 100, 0);
+  }
+
+  private Fixture fixtureForScan(long cached, int minSize, int target) {
+    setConfig(GlobalConfiguration.QUERY_STATS_HISTOGRAM_MIN_SIZE, minSize);
+    setConfig(GlobalConfiguration.QUERY_STATS_HISTOGRAM_BUCKETS, target);
+    var storage = createMockStorage();
+    var operations = RebalanceTriggerTest.mockRebalanceOperations();
+    when(storage.getAtomicOperationsManager()).thenReturn(operations);
+    var fixture = new Fixture(true, new ConcurrentHashMap<>(), storage);
+    fixture.manager.setFileIdForTest(1);
+    var stats = new IndexStatistics(cached, cached, 0);
+    fixture.cache.put(fixture.engineId, new HistogramSnapshot(
+        stats, null, 0, 0, 0, false, null, false));
+    return fixture;
+  }
+
+  private static void runBackgroundScan(Fixture fixture) {
+    var executor = new CapturingExecutor();
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    assertEquals(1, executor.submitted.size());
+    executor.submitted.getFirst().run();
+  }
+
+  private static void assertScan(List<IndexHistogramManager.RebuildScan> scans,
+      long before, long scanned) {
+    assertEquals(1, scans.size());
+    var record = scans.getFirst();
+    assertEquals(before, record.beforeCount());
+    assertEquals(scanned, record.scannedCount());
+    assertTrue(record.scanNanos() >= 0);
+  }
+
+  private static Stream<Object> distinctKeys(int count) {
+    return IntStream.range(0, count).mapToObj(i -> i);
+  }
+
+  @Test
+  public void exactGrid_matchesTheTrueCountCutLoopForUniqueAndDuplicateKeys() {
+    assertExactReplay(IntStream.range(0, 120).toArray(), 4);
+    assertExactReplay(IntStream.range(0, 100).map(i -> i / 5).toArray(), 4);
+    assertExactReplay(IntStream.range(0, 1003).map(i -> Math.max(0, i - 999)).toArray(), 4);
+    var uniform = assertExactReplay(IntStream.range(0, 1024).toArray(), 32);
+    assertEquals(31, uniform.boundaries[1]);
+    assertEquals(31, uniform.frequencies[0]);
+  }
+
+  @Test
+  public void exactGrid_keepsCatchUpCutsAfterADuplicateRunWithoutSplittingTheRun() {
+    var keys = IntStream.range(0, 1003).map(i -> Math.max(0, i - 999)).mapToObj(i -> (Object) i);
+    var build = IndexHistogramManager.scanAndBuild(keys, 4);
+    assertArrayEquals(new Object[] {0, 1, 2, 3, 3}, build.boundaries);
+    assertArrayEquals(new long[] {1000, 1, 1, 1}, build.frequencies);
+    assertArrayEquals(new long[] {1, 1, 1, 1}, build.distinctCounts);
+  }
+
+  private static IndexHistogramManager.BuildResult assertExactReplay(int[] keys, int target) {
+    var actual = IndexHistogramManager.scanAndBuild(
+        Arrays.stream(keys).mapToObj(i -> (Object) i), target);
+
+    // Reference cut loop. Count the triggering entry before deciding whether to split.
+    var boundaries = new ArrayList<Integer>();
+    boundaries.add(keys[0]);
+    var frequencies = new long[target];
+    var distinctCounts = new long[target];
+    int bucket = 0;
+    long totalDistinct = 1;
+    int run = 0;
+    int longestRun = 0;
+    int mcv = keys[0];
+    distinctCounts[0] = 1;
+    for (int i = 0; i < keys.length; i++) {
+      if (i > 0 && keys[i] != keys[i - 1]) {
+        if (run > longestRun) {
+          longestRun = run;
+          mcv = keys[i - 1];
+        }
+        run = 0;
+        if (bucket < target - 1 && (i + 1L) * target >= (bucket + 1L) * keys.length) {
+          boundaries.add(keys[i]);
+          bucket++;
+        }
+        distinctCounts[bucket]++;
+        totalDistinct++;
+      }
+      frequencies[bucket]++;
+      run++;
+    }
+    boundaries.add(keys[keys.length - 1]);
+    if (run > longestRun) {
+      longestRun = run;
+      mcv = keys[keys.length - 1];
+    }
+
+    assertEquals(bucket + 1, actual.actualBucketCount);
+    assertArrayEquals(boundaries.toArray(), actual.boundaries);
+    assertArrayEquals(Arrays.copyOf(frequencies, bucket + 1), actual.frequencies);
+    assertArrayEquals(Arrays.copyOf(distinctCounts, bucket + 1), actual.distinctCounts);
+    assertEquals(totalDistinct, actual.totalDistinct);
+    assertEquals(mcv, actual.mcvValue);
+    assertEquals(longestRun, actual.mcvFrequency);
+    return actual;
+  }
+
+  @Test
+  public void coarseGrid_usesEntryRanksRatherThanPairingCandidatesByPosition() {
+    int entries = 36_992;
+    int target = 128;
+    var grid = new IndexHistogramManager.RankGrid(IndexHistogramManager.candidateCapacity(target));
+    var keys = IntStream.range(0, entries).mapToObj(
+        i -> (Object) (i < 8192 ? i / 2 : i - 4096));
+    var build = IndexHistogramManager.scanKeys(keys, grid, null, null).build(target);
+    assertEquals(16, grid.step());
+    assertEquals(target, build.actualBucketCount);
+    for (int i = 1; i < target; i++) {
+      int rank = ((i * 289 - 1 + 15) / 16) * 16;
+      assertEquals(rank < 8192 ? rank / 2 : rank - 4096, build.boundaries[i]);
+    }
+    for (long frequency : build.frequencies) {
+      assertTrue(Math.abs(frequency - 289) <= 289.0 * 2 * target / 4096);
+    }
+  }
+
+  @Test
+  public void candidateGrid_coarsensOnOverflowAndGrowsOnlyAsNeededUpToTheHardCap() {
+    assertGrid(4, 128, 128, 1);
+    assertGrid(4, 129, 128, 2);
+    assertGrid(4, 1025, 128, 16);
+    assertGrid(Integer.MAX_VALUE, 0, 0, 1);
+    assertGrid(Integer.MAX_VALUE, 3, 4, 1);
+    assertGrid(Integer.MAX_VALUE, 16_385, 16_384, 2);
+  }
+
+  private static void assertGrid(int configured, int entries, int allocated, long step) {
+    var grid = new IndexHistogramManager.RankGrid(
+        IndexHistogramManager.candidateCapacity(configured));
+    IndexHistogramManager.scanKeys(distinctKeys(entries), grid, null, null);
+    assertEquals(allocated, grid.allocatedSize());
+    assertEquals(step, grid.step());
+  }
+
+  @Test
+  public void coarsening_keepsAnOffGridChangeWhenItsPrecedingRunCoversAMark() {
+    var grid = new IndexHistogramManager.RankGrid(4);
+    // The grid already holds key 2 at rank 3 when key 4 triggers coarsening.
+    // Keep rank 3 because the run of key 1 includes the mark at rank 2.
+    var keys = Stream.<Object>of(0, 1, 1, 2, 3, 4);
+    var build = IndexHistogramManager.scanKeys(keys, grid, null, null).build(4);
+    assertEquals(2, grid.step());
+    assertArrayEquals(new Object[] {0, 2, 3, 4}, build.boundaries);
+    assertArrayEquals(new long[] {3, 1, 2}, build.frequencies);
+  }
+
+  @Test
+  public void coarseGrid_canSkipCatchUpCutsAfterALongDuplicateRun() {
+    var keys = IntStream.range(0, 1003).map(
+        i -> i < 200 ? i : i < 1000 ? 200 : i - 799).mapToObj(i -> (Object) i);
+    var build = IndexHistogramManager.scanAndBuild(keys, 4);
+    assertArrayEquals(new Object[] {0, 201, 203, 203}, build.boundaries);
+    assertArrayEquals(new long[] {1000, 2, 1}, build.frequencies);
+  }
+
+  @Test
+  public void coarseGrid_capsTheActualCountWhenTheTargetExceedsTheCandidateSupply() {
+    var grid = new IndexHistogramManager.RankGrid(3);
+    var build = IndexHistogramManager.scanKeys(distinctKeys(100), grid, null, null).build(10);
+    assertEquals(2, build.actualBucketCount);
+    assertArrayEquals(new Object[] {0, 64, 99}, build.boundaries);
+    assertArrayEquals(new long[] {64, 36}, build.frequencies);
+  }
+
+  @Test
   public void scanAndBuild_emptyStream_returnsNull() {
     var result = IndexHistogramManager.scanAndBuild(
-        Stream.empty(), 0, 4);
+        Stream.empty(), 4);
     assertNull(result);
   }
 
   @Test
   public void scanAndBuild_singleKey_oneBucket() {
     var result = IndexHistogramManager.scanAndBuild(
-        Stream.<Object>of(42), 1, 4);
+        Stream.<Object>of(42), 4);
     assertNotNull(result);
     assertEquals(1, result.actualBucketCount);
     assertEquals(1, result.frequencies[0]);
@@ -3186,7 +3465,7 @@ public class IndexHistogramManagerUnitTest {
   public void scanAndBuild_mcvTracking_lastRunChecked() {
     // MCV should be detected even if it's the last run in the stream
     var keys = Stream.<Object>of(1, 2, 2, 3, 3, 3);
-    var result = IndexHistogramManager.scanAndBuild(keys, 6, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
     assertNotNull(result);
     // key 3 has run length 3 (last run), which is > key 2's run length 2
     assertEquals(3, result.mcvValue);
@@ -3194,15 +3473,12 @@ public class IndexHistogramManagerUnitTest {
   }
 
   @Test
-  public void scanAndBuild_trimArrays_whenFewerBucketsThanTarget() {
-    // With 5 unique keys and target 8 buckets, fewer than 8 buckets
-    // will be produced. Arrays should be trimmed.
+  public void scanAndBuild_capsArraySizesAtTheNumberOfCandidates() {
+    // Five candidates supply five buckets even when the target is eight.
     var keys = Stream.<Object>of(1, 2, 3, 4, 5);
-    var result = IndexHistogramManager.scanAndBuild(keys, 5, 8);
+    var result = IndexHistogramManager.scanAndBuild(keys, 8);
     assertNotNull(result);
-    assertTrue("Fewer buckets than target",
-        result.actualBucketCount < 8);
-    // Verify arrays are trimmed to actual size
+    assertTrue(result.actualBucketCount < 8);
     assertEquals(result.actualBucketCount + 1, result.boundaries.length);
     assertEquals(result.actualBucketCount, result.frequencies.length);
     assertEquals(result.actualBucketCount, result.distinctCounts.length);
@@ -3219,7 +3495,7 @@ public class IndexHistogramManagerUnitTest {
 
     var keys = IntStream.range(0, 100).boxed().map(i -> (Object) i);
     var result = IndexHistogramManager.scanAndBuild(
-        keys, 100, 4, hll, hasher);
+        keys, 4, hll, hasher);
 
     assertNotNull(result);
     // HLL should have been populated during scan
@@ -3234,7 +3510,7 @@ public class IndexHistogramManagerUnitTest {
   public void scanAndBuild_exactBucketCount_matchesTarget() {
     // With 100 entries and 4 buckets, all 4 should be used
     var keys = IntStream.range(0, 100).boxed().map(i -> (Object) i);
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
     assertNotNull(result);
     assertEquals(4, result.actualBucketCount);
     // Boundaries array should not be trimmed
@@ -3249,7 +3525,7 @@ public class IndexHistogramManagerUnitTest {
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
         2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
         3, 3, 3, 3, 3, 3, 3, 3, 3, 3);
-    var result = IndexHistogramManager.scanAndBuild(keys, 30, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
     assertNotNull(result);
     assertEquals(3, result.totalDistinct);
     // Sum of frequencies must equal 30
@@ -3692,13 +3968,19 @@ public class IndexHistogramManagerUnitTest {
       this(true);
     }
 
-    final AbstractStorage storage = createMockStorage();
+    final AbstractStorage storage;
 
     Fixture(boolean isSingleValue) {
       this(isSingleValue, new ConcurrentHashMap<>());
     }
 
     Fixture(boolean isSingleValue, ConcurrentHashMap<Integer, HistogramSnapshot> cache) {
+      this(isSingleValue, cache, createMockStorage());
+    }
+
+    Fixture(boolean isSingleValue, ConcurrentHashMap<Integer, HistogramSnapshot> cache,
+        AbstractStorage storage) {
+      this.storage = storage;
       this.cache = cache;
       var serializerFactory = BinarySerializerFactory.create(
           BinarySerializerFactory.CURRENT_BINARY_FORMAT_VERSION);
