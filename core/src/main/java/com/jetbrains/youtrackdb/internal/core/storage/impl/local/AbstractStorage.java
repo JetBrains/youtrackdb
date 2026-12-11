@@ -8706,7 +8706,7 @@ public abstract class AbstractStorage
   private StorageReadResult readRecordForCache(RecordIdInternal rid, AtomicOperation operation,
       @Nullable StorageCollection.ReadHead head) {
     checkRecordReadPosition(rid);
-    // ScalableRWLock has one reader bit per thread. Do not release a bit owned by the caller.
+    // Reuse the caller's state protection when present. Otherwise, hold read mode during the read.
     boolean acquire = !callerOwnsStateProtection();
     if (acquire) {
       stateLock.readLock().lock();
