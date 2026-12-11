@@ -6,6 +6,7 @@ import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
+import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogNoOP;
@@ -17,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -184,10 +186,20 @@ public class WOWCachePhysicalSizeForBackupSnapshotTest {
     long id = wowCache.addFile(FILE_NAME);
     var path = storagePath.resolve(wowCache.nativeFileNameById(id));
 
-    wowCache.loadOrAdd(id, 4, false).decrementReadersReferrer();
+    // Hold the executor ahead of the blank-page writes that loadOrAdd queues.
+    var allowWrites = new CountDownLatch(1);
+    YouTrackDBEnginesManager.instance().getWowCacheFlushExecutor().submit(() -> {
+      allowWrites.await();
+      return null;
+    });
+    try {
+      wowCache.loadOrAdd(id, 4, false).decrementReadersReferrer();
 
-    assertEquals(0, Files.size(path));
-    assertEquals(5, wowCache.physicalSizeForBackupSnapshot(id));
+      assertEquals(0, Files.size(path));
+      assertEquals(5, wowCache.physicalSizeForBackupSnapshot(id));
+    } finally {
+      allowWrites.countDown();
+    }
   }
 
   /**

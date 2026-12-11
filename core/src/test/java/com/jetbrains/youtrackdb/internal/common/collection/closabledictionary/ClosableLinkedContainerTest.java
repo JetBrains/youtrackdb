@@ -1,5 +1,7 @@
 package com.jetbrains.youtrackdb.internal.common.collection.closabledictionary;
 
+import com.jetbrains.youtrackdb.internal.test.ManualTest;
+import com.jetbrains.youtrackdb.internal.test.ManualTestRule;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -16,10 +18,13 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Assert;
 import org.junit.Before;
-import org.junit.Ignore;
+import org.junit.Rule;
 import org.junit.Test;
 
 public class ClosableLinkedContainerTest {
+
+  @Rule
+  public final ManualTestRule manualTestRule = new ManualTestRule();
 
   /**
    * Resets state shared across tests via the static {@link CItem#openFiles} / {@link
@@ -609,7 +614,8 @@ public class ClosableLinkedContainerTest {
   }
 
   @Test
-  @Ignore
+  @ManualTest(reason = "Takes about 16 minutes. Set -Dyoutrackdb.test.deadlock.timeout.minutes"
+      + " above the 15-minute local watchdog default for a manual run.")
   public void testMultipleThreadsConsistency() throws Exception {
     CItem.openFiles.set(0);
     CItem.maxDeltaLimit.set(0);

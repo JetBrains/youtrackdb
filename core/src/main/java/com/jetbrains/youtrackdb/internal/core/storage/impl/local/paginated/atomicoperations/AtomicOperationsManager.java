@@ -451,6 +451,7 @@ public class AtomicOperationsManager {
         throw failure;
       }
 
+      Throwable endFailure = null;
       try {
         final long commitTs;
         final boolean rollBack;
@@ -613,9 +614,17 @@ public class AtomicOperationsManager {
           }
         }
 
+      } catch (IOException | RuntimeException | Error failure) {
+        endFailure = failure;
+        throw failure;
       } finally {
-        releaseLocks(operation);
-        operation.deactivate();
+        if (operation instanceof AtomicOperationBinaryTracking tracking
+            && tracking.usesLogicalPageFiles()) {
+          finishOperation(tracking, endFailure != null ? endFailure : currentError);
+        } else {
+          releaseLocks(operation);
+          operation.deactivate();
+        }
       }
 
       // Re-raise a prerequisite or persist failure captured above. Must run after
@@ -650,6 +659,35 @@ public class AtomicOperationsManager {
       }
     } finally {
       writeOperationsFreezer.endOperation();
+    }
+  }
+
+  private void finishOperation(AtomicOperationBinaryTracking operation, Throwable primary) {
+    Throwable failure = primary;
+    // Each finalizer must run even when an earlier one fails. Preserve the commit failure.
+    Runnable[] finalizers = {
+        operation::releaseFileBookings,
+        () -> releaseLocks(operation),
+        operation::deactivate
+    };
+    for (var finalizer : finalizers) {
+      try {
+        finalizer.run();
+      } catch (RuntimeException | Error secondary) {
+        if (failure == null) {
+          failure = secondary;
+        } else {
+          suppressCleanupFailure(failure, secondary);
+        }
+      }
+    }
+    if (primary == null) {
+      if (failure instanceof RuntimeException runtime) {
+        throw runtime;
+      }
+      if (failure != null) {
+        throw (Error) failure;
+      }
     }
   }
 

@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local;
 
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -18,6 +19,45 @@ import java.util.function.Consumer;
 public final class StorageBirthTestSupport {
 
   private StorageBirthTestSupport() {
+  }
+
+  /** Appends explicit stale legacy evidence without invoking the live registration path. */
+  public static void seedNameIdMap(WOWCache cache, String name, int id, String physical)
+      throws Exception {
+    var entryClass = Class.forName(
+        "com.jetbrains.youtrackdb.internal.core.storage.cache.local.NameFileIdEntry");
+    var constructor = entryClass.getDeclaredConstructor(String.class, int.class, String.class);
+    constructor.setAccessible(true);
+    var writer = WOWCache.class.getDeclaredMethod("writeNameIdEntry",
+        java.nio.channels.FileChannel.class, entryClass, boolean.class);
+    writer.setAccessible(true);
+    try (var channel = java.nio.channels.FileChannel.open(
+        cache.getRootDirectory().resolve("name_id_map_v3.cm"),
+        java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.READ,
+        java.nio.file.StandardOpenOption.WRITE)) {
+      writer.invoke(cache, channel, constructor.newInstance(name, id, physical), false);
+    }
+  }
+
+  /** Rejects even transient session-map access until the caller closes this scope. */
+  public static AutoCloseable poisonSessionMaps(WOWCache cache) throws Exception {
+    var fields = new java.lang.reflect.Field[2];
+    var originals = new Object[2];
+    var names = new String[] {"nameIdMap", "idNameMap"};
+    for (int i = 0; i < fields.length; i++) {
+      var field = WOWCache.class.getDeclaredField(names[i]);
+      field.setAccessible(true);
+      fields[i] = field;
+      originals[i] = field.get(cache);
+      field.set(cache, org.mockito.Mockito.mock(field.getType(), invocation -> {
+        throw new AssertionError("Unexpected session-map access: " + invocation.getMethod());
+      }));
+    }
+    return () -> {
+      for (int i = 0; i < fields.length; i++) {
+        fields[i].set(cache, originals[i]);
+      }
+    };
   }
 
   /** Selects one birth layout for one manager and database on the current thread. */

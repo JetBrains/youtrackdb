@@ -289,6 +289,29 @@ public class ClosableLinkedContainer<K, V extends ClosableItem> {
   }
 
   /**
+   * Runs a lifecycle step once the key is absent, before draining the LRU buffer. Draining
+   * can run other entries' eviction work, so it must not interrupt the lifecycle step.
+   */
+  @Nullable public V remove(K key, Runnable afterUnregister) {
+    final var removed = data.remove(key);
+    if (removed == null) {
+      afterUnregister.run();
+      return null;
+    }
+
+    var preStatus = removed.makeRetired();
+    if (ClosableEntry.isOpen(preStatus)) {
+      countClosedFiles();
+    }
+
+    stateBuffer.add(new LogRemoved(removed));
+    drainStatus.lazySet(DrainStatus.REQUIRED);
+    afterUnregister.run();
+    tryToDrainBuffers();
+    return removed.get();
+  }
+
+  /**
    * Acquires item associated with passed in key in container. It is guarantied that item will not
    * be closed if limit of open items will be exceeded and container will close rarely used items.
    *

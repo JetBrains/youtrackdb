@@ -84,6 +84,8 @@ Code formatting is enforced by [Spotless](https://github.com/diffplug/spotless) 
 
 - A code change carries tests for its new or changed behavior.
 - A bug fix carries a regression test unless one already exists.
+- Mark a manual-only test with `@ManualTest` and a reason instead of a bare `@Ignore`, and add
+  `ManualTestRule` so it runs only with `-Dyoutrackdb.test.manual=true`.
 - Prefer existing test classes when they fit the change. Create a new class only when none fits.
 - Local verification selects unit tests covering changed production code plus tests changed by
   the same work. Keep this related-test subset inside the test-gate set.

@@ -33,6 +33,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogNoOP;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.operationsfreezer.FreezeKind;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
@@ -649,6 +650,36 @@ public class WOWCacheChangedPageTrackingTest {
       cache.loadRegisteredFiles();
       cache.deleteFile(file);
     }
+  }
+
+  /** Layout 31 ignores map-backed handles even when log open fails, then retries cleanly. */
+  @Test
+  public void layout31FailedLogOpenIgnoresMapHandlesAndRetries() throws Exception {
+    var file = cache.addFile("partial.tst");
+    cache.close();
+    final var path = cache.getRootDirectory();
+    final var files = (ClosableLinkedContainer<Long, File>) field(cache, "files");
+    cache = new WOWCache(pageSize, false, pool, wal, new DoubleWriteLogNoOP(), 0, 10000,
+        128L * pageSize, path, "marks", files, 1,
+        ContextConfiguration.DOUBLE_WRITE_LOG_DEFAULT_NAME, ChecksumMode.StoreAndVerify,
+        null, null, false, io, tracker);
+    cache.setStorageFormat(StorageFormat.LAYOUT_31);
+    var log = spy(new DoubleWriteLogNoOP());
+    org.mockito.Mockito.doThrow(new IOException("double-write log open failed"))
+        .when(log).open(org.mockito.ArgumentMatchers.anyString(),
+            org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any(), anyInt());
+    setField(cache, "doubleWriteLog", log);
+    try {
+      assertThrows(IOException.class, cache::loadRegisteredFiles);
+      var handles = (ClosableLinkedContainer<Long, File>) field(cache, "files");
+      assertNull(handles.get(file));
+      cache.close();
+      assertTrue(cache.logicalFiles().inventory().isEmpty());
+    } finally {
+      setField(cache, "doubleWriteLog", new DoubleWriteLogNoOP());
+      cache.loadRegisteredFiles();
+    }
+    assertTrue(cache.files().isEmpty());
   }
 
   /** Real registry loading opens handles before a double-write log open failure. */
