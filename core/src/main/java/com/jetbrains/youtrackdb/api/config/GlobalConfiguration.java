@@ -261,6 +261,24 @@ public enum GlobalConfiguration {
       Integer.class,
       10_000),
 
+  STORAGE_RECORD_CACHE_ENABLED(
+      "youtrackdb.storage.recordCache.enabled",
+      "Enables the shared record cache at storage open",
+      Boolean.class,
+      true),
+
+  STORAGE_RECORD_CACHE_MAX_WEIGHT(
+      "youtrackdb.storage.recordCache.maxWeight",
+      "Approximate maximum shared record cache weight per storage, in bytes",
+      Long.class,
+      256L * 1024 * 1024),
+
+  STORAGE_RECORD_CACHE_EXPIRY_SECONDS(
+      "youtrackdb.storage.recordCache.expirySeconds",
+      "Seconds that a shared record cache item may live after its last store",
+      Long.class,
+      600L),
+
   STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS(
       "youtrackdb.storage.mergeConcurrentEdgeAdditions",
       "Allows concurrent transactions to add edges to the same vertex at commit. "

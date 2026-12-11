@@ -100,12 +100,14 @@ Pass each parameter with `-p name=value`. Only JMH Throughput mode is supported.
 | fixedEngineThreads | 6 | Nonnegative bound on engine threads outside the two elastic pools |
 | extra | empty | Semicolon-separated `youtrackdb.key=value` settings |
 | fileEvents | true | Record file operations with Java Flight Recorder (JFR) |
+| recordsPerCommit | 1 | Positive number of distinct records each writer updates in one commit |
+| cacheState | UNCHECKED | Check a record cache state as described below |
 
 Set JMH `-t` to the sum of writer counts, or 1 for idle-only.
 Every busy database needs at least one writer. Busy writers need at least one busy database.
 Quiet writers need a database that no busy writer uses.
 
-Each writer owns a traversal, transaction and fixed record. Quiet payloads are 64 bytes.
+Each writer owns a traversal, a transaction and a fixed set of records. Quiet payloads are 64 bytes.
 Two pre-generated random payloads alternate, with fixed seeds 42 and 43.
 The record set does not grow during measurement.
 
@@ -381,6 +383,101 @@ Keep this setting the same across compared runs.
 A loss report anywhere in a single-chunk dump makes file figures unavailable.
 All accepted markers must be present in that chunk.
 This check cannot detect silent loss within the chunk if all accepted markers survive.
+
+## Compare record cache writes
+
+This comparison uses a separate baseline from the write-ahead log comparison above.
+Use the product at revision `70d01fb8b41a04952456ff4f2668fcf0b035f2e7` for the baseline.
+Use the product with the record cache change for the other three variants.
+Build both with the same `WriteWorkload.java` from the cache change.
+
+From the root of the checkout with the cache change, run:
+
+```bash
+base=/tmp/ytdb-2037-base-70d01fb8
+src=jmh-manual/src/main/java/com/jetbrains/youtrackdb/benchmarks/manual/WriteWorkload.java
+git worktree add --detach "$base" 70d01fb8b41a04952456ff4f2668fcf0b035f2e7 &&
+  cp "$src" "$base/$src" &&
+  (cd "$base" && ./mvnw -pl jmh-manual -am package -DskipTests)
+```
+
+Use a new baseline directory. Do not overwrite an existing build.
+The baseline build needs Git metadata, so use a worktree.
+Build the cache change and set `JAR` and `JAVA_OPTS` as shown in [Run](#run).
+Set `BASE_JAR` to the corresponding jar in the baseline build.
+
+| Variant | Jar | Parameters |
+| --- | --- | --- |
+| Baseline | `BASE_JAR` | `-p cacheState=BASELINE` |
+| Switch off | `JAR` | `-p cacheState=OFF -p extra=youtrackdb.storage.recordCache.enabled=false` |
+| Empty | `JAR` | `-p cacheState=EMPTY` |
+| Full | `JAR` | `-p cacheState=FULL` |
+
+The product enables the cache by default.
+The empty variant represents that state until sessions start to populate the cache.
+
+The full variant fills the cache with every workload record.
+It does not fill the cache with unrelated records.
+Setup then waits up to ten seconds for the Java common thread pool to become idle.
+The pool runs cache maintenance tasks, such as eviction when the cache exceeds its weight limit.
+Setup checks the complete set of workload records after the wait and before warmup.
+
+Setup checks the requested state.
+Teardown checks the empty and full states again.
+Each `CACHE` line identifies a successful check.
+`UNCHECKED` skips all cache checks.
+
+Run each variant with the same workload options and Java virtual machine flags.
+For example, use these options with each row in the table:
+
+```bash
+java "${JAVA_OPTS[@]}" -jar "$JAR" '^.*WriteWorkload.write$' \
+    -t 2 -f 1 -wi 3 -w 10s -i 5 -r 10s -foe true -prof gc
+```
+
+The `gc` profiler reports garbage collection and allocation.
+Start with one record per commit, one busy writer and one quiet writer on separate databases.
+Repeat with `-p recordsPerCommit=8`.
+Then add `-p busyThreads=2 -p busyDatabases=1` and change `-t 2` to `-t 3`.
+The two busy writers then update disjoint sets of records in one database.
+
+Use a dedicated machine for performance measurements.
+Treat developer-machine runs as working checks only.
+
+Fix the number of rounds for each workload before collecting data for the decision.
+Use at least eight rounds and a multiple of four.
+Plan for an interval half-width of at most 0.5 percentage points for both limits.
+An estimate near zero at this precision can pass the one percent limit.
+You can use a separate pilot to estimate the number of rounds.
+Do not include pilot data in the decision.
+
+Each round runs each variant once in a fresh Java process.
+Rotate the order across rounds so each variant runs equally often in each position.
+If you save Java Microbenchmark Harness (JMH) results, keep them outside the checkout.
+
+Use the mean `busyCommits` score for each fork. This secondary score counts busy commits per second.
+For each round, divide each variant's score by its baseline score.
+Take the natural logarithm of each ratio.
+Compute the mean and a 95 percent Student's t confidence interval across rounds.
+Transform the mean and both endpoints with `100 * (exp(value) - 1)` to obtain percent differences.
+
+With the switch on and an empty cache, throughput must be at most 2 percent below the baseline.
+The empty variant meets the limit if its lower bound is at least −2 percent.
+It misses the limit if its upper bound is below −2 percent.
+Otherwise, the result is inconclusive.
+
+With the switch off, throughput must be at most 1 percent below the baseline.
+The switch-off variant meets the limit if its lower bound is at least −1 percent.
+It misses the limit if its upper bound is below −1 percent.
+Otherwise, the result is inconclusive.
+
+A confidence interval entirely above zero meets either limit.
+An interval that includes zero does not prove equality.
+Report all three variants with their intervals and achieved precision.
+The full variant has no throughput limit.
+
+For more precision, start a new measurement with a larger fixed number of rounds.
+Judge the new measurement on its own data.
 
 ## Index cursor refill benchmark
 

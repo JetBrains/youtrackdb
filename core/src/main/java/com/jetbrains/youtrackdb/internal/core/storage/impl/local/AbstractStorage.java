@@ -147,6 +147,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation.RecordCacheEffect;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.operationsfreezer.FreezeKind;
@@ -497,6 +498,11 @@ public abstract class AbstractStorage
   protected final ScalableRWLock stateLock;
 
   protected volatile StorageConfiguration configuration;
+  private volatile StorageRecordCache recordCache;
+
+  @Nullable public final StorageRecordCache getRecordCache() {
+    return recordCache;
+  }
 
   // Published when configuration is created or loaded, including after a restore.
   private volatile int recordedMaxIndexKeySize;
@@ -1109,9 +1115,15 @@ public abstract class AbstractStorage
 
           atomicOperationsManager.executeInsideAtomicOperation(this::checkRidBagsPresence);
           openPureAdditionRanges(contextConfiguration);
-          status = STATUS.OPEN;
-          startStaleTransactionMonitor();
-          migration.countDown();
+          recordCache = StorageRecordCache.open(configuration, contextConfiguration);
+          try {
+            status = STATUS.OPEN;
+            startStaleTransactionMonitor();
+            migration.countDown();
+          } catch (Throwable failure) {
+            retireRecordCacheOnClose();
+            throw failure;
+          }
         } finally {
           stateLock.writeLock().unlock();
         }
@@ -1665,11 +1677,19 @@ public abstract class AbstractStorage
 
   @Override
   public void create(final ContextConfiguration contextConfiguration) {
-
     try {
       stateLock.writeLock().lock();
       try {
-        doCreate(contextConfiguration);
+        var previousCache = recordCache;
+        try {
+          doCreate(contextConfiguration);
+        } catch (Throwable failure) {
+          // A rejected create must not detach the cache of an existing opening.
+          if (recordCache != previousCache) {
+            retireRecordCacheOnClose();
+          }
+          throw failure;
+        }
       } catch (final java.lang.InterruptedException e) {
         throw BaseException.wrapException(
             new StorageException(name, "Storage creation was interrupted"), e, name);
@@ -1789,6 +1809,7 @@ public abstract class AbstractStorage
           linkCollectionsBTreeManager.load(atomicOperation);
 
           openPureAdditionRanges(contextConfiguration);
+          recordCache = StorageRecordCache.open(configuration, contextConfiguration);
           status = STATUS.OPEN;
           startStaleTransactionMonitor();
 
@@ -2940,6 +2961,122 @@ public abstract class AbstractStorage
     } catch (final Throwable t) {
       throw logAndPrepareForRethrow(t, false);
     }
+  }
+
+  /**
+   * Looks up a visible entry without opening pages or acquiring storage state protection.
+   * Writer bypass depends on the supplied operation, not on other operations on the same thread.
+   */
+  public final @Nullable StorageRecordCacheEntry lookupRecordCache(RecordIdInternal rid,
+      AtomicOperation operation) {
+    var cache = recordCache;
+    if (cache == null) {
+      return null;
+    }
+    try {
+      if (operation.getCommitTsUnsafe() != -1) {
+        return null;
+      }
+      return cache.lookup(new RecordId(rid), operation.getAtomicOperationsSnapshot());
+    } catch (Throwable failure) {
+      cache.recover(failure);
+      return null;
+    }
+  }
+
+  private record PendingRecordCacheStore(RecordId id, StorageRecordCache.Marker marker,
+      StorageCollection.ReadHead head) {
+  }
+
+  /**
+   * Reads the record from storage and tries to cache metadata for a committed head.
+   * Writer bypass depends on the supplied operation, not on other operations on the same thread.
+   */
+  public final @Nonnull StorageReadResult readRecordAndCache(RecordIdInternal rid,
+      AtomicOperation operation) {
+    var cache = recordCache;
+    var pending = cache == null ? null : prepareRecordCacheStore(cache, rid, operation);
+    final StorageReadResult result;
+    // Preserve the normal read failure and only clean up the cache state on an exceptional exit.
+    boolean readCompleted = false;
+    try {
+      // A pending store must read the same immutable key that owns the marker.
+      result = pending == null ? readRecordForCache(rid, operation, null)
+          : readRecordForCache(pending.id(), operation, pending.head());
+      readCompleted = true;
+    } catch (RuntimeException failure) {
+      throw logAndPrepareForRethrow(failure);
+    } catch (Error failure) {
+      throw logAndPrepareForRethrow(failure, false);
+    } finally {
+      if (!readCompleted && pending != null) {
+        cache.removeMarker(pending.id(), pending.marker());
+      }
+    }
+    if (pending != null) {
+      finishRecordCacheStore(cache, pending, operation, result);
+    }
+    return result;
+  }
+
+  private @Nullable PendingRecordCacheStore prepareRecordCacheStore(StorageRecordCache cache,
+      RecordIdInternal rid, AtomicOperation operation) {
+    try {
+      // The manager stamps the writer before returning from admission, so callers see both.
+      if (operation.getCommitTsUnsafe() != -1) {
+        return null;
+      }
+      var id = new RecordId(rid);
+      var marker = cache.placeMarker(id);
+      if (marker == null) {
+        return null;
+      }
+      var pending = new PendingRecordCacheStore(id, marker, new StorageCollection.ReadHead());
+      var hook = afterRecordCacheMarkerTestHook;
+      if (hook != null) {
+        hook.accept(id);
+      }
+      return pending;
+    } catch (Throwable failure) {
+      cache.recover(failure);
+      return null;
+    }
+  }
+
+  private void finishRecordCacheStore(StorageRecordCache cache, PendingRecordCacheStore pending,
+      AtomicOperation operation, StorageReadResult result) {
+    try {
+      // Visibility alone can accept a version above the snapshot timestamp.
+      if (!pending.head().current
+          || result.recordVersion() > operation.getAtomicOperationsSnapshot().snapshotTs()) {
+        cache.removeMarker(pending.id(), pending.marker());
+        return;
+      }
+      var entry = new StorageRecordCacheEntry(result.recordVersion(), result.recordType(),
+          newRecordCacheSharedValues(pending.id()), StorageRecordCache.EMPTY_ENTRY_WEIGHT);
+      // A failed replacement means the marker is gone or its generation has been detached.
+      cache.store(pending.id(), pending.marker(), entry);
+    } catch (Throwable failure) {
+      cache.recover(failure);
+    }
+  }
+
+  // These hooks are reached only by enabled, opt-in readers that acquired a marker.
+  private volatile Consumer<RecordId> afterRecordCacheMarkerTestHook;
+  private volatile Consumer<RecordId> duringRecordCacheEntryTestHook;
+
+  void setRecordCacheReaderTestHooks(@Nullable Consumer<RecordId> afterMarker,
+      @Nullable Consumer<RecordId> duringEntryCreation) {
+    afterRecordCacheMarkerTestHook = afterMarker;
+    duringRecordCacheEntryTestHook = duringEntryCreation;
+  }
+
+  private ConcurrentHashMap<String, Object> newRecordCacheSharedValues(RecordId id) {
+    var hook = duringRecordCacheEntryTestHook;
+    if (hook != null) {
+      hook.accept(id);
+    }
+    return new ConcurrentHashMap<>();
   }
 
   public final AtomicOperationsManager getAtomicOperationsManager() {
@@ -7628,6 +7765,8 @@ public abstract class AbstractStorage
     }
   }
 
+  // Callers that write records of registered collections must stage the cache effects through
+  // the storage. Direct collection writes do not stage them.
   @Override
   public final Set<StorageCollection> getCollectionInstances() {
     try {
@@ -8526,14 +8665,7 @@ public abstract class AbstractStorage
   @Nonnull
   private StorageReadResult readRecordInternal(@Nonnull final RecordIdInternal rid,
       @Nonnull AtomicOperation atomicOperation) {
-    if (!rid.isPersistent()) {
-      throw new RecordNotFoundException(name,
-          rid, "Cannot read record "
-              + rid
-              + " since the position is invalid in database '"
-              + name
-              + '\'');
-    }
+    checkRecordReadPosition(rid);
     // The commit window (a schema-carrying commit holding stateLock.writeLock())
     // reaches this method through session.executeReadRecord on a genuine record-cache
     // miss while serializing/promoting the schema. Skip an extra read acquire: the held write lock
@@ -8543,16 +8675,59 @@ public abstract class AbstractStorage
       stateLock.readLock().lock();
     }
     try {
-      checkOpennessAndMigration();
-      final StorageCollection collection;
-      try {
-        collection = doGetAndCheckCollection(rid.getCollectionId());
-      } catch (IllegalArgumentException e) {
-        throw BaseException.wrapException(new RecordNotFoundException(name, rid), e, name);
-      }
-      return doReadRecord(collection, rid, atomicOperation);
+      return doReadRecord(recordReadCollection(rid), rid, atomicOperation);
     } finally {
       if (!lockFree) {
+        stateLock.readLock().unlock();
+      }
+    }
+  }
+
+  private void checkRecordReadPosition(RecordIdInternal rid) {
+    if (!rid.isPersistent()) {
+      throw new RecordNotFoundException(name,
+          rid, "Cannot read record "
+              + rid
+              + " since the position is invalid in database '"
+              + name
+              + '\'');
+    }
+  }
+
+  private StorageCollection recordReadCollection(RecordIdInternal rid) {
+    checkOpennessAndMigration();
+    try {
+      return doGetAndCheckCollection(rid.getCollectionId());
+    } catch (IllegalArgumentException failure) {
+      throw BaseException.wrapException(new RecordNotFoundException(name, rid), failure, name);
+    }
+  }
+
+  private StorageReadResult readRecordForCache(RecordIdInternal rid, AtomicOperation operation,
+      @Nullable StorageCollection.ReadHead head) {
+    checkRecordReadPosition(rid);
+    // Reuse the caller's state protection when present. Otherwise, hold read mode during the read.
+    boolean acquire = !callerOwnsStateProtection();
+    if (acquire) {
+      stateLock.readLock().lock();
+    }
+    try {
+      var collection = recordReadCollection(rid);
+      if (head == null) {
+        return doReadRecord(collection, rid, operation);
+      }
+      collection.meters().read().record();
+      try {
+        var result = collection.readRecordForCache(rid.getCollectionPosition(), operation, head);
+        logRecordRead(rid, result);
+        return result;
+      } catch (IOException failure) {
+        throw BaseException.wrapException(
+            new StorageException(name, "Error during read of record with rid = " + rid),
+            failure, name);
+      }
+    } finally {
+      if (acquire) {
         stateLock.readLock().unlock();
       }
     }
@@ -8960,6 +9135,33 @@ public abstract class AbstractStorage
     }
   }
 
+  // The test hook runs inside cache failure containment and never runs with the switch off.
+  private volatile Consumer<RID> recordCacheWriteTestHook;
+
+  void setRecordCacheWriteTestHook(@Nullable Consumer<RID> hook) {
+    recordCacheWriteTestHook = hook;
+  }
+
+  void stageRecordCacheWrite(AtomicOperation operation, RID rid, byte type,
+      boolean remove, boolean contentChanged) {
+    try {
+      if (getRecordCache() == null) {
+        return;
+      }
+      var hook = recordCacheWriteTestHook;
+      if (hook != null) {
+        hook.accept(rid);
+      }
+      var effect = remove ? RecordCacheEffect.REMOVE
+          : contentChanged ? RecordCacheEffect.CONTENT : RecordCacheEffect.VERSION;
+      operation.stageRecordCacheWrite(new RecordId(rid), effect, type);
+    } catch (Throwable failure) {
+      // Keep applying record changes. Only the outcome can retire the cache.
+      operation.markRecordCacheWriteFailed();
+      StorageRecordCache.reportWriteFailure(failure);
+    }
+  }
+
   private PhysicalPosition doCreateRecord(
       final AtomicOperation atomicOperation,
       final RecordIdInternal rid,
@@ -8988,6 +9190,8 @@ public abstract class AbstractStorage
       throw DatabaseException.wrapException(
           new StorageException(name, "Error during creation of record"), e, name);
     }
+
+    stageRecordCacheWrite(atomicOperation, rid, recordType, true, false);
 
     if (logger.isDebugEnabled()) {
       LogManager.instance()
@@ -9055,6 +9259,8 @@ public abstract class AbstractStorage
             rid.getCollectionPosition(), atomicOperation);
       }
 
+      stageRecordCacheWrite(atomicOperation, rid, recordType, false, updateContent);
+
       if (logger.isDebugEnabled()) {
         LogManager.instance()
             .debug(this, "Updated record %s v.%s size=%d", logger, rid, newRecordVersion,
@@ -9097,6 +9303,7 @@ public abstract class AbstractStorage
       }
 
       collection.deleteRecord(atomicOperation, ppos.collectionPosition);
+      stageRecordCacheWrite(atomicOperation, rid, (byte) 0, true, false);
 
       if (logger.isDebugEnabled()) {
         LogManager.instance().debug(this, "Deleted record %s v.%s", logger, rid, version);
@@ -9117,23 +9324,26 @@ public abstract class AbstractStorage
     try {
       final var result = collection.readRecord(rid.getCollectionPosition(),
           atomicOperation);
-      if (logger.isDebugEnabled()) {
-        LogManager.instance()
-            .debug(
-                this,
-                "Read record %s v.%s size=%s bytes",
-                logger, rid,
-                result.recordVersion(),
-                result instanceof RawBuffer rb
-                    ? (rb.buffer() != null ? rb.buffer().length : 0)
-                    : result instanceof RawPageBuffer rpb ? rpb.contentLength()
-                        : 0);
-      }
-
+      logRecordRead(rid, result);
       return result;
     } catch (final IOException e) {
       throw BaseException.wrapException(
           new StorageException(name, "Error during read of record with rid = " + rid), e, name);
+    }
+  }
+
+  private void logRecordRead(RecordIdInternal rid, StorageReadResult result) {
+    if (logger.isDebugEnabled()) {
+      LogManager.instance()
+          .debug(
+              this,
+              "Read record %s v.%s size=%s bytes",
+              logger, rid,
+              result.recordVersion(),
+              result instanceof RawBuffer rb
+                  ? (rb.buffer() != null ? rb.buffer().length : 0)
+                  : result instanceof RawPageBuffer rpb ? rpb.contentLength()
+                      : 0);
     }
   }
 
@@ -9439,6 +9649,9 @@ public abstract class AbstractStorage
     }
 
     collection.delete(atomicOperation);
+    if (recordCache != null) {
+      atomicOperation.stageRecordCacheRetire();
+    }
 
     collectionMap.remove(collection.getName().toLowerCase(Locale.ROOT));
     collections.set(collectionId, null);
@@ -9571,6 +9784,7 @@ public abstract class AbstractStorage
         }
       }
 
+      retireRecordCacheOnClose();
       stopStaleTransactionMonitor();
       closePureAdditionRanges();
       preCloseSteps();
@@ -9684,6 +9898,15 @@ public abstract class AbstractStorage
     });
   }
 
+  /** Detaches the cache while the caller holds the storage state write lock. */
+  protected final void retireRecordCacheOnClose() {
+    var cache = recordCache;
+    recordCache = null;
+    if (cache != null) {
+      cache.disableUntilOpen();
+    }
+  }
+
   private void doShutdownOnDelete() {
     if (status == STATUS.CLOSED) {
       return;
@@ -9699,6 +9922,7 @@ public abstract class AbstractStorage
     }
 
     status = STATUS.CLOSING;
+    retireRecordCacheOnClose();
     try {
       if (!isInError()) {
         preCloseSteps();

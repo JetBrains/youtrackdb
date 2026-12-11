@@ -23,6 +23,7 @@ import com.jetbrains.youtrackdb.internal.common.directmemory.Pointer;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
+import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.index.engine.HistogramDeltaHolder;
 import com.jetbrains.youtrackdb.internal.core.index.engine.IndexCountDeltaHolder;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
@@ -39,6 +40,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.collection.SnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.VisibilityKey;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.PureAdditionRanges;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageRecordCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
@@ -54,6 +56,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryOnlyDis
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeSnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeVisibilityKey;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.LinkBagValue;
+import it.unimi.dsi.fastutil.Hash;
 import it.unimi.dsi.fastutil.ints.IntIntImmutablePair;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntSet;
@@ -67,6 +70,7 @@ import it.unimi.dsi.fastutil.longs.LongList;
 import it.unimi.dsi.fastutil.longs.LongLists;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Object2ObjectOpenCustomHashMap;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -171,6 +175,9 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   // Index entry count delta accumulator — lazily allocated to avoid overhead
   // for transactions that do not modify indexed data.
   @Nullable private IndexCountDeltaHolder indexCountDeltas;
+  @Nullable private Map<RecordId, RecordCacheWrite> recordCacheWrites;
+  private boolean recordCacheWriteFailed;
+  private boolean retireRecordCacheOnOutcome;
 
   // Edge snapshot: references to storage-wide shared indexes (never null).
   private final ConcurrentSkipListMap<EdgeSnapshotKey, LinkBagValue> sharedEdgeSnapshotIndex;
@@ -1835,6 +1842,102 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
           throw failure;
         }
       }
+    }
+  }
+
+  private record RecordCacheWrite(RecordCacheEffect effect, byte type) {
+
+    private static final Hash.Strategy<RecordId> KEY_STRATEGY = new Hash.Strategy<>() {
+      @Override
+      public int hashCode(RecordId id) {
+        return id == null ? 0
+            : StorageRecordCache.hashRecordId(id.collectionId(), id.collectionPosition());
+      }
+
+      @Override
+      public boolean equals(RecordId left, RecordId right) {
+        return Objects.equals(left, right);
+      }
+    };
+
+    private static RecordCacheWrite merge(RecordCacheWrite previous, RecordCacheWrite next) {
+      // A removal must not leave an old entry. A version write must not undo a content write.
+      return previous.effect == RecordCacheEffect.REMOVE || next.effect == RecordCacheEffect.VERSION
+          ? previous : next;
+    }
+
+    private void apply(StorageRecordCache cache, RecordId id, long version) {
+      switch (effect) {
+        case CONTENT ->
+            cache.updateContent(id, version, type, StorageRecordCache.EMPTY_ENTRY_WEIGHT);
+        case VERSION -> cache.updateVersion(id, version);
+        case REMOVE -> cache.remove(id);
+      }
+    }
+  }
+
+  @Override
+  public void stageRecordCacheWrite(RecordId id, RecordCacheEffect effect, byte type) {
+    if (recordCacheWriteFailed) {
+      return;
+    }
+    if (recordCacheWrites == null) {
+      // The default RID hash can collide across collections with nearby positions.
+      recordCacheWrites = new Object2ObjectOpenCustomHashMap<>(RecordCacheWrite.KEY_STRATEGY);
+    }
+    recordCacheWrites.merge(id, new RecordCacheWrite(effect, type), RecordCacheWrite::merge);
+  }
+
+  @Override
+  public void markRecordCacheWriteFailed() {
+    recordCacheWriteFailed = true;
+    recordCacheWrites = null;
+  }
+
+  @Override
+  public void stageRecordCacheRetire() {
+    // Do not allocate or call the cache while the collection registry is changing.
+    retireRecordCacheOnOutcome = true;
+  }
+
+  @Override
+  public void finishRecordCacheWrites(AbstractStorage storage, CommitResult result) {
+    var writes = recordCacheWrites;
+    var retireDrop = retireRecordCacheOnOutcome;
+    var retire = recordCacheWriteFailed || retireDrop;
+    if (writes == null && !retire && result != CommitResult.IN_DOUBT) {
+      return;
+    }
+    recordCacheWrites = null;
+    recordCacheWriteFailed = false;
+    retireRecordCacheOnOutcome = false;
+    // Drop repair can fail to register the old collection again after rollback.
+    if (result == CommitResult.ROLLED_BACK && !retireDrop) {
+      return;
+    }
+
+    StorageRecordCache cache = null;
+    try {
+      cache = storage.getRecordCache();
+      if (cache == null) {
+        return;
+      }
+      if (result == CommitResult.IN_DOUBT) {
+        cache.disableUntilOpen();
+      } else if (retire) {
+        // The discarded generation includes every key affected by the record writes.
+        cache.retire();
+      } else {
+        for (var write : writes.entrySet()) {
+          write.getValue().apply(cache, write.getKey(), operationCommitTs);
+        }
+      }
+    } catch (Throwable failure) {
+      if (cache != null) {
+        // The iteration itself can fail outside the protection of the cache primitives.
+        cache.retire();
+      }
+      StorageRecordCache.reportWriteFailure(failure);
     }
   }
 

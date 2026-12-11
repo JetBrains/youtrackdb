@@ -654,6 +654,7 @@ public class AtomicOperationsManager {
   }
 
   private void publishOutcome(AtomicOperation operation, CommitResult result) {
+    operation.finishRecordCacheWrites(storage, result);
     operation.publishCommitResult(result);
     try {
       operation.finishBTreeFileLifecycle(btreeFileStates, result);

@@ -1083,6 +1083,27 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
     return result;
   }
 
+  @Override
+  public @Nonnull StorageReadResult readRecordForCache(long collectionPosition,
+      AtomicOperation atomicOperation, ReadHead head) throws IOException {
+    final var result = executeOptimisticStorageRead(
+        atomicOperation,
+        () -> hasPositionMapRoot(atomicOperation)
+            ? doReadRecordOptimistic(collectionPosition, atomicOperation) : null,
+        () -> {
+          // The fallback holds the collection shared lock for both the map and the payload.
+          var entry = collectionPositionMap.getWithStatus(collectionPosition, atomicOperation);
+          var buffer = doReadRecord(collectionPosition, atomicOperation, entry);
+          head.current = entry.status() == CollectionPositionMapBucket.FILLED
+              && entry.entry().getRecordVersion() == buffer.recordVersion();
+          return buffer;
+        });
+    if (result == null) {
+      throw new RecordNotFoundException(storageName, new RecordId(id, collectionPosition));
+    }
+    return result;
+  }
+
   /**
    * Reads current structural metadata through this operation's page changes, without history.
    * The caller must hold storage state protection that excludes structural writers.
@@ -1139,8 +1160,12 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
   /// @throws RecordNotFoundException if the record does not exist at the specified position
   private @Nonnull RawBuffer doReadRecord(long collectionPosition,
       @Nonnull AtomicOperation atomicOperation) throws IOException {
-    var entryWithStatus =
-        collectionPositionMap.getWithStatus(collectionPosition, atomicOperation);
+    return doReadRecord(collectionPosition, atomicOperation,
+        collectionPositionMap.getWithStatus(collectionPosition, atomicOperation));
+  }
+
+  private @Nonnull RawBuffer doReadRecord(long collectionPosition, AtomicOperation atomicOperation,
+      CollectionPositionMapBucket.EntryWithStatus entryWithStatus) throws IOException {
     var snapshot = atomicOperation.getAtomicOperationsSnapshot();
     var commitTs = atomicOperation.getCommitTsUnsafe();
     var status = entryWithStatus.status();
