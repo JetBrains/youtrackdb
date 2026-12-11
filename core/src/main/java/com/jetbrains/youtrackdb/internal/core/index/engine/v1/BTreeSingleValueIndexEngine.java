@@ -158,12 +158,20 @@ public final class BTreeSingleValueIndexEngine
 
   @Override
   public void delete(final @Nonnull AtomicOperation atomicOperation) {
+    var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexDelete();
     try {
-      doClearTree(atomicOperation);
-      // Retain history for failed-DROP reconstruction under the same file base id.
-      // Low-water-mark eviction reclaims it after the last reader finishes.
-      sbTree.delete(atomicOperation);
-      var mgr = histogramManager;
+      try {
+        doClearTree(atomicOperation);
+        // Retain history for failed-DROP reconstruction under the same file base id.
+        // Low-water-mark eviction reclaims it after the last reader finishes.
+        sbTree.delete(atomicOperation);
+      } catch (IOException | RuntimeException | Error failure) {
+        if (withdraw != null) {
+          withdraw.run();
+        }
+        throw failure;
+      }
       if (mgr != null) {
         mgr.deleteStatsFile(atomicOperation);
       }
@@ -372,8 +380,16 @@ public final class BTreeSingleValueIndexEngine
 
   @Override
   public void close() {
-    sbTree.close();
     var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexClose();
+    try {
+      sbTree.close();
+    } catch (RuntimeException | Error failure) {
+      if (withdraw != null) {
+        withdraw.run();
+      }
+      throw failure;
+    }
     if (mgr != null) {
       mgr.closeStatsFile();
     }

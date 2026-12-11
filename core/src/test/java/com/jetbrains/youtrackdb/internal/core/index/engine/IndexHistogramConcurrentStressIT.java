@@ -361,16 +361,9 @@ public class IndexHistogramConcurrentStressIT extends DbTestBase {
         statsIncremental.nullCount(), statsAnalyzed.nullCount());
 
     if (histogramIncremental != null && histogramAnalyzed != null) {
-      // nonNullCount can drift slightly between incremental and ANALYZE:
-      // the incremental nonNullCount is derived from scalar counters
-      // (totalCount - nullCount) updated atomically per TX commit, while
-      // the ANALYZE nonNullCount is the sum of bucket frequencies from a
-      // raw B-tree scan (skipping SI visibility filtering, filtering only
-      // TombstoneRID entries). Under concurrent writes, the raw scan may
-      // include entries from in-progress transactions or miss entries that
-      // committed after the scan started. Allow up to 2% relative drift —
-      // ~2x headroom over the worst observed drift (~1% on CPX42 with
-      // 4 writers over 2 minutes).
+      // The writers have stopped. The incremental histogram includes updates from the
+      // concurrent phase. ANALYZE counts entries from a fresh B-tree scan. Allow up to 2%
+      // relative drift between those counts.
       long incrNnc = histogramIncremental.nonNullCount();
       long analyzeNnc = histogramAnalyzed.nonNullCount();
       double nncRelDev = Math.abs((double) incrNnc - analyzeNnc)

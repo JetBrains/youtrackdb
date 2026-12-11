@@ -22,6 +22,7 @@ package com.jetbrains.youtrackdb.internal.core.index.engine;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.comparator.DefaultComparator;
+import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedException;
 import com.jetbrains.youtrackdb.internal.common.hash.MurmurHash3;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.BinarySerializer;
@@ -29,9 +30,11 @@ import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSeria
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.ShortSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.UTF8Serializer;
+import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
+import com.jetbrains.youtrackdb.internal.core.storage.Storage;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
@@ -45,8 +48,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Function;
 import java.util.function.UnaryOperator;
@@ -138,8 +142,29 @@ public class IndexHistogramManager extends StorageComponent {
   /** Counts unsaved changes. Clear replaces the counter to discard claims from earlier saves. */
   private volatile AtomicLong dirtyMutations = new AtomicLong();
 
-  /** Prevents concurrent rebalances for the same index. */
-  private final AtomicBoolean rebalanceInProgress = new AtomicBoolean(false);
+  // Null is idle. Each queued task and running scan has its own identity.
+  private static final Object REBALANCE_BLOCKED = new Object();
+
+  private static final class QueuedRebalance {
+
+    // Allocate both identities before installing the queue reservation.
+    private final Object runningOwner = new Object();
+  }
+
+  private final AtomicReference<Object> rebalanceOwner = new AtomicReference<>();
+  private final Object rebalanceMonitor = new Object();
+
+  // Waiters retain this notice if a failed teardown replaces it on resume.
+  private TeardownNotice teardownNotice = new TeardownNotice();
+
+  private static final class TeardownNotice {
+
+    @Nullable private String reason;
+    private int treeAttempts;
+    private boolean finalNotice;
+  }
+
+  @Nullable private Runnable beforeAnalyzeWaitForTest;
 
   /** Permanently blocks publication and background work after this manager loses its engine slot. */
   private volatile boolean detached;
@@ -314,11 +339,14 @@ public class IndexHistogramManager extends StorageComponent {
 
   /** Permanently blocks this manager from publishing into its former engine slot. */
   public void detach() {
-    if (detached) {
-      return;
+    synchronized (rebalanceMonitor) {
+      if (detached) {
+        return;
+      }
+      announceTeardown("the index was detached");
+      detached = true;
+      cache.remove(engineId);
     }
-    detached = true;
-    cache.remove(engineId);
   }
 
   /**
@@ -393,25 +421,24 @@ public class IndexHistogramManager extends StorageComponent {
    * {@link #closeStatsFileAfterStorageCheckpoint()} only after success.
    *
    * <p>Waits for any in-progress background rebalance to finish before
-   * cleanup, then permanently blocks future rebalances by leaving
-   * {@code rebalanceInProgress = true}. This prevents a background task
-   * from installing a phantom CHM entry or writing to a closed file.
+   * cleanup. New analysis fails once close begins.
    */
   public void closeStatsFile() {
-    // Acquire exclusive rebalance guard — wait for any in-progress
-    // background rebalance to finish, then block future ones.
-    waitForAndBlockRebalance();
+    waitForAndBlockRebalance("the index is closing or being rebuilt");
     closeBlockedStatsFile();
   }
 
-  /** Blocks background rebalances without discarding statistics before a fallible checkpoint. */
+  /** Blocks rebalances without discarding statistics before a fallible checkpoint. */
   public void blockRebalancesForStorageShutdown() {
-    waitForAndBlockRebalance();
+    waitForAndBlockRebalance("the storage is shutting down");
   }
 
   /** Restores normal histogram use when the shutdown checkpoint fails. */
   public void resumeRebalancesAfterFailedStorageShutdown() {
-    rebalanceInProgress.set(false);
+    synchronized (rebalanceMonitor) {
+      teardownNotice = new TeardownNotice();
+      rebalanceOwner.set(null);
+    }
   }
 
   /** Closes a statistics file whose rebalance guard was acquired before the checkpoint. */
@@ -432,6 +459,34 @@ public class IndexHistogramManager extends StorageComponent {
     detach();
   }
 
+  /** Announces index delete or rebuild. The returned action withdraws a failed tree attempt. */
+  public Runnable announceIndexDelete() {
+    return announceIndexTeardown("the index is being dropped or rebuilt");
+  }
+
+  /** Announces index close. The returned action withdraws a failed tree attempt. */
+  public Runnable announceIndexClose() {
+    return announceIndexTeardown("the index is closing");
+  }
+
+  private Runnable announceIndexTeardown(String reason) {
+    synchronized (rebalanceMonitor) {
+      var notice = teardownNotice;
+      var nextNotice = new TeardownNotice();
+      Runnable withdraw = () -> {
+        synchronized (rebalanceMonitor) {
+          // New commands can run again. Current waiters keep the failed attempt's reason.
+          if (--notice.treeAttempts == 0 && !notice.finalNotice && teardownNotice == notice) {
+            teardownNotice = nextNotice;
+          }
+        }
+      };
+      notice.treeAttempts++;
+      signalTeardown(reason);
+      return withdraw;
+    }
+  }
+
   /**
    * Deletes the .ixs file. Called by the engine during index deletion.
    *
@@ -439,7 +494,7 @@ public class IndexHistogramManager extends StorageComponent {
    * deletion, then permanently blocks future rebalances.
    */
   public void deleteStatsFile(AtomicOperation op) throws IOException {
-    waitForAndBlockRebalance();
+    waitForAndBlockRebalance("the index is being dropped or rebuilt");
     if (identity != null) {
       storage.getAtomicOperationsManager().acquireExclusiveLockTillOperationComplete(op, this);
     }
@@ -460,17 +515,19 @@ public class IndexHistogramManager extends StorageComponent {
    * waiting for a potentially long-running rebalance scan. Logs a warning
    * if the wait exceeds 30 seconds.
    */
-  private void waitForAndBlockRebalance() {
+  private void waitForAndBlockRebalance(String reason) {
+    synchronized (rebalanceMonitor) {
+      announceTeardown(reason);
+    }
     long waitStartNanos = System.nanoTime();
     boolean warned = false;
-    while (!rebalanceInProgress.compareAndSet(false, true)) {
+    while (!rebalanceOwner.compareAndSet(null, REBALANCE_BLOCKED)) {
       if (Thread.interrupted()) {
         Thread.currentThread().interrupt();
         logger.warn("Interrupted while waiting for rebalance to"
             + " complete during close/delete of {}", getName());
-        // Force-acquire the flag to prevent future schedules even
-        // though we were interrupted — the close/delete must proceed.
-        rebalanceInProgress.set(true);
+        // Close or delete must proceed even if the scan still owns the slot.
+        rebalanceOwner.set(REBALANCE_BLOCKED);
         return;
       }
       LockSupport.parkNanos(1_000_000L); // 1 ms
@@ -481,7 +538,26 @@ public class IndexHistogramManager extends StorageComponent {
         warned = true;
       }
     }
-    // Leave rebalanceInProgress == true to block future schedules.
+  }
+
+  private void announceTeardown(String reason) {
+    teardownNotice.finalNotice = true;
+    signalTeardown(reason);
+  }
+
+  private void signalTeardown(String reason) {
+    if (teardownNotice.reason == null) {
+      teardownNotice.reason = reason;
+    }
+    rebalanceMonitor.notifyAll();
+  }
+
+  private void releaseRebalance(Object owner) {
+    synchronized (rebalanceMonitor) {
+      if (rebalanceOwner.compareAndSet(owner, null)) {
+        rebalanceMonitor.notifyAll();
+      }
+    }
   }
 
   // ---- Incremental updates ----
@@ -981,28 +1057,36 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   /**
-   * Runs a synchronous histogram rebuild. Called by ANALYZE INDEX command.
-   * Bypasses the storage-level semaphore and HISTOGRAM_MIN_SIZE threshold.
+   * Runs its own synchronous scan after any running rebalance. Replaces queued work.
+   * Bypasses the storage-level semaphore and minimum size threshold.
    *
-   * @return the refreshed snapshot, or null if the index is empty
+   * @return this scan's publication, or the current snapshot if no histogram can be built
+   * @throws StorageException if the index or storage is closing or closed
+   * @throws ThreadInterruptedException if interrupted while waiting for a running scan
    */
   @Nullable public HistogramSnapshot analyzeIndex() {
-    if (detached || keyStreamSupplier == null) {
-      return null;
+    var owner = new Object();
+    final TeardownNotice notice;
+    synchronized (rebalanceMonitor) {
+      notice = teardownNotice;
+      checkAnalyzeTeardown(notice);
+      if (keyStreamSupplier == null) {
+        return null;
+      }
+      claimAnalyze(owner, notice);
     }
-
-    // If a background rebalance is already running, wait for it
-    if (!rebalanceInProgress.compareAndSet(false, true)) {
-      return waitForRebalanceAndReturn();
-    }
-
     try {
-      // Run the rebalance logic synchronously, bypassing min-size threshold
-      doRebalance(true);
+      var published = doRebalance(notice);
+      if (published != null) {
+        return published;
+      }
+      synchronized (rebalanceMonitor) {
+        checkAnalyzeTeardown(notice);
+        return cache.get(engineId);
+      }
     } finally {
-      rebalanceInProgress.set(false);
+      releaseRebalance(owner);
     }
-    return cache.get(engineId);
   }
 
   // ---- Reset ----
@@ -1672,8 +1756,11 @@ public class IndexHistogramManager extends StorageComponent {
     return threshold;
   }
 
-  private void scheduleRebalance(
-      ExecutorService executor) {
+  /**
+   * Reserves work for the executor. The work counts as running once the executor thread claims it,
+   * even before it opens the key stream.
+   */
+  private void scheduleRebalance(ExecutorService executor) {
     // Check cooldown — only enforce when a failure has actually occurred
     // (lastRebalanceFailureNanos != 0). Without this guard, on JVM startup
     // System.nanoTime() - 0 could theoretically be negative (nanoTime spec
@@ -1683,27 +1770,28 @@ public class IndexHistogramManager extends StorageComponent {
             < rebalanceFailureCooldownNs) {
       return;
     }
-    // At-most-one guard
-    if (!rebalanceInProgress.compareAndSet(false, true)) {
+    var queued = new QueuedRebalance();
+    if (!rebalanceOwner.compareAndSet(null, queued)) {
       return;
     }
     try {
       executor.submit(() -> {
+        var running = queued.runningOwner;
+        if (!rebalanceOwner.compareAndSet(queued, running)) {
+          return;
+        }
         try {
           lastRebalanceFailureNanos = 0;
-          doRebalance(false);
+          doRebalance(null);
         } catch (Exception e) {
           lastRebalanceFailureNanos = System.nanoTime();
           logger.error("Histogram rebalance failed for {}", getName(), e);
         } finally {
-          rebalanceInProgress.set(false);
+          releaseRebalance(running);
         }
       });
     } catch (Exception e) {
-      // Any failure to submit (RejectedExecutionException on shutdown,
-      // OOME on lambda allocation, etc.) — reset the CAS guard so future
-      // schedules are not permanently blocked.
-      rebalanceInProgress.set(false);
+      releaseRebalance(queued);
       if (!(e instanceof RejectedExecutionException)) {
         logger.warn("Failed to schedule histogram rebalance for {}",
             getName(), e);
@@ -1715,23 +1803,24 @@ public class IndexHistogramManager extends StorageComponent {
    * Performs the actual rebalance: scan keys, build histogram, install in
    * CHM cache.
    *
-   * @param bypassMinSize true for ANALYZE INDEX (always build)
+   * @param notice the teardown notice retained by ANALYZE INDEX, or null for background work
    */
-  private void doRebalance(boolean bypassMinSize) {
+  @Nullable private HistogramSnapshot doRebalance(@Nullable TeardownNotice notice) {
+    boolean bypassMinSize = notice != null;
     if (keyStreamSupplier == null || fileId == -1) {
-      return;
+      return null;
     }
 
     // Acquire semaphore if available (bypass for ANALYZE INDEX)
     Semaphore sem = bypassMinSize ? null : rebalanceSemaphore;
     if (sem != null && !sem.tryAcquire()) {
-      return; // deferred — will re-trigger on next planner read
+      return null; // deferred — will re-trigger on next planner read
     }
 
     try {
       var snapshot = cache.get(engineId);
       if (snapshot == null) {
-        return;
+        return null;
       }
 
       long totalCount = snapshot.stats().totalCount();
@@ -1739,7 +1828,7 @@ public class IndexHistogramManager extends StorageComponent {
       long nonNullCount = totalCount - nullCount;
 
       if (!bypassMinSize && nonNullCount < histogramMinSize) {
-        return;
+        return null;
       }
 
       // Adaptive bucket count
@@ -1791,7 +1880,7 @@ public class IndexHistogramManager extends StorageComponent {
         atomicOp.deactivate();
       }
       if (result == null) {
-        return;
+        return null;
       }
 
       // Use the actual scanned count (sum of frequencies) rather than the
@@ -1807,14 +1896,16 @@ public class IndexHistogramManager extends StorageComponent {
         // Keep the earlier snapshot and bound repeated scans and warnings with
         // the same cooldown used for rebalance failures.
         lastRebalanceFailureNanos = System.nanoTime();
-        return;
+        return null;
       }
 
-      // A detached manager must not request admission or wait for the manager lock.
-      if (detached) {
-        return;
+      // Skip write admission if teardown has already made publication impossible.
+      synchronized (rebalanceMonitor) {
+        if (cannotPublishRebalance(notice)) {
+          return null;
+        }
       }
-      publishAndStoreRebalance(fitResult, result.totalDistinct, newHll);
+      return publishAndStoreRebalance(fitResult, result.totalDistinct, newHll, notice);
     } finally {
       if (sem != null) {
         sem.release();
@@ -1822,16 +1913,16 @@ public class IndexHistogramManager extends StorageComponent {
     }
   }
 
-  private void publishAndStoreRebalance(FitResult fit, long distinctCount,
-      @Nullable HyperLogLogSketch hll) {
-    // The callback runs on this thread. Keep its publication status if completion fails.
-    var published = new boolean[1];
+  @Nullable private HistogramSnapshot publishAndStoreRebalance(FitResult fit, long distinctCount,
+      @Nullable HyperLogLogSketch hll, @Nullable TeardownNotice notice) {
+    // Keep the exact publication even if a commit replaces it or the write fails.
+    var published = new HistogramSnapshot[1];
     try {
       // Admit the write before taking the manager lock. The scan has finished.
       boolean written = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
           op -> calculateInsideComponentOperation(op, lockedOp -> {
-            published[0] = publishRebalanceUnderLock(fit, distinctCount, hll);
-            if (!published[0]) {
+            published[0] = publishRebalanceUnderLock(fit, distinctCount, hll, notice);
+            if (published[0] == null) {
               return false;
             }
             // A commit can update the cached counters without the manager lock.
@@ -1846,11 +1937,11 @@ public class IndexHistogramManager extends StorageComponent {
         dirtyMutations.set(0L);
       }
     } catch (IOException e) {
-      if (!published[0] && !detached) {
+      if (published[0] == null && !detached) {
         // Keep the fitted image for readers and a later flush. Do not start a write here.
         lockExclusive();
         try {
-          publishRebalanceUnderLock(fit, distinctCount, hll);
+          published[0] = publishRebalanceUnderLock(fit, distinctCount, hll, notice);
         } finally {
           unlockExclusive();
         }
@@ -1858,37 +1949,91 @@ public class IndexHistogramManager extends StorageComponent {
       dirtyMutations.incrementAndGet();
       logger.error("Failed to persist rebalanced histogram for {}", getName(), e);
     }
+    return published[0];
   }
 
-  private boolean publishRebalanceUnderLock(FitResult fit, long distinctCount,
-      @Nullable HyperLogLogSketch hll) {
-    if (!canPublishBuild()) {
-      return false;
+  @Nullable private HistogramSnapshot publishRebalanceUnderLock(FitResult fit, long distinctCount,
+      @Nullable HyperLogLogSketch hll, @Nullable TeardownNotice notice) {
+    var hook = prePublicationTestHook;
+    if (hook != null) {
+      hook.run();
     }
-    // Keep scalar counters from commits that occurred during the scan.
-    var published = publish(old -> old == null ? null : new HistogramSnapshot(
-        new IndexStatistics(old.stats().totalCount(), distinctCount, old.stats().nullCount()),
-        fit.histogram, 0, old.stats().totalCount(), old.version() + 1, false,
-        hll, !isSingleValue && fit.hllOnPage1));
-    return published != null && !detached;
+    // Order the cache remap with teardown announcement, not with file I/O.
+    synchronized (rebalanceMonitor) {
+      if (cannotPublishRebalance(notice)) {
+        return null;
+      }
+      // Keep scalar counters from commits that occurred during the scan.
+      return cache.computeIfPresent(engineId, (slot, old) -> new HistogramSnapshot(
+          new IndexStatistics(old.stats().totalCount(), distinctCount, old.stats().nullCount()),
+          fit.histogram, 0, old.stats().totalCount(), old.version() + 1, false,
+          hll, !isSingleValue && fit.hllOnPage1));
+    }
   }
 
-  /**
-   * Waits for an in-progress rebalance to complete (for ANALYZE INDEX).
-   */
-  @Nullable private HistogramSnapshot waitForRebalanceAndReturn() {
-    // Poll with bounded timeout (100ms intervals, 30s max)
-    for (int i = 0; i < 300; i++) {
-      if (!rebalanceInProgress.get()) {
-        return cache.get(engineId);
+  private boolean cannotPublishRebalance(@Nullable TeardownNotice notice) {
+    return notice == null ? detached : analyzeTeardownReason(notice) != null;
+  }
+
+  @Nullable private String analyzeTeardownReason(TeardownNotice notice) {
+    var status = storage.getStatus();
+    if (status == Storage.STATUS.CLOSING) {
+      return "the storage is shutting down";
+    }
+    if (status == Storage.STATUS.CLOSED) {
+      return "the storage is closed";
+    }
+    if (notice.reason != null) {
+      return notice.reason;
+    }
+    return detached ? "the index was detached" : null;
+  }
+
+  private void checkAnalyzeTeardown(TeardownNotice notice) {
+    var reason = analyzeTeardownReason(notice);
+    if (reason != null) {
+      throw new StorageException(storage.getName(), "Cannot analyze index " + getDisplayName()
+          + " because " + reason);
+    }
+  }
+
+  /** Claims a scan slot while holding the rebalance monitor. */
+  private void claimAnalyze(Object owner, TeardownNotice notice) {
+    long warnAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    boolean warned = false;
+    while (true) {
+      checkAnalyzeTeardown(notice);
+      var current = rebalanceOwner.get();
+      if (current == null || current instanceof QueuedRebalance) {
+        if (rebalanceOwner.compareAndSet(current, owner)) {
+          return;
+        }
+        continue;
       }
-      if (Thread.interrupted()) {
+      try {
+        if (beforeAnalyzeWaitForTest != null) {
+          beforeAnalyzeWaitForTest.run();
+        }
+        long remaining = warnAt - System.nanoTime();
+        if (!warned && remaining <= 0) {
+          logger.warn("Waiting >30s for histogram rebuild before analyzing {}", getDisplayName());
+          warned = true;
+        }
+        // Shutdown may set CLOSING while it drains a different index.
+        long statusCheckNanos = TimeUnit.MILLISECONDS.toNanos(25);
+        TimeUnit.NANOSECONDS.timedWait(rebalanceMonitor,
+            warned ? statusCheckNanos : Math.min(statusCheckNanos, remaining));
+        if (Thread.interrupted()) {
+          throw new InterruptedException();
+        }
+      } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
-        return cache.get(engineId);
+        throw BaseException.wrapException(
+            new ThreadInterruptedException(
+                "Interrupted while waiting to analyze " + getDisplayName()),
+            e, storage.getName());
       }
-      LockSupport.parkNanos(100_000_000L); // 100 ms
     }
-    return cache.get(engineId);
   }
 
   // ---- Internal: page I/O ----
@@ -2162,7 +2307,7 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   boolean isRebalanceInProgress() {
-    return rebalanceInProgress.get();
+    return rebalanceOwner.get() != null;
   }
 
   long getLastRebalanceFailureNanos() {
@@ -2182,6 +2327,10 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   void resetRebalanceInProgressForTest() {
-    rebalanceInProgress.set(false);
+    rebalanceOwner.set(null);
+  }
+
+  void setBeforeAnalyzeWaitForTest(Runnable hook) {
+    beforeAnalyzeWaitForTest = hook;
   }
 }

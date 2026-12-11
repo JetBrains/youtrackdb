@@ -23,24 +23,38 @@ package com.jetbrains.youtrackdb.internal.core.index.engine;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedException;
+import com.jetbrains.youtrackdb.internal.common.function.TxFunction;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.core.db.record.CurrentStorageComponentsFactory;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
+import com.jetbrains.youtrackdb.internal.core.storage.Storage;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
+import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
@@ -49,10 +63,15 @@ import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 import org.junit.After;
@@ -1139,6 +1158,394 @@ public class IndexHistogramManagerUnitTest {
     // Then CAS flag is reset (not stuck at true)
     assertFalse("Expected CAS flag reset after RejectedExecutionException",
         fixture.manager.isRebalanceInProgress());
+  }
+
+  @Test(timeout = 10_000)
+  public void analyzeReplacesQueuedTaskWithoutConsumingNewerReservation() throws Exception {
+    var fixture = analysisFixture();
+    var scans = new AtomicInteger();
+    fixture.manager.setKeyStreamSupplier(op -> {
+      scans.incrementAndGet();
+      return Stream.of(1, 2, 3, 4);
+    });
+    var executor = new CapturingExecutor();
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    fixture.manager.analyzeIndex();
+    assertEquals(1, scans.get());
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    executor.submitted.get(0).run();
+    assertEquals(1, scans.get());
+    assertTrue(fixture.manager.isRebalanceInProgress());
+    executor.submitted.get(1).run();
+    assertEquals(2, scans.get());
+    assertFalse(fixture.manager.isRebalanceInProgress());
+  }
+
+  @Test(timeout = 10_000)
+  public void interruptedAnalyzeWaiterPreservesInterruptAndLeavesScanRunning() throws Exception {
+    exerciseAnalyzeWait(false, false);
+  }
+
+  @Test(timeout = 10_000)
+  public void shutdownRejectsWaitingAnalyzeBeforeRunningScanFinishes() throws Exception {
+    exerciseAnalyzeWait(true, false);
+  }
+
+  @Test(timeout = 10_000)
+  public void storageClosingRejectsWaitingAnalyzeBeforeItReachesThisIndex() throws Exception {
+    exerciseAnalyzeWait(true, true);
+  }
+
+  private void exerciseAnalyzeWait(boolean shutdown, boolean storageClosing) throws Exception {
+    var fixture = analysisFixture();
+    var status = new AtomicReference<>(Storage.STATUS.OPEN);
+    when(fixture.storage.getStatus()).thenAnswer(invocation -> status.get());
+    var scanning = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var waiting = new CountDownLatch(1);
+    var scanEnded = new CountDownLatch(1);
+    fixture.manager.setBeforeAnalyzeWaitForTest(waiting::countDown);
+    fixture.manager.setKeyStreamSupplier(op -> {
+      scanning.countDown();
+      awaitRelease(release);
+      return Stream.<Object>of(1, 2, 3, 4).onClose(scanEnded::countDown);
+    });
+    var executor = new CapturingExecutor();
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+      var background = threads.submit(executor.submitted.getFirst());
+      try {
+        await(scanning);
+        var result = new CompletableFuture<Void>();
+        var waiter = Thread.startVirtualThread(() -> {
+          try {
+            if (shutdown) {
+              var error = assertThrows(StorageException.class, fixture.manager::analyzeIndex);
+              assertTrue(error.getMessage().contains("storage is shutting down"));
+              assertTrue(error.getMessage().contains("logical-index"));
+            } else {
+              var error =
+                  assertThrows(ThreadInterruptedException.class, fixture.manager::analyzeIndex);
+              assertTrue(error.getMessage().contains("logical-index"));
+              assertTrue(Thread.currentThread().isInterrupted());
+            }
+            result.complete(null);
+          } catch (Throwable e) {
+            result.completeExceptionally(e);
+          }
+        });
+        try {
+          await(waiting);
+          if (storageClosing) {
+            // Storage is draining an earlier index and has not notified this manager.
+            status.set(Storage.STATUS.CLOSING);
+          }
+          var block = shutdown && !storageClosing
+              ? threads.submit(fixture.manager::blockRebalancesForStorageShutdown) : null;
+          if (!shutdown) {
+            waiter.interrupt();
+          }
+          result.get(5, TimeUnit.SECONDS);
+          if (storageClosing) {
+            var error = assertThrows(StorageException.class, fixture.manager::analyzeIndex);
+            assertTrue(error.getMessage().contains("storage is shutting down"));
+          }
+          assertFalse(background.isDone());
+          assertEquals(1, scanEnded.getCount());
+          assertTrue(fixture.manager.isRebalanceInProgress());
+          release.countDown();
+          background.get(5, TimeUnit.SECONDS);
+          assertEquals(0, scanEnded.getCount());
+          if (block != null) {
+            block.get(5, TimeUnit.SECONDS);
+            assertTrue(fixture.manager.isRebalanceInProgress());
+            assertThrows(StorageException.class, fixture.manager::analyzeIndex);
+            fixture.manager.resumeRebalancesAfterFailedStorageShutdown();
+          }
+        } finally {
+          waiter.interrupt();
+          assertTrue(waiter.join(Duration.ofSeconds(5)));
+        }
+      } finally {
+        release.countDown();
+      }
+    }
+  }
+
+  @Test
+  public void analyzeReturnsItsPublicationEvenWhenACommitReplacesItBeforeReturn() throws Exception {
+    var fixture = analysisFixture();
+    var operation = wireAnalysisWrite(fixture);
+    var publication = new AtomicReference<HistogramSnapshot>();
+    fixture.manager.setKeyStreamSupplier(op -> Stream.of(1, 2, 3, 4));
+    // The cache remap has finished by the time the writer reads the file extent.
+    when(operation.filledUpTo(1)).thenAnswer(invocation -> {
+      publication.set(fixture.cache.get(fixture.engineId));
+      var delta = new HistogramDelta();
+      delta.totalCountDelta = 1;
+      delta.mutationCount = 1;
+      fixture.manager.applyDelta(delta);
+      return 1L;
+    });
+    when(operation.loadPageForWrite(1, 0, 1, true)).thenThrow(new IOException("test write"));
+
+    var result = fixture.manager.analyzeIndex();
+
+    assertSame(publication.get(), result);
+    assertEquals(1, result.version());
+    assertNotSame(result, fixture.cache.get(fixture.engineId));
+    assertEquals(101, fixture.cache.get(fixture.engineId).stats().totalCount());
+  }
+
+  @Test(timeout = 10_000)
+  public void waiterRecheckingAfterFailedShutdownStillFailsAndNewCommandScans() throws Exception {
+    exerciseAnalyzeAfterWithdrawal(null, "storage is shutting down");
+  }
+
+  @Test(timeout = 10_000)
+  public void failedIndexDeleteRetainsOldWaitersNoticeButAllowsNewAnalyze() throws Exception {
+    exerciseAnalyzeAfterWithdrawal(IndexHistogramManager::announceIndexDelete,
+        "index is being dropped or rebuilt");
+  }
+
+  @Test(timeout = 10_000)
+  public void failedIndexCloseRetainsOldWaitersNoticeButAllowsNewAnalyze() throws Exception {
+    exerciseAnalyzeAfterWithdrawal(IndexHistogramManager::announceIndexClose, "index is closing");
+  }
+
+  private void exerciseAnalyzeAfterWithdrawal(
+      Function<IndexHistogramManager, Runnable> beginTeardown, String reason)
+      throws Exception {
+    var fixture = analysisFixture();
+    var scanning = new CountDownLatch(1);
+    var releaseScan = new CountDownLatch(1);
+    var waiting = new CountDownLatch(1);
+    var leavingHook = new CountDownLatch(1);
+    var allowRecheck = new CountDownLatch(1);
+    var scans = new AtomicInteger();
+    fixture.manager.setKeyStreamSupplier(op -> {
+      if (scans.incrementAndGet() == 1) {
+        scanning.countDown();
+        awaitRelease(releaseScan);
+      }
+      return Stream.of(1, 2, 3, 4);
+    });
+    var monitorField = IndexHistogramManager.class.getDeclaredField("rebalanceMonitor");
+    monitorField.setAccessible(true);
+    var monitor = monitorField.get(fixture.manager);
+    fixture.manager.setBeforeAnalyzeWaitForTest(() -> {
+      waiting.countDown();
+      // Let teardown and release acquire the monitor without letting the waiter recheck yet.
+      try {
+        while (allowRecheck.getCount() != 0) {
+          monitor.wait();
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      } finally {
+        leavingHook.countDown();
+      }
+    });
+    var executor = new CapturingExecutor();
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+      var background = threads.submit(executor.submitted.getFirst());
+      Future<StorageException> waiter = null;
+      try {
+        await(scanning);
+        waiter = threads
+            .submit(() -> assertThrows(StorageException.class, fixture.manager::analyzeIndex));
+        await(waiting);
+        if (beginTeardown == null) {
+          releaseScan.countDown();
+          background.get(5, TimeUnit.SECONDS);
+          fixture.manager.blockRebalancesForStorageShutdown();
+          fixture.manager.resumeRebalancesAfterFailedStorageShutdown();
+        } else {
+          beginTeardown.apply(fixture.manager).run();
+          releaseScan.countDown();
+          background.get(5, TimeUnit.SECONDS);
+        }
+        synchronized (monitor) {
+          allowRecheck.countDown();
+          monitor.notifyAll();
+        }
+        await(leavingHook);
+        synchronized (monitor) {
+          // Wake the outer wait after the hook has returned.
+          monitor.notifyAll();
+        }
+        assertTrue(waiter.get(5, TimeUnit.SECONDS).getMessage().contains(reason));
+        assertEquals(1, scans.get());
+        fixture.manager.analyzeIndex();
+        assertEquals(2, scans.get());
+      } finally {
+        releaseScan.countDown();
+        if (waiter != null) {
+          waiter.cancel(true);
+        }
+      }
+    }
+  }
+
+  @Test(timeout = 10_000)
+  public void lateSubmitFailureCannotReleaseTheReplacingAnalyzeReservation() throws Exception {
+    var fixture = analysisFixture();
+    var submitting = new CountDownLatch(1);
+    var reject = new CountDownLatch(1);
+    var scanning = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var executor = new CapturingExecutor() {
+      @Override
+      public Future<?> submit(Runnable task) {
+        submitting.countDown();
+        awaitRelease(reject);
+        throw new RejectedExecutionException("test rejection");
+      }
+    };
+    fixture.manager.setKeyStreamSupplier(op -> {
+      scanning.countDown();
+      awaitRelease(release);
+      return Stream.of(1, 2, 3, 4);
+    });
+    try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+      var submit = threads.submit(() -> fixture.manager.maybeScheduleHistogramWork(executor));
+      try {
+        await(submitting);
+        var analyze = threads.submit(fixture.manager::analyzeIndex);
+        await(scanning);
+        reject.countDown();
+        submit.get(5, TimeUnit.SECONDS);
+        assertTrue(fixture.manager.isRebalanceInProgress());
+        release.countDown();
+        analyze.get(5, TimeUnit.SECONDS);
+        assertFalse(fixture.manager.isRebalanceInProgress());
+      } finally {
+        reject.countDown();
+        release.countDown();
+      }
+    }
+  }
+
+  @Test(timeout = 10_000)
+  public void closeDrainsAnalyzesOwnScanAndPreventsItsPublication() throws Exception {
+    var cache = spy(new ConcurrentHashMap<Integer, HistogramSnapshot>());
+    var fixture = analysisFixture(cache);
+    var operation = wireAnalysisWrite(fixture);
+    var scanning = new CountDownLatch(1);
+    var scanEnded = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var waiting = new CountDownLatch(1);
+    var previous = cache.get(fixture.engineId);
+    doAnswer(invocation -> {
+      // Close must not detach the manager until the running stream has closed.
+      assertEquals(0, scanEnded.getCount());
+      assertSame(previous, cache.get(fixture.engineId));
+      return invocation.callRealMethod();
+    }).when(cache).remove(fixture.engineId);
+    fixture.manager.setBeforeAnalyzeWaitForTest(waiting::countDown);
+    fixture.manager.setKeyStreamSupplier(op -> {
+      scanning.countDown();
+      awaitRelease(release);
+      return Stream.<Object>of(1, 2, 3, 4).onClose(scanEnded::countDown);
+    });
+    try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+      var analyze =
+          threads.submit(() -> assertThrows(StorageException.class, fixture.manager::analyzeIndex));
+      try {
+        await(scanning);
+        var waiter = threads
+            .submit(() -> assertThrows(StorageException.class, fixture.manager::analyzeIndex));
+        await(waiting);
+        var close = threads.submit(fixture.manager::closeStatsFile);
+        assertTrue(waiter.get(5, TimeUnit.SECONDS).getMessage().contains("index is closing"));
+        assertFalse(close.isDone());
+        assertFalse(fixture.manager.isDetached());
+        release.countDown();
+        assertTrue(analyze.get(5, TimeUnit.SECONDS).getMessage().contains("index is closing"));
+        close.get(5, TimeUnit.SECONDS);
+        assertTrue(fixture.manager.isDetached());
+        verify(cache).remove(fixture.engineId);
+        verify(operation, never()).filledUpTo(1);
+      } finally {
+        release.countDown();
+      }
+    }
+  }
+
+  @Test
+  public void storageClosingBeforeThisManagerIsDrainedPreventsAnalyzePublication()
+      throws Exception {
+    var fixture = analysisFixture();
+    var previous = fixture.cache.get(fixture.engineId);
+    var ops = fixture.storage.getAtomicOperationsManager();
+    fixture.manager.setKeyStreamSupplier(op -> Stream.<Object>of(1, 2, 3, 4)
+        .onClose(() -> when(fixture.storage.getStatus()).thenReturn(Storage.STATUS.CLOSING)));
+
+    var error = assertThrows(StorageException.class, fixture.manager::analyzeIndex);
+
+    assertTrue(error.getMessage().contains("storage is shutting down"));
+    assertSame(previous, fixture.cache.get(fixture.engineId));
+    verify(ops, never()).calculateInsideAtomicOperation(any());
+  }
+
+  @Test
+  public void analyzeAfterStorageCloseFailsWithoutOpeningAStream() throws Exception {
+    var fixture = analysisFixture();
+    when(fixture.storage.getStatus()).thenReturn(Storage.STATUS.CLOSED);
+    fixture.manager.setKeyStreamSupplier(op -> {
+      throw new AssertionError("Closed storage must not be scanned");
+    });
+
+    var error = assertThrows(StorageException.class, fixture.manager::analyzeIndex);
+
+    assertTrue(error.getMessage().contains("storage is closed"));
+  }
+
+  private static AtomicOperation wireAnalysisWrite(Fixture fixture) throws IOException {
+    var operation = mock(AtomicOperation.class);
+    var ops = fixture.storage.getAtomicOperationsManager();
+    doAnswer(inv -> inv.<TxFunction<Boolean>>getArgument(0).accept(operation))
+        .when(ops).calculateInsideAtomicOperation(any());
+    doAnswer(inv -> inv.<TxFunction<Boolean>>getArgument(2).accept(operation))
+        .when(ops).calculateInsideComponentOperation(any(), any(), any());
+    return operation;
+  }
+
+  private Fixture analysisFixture() throws Exception {
+    return analysisFixture(new ConcurrentHashMap<>());
+  }
+
+  private Fixture analysisFixture(ConcurrentHashMap<Integer, HistogramSnapshot> cache)
+      throws Exception {
+    setConfig(GlobalConfiguration.QUERY_STATS_HISTOGRAM_MIN_SIZE, 4);
+    var fixture = new Fixture(true, cache);
+    fixture.manager.setFileIdForTest(1);
+    fixture.manager.setDisplayName("logical-index");
+    fixture.cache.put(fixture.engineId, new HistogramSnapshot(
+        new IndexStatistics(100, 100, 0), null, 0, 0, 0, false, null, false));
+    var ops = fixture.storage.getAtomicOperationsManager();
+    when(ops.startAtomicOperation()).thenReturn(mock(AtomicOperation.class));
+    when(ops.calculateInsideAtomicOperation(any())).thenReturn(false);
+    return fixture;
+  }
+
+  private static void awaitRelease(CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(e);
+    }
+  }
+
+  private static void await(CountDownLatch latch) {
+    try {
+      assertTrue(latch.await(5, TimeUnit.SECONDS));
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(e);
+    }
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -2910,29 +3317,14 @@ public class IndexHistogramManagerUnitTest {
   }
 
   // ═══════════════════════════════════════════════════════════════════════
-  // waitForRebalanceAndReturn — interrupt path (indirect)
+  // Planner read before a histogram is available
   // ═══════════════════════════════════════════════════════════════════════
 
   @Test
-  public void waitForRebalanceAndReturn_interruptedWhileWaiting() {
-    // This test indirectly exercises the interrupted path in
-    // waitForRebalanceAndReturn by setting rebalanceInProgress=true
-    // and interrupting the current thread before calling getHistogram
-    // with a snapshot that would trigger the wait path.
-    // Since waitForRebalanceAndReturn is private, we test it through
-    // the public getHistogram() path.
-
-    // Note: waitForRebalanceAndReturn is only called when
-    // rebalanceInProgress is true AND the caller requests a histogram.
-    // Direct testing would need reflection. Instead, we test the thread
-    // interrupt flag preservation behavior.
+  public void getHistogramReturnsNullBeforeFirstBuild() {
     var fixture = new Fixture();
     installSnapshot(fixture, 100, 100, 0, null);
-
-    // Verify the manager handles the case where no rebalance is in
-    // progress gracefully (getHistogram returns without waiting)
-    var histogram = fixture.manager.getHistogram();
-    assertNull(histogram); // no histogram built yet
+    assertNull(fixture.manager.getHistogram());
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -3122,10 +3514,8 @@ public class IndexHistogramManagerUnitTest {
       cache.put(0, previous);
       manager.setFileIdForTest(1);
       manager.setKeyStreamSupplier(atomicOp -> keys.get());
-      var rebalance = IndexHistogramManager.class.getDeclaredMethod("doRebalance", boolean.class);
-      rebalance.setAccessible(true);
-      rebalance.invoke(manager, true);
-      org.junit.Assert.assertSame(previous, cache.get(0));
+      assertSame(previous, manager.analyzeIndex());
+      assertSame(previous, cache.get(0));
       assertEquals(2,
           records.stream().filter(
               record -> record.getLevel().intValue() >= java.util.logging.Level.WARNING.intValue()
@@ -3295,16 +3685,21 @@ public class IndexHistogramManagerUnitTest {
 
   private static class Fixture {
     final int engineId = 0;
-    final ConcurrentHashMap<Integer, HistogramSnapshot> cache =
-        new ConcurrentHashMap<>();
+    final ConcurrentHashMap<Integer, HistogramSnapshot> cache;
     final IndexHistogramManager manager;
 
     Fixture() {
       this(true);
     }
 
+    final AbstractStorage storage = createMockStorage();
+
     Fixture(boolean isSingleValue) {
-      var storage = createMockStorage();
+      this(isSingleValue, new ConcurrentHashMap<>());
+    }
+
+    Fixture(boolean isSingleValue, ConcurrentHashMap<Integer, HistogramSnapshot> cache) {
+      this.cache = cache;
       var serializerFactory = BinarySerializerFactory.create(
           BinarySerializerFactory.CURRENT_BINARY_FORMAT_VERSION);
       manager = new IndexHistogramManager(
