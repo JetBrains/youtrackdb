@@ -22,6 +22,9 @@ public interface SingleValueIndexEngine extends V1IndexEngine {
 
   boolean remove(@Nonnull AtomicOperation atomicOperation, Object key) throws IOException;
 
+  /** Removes the exact key only if it is currently held by the given record. */
+  boolean remove(@Nonnull AtomicOperation atomicOperation, Object key, @Nonnull RID holder);
+
   @Override
   default boolean isMultiValue() {
     return false;

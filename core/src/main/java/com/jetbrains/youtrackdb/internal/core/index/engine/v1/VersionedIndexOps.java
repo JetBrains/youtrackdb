@@ -103,7 +103,22 @@ final class VersionedIndexOps {
       CompositeKey compositeKey,
       int engineId,
       boolean isNullKey) throws IOException {
+    return doVersionedRemove(tree, snapshot, atomicOperation, compositeKey, engineId, isNullKey,
+        null);
+  }
 
+  static boolean doVersionedRemove(
+      CellBTreeSingleValue<CompositeKey> tree,
+      IndexesSnapshot snapshot,
+      @Nonnull AtomicOperation atomicOperation,
+      CompositeKey compositeKey,
+      int engineId,
+      boolean isNullKey,
+      @Nullable RID expectedHolder) throws IOException {
+    if (expectedHolder != null) {
+      // Protect the holder check and the mutation with the same operation-scoped lock.
+      tree.acquireAtomicExclusiveLock(atomicOperation);
+    }
     Optional<RawPair<CompositeKey, RID>> res;
     try (var stream = tree.iterateEntriesBetween(
         compositeKey, true, compositeKey, true, true, atomicOperation)) {
@@ -122,6 +137,9 @@ final class VersionedIndexOps {
     }
 
     var value = pair.second().getIdentity();
+    if (expectedHolder != null && !expectedHolder.equals(value)) {
+      return false;
+    }
 
     tree.remove(atomicOperation, pair.first());
 

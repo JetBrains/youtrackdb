@@ -8,6 +8,7 @@ import com.jetbrains.youtrackdb.api.exception.ConcurrentModificationException;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.exception.IndexEngineReplacedException;
 import com.jetbrains.youtrackdb.internal.core.exception.InvalidIndexEngineIdException;
 import com.jetbrains.youtrackdb.internal.core.exception.StaleIndexEngineException;
@@ -37,6 +38,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.After;
@@ -1624,6 +1626,102 @@ public class AbstractStorageCommitPrimitivesTest {
       engines.set(slot, registered);
       db.rollback();
     }
+  }
+
+  @Test
+  public void sessionUniqueRemovalOfHolderDeletesEntryAndDecrementsCount() {
+    assertSessionUniqueRemoval(true);
+  }
+
+  @Test
+  public void sessionUniqueRemovalOfOtherRecordPreservesEntryAndCount() {
+    assertSessionUniqueRemoval(false);
+  }
+
+  private void assertSessionUniqueRemoval(boolean removeHolder) {
+    var fixture = createUniqueRemovalFixture();
+    var storage = (AbstractStorage) db.getStorage();
+    var namedRid = removeHolder ? fixture.holder() : fixture.other();
+    var removed = new AtomicReference<Boolean>();
+
+    runDuringCommitApply(storage, () -> {
+      try {
+        removed.set(fixture.index().doRemove(db, storage, "key", namedRid));
+      } catch (InvalidIndexEngineIdException e) {
+        throw new AssertionError("The index reference should still be valid", e);
+      }
+    });
+
+    assertThat(removed.get()).isEqualTo(removeHolder);
+    assertUniqueRemovalState(fixture, removeHolder);
+  }
+
+  @Test
+  public void referenceBasedUniqueRemovalRejectsWrongGenerationBeforeChangingIndex() {
+    var fixture = createUniqueRemovalFixture();
+    var storage = (AbstractStorage) db.getStorage();
+    var snapshot = fixture.index().engineSnapshot();
+    var live = snapshot.engineReference();
+    var wrong = new IndexEngineReference(live.slot(), live.apiVersion(), live.generation() + 1);
+    wrong.bindOwner(fixture.index().getIdentity());
+
+    runDuringCommitApply(storage, () -> {
+      var operation = db.getActiveTransaction().getAtomicOperation();
+      assertThatThrownBy(() -> storage.removeUniqueIndexEntry(
+          snapshot.engineIdentifier(), wrong, "key", fixture.holder(), operation))
+          .isExactlyInstanceOf(IndexEngineReplacedException.class);
+    });
+    assertUniqueRemovalState(fixture, false);
+  }
+
+  private void runDuringCommitApply(AbstractStorage storage, Runnable action) {
+    // An unrelated write enters commit apply without staging changes for the index.
+    // The primitive needs the real commit timestamp to write a tombstone.
+    var commitTrigger = db.createVertexClass("UniqueRemovalCommitTrigger");
+    db.begin();
+    db.newVertex(commitTrigger.getName());
+    var invoked = new AtomicBoolean();
+    storage.setAfterCommitTimestampTestHook(timestamp -> {
+      action.run();
+      invoked.set(true);
+    });
+    try {
+      db.commit();
+    } finally {
+      storage.setAfterCommitTimestampTestHook(null);
+    }
+    assertThat(invoked.get()).as("removal ran during commit apply").isTrue();
+  }
+
+  private UniqueRemovalFixture createUniqueRemovalFixture() {
+    var cls = db.createVertexClass("ReferenceUniqueRemoval");
+    cls.createProperty("value", PropertyType.STRING);
+    var indexName = "ReferenceUniqueRemoval.value";
+    cls.createIndex(indexName, SchemaClass.INDEX_TYPE.UNIQUE, "value");
+    var index = (IndexAbstract) db.getSharedContext().getIndexManager().getIndex(indexName);
+
+    db.begin();
+    var holder = db.newVertex(cls.getName());
+    holder.setProperty("value", "key");
+    var other = db.newVertex(cls.getName());
+    other.setProperty("value", "other");
+    db.commit();
+    return new UniqueRemovalFixture(index, holder.getIdentity(), other.getIdentity());
+  }
+
+  private void assertUniqueRemovalState(UniqueRemovalFixture fixture, boolean removed) {
+    db.begin();
+    try {
+      assertThat(fixture.index().get(db, "key")).isEqualTo(removed ? null : fixture.holder());
+      assertThat(fixture.index().get(db, "other")).isEqualTo(fixture.other());
+      assertThat(fixture.index().size(db)).isEqualTo(removed ? 1L : 2L);
+    } finally {
+      db.rollback();
+    }
+  }
+
+  private record UniqueRemovalFixture(IndexAbstract index, RID holder, RID other) {
+
   }
 
   /** Every reference-aware storage API rejects a different engine before any operation runs. */
