@@ -1,6 +1,8 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local;
 
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import java.util.Objects;
 import java.util.function.Consumer;
 
@@ -19,6 +21,60 @@ import java.util.function.Consumer;
 public final class StorageBirthTestSupport {
 
   private StorageBirthTestSupport() {
+  }
+
+  /**
+   * Reserves a cache-only tail without scheduling blank-page writes. The caller pauses flushing
+   * and initializes the blank tail pages before using them as component pages.
+   */
+  @SuppressWarnings("unchecked")
+  public static void reserveUnwrittenTail(WOWCache cache, long fileId, long pages)
+      throws Exception {
+    var filesField = cache.getClass().getDeclaredField("files");
+    filesField.setAccessible(true);
+    var files = (ClosableLinkedContainer<Long, File>) filesField.get(cache);
+    files.get(fileId).reserveSpaceThrough(pages * cache.pageSize());
+    var tableField = cache.getClass().getDeclaredField("logicalFiles");
+    tableField.setAccessible(true);
+    var table = tableField.get(cache);
+    var live = table.getClass().getDeclaredMethod("live", int.class);
+    live.setAccessible(true);
+    var state = live.invoke(table, cache.internalFileId(fileId));
+    var extents = state.getClass().getDeclaredMethod("extents");
+    extents.setAccessible(true);
+    var counters = extents.invoke(state);
+    var allocate = counters.getClass().getDeclaredMethod("allocateThrough", long.class);
+    allocate.setAccessible(true);
+    allocate.invoke(counters, pages);
+  }
+
+  /** Removes one file's hydration and map evidence while retaining its computed disk path. */
+  @SuppressWarnings("unchecked")
+  public static void detachRecoveryIdentity(WOWCache cache, long fileId) throws Exception {
+    int internalId = cache.internalFileId(fileId);
+    var name = com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames
+        .layout28(
+            com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity
+                .decode(internalId));
+    var filesField = WOWCache.class.getDeclaredField("files");
+    filesField.setAccessible(true);
+    var files = (ClosableLinkedContainer<Long, File>) filesField.get(cache);
+    var file = files.remove(fileId);
+    if (file != null) {
+      file.close();
+    }
+    for (var fieldName : new String[] {"nameIdMap", "idNameMap"}) {
+      var field = WOWCache.class.getDeclaredField(fieldName);
+      field.setAccessible(true);
+      var map = (java.util.Map<?, ?>) field.get(cache);
+      map.remove(fieldName.equals("nameIdMap") ? name : internalId);
+    }
+    var tableField = WOWCache.class.getDeclaredField("logicalFiles");
+    tableField.setAccessible(true);
+    var table = tableField.get(cache);
+    var forget = table.getClass().getDeclaredMethod("forget", int.class);
+    forget.setAccessible(true);
+    forget.invoke(table, internalId);
   }
 
   /** Appends explicit stale legacy evidence without invoking the live registration path. */
@@ -58,6 +114,15 @@ public final class StorageBirthTestSupport {
         fields[i].set(cache, originals[i]);
       }
     };
+  }
+
+  /** Removes every persisted name-id map variant before a map-free cache or storage open. */
+  public static void removeNameIdMaps(java.nio.file.Path directory) throws java.io.IOException {
+    for (var name : new String[] {"name_id_map.cm", "name_id_map_v2.cm",
+        "name_id_map_v2_backup.cm", "name_id_map_v3.cm", "name_id_map_v3_t.cm"}) {
+      java.nio.file.Files.deleteIfExists(directory.resolve(name));
+      org.junit.Assert.assertFalse(java.nio.file.Files.exists(directory.resolve(name)));
+    }
   }
 
   /** Selects one birth layout for one manager and database on the current thread. */

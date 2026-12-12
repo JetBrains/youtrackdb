@@ -7,7 +7,7 @@ import javax.annotation.Nullable;
  *
  * <p>A storage layout version identifies the organization of database files. This type owns
  * layout admission and its operator guidance. It exposes no user-selectable storage option.
- * Layouts 30 and 31 are test-only. In this version, layout 31 behaves like layout 30.
+ * Layouts 30 and 31 are test-only. Layout 31 uses logical page-file registration on disk.
  */
 public enum StorageFormat {
   LAYOUT_29(29), LAYOUT_30(30), LAYOUT_31(31);
@@ -28,7 +28,7 @@ public enum StorageFormat {
     return format == LAYOUT_30 || format == LAYOUT_31;
   }
 
-  /** Returns whether a standalone disk cache uses logical page-file registration. */
+  /** Returns whether a disk cache uses logical page-file registration. */
   public boolean usesLogicalPageFiles() {
     return this == LAYOUT_31;
   }
@@ -73,7 +73,8 @@ public enum StorageFormat {
     return switch (layoutVersion) {
       case 29 -> LAYOUT_29;
       case 30 -> LAYOUT_30;
-      default -> throw unsupportedLayout(layoutVersion, "29 and 30");
+      case 31 -> LAYOUT_31;
+      default -> throw unsupportedLayout(layoutVersion, "29, 30 and 31");
     };
   }
 

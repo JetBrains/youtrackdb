@@ -37,15 +37,16 @@ public class StorageFormatTest {
         .containsExactlyInAnyOrder(29, 30, 31);
   }
 
-  /** Backup admission accepts 29 and 30 and refuses the on-disk-only layout 31. */
+  /** Backup admission accepts every supported layout and rejects an unsupported layout. */
   @Test
-  public void backupAdmissionRefusesLayout31() {
+  public void backupAdmissionAcceptsLayout31AndRefusesUnsupportedLayout() {
     assertThat(StorageFormat.resolveBackupLayout(29)).isSameAs(StorageFormat.LAYOUT_29);
     assertThat(StorageFormat.resolveBackupLayout(30)).isSameAs(StorageFormat.LAYOUT_30);
-    assertThatThrownBy(() -> StorageFormat.resolveBackupLayout(31))
+    assertThat(StorageFormat.resolveBackupLayout(31)).isSameAs(StorageFormat.LAYOUT_31);
+    assertThatThrownBy(() -> StorageFormat.resolveBackupLayout(24))
         .isInstanceOf(IllegalArgumentException.class)
-        .hasMessage("Unsupported storage layout version: 31."
-            + " This build supports storage layout versions 29 and 30 only.");
+        .hasMessage("Unsupported storage layout version: 24."
+            + " This build supports storage layout versions 29, 30 and 31 only.");
   }
 
   /** Ordinary creation uses layout 29 even though this build also opens layouts 30 and 31. */

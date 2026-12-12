@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -8,6 +9,8 @@ import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
@@ -17,18 +20,25 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.exception.CommandInterruptedException;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
+import com.jetbrains.youtrackdb.internal.core.index.engine.HistogramSnapshot;
+import com.jetbrains.youtrackdb.internal.core.index.engine.HyperLogLogSketch;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
+import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileKind;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import java.io.File;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Files;
@@ -40,6 +50,186 @@ import org.junit.Test;
 public class IndexHistogramIdentityTest {
   private String directory;
   private YouTrackDBImpl ytdb;
+
+  @Test
+  public void pendingLogicalIndexRoleDoesNotWitnessAnOrphan() throws Exception {
+    create(DatabaseType.DISK, StorageFormat.LAYOUT_30);
+    try (var session = open()) {
+      var storage = session.getStorage();
+      var original = storage.writeCache;
+      var cache = mock(WriteCache.class);
+      when(cache.usesLogicalPageFiles()).thenReturn(true);
+      when(cache.registeredFileId(org.mockito.ArgumentMatchers.anyString())).thenReturn(null);
+      var identity = new PageFileIdentity(PageFileRole.INDEX_DATA, 9000);
+      var name = PageFileNames.layout28(identity);
+      var id = AbstractWriteCache.composeFileId(cache.getId(), identity.internalId());
+      when(cache.registeredFileId(name)).thenReturn(identity.internalId());
+      when(cache.exists(name)).thenReturn(true);
+      when(cache.exists(id)).thenReturn(true);
+      try {
+        storage.writeCache = cache;
+        assertFalse(storage.engineFilesPresent(identity.componentId()));
+        when(cache.physicalFileExists(id)).thenReturn(true);
+        assertTrue(storage.engineFilesPresent(identity.componentId()));
+        when(cache.registeredFileId(name)).thenReturn(identity.internalId() + 1);
+        assertThrows(StorageException.class,
+            () -> storage.engineFilesPresent(identity.componentId()));
+      } finally {
+        storage.writeCache = original;
+      }
+    }
+  }
+
+  @Test
+  public void snapshotWriterUsesLogicalHistogramPagePresence() throws Exception {
+    assertCachedHistogramRewrite(false);
+  }
+
+  // Exercises the independently implemented lockedOp.filledUpTo recheck in the flush writer.
+  @Test
+  public void lockedFlushUsesLogicalHistogramPagePresence() throws Exception {
+    assertCachedHistogramRewrite(true);
+  }
+
+  @SuppressWarnings("unchecked")
+  private void assertCachedHistogramRewrite(boolean lockedFlush) throws Exception {
+    create(DatabaseType.DISK, StorageFormat.LAYOUT_31);
+    try (var session = open()) {
+      createIndex(session);
+      var storage = session.getStorage();
+      assertTrue(storage instanceof DiskStorage);
+      assertEquals(StorageFormat.LAYOUT_31, storage.getStorageFormat());
+      assertTrue(storage.getWriteCache().usesLogicalPageFiles());
+      var histogram = engine(storage).getHistogramManager();
+      var cache = (WOWCache) storage.getWriteCache();
+      cache.pauseBackgroundFlush();
+      var identity = new PageFileIdentity(PageFileRole.HISTOGRAM, data(storage).getFileBaseId());
+      long fileId = cache.fileIdByName(PageFileNames.layout28(identity));
+      // The first index entry dirties the histogram without writing its first page.
+      histogram.flushIfDirtyOrFail();
+      cache.flush(fileId);
+      var diskFile = cache.getRootDirectory().resolve(PageFileNames.layout28DiskName(identity));
+      assertEquals(
+          cache.pageSize(),
+          Files.size(diskFile));
+      StorageBirthTestSupport.reserveUnwrittenTail(cache, fileId, 2);
+      var operations = storage.getAtomicOperationsManager();
+      operations.executeInsideAtomicOperation(op -> {
+        try (var page = op.loadPageForWrite(fileId, 1, 1, true)) {
+          // Register a real empty HLL image in the operation before testing its rewrite.
+          var initialize = Class.forName(
+              "com.jetbrains.youtrackdb.internal.core.index.engine.HistogramStatsPage")
+              .getDeclaredMethod("writeHllToPage1",
+                  CacheEntry.class,
+                  HyperLogLogSketch.class);
+          initialize.setAccessible(true);
+          initialize.invoke(null, page,
+              new HyperLogLogSketch());
+        }
+      });
+      var hll = new HyperLogLogSketch();
+      for (int i = 0; i < 100; i++) {
+        hll.add(i * 7919L);
+      }
+      var snapshot = new HistogramSnapshot(
+          histogram.getStatistics(), null, 0, 0, 0, false, hll, true);
+      assertTrue(hll.estimate() > 0);
+      assertEquals(2, cache.getFilledUpTo(fileId));
+      assertEquals(
+          cache.pageSize(),
+          Files.size(diskFile));
+
+      if (lockedFlush) {
+        var cacheField = histogram.getClass().getDeclaredField("cache");
+        cacheField.setAccessible(true);
+        var snapshots = (java.util.Map<Integer, HistogramSnapshot>) cacheField.get(histogram);
+        var idField = histogram.getClass().getDeclaredField("engineId");
+        idField.setAccessible(true);
+        snapshots.put(idField.getInt(histogram), snapshot);
+        // The first flush claimed the dirty count. Mark the new snapshot for the locked writer.
+        var markDirty = histogram.getClass()
+            .getDeclaredMethod("setDirtyMutationsForTest", long.class);
+        markDirty.setAccessible(true);
+        markDirty.invoke(histogram, 1L);
+        var flush = histogram.getClass().getDeclaredMethod("flushSnapshotToPage");
+        flush.setAccessible(true);
+        flush.invoke(histogram);
+      } else {
+        var write = histogram.getClass().getDeclaredMethod("writeSnapshotToPage",
+            AtomicOperation.class, snapshot.getClass());
+        write.setAccessible(true);
+        operations.executeInsideAtomicOperation(op -> {
+          try {
+            write.invoke(histogram, op, snapshot);
+          } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+          }
+        });
+      }
+      operations.executeInsideAtomicOperation(op -> {
+        try (var page = op.loadPageForRead(fileId, 1)) {
+          var registers = new byte[HyperLogLogSketch.serializedSize()];
+          var buffer = page.getCachePointer().getBuffer().duplicate();
+          buffer.position(DurablePage.NEXT_FREE_POSITION);
+          buffer.get(registers);
+          var expected = new byte[registers.length];
+          hll.writeTo(expected, 0);
+          assertArrayEquals(expected, registers);
+        }
+      });
+      assertEquals(
+          cache.pageSize(),
+          Files.size(diskFile));
+    }
+  }
+
+  @Test
+  public void logicallyLiveMissingFamilyDoesNotActivateCleanupOrReplaceOwner() throws Exception {
+    create(DatabaseType.DISK, StorageFormat.LAYOUT_31);
+    try (var session = open()) {
+      createIndex(session);
+      var storage = session.getStorage();
+      assertTrue(storage instanceof DiskStorage);
+      assertEquals(StorageFormat.LAYOUT_31, storage.getStorageFormat());
+      assertTrue(storage.getWriteCache().usesLogicalPageFiles());
+      var cache = (WOWCache) storage.getWriteCache();
+      cache.pauseBackgroundFlush();
+      var owner = data(storage).getFileBaseId();
+      assertHistogram(storage, owner);
+      cache.flush();
+      for (var role : PageFileRole.values()) {
+        if (role.kind() != PageFileKind.INDEX_ENGINE) {
+          continue;
+        }
+        var identity = new PageFileIdentity(role, 9000);
+        var name = PageFileNames.layout28(identity);
+        long fileId = cache.externalFileId(identity.internalId());
+        assertTrue(cache.resolveRecoveryFile(name, fileId,
+            RecoveryFilePermission.RESTORE));
+        var path = cache.getRootDirectory().resolve(PageFileNames.layout28DiskName(identity));
+        var bytes = Files.readAllBytes(path);
+        assertTrue(cache.physicalFileExists(fileId));
+        assertTrue(storage.engineFilesPresent(9000));
+        Files.delete(path);
+        try {
+          assertTrue(cache.exists(name));
+          assertTrue(cache.exists(fileId));
+          assertFalse(cache.physicalFileExists(fileId));
+          assertFalse(storage.engineFilesPresent(9000));
+          assertEquals(owner, data(storage).getFileBaseId());
+          assertTrue(storage.engineFilesPresent(owner));
+        } finally {
+          Files.write(path, bytes);
+        }
+        assertTrue(cache.physicalFileExists(fileId));
+        assertTrue(storage.engineFilesPresent(9000));
+        storage.getReadCache().deleteFile(fileId, cache);
+        assertFalse(cache.physicalFileExists(fileId));
+        assertFalse(storage.engineFilesPresent(9000));
+      }
+      assertHistogram(storage, owner);
+    }
+  }
 
   @Before
   public void setUp() {

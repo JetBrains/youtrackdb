@@ -28,6 +28,10 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.RecoveryPageContext;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
@@ -112,6 +116,74 @@ public class RestoreAtomicUnitPageOperationTest {
     verify(readCache).deleteFile(DURABLE_EXTERNAL_ID, writeCache);
     assertFalse(storage.pageFailedVerificationAtOpen(fileName, 0));
     assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
+  }
+
+  @Test
+  public void logicalReplayDeletionClearsVerificationFailureForDeletedFileDuringOpen()
+      throws Exception {
+    var identity = new PageFileIdentity(PageFileRole.HISTOGRAM, 7);
+    var fileName = PageFileNames.layout28(identity);
+    var fileId = configureLogicalReplay(identity);
+    rememberVerificationFailuresDuringOpen(fileName);
+
+    replayFileTransition(new FileDeletedWALRecord(1, fileId));
+
+    verify(readCache).deleteFileForReplay(fileId, writeCache);
+    assertFalse(storage.pageFailedVerificationAtOpen(fileName, 0));
+    assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
+  }
+
+  @Test
+  public void logicalReplayCreationClearsVerificationFailureOnlyForNewFile() throws Exception {
+    var identity = new PageFileIdentity(PageFileRole.HISTOGRAM, 7);
+    var fileName = PageFileNames.layout28(identity);
+    var fileId = configureLogicalReplay(identity);
+    var creation = new FileCreatedWALRecord(1, fileName, fileId);
+    rememberVerificationFailuresDuringOpen(fileName);
+    when(writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.OPEN_ONLY))
+        .thenReturn(true, false);
+    when(writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE))
+        .thenReturn(true);
+
+    replayFileTransition(creation);
+    assertTrue("Opening an existing file must retain its failure",
+        storage.pageFailedVerificationAtOpen(fileName, 0));
+
+    replayFileTransition(creation);
+    assertFalse("Creating a replacement must clear the previous file's failure",
+        storage.pageFailedVerificationAtOpen(fileName, 0));
+    assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
+  }
+
+  @Test
+  public void logicalReplayAllocationClearsFailureWhenCreatingFileBeforeExplicitRedo()
+      throws Exception {
+    var identity = new PageFileIdentity(PageFileRole.HISTOGRAM, 7);
+    var fileName = PageFileNames.layout28(identity);
+    var fileId = configureLogicalReplay(identity);
+    rememberVerificationFailuresDuringOpen(fileName);
+    when(writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE))
+        .thenReturn(true);
+    var allocation = new PageAllocatedWALRecord(0, fileId, 1);
+    var lsn = new LogSequenceNumber(1, 2);
+    allocation.setLsn(lsn);
+
+    var declared = storage.scanDeclaredAllocationPages(List.of(
+        new AtomicUnitStartRecord(false, 1), allocation,
+        new FileCreatedWALRecord(1, fileName, fileId),
+        new AtomicUnitEndRecord(1, false, null)));
+
+    assertEquals(lsn, declared.get(identity.internalId()).get(0L));
+    assertFalse(storage.pageFailedVerificationAtOpen(fileName, 0));
+    assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
+  }
+
+  private long configureLogicalReplay(PageFileIdentity identity) {
+    int internalId = identity.internalId();
+    long fileId = (1L << 32) | internalId;
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    when(writeCache.internalFileId(fileId)).thenReturn(internalId);
+    return fileId;
   }
 
   @Test

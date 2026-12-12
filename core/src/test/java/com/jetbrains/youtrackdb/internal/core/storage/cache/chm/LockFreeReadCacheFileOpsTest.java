@@ -1167,6 +1167,31 @@ public class LockFreeReadCacheFileOpsTest {
   }
 
   @Test
+  public void replayDeletePurgesOnlyTheNormalizedFileBeforeForwarding() throws Exception {
+    var write = frameWriteCache();
+    var otherOwner = frameWriteCache();
+    when(write.usesLogicalPageFiles()).thenReturn(true);
+    when(write.getId()).thenReturn(7);
+    when(otherOwner.getId()).thenReturn(8);
+    long id = AbstractWriteCache.composeFileId(7, 80);
+    var dropped = cachePage(write, id, 0);
+    var sameOwner = cachePage(write, AbstractWriteCache.composeFileId(7, 81), 1);
+    var collision = cachePage(otherOwner, AbstractWriteCache.composeFileId(8, 80), 1);
+    doAnswer(call -> {
+      assertEvicted(dropped);
+      assertCached(sameOwner, write);
+      assertCached(collision, otherOwner);
+      assertConsistent(2);
+      return null;
+    }).when(write).deleteFileForReplay(id);
+
+    readCache.deleteFileForReplay(80, write);
+
+    verify(write).deleteFileForReplay(id);
+    verify(write, never()).deleteFile(anyLong());
+  }
+
+  @Test
   public void commitDropPurgesOnlyTheNormalizedFileBeforeForwardingTheEndPosition()
       throws IOException, InterruptedException {
     var endLsn = new LogSequenceNumber(5, 20);
@@ -1175,13 +1200,13 @@ public class LockFreeReadCacheFileOpsTest {
     assertCommitDropRouting(true, null, 1);
   }
 
-  private void assertCommitDropRouting(boolean hideCapable, LogSequenceNumber endLsn,
+  private void assertCommitDropRouting(boolean logicalPageFiles, LogSequenceNumber endLsn,
       int expectedOverflowChecks) throws IOException, InterruptedException {
     var write = frameWriteCache();
     var otherOwner = frameWriteCache();
     when(write.getId()).thenReturn(7);
     when(otherOwner.getId()).thenReturn(8);
-    when(write.usesLogicalPageFiles()).thenReturn(hideCapable);
+    when(write.usesLogicalPageFiles()).thenReturn(logicalPageFiles);
     long id = AbstractWriteCache.composeFileId(7, 80);
     var dropped = cachePage(write, id, 0);
     var sameOwner = cachePage(write, AbstractWriteCache.composeFileId(7, 81), 1);

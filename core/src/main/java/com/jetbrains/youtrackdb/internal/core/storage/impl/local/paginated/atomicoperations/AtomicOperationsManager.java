@@ -665,21 +665,20 @@ public class AtomicOperationsManager {
   private void finishOperation(AtomicOperationBinaryTracking operation, Throwable primary) {
     Throwable failure = primary;
     // Each finalizer must run even when an earlier one fails. Preserve the commit failure.
-    Runnable[] finalizers = {
-        operation::releaseFileBookings,
-        () -> releaseLocks(operation),
-        operation::deactivate
-    };
-    for (var finalizer : finalizers) {
-      try {
-        finalizer.run();
-      } catch (RuntimeException | Error secondary) {
-        if (failure == null) {
-          failure = secondary;
-        } else {
-          suppressCleanupFailure(failure, secondary);
-        }
-      }
+    try {
+      operation.releaseFileBookings();
+    } catch (RuntimeException | Error secondary) {
+      failure = recordCleanupFailure(failure, secondary);
+    }
+    try {
+      releaseLocks(operation);
+    } catch (RuntimeException | Error secondary) {
+      failure = recordCleanupFailure(failure, secondary);
+    }
+    try {
+      operation.deactivate();
+    } catch (RuntimeException | Error secondary) {
+      failure = recordCleanupFailure(failure, secondary);
     }
     if (primary == null) {
       if (failure instanceof RuntimeException runtime) {
@@ -689,6 +688,14 @@ public class AtomicOperationsManager {
         throw (Error) failure;
       }
     }
+  }
+
+  private static Throwable recordCleanupFailure(Throwable failure, Throwable secondary) {
+    if (failure == null) {
+      return secondary;
+    }
+    suppressCleanupFailure(failure, secondary);
+    return failure;
   }
 
   private void publishOutcome(AtomicOperation operation, CommitResult result) {

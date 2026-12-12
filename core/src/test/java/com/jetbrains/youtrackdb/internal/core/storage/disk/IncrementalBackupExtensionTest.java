@@ -4681,10 +4681,10 @@ public class IncrementalBackupExtensionTest {
     return content;
   }
 
-  /** Both layouts persist their identity and emit it in every independently read backup tail. */
+  /** Every layout persists its identity and emits it in independently read backup tails. */
   @Test
   public void backupEmitsPersistedSourceLayout() throws Exception {
-    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
+    for (var format : StorageFormat.values()) {
       try (var manager = openManager()) {
         AbstractStorage storage;
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
@@ -4696,6 +4696,9 @@ public class IncrementalBackupExtensionTest {
             .readActiveRequired().storageFormat().layoutVersion();
         if (format == StorageFormat.LAYOUT_30) {
           assertTrue("the source must really persist a non-default layout", persisted != 29);
+        }
+        if (format == StorageFormat.LAYOUT_31) {
+          assertTrue(storage.getWriteCache().usesLogicalPageFiles());
         }
         assertEquals(format.layoutVersion(), persisted);
         storage.fullBackup(backupPath);

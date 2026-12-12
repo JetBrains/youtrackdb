@@ -126,6 +126,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.RecoveryPageContext;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.BackgroundExceptionListener;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker.CheckpointOutcome;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker.CheckpointResult;
@@ -995,6 +996,7 @@ public abstract class AbstractStorage
 
           verifyStartupHistory();
           recoverIfNeeded();
+          hydrateConfigurationFiles();
 
           atomicOperationsManager.executeInsideAtomicOperation(
               atomicOperation -> {
@@ -1008,6 +1010,7 @@ public abstract class AbstractStorage
                 }
 
                 initConfiguration(contextConfiguration, atomicOperation);
+                hydrateComponentFiles(atomicOperation);
                 seedComponentIds(atomicOperation);
               });
 
@@ -1295,6 +1298,72 @@ public abstract class AbstractStorage
     }
   }
 
+  /** Admits present configuration files after recovery and before metadata load. */
+  protected final void hydrateConfigurationFiles() throws IOException {
+    if (writeCache.usesLogicalPageFiles()) {
+      hydrateFileFamily(PageFileKind.CONFIGURATION, PageFileIdentity.CONFIGURATION_COMPONENT_ID);
+    }
+  }
+
+  /**
+   * Admits configured files before seeding or opening component handles. Configuration load has
+   * released its lock. The storage write lock excludes backup and restore during the sweep.
+   */
+  protected final void hydrateComponentFiles(AtomicOperation operation) throws IOException {
+    assert stateLock.isWriteLockedByCurrentThread();
+    if (!writeCache.usesLogicalPageFiles()) {
+      return;
+    }
+    for (var collection : configuration.getCollections()) {
+      if (collection != null) {
+        checkCollectionIdentity(collection);
+        var componentId = ((StoragePaginatedCollectionConfiguration) collection).getComponentId();
+        for (var role : PageFileRole.values()) {
+          if (role.kind() == PageFileKind.COLLECTION) {
+            var mayBeEmpty = switch (role) {
+              case RECORD_DATA, POSITION_MAP, LINK_BAG_TREE -> true;
+              default -> false;
+            };
+            hydrateOwnedFile(role, componentId, mayBeEmpty);
+          }
+        }
+      }
+    }
+    for (var indexName : configuration.indexEngines(operation)) {
+      var engine = configuration.getIndexEngine(indexName, -1, operation);
+      validateComponentIdEvidence(engine.getFileBaseId(), "index entry '" + indexName + "'");
+      var lazyTree = "BTREE".equals(engine.getAlgorithm())
+          && engine.getVersion() == BTreeIndexEngine.LAZY_PAGES_VERSION;
+      for (var role : PageFileRole.values()) {
+        if (role.kind() == PageFileKind.INDEX_ENGINE
+            && (engine.isMultivalue()
+                || (role != PageFileRole.NULL_KEY_DATA
+                    && role != PageFileRole.NULL_KEY_NULL_BUCKET))) {
+          hydrateOwnedFile(role, engine.getFileBaseId(),
+              lazyTree && role != PageFileRole.HISTOGRAM);
+        }
+      }
+    }
+  }
+
+  private void hydrateOwnedFile(PageFileRole role, int componentId, boolean mayBeEmpty)
+      throws IOException {
+    var identity = new PageFileIdentity(role, componentId);
+    if (mayBeEmpty) {
+      writeCache.admitExpectedFileOrRegisterEmpty(identity);
+    } else {
+      writeCache.admitExpectedFile(identity);
+    }
+  }
+
+  private void hydrateFileFamily(PageFileKind kind, int componentId) throws IOException {
+    for (var role : PageFileRole.values()) {
+      if (role.kind() == kind) {
+        writeCache.admitExpectedFile(new PageFileIdentity(role, componentId));
+      }
+    }
+  }
+
   // Assertion-only observation at the shared open/restore boundary. No callback lookup runs
   // with assertions disabled. Tests remove their thread-scoped observer in finally.
   static final ThreadLocal<Consumer<AbstractStorage>> BEFORE_COMPONENT_ID_SEEDING =
@@ -1324,7 +1393,8 @@ public abstract class AbstractStorage
    *
    * <p>Layouts 30 and 31 also seed per-kind marks from strict logical names in live files and the
    * deletion inventory. Malformed live names with the reserved {@code ytdb-p28-} prefix reject
-   * open. Deletion names that fail strict parsing are ignored.
+   * open. Negative names that fail strict parsing are ignored. Logical caches seed from one
+   * registration snapshot, without map-only aliases or tombstones.
    *
    * <p>Never lowers the mark: the update takes {@code max(current, seed)}, so a re-seed (an
    * incremental restore into an already-open storage) keeps the monotonicity guarantee.
@@ -1351,8 +1421,10 @@ public abstract class AbstractStorage
     }
 
     final var wc = writeCache;
+    final var evidence = identityOwned && wc != null && wc.usesLogicalPageFiles()
+        ? wc.registrationEvidence() : null;
     if (wc != null) {
-      for (final var fileName : wc.files().keySet()) {
+      for (final var fileName : evidence == null ? wc.files().keySet() : evidence.positiveNames()) {
         if (identityOwned) {
           final var identity = PageFileNames.parseLayout28(fileName);
           if (identity.isPresent()) {
@@ -1375,7 +1447,7 @@ public abstract class AbstractStorage
     if (identityOwned && wc != null) {
       // Negative registrations mix deletions and bookings. Both conservatively reserve ids.
       // Only logical names qualify. Old disk-name aliases and user tombstones are not evidence.
-      for (final var fileName : wc.deletedFiles()) {
+      for (final var fileName : evidence == null ? wc.deletedFiles() : evidence.negativeNames()) {
         final var identity = PageFileNames.parseLayout28(fileName);
         if (identity.isPresent()) {
           final var file = identity.get();
@@ -4938,9 +5010,9 @@ public abstract class AbstractStorage
    * the stem shape (e.g. a collection named {@code ie_7}, whose files carry collection extensions)
    * must never false-positive the cleanup arm into a spurious delete attempt.
    *
-   * <p>On all three layouts the write cache reflects the physical files. The eager cache install
-   * survives a rollback on the in-memory profile and is reverted on the disk profile, so a
-   * surviving family file is an orphan to clean up.
+   * <p>Logical registration alone is not physical evidence. A pending file does not count as
+   * an orphan unless the physical file also exists. The eager cache install survives a rollback
+   * on the in-memory profile and is reverted on the disk profile.
    *
    * <p>Package-private for tests.
    *
@@ -4967,9 +5039,11 @@ public abstract class AbstractStorage
         if (registered != null && Math.abs(registered) != identity.internalId()) {
           throw new StorageException(name, "Page-file identity conflict: " + fileName);
         }
-        if (registered != null && registered > 0 && wc.exists(fileName)
-            && wc.exists(AbstractWriteCache.composeFileId(wc.getId(), identity.internalId()))) {
-          present = true;
+        if (registered != null && registered > 0 && wc.exists(fileName)) {
+          var fileId = AbstractWriteCache.composeFileId(wc.getId(), identity.internalId());
+          if (wc.exists(fileId) && (!wc.usesLogicalPageFiles() || wc.physicalFileExists(fileId))) {
+            present = true;
+          }
         }
       }
       return present;
@@ -10415,7 +10489,10 @@ public abstract class AbstractStorage
           if (deletedNonDurableFileIds.contains(internalId)) {
             continue;
           }
-          if (writeCache.exists(fileId)) {
+          if (writeCache.usesLogicalPageFiles()) {
+            readCache.deleteFileForReplay(fileId, writeCache);
+            forgetLogicalOpenPageFailures(internalId);
+          } else if (writeCache.exists(fileId)) {
             final var fileName = writeCache.fileNameById(fileId);
             // Invalidate before the call in case the file changes and the call throws.
             confirmedReplayFiles.remove(internalId);
@@ -10429,7 +10506,18 @@ public abstract class AbstractStorage
           if (deletedNonDurableFileIds.contains(internalId)) {
             continue;
           }
-          if (!writeCache.exists(creation.getFileName())) {
+          if (writeCache.usesLogicalPageFiles()) {
+            final var completeCreatingUnit = atomicUnit.getFirst() instanceof AtomicUnitStartRecord;
+            final var fileName = creation.getFileName();
+            if (!writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.OPEN_ONLY)
+                && (!completeCreatingUnit || !createLogicalFileForReplay(fileName, fileId))) {
+              if (replayDeletions != null && replayDeletions.deletedAfter(internalId,
+                  walRecord.getLsn())) {
+                continue;
+              }
+              throw new IOException("Missing replay file without a complete creating unit");
+            }
+          } else if (!writeCache.exists(creation.getFileName())) {
             confirmedReplayFiles.remove(internalId);
             readCache.addFile(creation.getFileName(), fileId, writeCache);
             forgetOpenPageFailures(creation.getFileName());
@@ -10595,8 +10683,9 @@ public abstract class AbstractStorage
   /**
    * Resolves the file referenced by a page change, or skips a change whose missing file is deleted
    * later. The caller checks non-durable file exclusions first. Incremental-backup replay has no
-   * non-durable files and uses an empty exclusion set. Materializing or restoring a file does not
-   * confirm it. The next change checks its presence before remembering it.
+   * non-durable files and uses an empty exclusion set. Logical replay resolves each file by
+   * identity. The map-backed steps below remember a file only after checking its presence, not
+   * when materializing or restoring it.
    *
    * <ol>
    *   <li><b>Existing file.</b> Return true on a remembered answer or a physical check.
@@ -10619,6 +10708,9 @@ public abstract class AbstractStorage
   private boolean ensureFileForReplay(final List<WALRecord> atomicUnit, final long fileId,
       int internalId, LogSequenceNumber position, ReplayDeletions replayDeletions,
       IntOpenHashSet confirmedReplayFiles) throws IOException {
+    if (writeCache.usesLogicalPageFiles()) {
+      return ensureLogicalFileForReplay(atomicUnit, fileId, internalId, position, replayDeletions);
+    }
     // Backup replay can supply different external ids for the same internal file.
     if (confirmedReplayFiles.contains(internalId)) {
       return true;
@@ -10678,6 +10770,58 @@ public abstract class AbstractStorage
         "File with id "
             + fileId
             + " was deleted from storage, the rest of operations can not be restored");
+  }
+
+  private boolean ensureLogicalFileForReplay(final List<WALRecord> atomicUnit, final long fileId,
+      int internalId, LogSequenceNumber position, ReplayDeletions replayDeletions)
+      throws IOException {
+    if (writeCache.resolveRecoveryFile(null, fileId, RecoveryFilePermission.OPEN_ONLY)) {
+      return true;
+    }
+
+    // Page redo precedes file creation in WAL. Only a complete unit supplies creation evidence.
+    if (atomicUnit.getFirst() instanceof AtomicUnitStartRecord) {
+      for (final var record : atomicUnit) {
+        if (record instanceof FileCreatedWALRecord creation
+            && writeCache.internalFileId(creation.getFileId()) == internalId) {
+          return createLogicalFileForReplay(creation.getFileName(), fileId);
+        }
+      }
+    }
+
+    if (replayDeletions != null && replayDeletions.deletedAfter(internalId, position)) {
+      LogManager.instance().info(this,
+          "Skipping page change at %s for missing file %d: committed deletion at %s",
+          position, fileId, replayDeletions.committed.get(internalId));
+      return false;
+    }
+
+    throw new IOException("File with id " + fileId
+        + " was deleted from storage, the rest of operations can not be restored");
+  }
+
+  // Call only after an open-only lookup missed under storage lifecycle exclusion.
+  private boolean createLogicalFileForReplay(String fileName, long fileId) throws IOException {
+    if (!writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE)) {
+      return false;
+    }
+    forgetOpenPageFailures(fileName);
+    return true;
+  }
+
+  private void forgetLogicalOpenPageFailures(int internalId) {
+    final var failures = openPageFailures;
+    if (failures == null || failures.isEmpty()) {
+      return;
+    }
+    final PageFileIdentity identity;
+    try {
+      identity = PageFileIdentity.decode(internalId);
+    } catch (IllegalArgumentException invalidId) {
+      // Replay can skip a deletion of an ID that has no canonical file name.
+      return;
+    }
+    failures.remove(PageFileNames.layout28(identity));
   }
 
   @SuppressWarnings("unused")

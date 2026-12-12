@@ -1412,7 +1412,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
     }
   }
 
-  /** Only layouts 29 and 30 are admitted or recognized as incomplete backup output. */
+  /** Only layouts 29, 30 and 31 are admitted or recognized as incomplete backup output. */
   @Test
   public void layoutAdmissionUsesExactSupportedSet() throws IOException {
     var uuid = UUID.randomUUID();
@@ -1423,7 +1423,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
               BackupUnitFiles.supportedFeatureFormat(), layout,
               BackupUnitFiles.COMPLETED_CREATION_EVIDENCE, validHash);
           var result = inspect(unit, unitFileName(uuid, 1), uuid);
-          var supported = layout == 29 || layout == 30;
+          var supported = layout == 29 || layout == 30 || layout == 31;
           var expected = !supported ? DiskStorage.BackupUnitClassification.UNCLASSIFIABLE
               : validHash ? DiskStorage.BackupUnitClassification.SUPPORTED
                   : DiskStorage.BackupUnitClassification.RECOGNIZED_INCOMPLETE;
@@ -1445,7 +1445,7 @@ public class DiskStorageValidateFileAndFetchBackupMetadataTest {
                   + " Import that export with the new YouTrackDB version.";
               case 32 -> "A newer YouTrackDB version created this database."
                   + " Open it with that version.";
-              default -> "This build supports storage layout versions 29 and 30 only.";
+              default -> "This build supports storage layout versions 29, 30 and 31 only.";
             };
             var detail = "Unsupported storage layout version: " + layout + ". " + guidance;
             Assert.assertEquals(scenario, detail, header.detail());

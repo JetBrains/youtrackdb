@@ -18,8 +18,10 @@ import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.BackupUnitFiles;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBootstrapMetadata;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import java.io.FilterInputStream;
 import java.io.FilterOutputStream;
 import java.io.IOException;
@@ -705,25 +707,26 @@ public class BackupAdmissionRestoreTest {
     }
   }
 
-  /** A metadata-valid v7 layout-31 source is refused before a fresh target exists. */
+  /** A metadata-valid v7 source with an unsupported layout is refused before target birth. */
   @Test
   public void pathRestoreRefusesAnIncompatibleStorageLayoutChain() throws Exception {
-    writeLayout31FullUnit();
+    writeUnsupportedLayoutFullUnit();
 
     try (var youTrackDB = openManager()) {
       var refusal = assertThrows(UnsupportedBackupException.class,
           () -> internalOf(youTrackDB).restore(TARGET, syntheticBackupPath.toString(),
               syntheticDatabaseId.toString(), null));
 
-      assertLayout31Refusal(refusal);
+      assertUnsupportedLayoutRefusal(refusal);
       assertNoTargetExists(youTrackDB);
     }
   }
 
   /** The same inadmissible source cannot discard an eligible interrupted layout-29 target. */
   @Test
-  public void restartRefusesLayout31AndKeepsInterruptedTargetEntriesAndBytes() throws Exception {
-    writeLayout31FullUnit();
+  public void restartRefusesUnsupportedLayoutAndKeepsInterruptedTargetEntriesAndBytes()
+      throws Exception {
+    writeUnsupportedLayoutFullUnit();
 
     try (var youTrackDB = openManager()) {
       interruptRestoreOfTarget(youTrackDB);
@@ -743,7 +746,7 @@ public class BackupAdmissionRestoreTest {
             () -> internal.restartInterruptedRestore(TARGET, syntheticBackupPath.toString(),
                 syntheticDatabaseId.toString(), null));
 
-        assertLayout31Refusal(refusal);
+        assertUnsupportedLayoutRefusal(refusal);
         assertEquals("layout admission must precede target deletion", 0, deletions.get());
         assertEquals(entries, entryNames(target));
         assertEquals(before, targetBytes());
@@ -755,15 +758,42 @@ public class BackupAdmissionRestoreTest {
     }
   }
 
-  private void writeLayout31FullUnit() throws IOException {
-    writeSyntheticUnit(0, true, 7, BackupUnitFiles.supportedFeatureFormat(), 31,
+  private void writeUnsupportedLayoutFullUnit() throws IOException {
+    writeSyntheticUnit(0, true, 7, BackupUnitFiles.supportedFeatureFormat(), 24,
         BackupUnitFiles.COMPLETED_CREATION_EVIDENCE);
   }
 
-  private static void assertLayout31Refusal(UnsupportedBackupException refusal) {
+  private static void assertUnsupportedLayoutRefusal(UnsupportedBackupException refusal) {
     assertTrue(refusal.getMessage(), refusal.getMessage().contains(
-        "Unsupported storage layout version: 31."
-            + " This build supports storage layout versions 29 and 30 only."));
+        "Unsupported storage layout version: 24."
+            + " This build supports storage layout versions 29, 30 and 31 only."));
+  }
+
+  @Test
+  public void fullLayout31BackupRestoresRecordAndLogicalStorageMode() throws Exception {
+    try (var manager = openManager()) {
+      try (var birth = StorageBirthTestSupport.selectBirthFormat(
+          manager, SOURCE, StorageFormat.LAYOUT_31)) {
+        manager.create(SOURCE, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
+      }
+      try (var session = manager.open(SOURCE, ADMIN, PASSWORD)) {
+        session.createClass(RECORD_CLASS);
+        session.executeInTx(tx -> tx.newEntity(RECORD_CLASS).setProperty("value", "admitted"));
+      }
+      var source = internalOf(manager).getStorage(SOURCE);
+      assertEquals(StorageFormat.LAYOUT_31, source.getStorageFormat());
+      assertTrue(source.getWriteCache().usesLogicalPageFiles());
+      assertNotNull(source.fullBackup(backupPath));
+      internalOf(manager).restore(TARGET, backupPath.toString(), source.getUuid().toString(), null);
+      try (var session = (DatabaseSessionEmbedded) manager.open(TARGET, ADMIN, PASSWORD);
+          var rows = session.query("select value from " + RECORD_CLASS)) {
+        assertEquals(StorageFormat.LAYOUT_31, session.getStorage().getStorageFormat());
+        assertTrue(session.getStorage().getWriteCache().usesLogicalPageFiles());
+        assertTrue(rows.hasNext());
+        assertEquals("admitted", rows.next().getProperty("value"));
+        assertFalse(rows.hasNext());
+      }
+    }
   }
 
   /** Old-layout units give export/import guidance, keep their bytes and create no target. */

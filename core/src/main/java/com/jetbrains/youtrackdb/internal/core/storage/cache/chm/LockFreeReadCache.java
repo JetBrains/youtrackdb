@@ -1074,12 +1074,21 @@ public final class LockFreeReadCache implements ReadCache {
   }
 
   @Override
+  public void deleteFileForReplay(long fileId, WriteCache writeCache) throws IOException {
+    fileId = AbstractWriteCache.checkFileIdCompatibility(writeCache.getId(), fileId);
+
+    clearFile(fileId, writeCache);
+    writeCache.deleteFileForReplay(fileId);
+  }
+
+  @Override
   public void deleteFile(long fileId, WriteCache writeCache, LogSequenceNumber dropEndLsn)
       throws IOException {
     fileId = AbstractWriteCache.checkFileIdCompatibility(writeCache.getId(), fileId);
-    final boolean hide = dropEndLsn != null && writeCache.usesLogicalPageFiles();
-    // The ordered hide purges these pages from the write cache. Do not flush them first.
-    clearFile(fileId, 0, writeCache, !hide);
+    // A commit drop of a logical page file discards its write-cache pages just after this purge.
+    // Skip the overflow check so the purge does not flush pages that the drop discards.
+    final boolean checkOverflow = dropEndLsn == null || !writeCache.usesLogicalPageFiles();
+    clearFile(fileId, 0, writeCache, checkOverflow);
     writeCache.deleteFile(fileId, dropEndLsn);
   }
 

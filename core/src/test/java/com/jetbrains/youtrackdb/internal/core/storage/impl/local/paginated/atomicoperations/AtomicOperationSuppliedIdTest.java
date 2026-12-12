@@ -1106,6 +1106,51 @@ public class AtomicOperationSuppliedIdTest {
   }
 
   @Test
+  public void layout31FinalizationRethrowsFirstCleanupErrorAndSuppressesLaterFailuresInOrder()
+      throws IOException {
+    assertLayout31FinalizationFailureOrder(null, new AssertionError("booking release"));
+  }
+
+  @Test
+  public void layout31FinalizationSkipsSelfSuppressionAndSuppressesLaterFailuresInOrder()
+      throws IOException {
+    var primary = new AssertionError("inbound rollback and booking release");
+    assertLayout31FinalizationFailureOrder(primary, primary);
+  }
+
+  private void assertLayout31FinalizationFailureOrder(Error primary, Error booking)
+      throws IOException {
+    var write = mock(WriteCache.class);
+    when(write.usesLogicalPageFiles()).thenReturn(true);
+    var op = spy(operation(cache, write));
+    op.rollbackInProgress();
+    var component = mock(StorageComponent.class);
+    when(component.getLockName()).thenReturn("component");
+    when(component.isExclusiveOwner()).thenReturn(true);
+    var unlock = new IllegalMonitorStateException("component unlock");
+    var deactivate = new AssertionError("deactivate");
+    doThrow(booking).when(op).releaseFileBookings();
+    doThrow(unlock).when(component).unlockExclusive();
+    doThrow(deactivate).when(op).deactivate();
+
+    var manager = new AtomicOperationsManager(storage, table);
+    manager.acquireExclusiveLockTillOperationComplete(op, component);
+    primeFreezer(manager);
+
+    if (primary == null) {
+      assertSame(booking, assertThrows(AssertionError.class,
+          () -> manager.endAtomicOperation(op, null)));
+    } else {
+      manager.endAtomicOperation(op, primary);
+    }
+    assertArrayEquals(new Throwable[] {unlock, deactivate}, booking.getSuppressed());
+    var order = inOrder(op, component);
+    order.verify(op).releaseFileBookings();
+    order.verify(component).unlockExclusive();
+    order.verify(op).deactivate();
+  }
+
+  @Test
   public void preflaggedRollbackWithNullErrorIsRecordedAsRollback() throws IOException {
     // Direct N42 regression, independent of which creation rejection set the flag.
     var op = operation(cache, cache);

@@ -16,6 +16,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.CompletionHandler;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -574,15 +575,43 @@ public final class AsyncFile implements File {
   public void delete() throws IOException {
     lock.exclusiveLock();
     try {
-      doClose();
-
-      if (logFileDeletion) {
-        LogManager.instance().info(this, "File " + osFile + " has been deleted.");
-      }
-      Files.delete(osFile);
+      closeForDeletion();
+      unlink();
     } finally {
       lock.exclusiveUnlock();
     }
+  }
+
+  /**
+   * Returns null if unlink succeeds or reports a missing path. Returns the exception for any
+   * other unlink refusal. Close failures and errors propagate.
+   */
+  public Exception deleteForReplay() throws IOException {
+    lock.exclusiveLock();
+    try {
+      closeForDeletion();
+      try {
+        unlink();
+      } catch (NoSuchFileException missing) {
+        return null;
+      } catch (Exception refusal) {
+        return refusal;
+      }
+      return null;
+    } finally {
+      lock.exclusiveUnlock();
+    }
+  }
+
+  private void closeForDeletion() throws IOException {
+    doClose();
+    if (logFileDeletion) {
+      LogManager.instance().info(this, "File " + osFile + " has been deleted.");
+    }
+  }
+
+  protected void unlink() throws IOException {
+    Files.delete(osFile);
   }
 
   @Override

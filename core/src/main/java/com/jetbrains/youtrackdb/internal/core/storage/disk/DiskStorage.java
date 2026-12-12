@@ -49,7 +49,9 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.BackupForceCapability;
 import com.jetbrains.youtrackdb.internal.core.gremlin.BackupTailReadCapability;
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerBackup;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
@@ -66,6 +68,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StartupMetadata;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.LineageFloorAdoption;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
@@ -1331,10 +1334,24 @@ public class DiskStorage extends AbstractStorage {
 
             @Override
             public String currentName(int internalId) {
+              if (owner.cache.usesLogicalPageFiles()) {
+                return currentRecoveryFileName(internalId);
+              }
               return owner.cache.fileNameById(owner.cache.externalFileId(internalId));
             }
           });
       startupHistoryBarrier();
+    }
+  }
+
+  // Startup verification precedes hydration, so it cannot use logical registration as evidence.
+  private String currentRecoveryFileName(int internalId) {
+    try {
+      var identity = PageFileIdentity.decode(internalId);
+      return Files.exists(storagePath.resolve(PageFileNames.layout28DiskName(identity)))
+          ? PageFileNames.layout28(identity) : null;
+    } catch (IllegalArgumentException invalidId) {
+      return null;
     }
   }
 
@@ -1520,6 +1537,7 @@ public class DiskStorage extends AbstractStorage {
             tracker,
             contextConfiguration.getValueAsInteger(
                 GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT),
+            getStorageFormat(),
             beforeFirstCacheSubmissionForTesting);
 
     // Failure cleanup must see the constructed cache even when registry loading fails.
@@ -2760,9 +2778,22 @@ public class DiskStorage extends AbstractStorage {
       LogSequenceNumber[] lastLsn) throws IOException {
     final var cacheEntry =
         readCache.silentLoadForRead(fileId, backupPageIndex(pageIndex), writeCache, true);
-    long sharedStamp = cacheEntry.acquireSharedLock();
+    CachePointer fallbackPointer = null;
+    if (cacheEntry == null && writeCache.usesLogicalPageFiles()) {
+      // Only an allocated but unwritten page may be blank. Keep errors for written pages.
+      if (pageIndex < writeCache.physicalSizeForBackupSnapshot(fileId)) {
+        fallbackPointer = writeCache.loadOrAdd(fileId, pageIndex, true);
+      }
+      if (fallbackPointer == null) {
+        throw new IOException("Missing backup page " + pageIndex + " of file " + fileId);
+      }
+    }
+
+    // The fallback can return a live write-cache page that commits modify in place.
+    final long sharedStamp = fallbackPointer == null
+        ? cacheEntry.acquireSharedLock() : fallbackPointer.acquireSharedLock();
     try {
-      var cachePointer = cacheEntry.getCachePointer();
+      var cachePointer = fallbackPointer == null ? cacheEntry.getCachePointer() : fallbackPointer;
       assert cachePointer != null;
       var cachePointerBuffer = cachePointer.getBuffer();
       assert cachePointerBuffer != null;
@@ -2781,8 +2812,13 @@ public class DiskStorage extends AbstractStorage {
         }
       }
     } finally {
-      cacheEntry.releaseSharedLock(sharedStamp);
-      readCache.releaseFromRead(cacheEntry);
+      if (fallbackPointer == null) {
+        cacheEntry.releaseSharedLock(sharedStamp);
+        readCache.releaseFromRead(cacheEntry);
+      } else {
+        fallbackPointer.releaseSharedLock(sharedStamp);
+        fallbackPointer.decrementReadersReferrer();
+      }
     }
   }
 
@@ -3164,6 +3200,11 @@ public class DiskStorage extends AbstractStorage {
       // therefore a no-operation for the production restore path, because the target already
       // carries the restore-in-progress lifecycle state. The call serves an in-place restore
       // into an already active storage, which only a test performs today.
+      if (bootstrapSnapshot.state() == StorageBootstrapMetadata.State.ACTIVE
+          && writeCache.usesLogicalPageFiles()
+          && writeCache instanceof WOWCache cache) {
+        cache.prepareForInPlaceRestore();
+      }
       beginLineageReplacement();
       // Keep the target's open-time setting. No proof survives a lineage replacement.
       clearPureAdditionRanges();
@@ -3322,6 +3363,9 @@ public class DiskStorage extends AbstractStorage {
 
   private void postProcessIncrementalRestore(ContextConfiguration contextConfiguration)
       throws IOException {
+    if (writeCache.usesLogicalPageFiles()) {
+      hydrateConfigurationFiles();
+    }
     if (CollectionBasedStorageConfiguration.exists(writeCache)) {
       configuration = new CollectionBasedStorageConfiguration(this);
       atomicOperationsManager.executeInsideAtomicOperation(
@@ -3335,6 +3379,9 @@ public class DiskStorage extends AbstractStorage {
     }
 
     refreshRecordedMaxIndexKeySize(null);
+    if (writeCache.usesLogicalPageFiles()) {
+      atomicOperationsManager.executeInsideAtomicOperation(this::hydrateComponentFiles);
+    }
     atomicOperationsManager.executeInsideAtomicOperation(this::seedComponentIds);
     atomicOperationsManager.executeInsideAtomicOperation(this::openCollections);
     linkCollectionsBTreeManager.close();
@@ -3455,7 +3502,15 @@ public class DiskStorage extends AbstractStorage {
       }
 
       var fileName = zipEntryPath.getFileName().toString();
-      if (!writeCache.exists(fileName)) {
+      if (writeCache.usesLogicalPageFiles()) {
+        // Create the file even if the entry has no pages. WAL replay can write its first page.
+        if (isFull) {
+          writeCache.resolveFullRestoreFile(fileName, expectedFileId);
+        } else {
+          writeCache.resolveRecoveryFile(fileName, expectedFileId, RecoveryFilePermission.RESTORE);
+        }
+        fileId = writeCache.externalFileId(writeCache.internalFileId(expectedFileId));
+      } else if (!writeCache.exists(fileName)) {
         fileId = readCache.addFile(fileName, expectedFileId, writeCache);
       } else {
         fileId = writeCache.fileIdByName(fileName);
