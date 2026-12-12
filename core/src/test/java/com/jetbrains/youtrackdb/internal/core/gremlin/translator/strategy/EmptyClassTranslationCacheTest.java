@@ -292,6 +292,60 @@ public class EmptyClassTranslationCacheTest extends GraphBaseTest {
     }
   }
 
+  @Test
+  public void timedOutJobsReuseBothCacheEntriesAndHonorChangedRangeBounds() {
+    var lowerBound = Long.MIN_VALUE;
+    assertThat(keys(scheduler(graph, true, true, lowerBound, 50L))).isEmpty();
+    assertOperations(0, 1, 1);
+
+    var hits = cache.getTranslationHits();
+    var warm = scheduler(graph, true, true, lowerBound, 60L);
+    assertEmptyPlan(boundary(warm).getPlan());
+    assertThat(keys(warm)).isEmpty();
+    assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+    assertOperations(1, 2, 1);
+
+    addJob(graph, JOB, "earlier", "EXECUTING").property("lastActiveAt", 60L);
+    addJob(graph, JOB, "later", "EXECUTING").property("lastActiveAt", 80L);
+    graph.tx().commit();
+    enable(graph);
+
+    // Store an ordinary plan whose cutoff matches neither committed job.
+    var misses = cache.getTranslationMisses();
+    assertThat(keys(scheduler(graph, true, true, lowerBound, 50L))).isEmpty();
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+    assertThat(cache.size()).isEqualTo(1);
+    assertOperations(2, 3, 2);
+
+    assertTimedOutJobCacheHit(lowerBound, 60L, "earlier");
+    assertTimedOutJobCacheHit(lowerBound, 55L);
+    assertTimedOutJobCacheHit(80L, 85L, "later");
+  }
+
+  private void assertTimedOutJobCacheHit(long lowerBound, long cutoff, String... expectedKeys) {
+    var hits = cache.getTranslationHits();
+    var misses = cache.getTranslationMisses();
+    var physicalHits = cache.getHits();
+    var actual = keys(scheduler(graph, true, true, lowerBound, cutoff));
+    assertThat(cache.getTranslationHits()).as("translation hits at cutoff %s", cutoff)
+        .isEqualTo(hits + 1);
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses);
+    // A translation hit reuses its plan template without a physical cache lookup.
+    assertThat(cache.getHits()).isEqualTo(physicalHits);
+    assertOperations(2, 3, 2);
+    assertThat(actual).as("job keys for [%s, %s]", lowerBound, cutoff)
+        .containsExactly(expectedKeys);
+
+    var db = enable(graph);
+    db.getConfiguration().setValue(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED,
+        false);
+    try {
+      assertThat(actual).isEqualTo(keys(scheduler(graph, true, true, lowerBound, cutoff)));
+    } finally {
+      enable(graph);
+    }
+  }
+
   private void assertOperations(int counts, int peeks, int plans) {
     assertThat(lookupCounts.get()).as("guard counts").isEqualTo(counts);
     assertThat(physicalPeeks.get()).as("physical peeks").isEqualTo(peeks);
@@ -590,6 +644,11 @@ public class EmptyClassTranslationCacheTest extends GraphBaseTest {
 
   private static GraphTraversal<Vertex, Vertex> scheduler(YTDBGraph source, boolean timeout,
       boolean polymorphic) {
+    return scheduler(source, timeout, polymorphic, Long.MIN_VALUE, 50L);
+  }
+
+  private static GraphTraversal<Vertex, Vertex> scheduler(YTDBGraph source, boolean timeout,
+      boolean polymorphic, long lowerBound, long cutoff) {
     var options = OptionsStrategy.build()
         .with(YTDBQueryConfigParam.orderByNullsPlacementAsc.name(), "LAST")
         .with(YTDBQueryConfigParam.orderByNullsPlacementDesc.name(), "LAST")
@@ -597,7 +656,7 @@ public class EmptyClassTranslationCacheTest extends GraphBaseTest {
     var traversal = source.traversal().withStrategies(options).V();
     if (timeout) {
       traversal.has("status", "EXECUTING").has("type", P.within(new ArrayList<>(TYPES)))
-          .has("lastActiveAt", P.gte(Long.MIN_VALUE).and(P.lte(50L)));
+          .has("lastActiveAt", P.gte(lowerBound).and(P.lte(cutoff)));
     } else {
       traversal.has("status", "PENDING").has("type", TYPES.getFirst())
           .has("priority", "HIGHEST");
