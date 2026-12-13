@@ -16,12 +16,14 @@ import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock;
 import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedException;
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.exception.AcquireTimeoutException;
 import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphImplAbstract;
 import com.jetbrains.youtrackdb.internal.core.query.RegisteredQuery;
+import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
@@ -36,6 +38,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordedMethod;
@@ -495,6 +498,151 @@ public class DatabasePoolImplTest {
           partial);
     }
     return (YouTrackDBImpl) YourTracks.instance(directory.toString(), config);
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void resetRejectsActiveAndCompletedLifecycleWorkOnAnotherDatabase() throws Exception {
+    var directory = diskDirectories.newFolder("resetLifecycle").toPath();
+    try (var db = resetManager(directory, 0, false)) {
+      createDatabase(db, "target");
+      var manager = (YouTrackDBInternalEmbedded) db.internal;
+      var internal = Mockito.spy((DatabasePoolImpl) manager.openPool("target", "admin", PASSWORD));
+      try (var pool = new SessionPoolImpl(db, internal)) {
+        var root = pool.asGraph().traversal().V().asAdmin();
+        var start = Mockito.spy(root.getStartStep());
+        root.removeStep(0);
+        root.addStep(0, start);
+        var entering = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        manager.setBeforeDiskUsageRegistration(() -> {
+          entering.countDown();
+          awaitResetWitness(resume);
+        });
+        var create = new FutureTask<>(() -> {
+          createDatabase(db, "other");
+          return null;
+        });
+        Thread.ofPlatform().daemon().start(create);
+        try {
+          awaitResetWitness(entering);
+          onFreshThread(() -> {
+            assertResetRefused(root, "live translation settings are unavailable");
+            return null;
+          });
+        } finally {
+          resume.countDown();
+          create.get(10, TimeUnit.SECONDS);
+        }
+
+        // A complete transition leaves the target identities unchanged but invalidates the sample.
+        var settings = manager.getStorage("target").getContextConfiguration();
+        var full = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED;
+        var old = settings.setValue(full, new Object() {
+          @Override
+          public String toString() {
+            manager.forceDatabaseClose("other");
+            return "false";
+          }
+        });
+        try {
+          assertResetRefused(root, "live translation settings are unavailable");
+        } finally {
+          settings.setValue(full, old);
+        }
+        Mockito.verify(start, Mockito.never()).reset();
+        Mockito.verify(internal, Mockito.never()).acquire();
+        root.reset();
+        Mockito.verify(start).reset();
+      }
+    }
+  }
+
+  @Test
+  @Category(SequentialTest.class)
+  public void resetRefusesUnavailableLiveConfigurationAtCaptureAndRecheck() throws Exception {
+    var directory = diskDirectories.newFolder("resetConfiguration").toPath();
+    try (var db = resetManager(directory, 0, false)) {
+      createDatabase(db, "target");
+      var manager = (YouTrackDBInternalEmbedded) db.internal;
+      var internal = Mockito.spy((DatabasePoolImpl) manager.openPool("target", "admin", PASSWORD));
+      try (var pool = new SessionPoolImpl(db, internal)) {
+        var root = pool.asGraph().traversal().V().asAdmin();
+        var start = Mockito.spy(root.getStartStep());
+        root.removeStep(0);
+        root.addStep(0, start);
+        var storage = manager.getStorage("target");
+        var configField = AbstractStorage.class.getDeclaredField("configuration");
+        configField.setAccessible(true);
+        var lockField = CollectionBasedStorageConfiguration.class.getDeclaredField("lock");
+        lockField.setAccessible(true);
+        var write = ((ScalableRWLock) lockField.get(configField.get(storage))).writeLock();
+        var settings = storage.getContextConfiguration();
+        var full = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED;
+        var partial = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+        var samples = new AtomicInteger();
+        var sampling = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var oldPartial = settings.setValue(partial, new Object() {
+          @Override
+          public String toString() {
+            throw new AssertionError("partial switch sampled without a true full switch");
+          }
+        });
+        var old = settings.setValue(full, new Object() {
+          @Override
+          public String toString() {
+            samples.incrementAndGet();
+            sampling.countDown();
+            awaitResetWitness(resume);
+            return "false";
+          }
+        });
+        try {
+          assertTrue(write.tryLock());
+          try {
+            onFreshThread(() -> {
+              assertResetRefused(root, "live translation settings are unavailable");
+              return null;
+            });
+            assertEquals("capture must refuse without sampling", 0, samples.get());
+          } finally {
+            write.unlock();
+          }
+
+          var reset = new FutureTask<>(() -> {
+            assertResetRefused(root, "live translation settings are unavailable");
+            return null;
+          });
+          Thread.ofPlatform().daemon().start(reset);
+          awaitResetWitness(sampling);
+          assertTrue("conversion must not hold the configuration read lock", write.tryLock());
+          try {
+            resume.countDown();
+            reset.get(10, TimeUnit.SECONDS);
+          } finally {
+            write.unlock();
+          }
+          assertEquals("recheck follows one full-switch sample", 1, samples.get());
+        } finally {
+          resume.countDown();
+          settings.setValue(full, old);
+          settings.setValue(partial, oldPartial);
+        }
+        Mockito.verify(start, Mockito.never()).reset();
+        Mockito.verify(internal, Mockito.never()).acquire();
+      }
+    }
+  }
+
+  private static void awaitResetWitness(CountDownLatch latch) {
+    try {
+      assertTrue("reset witness did not reach the expected phase",
+          latch.await(10, TimeUnit.SECONDS));
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(e);
+    }
   }
 
   private static void assertResetRefused(Traversal.Admin<?, ?> root, String message) {

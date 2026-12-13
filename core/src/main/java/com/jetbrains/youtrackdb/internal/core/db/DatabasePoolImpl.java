@@ -211,31 +211,32 @@ public class DatabasePoolImpl implements DatabasePoolInternal {
       throw unavailableResetSettings();
     }
     long revision = embedded.resetLifecycleRevision();
-    if (revision < 0) {
+    if (revision == -1) {
       throw unavailableResetSettings();
     }
     var borrowed = borrowedStorage.get();
-    var storage = embedded.getStorage(databaseName);
+    var storage = embedded.storageForReset(databaseName);
     if (storage == null) {
       if (borrowed == null && embedded.isNeverOpenedForReset(databaseName)
-          && pool.get() == currentPool && embedded.resetLifecycleRevision() == revision) {
+          && borrowedStorage.get() == null && pool.get() == currentPool
+          && embedded.resetLifecycleRevision() == revision) {
         return true;
       }
       throw unavailableResetSettings();
     }
     var ready = embedded.readyContextForReset(databaseName, storage);
-    if (ready == null || (borrowed != null && borrowed != storage)) {
+    if (ready == null || (borrowed != null && borrowed != storage)
+        || embedded.resetLifecycleRevision() != revision) {
       throw unavailableResetSettings();
     }
-    // Do not hold the manager monitor while reading the live storage configuration.
-    var context = storage.getContextConfiguration();
-    if (context == null) {
+    var context = storage.tryContextConfigurationForReset();
+    if (context == null || embedded.resetLifecycleRevision() != revision) {
       throw unavailableResetSettings();
     }
     boolean allowed = !context.getValueAsBoolean(
         GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED)
         || !context.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED);
-    if (context != storage.getContextConfiguration()
+    if (context != storage.tryContextConfigurationForReset()
         || ready != embedded.readyContextForReset(databaseName, storage)
         || pool.get() != currentPool || borrowedStorage.get() != borrowed
         || embedded.resetLifecycleRevision() != revision) {

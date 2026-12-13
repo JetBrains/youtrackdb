@@ -74,6 +74,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -103,10 +104,10 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   private final Map<String, AbstractStorage> storages = new ConcurrentHashMap<>();
   // A startup record is consumed before any backend open or mutation of its disk target.
   private final Set<String> coldStorageNames = ConcurrentHashMap.newKeySet();
-  private final java.util.concurrent.atomic.AtomicLong resetLifecycleRevision =
-      new java.util.concurrent.atomic.AtomicLong();
-  private final java.util.concurrent.atomic.AtomicInteger activeDrops =
-      new java.util.concurrent.atomic.AtomicInteger();
+  // Low bits count active transitions. High bits advance on completion, even on failure.
+  private final AtomicLong resetLifecycle = new AtomicLong();
+  private final ResetLifecycle finishResetLifecycle =
+      () -> resetLifecycle.addAndGet((1L << 32) - 1);
   private final Map<String, SharedContext> sharedContexts = new ConcurrentHashMap<>();
   private final Set<DatabasePoolInternal> pools = Collections.newSetFromMap(
       new ConcurrentHashMap<>());
@@ -358,7 +359,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
 
   public DatabaseSessionEmbedded openNoAuthenticate(String name, String user) {
     checkDatabaseName(name);
-    try {
+    try (var lifecycle = beginResetLifecycle()) {
       final DatabaseSessionEmbedded embedded;
       var config = solveConfig(null);
       synchronized (this) {
@@ -399,7 +400,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
 
   public DatabaseSessionEmbedded openNoAuthorization(String name) {
     checkDatabaseName(name);
-    try {
+    try (var lifecycle = beginResetLifecycle()) {
       final DatabaseSessionEmbedded embedded;
       var config = solveConfig(null);
       synchronized (this) {
@@ -421,7 +422,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
       String name, String user, String password, YouTrackDBConfig config) {
     checkDatabaseName(name);
     checkDefaultPassword(name, user, password);
-    try {
+    try (var lifecycle = beginResetLifecycle()) {
       final DatabaseSessionEmbedded embedded;
       synchronized (this) {
         checkOpen();
@@ -443,7 +444,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   @Override
   public DatabaseSessionEmbedded open(
       AuthenticationInfo authenticationInfo, YouTrackDBConfig config) {
-    try {
+    try (var lifecycle = beginResetLifecycle()) {
       final DatabaseSessionEmbedded embedded;
       synchronized (this) {
         checkOpen();
@@ -627,44 +628,35 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   @Override
   public DatabaseSessionEmbedded poolOpen(
       String name, String user, String password, DatabasePoolInternal pool) {
-    final DatabaseSessionEmbedded embedded;
-    synchronized (this) {
-      checkOpen();
-      var storage = getAndOpenStorage(name, pool.getConfig());
-      try {
-        embedded = newPooledSessionInstance(pool, storage, getOrCreateSharedContext(storage),
-            serverMode);
-      } catch (RuntimeException e) {
-        // Same corpse unregistration as the non-pooled open paths (BG14/CN55/CS55).
-        unregisterGenesisIncompleteCorpse(storage, e);
-        throw e;
-      }
+    try (var lifecycle = beginResetLifecycle()) {
+      var embedded = openPooledStorage(name, pool);
+      embedded.internalOpen(user, password);
+      embedded.callOnOpenListeners();
+      return embedded;
     }
-    embedded.internalOpen(user, password);
-    embedded.callOnOpenListeners();
-    return embedded;
   }
 
   public DatabaseSessionEmbedded poolOpenNoAuthenticate(String name, String user,
       DatabasePoolInternal pool) {
-    final DatabaseSessionEmbedded embedded;
-    synchronized (this) {
-      checkOpen();
-      var storage = getAndOpenStorage(name, pool.getConfig());
-      try {
-        embedded = newPooledSessionInstance(pool, storage, getOrCreateSharedContext(storage),
-            serverMode);
-      } catch (RuntimeException e) {
-        // Same corpse unregistration as the non-pooled open paths (BG14/CN55/CS55).
-        unregisterGenesisIncompleteCorpse(storage, e);
-        throw e;
-      }
+    try (var lifecycle = beginResetLifecycle()) {
+      var embedded = openPooledStorage(name, pool);
+      embedded.internalOpen(user, "nopwd", false);
+      embedded.callOnOpenListeners();
+      return embedded;
     }
+  }
 
-    embedded.internalOpen(user, "nopwd", false);
-    embedded.callOnOpenListeners();
-
-    return embedded;
+  private synchronized DatabaseSessionEmbedded openPooledStorage(String name,
+      DatabasePoolInternal pool) {
+    checkOpen();
+    var storage = getAndOpenStorage(name, pool.getConfig());
+    try {
+      return newPooledSessionInstance(pool, storage, getOrCreateSharedContext(storage), serverMode);
+    } catch (RuntimeException e) {
+      // Same corpse unregistration as the non-pooled open paths (BG14/CN55/CS55).
+      unregisterGenesisIncompleteCorpse(storage, e);
+      throw e;
+    }
   }
 
   private static DatabaseSessionEmbedded newPooledSessionInstance(
@@ -738,21 +730,36 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   }
 
   private void noteStorageMutationForReset(String name) {
-    resetLifecycleRevision.incrementAndGet();
     coldStorageNames.removeIf(candidate -> candidate.equalsIgnoreCase(name));
   }
 
-  long resetLifecycleRevision() {
-    // Refuse same-thread lifecycle callbacks instead of treating monitor reentry as readiness.
-    return !open || Thread.holdsLock(this) || activeDrops.get() != 0
-        ? -1 : resetLifecycleRevision.get();
+  @FunctionalInterface
+  private interface ResetLifecycle extends AutoCloseable {
+
+    @Override
+    void close();
   }
 
-  synchronized boolean isNeverOpenedForReset(String name) {
+  private ResetLifecycle beginResetLifecycle() {
+    resetLifecycle.incrementAndGet();
+    return finishResetLifecycle;
+  }
+
+  long resetLifecycleRevision() {
+    long state = resetLifecycle.get();
+    return (int) state != 0 || !open || Thread.holdsLock(this) ? -1 : state;
+  }
+
+  // Reset brackets these concurrent registry observations with the lifecycle revision.
+  @Nullable AbstractStorage storageForReset(String name) {
+    return storages.get(name);
+  }
+
+  boolean isNeverOpenedForReset(String name) {
     return open && !storages.containsKey(name) && coldStorageNames.contains(name);
   }
 
-  synchronized SharedContext readyContextForReset(String name, AbstractStorage storage) {
+  @Nullable SharedContext readyContextForReset(String name, AbstractStorage storage) {
     if (!open || storages.get(name) != storage || !storage.isReadyForResetSettings()) {
       return null;
     }
@@ -992,7 +999,8 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
     }
     try (var prepared =
         DiskStorage.prepareBackupChain(name, ibuFilesSupplier, ibuInputStreamSupplier,
-            expectedUUID)) {
+            expectedUUID);
+        var lifecycle = beginResetLifecycle()) {
       // One instance monitor covers the acceptance check, the deletion, and the new restore. No
       // concurrent creation, open, or restart can occupy the name between the deletion and the
       // new restore. The name therefore never holds an empty active database.
@@ -1125,7 +1133,9 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
    */
   private void restoreStorage(String name, YouTrackDBConfigImpl config,
       StorageFormat sourceFormat, Consumer<AbstractStorage> restoreContent) {
-    restoreStorage(name, config, sourceFormat, restoreContent, false);
+    try (var lifecycle = beginResetLifecycle()) {
+      restoreStorage(name, config, sourceFormat, restoreContent, false);
+    }
   }
 
   /**
@@ -1275,6 +1285,14 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
       YouTrackDBConfigImpl config, boolean failIfExists,
       BiConsumer<AbstractStorage, DatabaseSessionEmbedded> createOps) {
     checkDatabaseName(name);
+    try (var lifecycle = beginResetLifecycle()) {
+      createStorageWithResetLifecycle(name, type, config, failIfExists, createOps);
+    }
+  }
+
+  private void createStorageWithResetLifecycle(String name, DatabaseType type,
+      YouTrackDBConfigImpl config, boolean failIfExists,
+      BiConsumer<AbstractStorage, DatabaseSessionEmbedded> createOps) {
     final DatabaseSessionEmbedded embedded;
     synchronized (this) {
       if (!exists(name)) {
@@ -1478,12 +1496,8 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
 
   @Override
   public void drop(String name, String user, String password) {
-    activeDrops.incrementAndGet();
-    try {
+    try (var lifecycle = beginResetLifecycle()) {
       dropWithLifecycleListeners(name, user);
-    } finally {
-      resetLifecycleRevision.incrementAndGet();
-      activeDrops.decrementAndGet();
     }
   }
 
@@ -1670,7 +1684,10 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   }
 
   public synchronized void loadAllDatabases() {
-    if (basePath != null) {
+    if (basePath == null) {
+      return;
+    }
+    try (var lifecycle = beginResetLifecycle()) {
       scanDatabaseDirectory(
           basePath.toFile(),
           (name) -> {
@@ -1737,10 +1754,12 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
     }
     timeoutChecker.close();
     securitySystem.shutdown();
-    synchronized (this) {
-      scriptManager.closeAll();
-      internalClose();
-      currentStorageIds.clear();
+    try (var lifecycle = beginResetLifecycle()) {
+      synchronized (this) {
+        scriptManager.closeAll();
+        internalClose();
+        currentStorageIds.clear();
+      }
     }
     removeShutdownHook();
   }
@@ -1823,9 +1842,8 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
 
   public synchronized void initCustomStorage(String name, String path) {
     DatabaseSessionEmbedded embedded = null;
-    synchronized (this) {
+    try (var lifecycle = beginResetLifecycle()) {
       // The custom path can alias a startup entry under another name.
-      resetLifecycleRevision.incrementAndGet();
       coldStorageNames.clear();
       var exists = DiskStorage.exists(Paths.get(path));
       var storage =
@@ -1860,9 +1878,9 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
       }
       storages.put(name, storage);
       registerDiskUsageMetric(name);
-    }
-    if (embedded != null) {
-      embedded.callOnCreateListeners();
+      if (embedded != null) {
+        embedded.callOnCreateListeners();
+      }
     }
   }
 
@@ -1877,12 +1895,14 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
 
   @Override
   public synchronized void forceDatabaseClose(String iDatabaseName) {
-    noteStorageMutationForReset(iDatabaseName);
-    var storage = storages.remove(iDatabaseName);
-    if (storage != null) {
-      var ctx = sharedContexts.remove(iDatabaseName);
-      ctx.close();
-      storage.shutdown();
+    try (var lifecycle = beginResetLifecycle()) {
+      noteStorageMutationForReset(iDatabaseName);
+      var storage = storages.remove(iDatabaseName);
+      if (storage != null) {
+        var ctx = sharedContexts.remove(iDatabaseName);
+        ctx.close();
+        storage.shutdown();
+      }
     }
   }
 

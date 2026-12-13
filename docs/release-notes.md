@@ -16,12 +16,13 @@ translation available. When a database has no override for a setting, the check 
 global value.
 
 For an idle, uninstalled generated local `V()` root, reset is allowed when the manager can
-verify that the database is still cold, or when it can verify that either switch is off.
+verify that the database is still cold, or verify that it is ready and either switch is off.
 Reset samples the full switch first and reads the partial switch only if full is on.
 These reads are sequential, not atomic. Preparation samples its own settings when it runs,
 even if reset previously succeeded. A root with an installed partial plan refuses reset
-even if a switch is now off. A non-cold root also refuses reset if reliable settings are
-unavailable. Build a fresh traversal to retry rather than resetting the same root.
+even if a switch is now off. Reset also refuses if it cannot verify readiness or read
+needed live settings without waiting. Opening or closing another database in the same
+manager can cause refusal. Build a fresh traversal to retry.
 
 ### Non-index ORDER BY evaluates keys on first demand
 

@@ -23,6 +23,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
@@ -30,6 +31,7 @@ import com.jetbrains.youtrackdb.api.YouTrackDB.LocalUserCredential;
 import com.jetbrains.youtrackdb.api.YouTrackDB.PredefinedLocalRole;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
+import com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.core.config.StorageConfigurationUpdateListener;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
@@ -39,6 +41,8 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.TimeZone;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.After;
 import org.junit.Before;
@@ -588,6 +592,33 @@ public class CollectionBasedStorageConfigurationTest {
     // getContextConfiguration() must return the ContextConfiguration used to
     // initialise the storage.
     assertNotNull(config.getContextConfiguration());
+  }
+
+  @Test
+  public void resetReferenceObservationUsesImmediateAdmissionAndKeepsCallerReadHold()
+      throws Exception {
+    var field = CollectionBasedStorageConfiguration.class.getDeclaredField("lock");
+    field.setAccessible(true);
+    var lock = (ScalableRWLock) field.get(config);
+    var expected = config.getContextConfiguration();
+    assertSame(expected, config.tryContextConfigurationForReset());
+    assertFalse(lock.isReadLockedByCurrentThread());
+    lock.readLock().lock();
+    try {
+      assertSame(expected, config.tryContextConfigurationForReset());
+      assertTrue(lock.isReadLockedByCurrentThread());
+    } finally {
+      lock.readLock().unlock();
+    }
+    assertTrue(lock.writeLock().tryLock());
+    try {
+      var observation = new FutureTask<>(config::tryContextConfigurationForReset);
+      Thread.ofPlatform().daemon().start(observation);
+      assertNull(observation.get(10, TimeUnit.SECONDS));
+      assertTrue(lock.isWriteLockedByCurrentThread());
+    } finally {
+      lock.writeLock().unlock();
+    }
   }
 
   // --- getVersion ---
