@@ -1951,6 +1951,157 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
+  /**
+   * Forces durable data files in an ordered checkpoint step of layout 31. The caller has fixed
+   * the write-ahead log (WAL) cut limit and confirmed the forced position.
+   *
+   * <p>Forces only when file synchronization is enabled. A new file without published disk
+   * presence keeps its creating transaction in the WAL. The writer forces a hidden file unless
+   * the confirmed position already covers its drop.
+   *
+   * <p>Only a failed force throws {@link CheckpointDataForceException}. An interruption, a
+   * closed cache, a published file without a handle and a failed reopen use other exception
+   * types, because no force failed.
+   *
+   * @param rotateDwl true to bracket a partial checkpoint or WAL cleanup with a double-write
+   *     log checkpoint. The full flush passes false.
+   * @param confirmedWalPosition forced WAL position confirmed by this checkpoint
+   */
+  public void syncCheckpointDataFiles(final boolean rotateDwl,
+      final LogSequenceNumber confirmedWalPosition) throws IOException {
+    filesLock.acquireReadLock();
+    try {
+      checkCheckpointCacheOpen();
+
+      if (rotateDwl) {
+        doubleWriteLog.startCheckpoint();
+      }
+      try {
+        if (callFsync) {
+          forceLiveCheckpointDataFiles();
+          // Hide callers hold the write lock until their task finishes. Under this read lock,
+          // the writer can only remove hidden IDs. An empty set stays empty for this pass.
+          if (!logicalFiles.hiddenIds().isEmpty()) {
+            forceHiddenCheckpointDataFiles(confirmedWalPosition);
+          }
+        }
+        checkCheckpointCacheOpen();
+        if (Thread.currentThread().isInterrupted()) {
+          throw new InterruptedException();
+        }
+      } finally {
+        if (rotateDwl) {
+          doubleWriteLog.endCheckpoint();
+        }
+      }
+    } catch (final java.lang.InterruptedException e) {
+      // No force failed. Restore the flag so that the caller of the step sees the interruption.
+      Thread.currentThread().interrupt();
+      throw BaseException.wrapException(
+          new ThreadInterruptedException("Checkpoint data pass was interrupted"), e, storageName);
+    } finally {
+      filesLock.releaseReadLock();
+    }
+  }
+
+  private void checkCheckpointCacheOpen() {
+    checkForClose();
+    if (stopFlush) {
+      throw new StorageException(storageName, "Write cache flush has stopped");
+    }
+  }
+
+  // The caller holds filesLock. Keep the live file selection equal to syncDataFiles().
+  private void forceLiveCheckpointDataFiles() throws IOException, InterruptedException {
+    for (final var intId : liveFileIds()) {
+      if (intId < 0 || !logicalFiles.live(intId).diskPresent()
+          || nonDurableFileIds.contains(intId)) {
+        continue;
+      }
+      final var entry = files.acquire(externalFileId(intId));
+      if (entry == null) {
+        // A published file without a handle is not forced. The step must not release WAL.
+        throw new StorageException(storageName,
+            "Published data file " + intId + " has no handle for the checkpoint data pass");
+      }
+      try {
+        forceCheckpointFile(intId, entry.get());
+      } finally {
+        files.release(entry);
+      }
+    }
+  }
+
+  // The caller holds filesLock. Keep it until the writer finishes even if the wait is interrupted.
+  private void forceHiddenCheckpointDataFiles(LogSequenceNumber confirmedWalPosition)
+      throws IOException {
+    FileLifecycleStep.requireCaller(commitExecutor());
+    ExecutionException writerFailure = null;
+    try (var step = new FileLifecycleStep(storageName, "Checkpoint hidden data pass")) {
+      try {
+        step.awaitCompletion(commitExecutor().submit(() -> {
+          checkCheckpointCacheOpen();
+          forceHiddenCheckpointDataFilesOnWriter(confirmedWalPosition);
+          return null;
+        }));
+      } catch (ExecutionException failure) {
+        writerFailure = failure;
+      }
+    }
+    if (writerFailure != null) {
+      switch (writerFailure.getCause()) {
+        case IOException io -> throw io;
+        case RuntimeException runtime -> throw runtime;
+        case Error error -> throw error;
+        default -> throw FileLifecycleStep.fileWorkFailure(
+            storageName, "Checkpoint hidden data pass", writerFailure);
+      }
+    }
+  }
+
+  // The writer owns both the hidden inventory and deferred deletion.
+  private void forceHiddenCheckpointDataFilesOnWriter(LogSequenceNumber confirmedWalPosition)
+      throws IOException, InterruptedException {
+    for (var intId : logicalFiles.hiddenIds()) {
+      var hidden = logicalFiles.hidden(intId);
+      if (confirmedWalPosition.compareTo(hidden.dropEndLsn()) >= 0
+          || nonDurableFileIds.contains(intId)) {
+        continue;
+      }
+      var fileId = externalFileId(intId);
+      var entry = files.acquire(fileId);
+      if (entry == null) {
+        continue;
+      }
+      try {
+        pageRetentionState.synchronizeOnFlushExecutor(Set.of(fileId),
+            () -> forceCheckpointFile(intId, entry.get()));
+      } finally {
+        files.release(entry);
+      }
+    }
+  }
+
+  private static void forceCheckpointFile(int intId, File file) throws IOException {
+    try {
+      file.synch();
+    } catch (RuntimeException forceFailure) {
+      throw new CheckpointDataForceException(intId, forceFailure);
+    }
+  }
+
+  /** A data file force failed in the ordered checkpoint data pass. */
+  public static final class CheckpointDataForceException extends IOException {
+
+    private CheckpointDataForceException(final int fileId, final RuntimeException cause) {
+      super("Cannot force data file " + fileId + " in the checkpoint data pass", cause);
+    }
+  }
+
+  public boolean callsFsync() {
+    return callFsync;
+  }
+
   @Override
   public void flushTillSegment(final long segmentId) {
     final var future = commitExecutor().submit(new FlushTillSegmentTask(this, segmentId));
