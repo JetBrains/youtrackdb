@@ -13,6 +13,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStr
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphStepStrategy;
 import com.jetbrains.youtrackdb.internal.core.metadata.PrivatePreparationSchemaScope;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import java.util.ArrayList;
 import java.util.List;
@@ -26,6 +27,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.decoration.RequirementsStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.RepeatUnrollStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.structure.T;
 import org.assertj.core.api.SoftAssertions;
 import org.junit.Before;
 import org.junit.Test;
@@ -580,6 +582,28 @@ public class PrivatePrefixDiscoveryTest extends GraphBaseTest {
     assertThat(recognitions).containsExactly(2);
     assertThat(builds.get()).isEqualTo(1);
     verify(plan).close();
+  }
+
+  /**
+   * A unique equality on an indexed property is the same native lookup full translation leaves
+   * native. The prefix plan must close instead of staying selected. A selected plan would be
+   * copied and started on every later call. A following hop is a different plan: the planner
+   * prefetches a non-root alias and the plain gate keeps that translation.
+   */
+  @Test
+  public void indexedEqualityPrefixStaysNative() {
+    var session = YTDBStrategyUtil.resolveYtdbSession(graph.traversal().V().asAdmin());
+    var person = session.createVertexClass("IndexedPerson");
+    person.createProperty("id", PropertyType.LONG).createIndex(INDEX_TYPE.UNIQUE);
+    graph.addVertex(T.label, "IndexedPerson", "id", 7L);
+    graph.tx().commit();
+    var lookup = graph.traversal().V().hasLabel("IndexedPerson").has("id", 7L)
+        .optional(__.values("id")).asAdmin();
+    try (var lookedUp = run(new PrivatePrefixDiscovery(), lookup, cut -> true)) {
+      assertThat(lookedUp.reason()).as(String.valueOf(lookedUp.decision()))
+          .isEqualTo(PrivatePrefixDiscovery.Reason.PLAIN);
+      assertThat(lookedUp.plan()).isNull();
+    }
   }
 
   /** Missing evidence, safety veto, full support and missing cut admission have distinct reasons. */

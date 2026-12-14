@@ -1,9 +1,11 @@
 package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
+import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.metadata.PrivatePreparationSchemaScope;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.PlainPlanDecision;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.PlainPlanDecision.StartKind;
 import java.util.TreeSet;
 import java.util.function.IntPredicate;
 import javax.annotation.Nullable;
@@ -123,7 +125,8 @@ final class PrivatePrefixDiscovery {
       if (new PartialCutRules(traversal.getSteps()).hasIdentifiers(traversal.getSteps().size())) {
         return refused(Reason.RECORD_IDENTIFIERS);
       }
-      return build(session, full, traversal.getSteps().size(), Reason.FULL_SUPPORTED, inputs);
+      return build(session, traversal, full, traversal.getSteps().size(),
+          Reason.FULL_SUPPORTED, inputs);
     }
     if (completions == null) {
       return refused(Reason.PARTIAL_DISABLED);
@@ -192,7 +195,7 @@ final class PrivatePrefixDiscovery {
         // An unpredicted output refusal may cost one clone and walk, never one per cut.
         return refused(suffixRefusal != null ? suffixRefusal : outputRefusal);
       }
-      return build(session, candidate, cut, Reason.SELECTED, inputs);
+      return build(session, traversal, candidate, cut, Reason.SELECTED, inputs);
     }
     return refused(suffixRefusal != null ? suffixRefusal : reason);
   }
@@ -244,17 +247,18 @@ final class PrivatePrefixDiscovery {
       return refused(Reason.MULTI_PLAN);
     }
     var outputRefusal = SuffixAdmission.output(candidate.outputType(), candidate.shaping());
-    return outputRefusal == null ? build(session, candidate, cut, Reason.SELECTED, inputs, true)
+    return outputRefusal == null
+        ? build(session, traversal, candidate, cut, Reason.SELECTED, inputs, true)
         : refused(outputRefusal);
   }
 
-  private Outcome build(DatabaseSessionEmbedded session,
+  private Outcome build(DatabaseSessionEmbedded session, Traversal.Admin<?, ?> traversal,
       GremlinToMatchTranslator.TranslationResult candidate, int cut, Reason selected,
       GremlinStepWalker.WalkInputs inputs) {
-    return build(session, candidate, cut, selected, inputs, false);
+    return build(session, traversal, candidate, cut, selected, inputs, false);
   }
 
-  private Outcome build(DatabaseSessionEmbedded session,
+  private Outcome build(DatabaseSessionEmbedded session, Traversal.Admin<?, ?> traversal,
       GremlinToMatchTranslator.TranslationResult candidate, int cut, Reason selected,
       GremlinStepWalker.WalkInputs inputs, boolean overridePlain) {
     InternalExecutionPlan plan;
@@ -280,6 +284,29 @@ final class PrivatePrefixDiscovery {
         failure.addSuppressed(closeFailure);
       }
       throw failure;
+    }
+    // FetchFromIndexStep is an unknown step until the same native-start certificate full
+    // translation uses proves the equality. Without that proof the prefix stays selected
+    // and every later call copies and starts a plan for a lookup native already performs.
+    if (!decision.plain() && !overridePlain && Boolean.TRUE.equals(inputs.polymorphic())
+        && candidate.cacheEligible()) {
+      var indexed = PlainBoundaryClassifier.classify(plan, candidate, null, null, true);
+      if (indexed.plain() && indexed.facts().startKind() == StartKind.INDEX) {
+        try {
+          var evidence = NativeStartProof.prove(traversal, session);
+          if (evidence != null) {
+            var bindings = new BasicCommandContext(session);
+            bindings.setInputParameters(candidate.inputParameters());
+            var proved =
+                PlainBoundaryClassifier.classify(plan, candidate, evidence, bindings, false);
+            if (proved.plain()) {
+              decision = proved;
+            }
+          }
+        } catch (RuntimeException failure) {
+          GremlinTranslationMetrics.of(session).recordNativeProofError();
+        }
+      }
     }
     if (decision.plain() && !overridePlain) {
       plan.close();
