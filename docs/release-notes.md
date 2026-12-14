@@ -5,6 +5,14 @@ between your current version and your target version.
 
 ## Unreleased
 
+### Storage record cache
+
+YouTrackDB maintains an in-memory record cache for each storage.
+The cache is on by default and uses an approximate limit of 256 mebibytes per storage.
+Items expire about 10 minutes after their last store.
+Database sessions do not read from the cache.
+See how to [configure the cache](storage-record-cache.md).
+
 ### Concurrent edge additions merge by default
 
 A transaction can fail if it tries to write a record based on an older version than

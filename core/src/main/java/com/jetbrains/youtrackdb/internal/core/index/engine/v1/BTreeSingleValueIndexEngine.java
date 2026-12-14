@@ -158,12 +158,20 @@ public final class BTreeSingleValueIndexEngine
 
   @Override
   public void delete(final @Nonnull AtomicOperation atomicOperation) {
+    var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexDelete();
     try {
-      doClearTree(atomicOperation);
-      // Retain history for failed-DROP reconstruction under the same file base id.
-      // Low-water-mark eviction reclaims it after the last reader finishes.
-      sbTree.delete(atomicOperation);
-      var mgr = histogramManager;
+      try {
+        doClearTree(atomicOperation);
+        // Retain history for failed-DROP reconstruction under the same file base id.
+        // Low-water-mark eviction reclaims it after the last reader finishes.
+        sbTree.delete(atomicOperation);
+      } catch (IOException | RuntimeException | Error failure) {
+        if (withdraw != null) {
+          withdraw.run();
+        }
+        throw failure;
+      }
       if (mgr != null) {
         mgr.deleteStatsFile(atomicOperation);
       }
@@ -372,8 +380,16 @@ public final class BTreeSingleValueIndexEngine
 
   @Override
   public void close() {
-    sbTree.close();
     var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexClose();
+    try {
+      sbTree.close();
+    } catch (RuntimeException | Error failure) {
+      if (withdraw != null) {
+        withdraw.run();
+      }
+      throw failure;
+    }
     if (mgr != null) {
       mgr.closeStatsFile();
     }
@@ -698,7 +714,8 @@ public final class BTreeSingleValueIndexEngine
       return;
     }
 
-    // Use approximate count for bucket sizing, scan for exact count + keys.
+    // The input counts serve the early-exit check and the statistics snapshot.
+    // If the build scans the keys, it derives the exact non-null count and bucket sizes.
     long approxTotal = approximateIndexEntriesCount.get();
     long exactNullCount = countNulls(atomicOperation);
 

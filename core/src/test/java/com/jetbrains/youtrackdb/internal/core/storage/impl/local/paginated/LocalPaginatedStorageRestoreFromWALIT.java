@@ -326,7 +326,8 @@ public class LocalPaginatedStorageRestoreFromWALIT {
 
     for (var storageFile : storageFiles) {
       var copyToPath = copyToDir.getAbsolutePath() + File.separator + storageFile.getName();
-      if (storageFile.getName().equals("dirty.fl")) {
+      // Omit startup metadata to request WAL recovery. The live backup can disappear.
+      if (storageFile.getName().equals("dirty.fl") || storageFile.getName().equals("dirty.flb")) {
         continue;
       }
 

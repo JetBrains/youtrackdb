@@ -513,8 +513,16 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       long collectionPosition,
       AtomicOperation atomicOperation,
       int limit) throws IOException {
+    return ceilingPositions(collectionPosition, atomicOperation, limit, false);
+  }
+
+  long[] ceilingPositions(
+      long collectionPosition,
+      AtomicOperation atomicOperation,
+      int limit,
+      boolean optimistic) throws IOException {
     return ceilingPositionsImpl(collectionPosition, limit, atomicOperation,
-        LONG_ARRAY_RESULT_BUILDER);
+        LONG_ARRAY_RESULT_BUILDER, optimistic);
   }
 
   /**
@@ -525,13 +533,21 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       long collectionPosition,
       AtomicOperation atomicOperation,
       int limit) throws IOException {
+    return higherPositions(collectionPosition, atomicOperation, limit, false);
+  }
+
+  long[] higherPositions(
+      long collectionPosition,
+      AtomicOperation atomicOperation,
+      int limit,
+      boolean optimistic) throws IOException {
     if (collectionPosition == Long.MAX_VALUE) {
       return CommonConst.EMPTY_LONG_ARRAY;
     }
 
     return ceilingPositionsImpl(
         collectionPosition + 1, limit, atomicOperation,
-        LONG_ARRAY_RESULT_BUILDER);
+        LONG_ARRAY_RESULT_BUILDER, optimistic);
   }
 
   /**
@@ -542,13 +558,20 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
   CollectionPositionEntry[] higherPositionsEntries(
       long collectionPosition,
       AtomicOperation atomicOperation) throws IOException {
+    return higherPositionsEntries(collectionPosition, atomicOperation, false);
+  }
+
+  CollectionPositionEntry[] higherPositionsEntries(
+      long collectionPosition,
+      AtomicOperation atomicOperation,
+      boolean optimistic) throws IOException {
     if (collectionPosition == Long.MAX_VALUE) {
       return new CollectionPositionEntry[] {};
     }
 
     return ceilingPositionsImpl(
         collectionPosition + 1, -1, atomicOperation,
-        COL_POS_ENTRY_ARRAY_RESULT_BUILDER);
+        COL_POS_ENTRY_ARRAY_RESULT_BUILDER, optimistic);
   }
 
   /// General logic for finding ceiling positions for the given position.
@@ -556,7 +579,8 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       long collectionPosition,
       int limit,
       final AtomicOperation atomicOperation,
-      final PositionResultBuilder<T> resultBuilder) throws IOException {
+      final PositionResultBuilder<T> resultBuilder,
+      final boolean optimistic) throws IOException {
 
     if (collectionPosition < 0) {
       collectionPosition = 0;
@@ -568,7 +592,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
     var pageIndex = collectionPosition / CollectionPositionMapBucket.MAX_ENTRIES + 1;
     var index = (int) (collectionPosition % CollectionPositionMapBucket.MAX_ENTRIES);
 
-    final var lastPage = getLastPage(atomicOperation);
+    final var lastPage = scanLastPage(atomicOperation, optimistic);
 
     if (pageIndex > lastPage) {
       return resultBuilder.emptyResult();
@@ -576,10 +600,11 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
 
     T result = null;
     do {
-      try (final var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
+      try (final var cacheEntry = optimistic ? null
+          : loadPageForRead(atomicOperation, fileId, pageIndex)) {
 
-        final var bucket = new CollectionPositionMapBucket(cacheEntry);
-        final var resultSize = bucket.getSize() - index;
+        final var bucket = scanBucket(atomicOperation, pageIndex, cacheEntry, optimistic);
+        final var resultSize = scanBucketSize(bucket, atomicOperation, optimistic) - index;
 
         if (resultSize <= 0) {
           pageIndex++;
@@ -587,7 +612,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
         } else {
           var entriesCount = 0;
           final var startIndex =
-              (long) (cacheEntry.getPageIndex() - 1) * CollectionPositionMapBucket.MAX_ENTRIES
+              (pageIndex - 1) * CollectionPositionMapBucket.MAX_ENTRIES
                   + index;
 
           result = resultBuilder.newResultOfSize(resultSize);
@@ -607,6 +632,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
             result = resultBuilder.copyResult(result, entriesCount);
           }
         }
+        validateScanPage(atomicOperation, optimistic);
       }
     } while (result == null && pageIndex <= lastPage);
 
@@ -625,13 +651,21 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       long collectionPosition,
       AtomicOperation atomicOperation,
       int limit) throws IOException {
+    return lowerPositions(collectionPosition, atomicOperation, limit, false);
+  }
+
+  long[] lowerPositions(
+      long collectionPosition,
+      AtomicOperation atomicOperation,
+      int limit,
+      boolean optimistic) throws IOException {
     if (collectionPosition <= 0) {
       return CommonConst.EMPTY_LONG_ARRAY;
     }
 
     return floorPositionsImpl(
         collectionPosition - 1, limit, atomicOperation,
-        LONG_ARRAY_RESULT_BUILDER, false);
+        LONG_ARRAY_RESULT_BUILDER, false, optimistic);
   }
 
   /**
@@ -641,13 +675,20 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
   CollectionPositionEntry[] lowerPositionsEntriesReversed(
       long collectionPosition,
       AtomicOperation atomicOperation) throws IOException {
+    return lowerPositionsEntriesReversed(collectionPosition, atomicOperation, false);
+  }
+
+  CollectionPositionEntry[] lowerPositionsEntriesReversed(
+      long collectionPosition,
+      AtomicOperation atomicOperation,
+      boolean optimistic) throws IOException {
     if (collectionPosition <= 0) {
       return new CollectionPositionEntry[] {};
     }
 
     return floorPositionsImpl(
         collectionPosition - 1, -1, atomicOperation,
-        COL_POS_ENTRY_ARRAY_RESULT_BUILDER, true);
+        COL_POS_ENTRY_ARRAY_RESULT_BUILDER, true, optimistic);
   }
 
   /**
@@ -658,9 +699,17 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       long collectionPosition,
       AtomicOperation atomicOperation,
       int limit) throws IOException {
+    return floorPositions(collectionPosition, atomicOperation, limit, false);
+  }
+
+  long[] floorPositions(
+      long collectionPosition,
+      AtomicOperation atomicOperation,
+      int limit,
+      boolean optimistic) throws IOException {
     return floorPositionsImpl(
         collectionPosition, limit, atomicOperation,
-        LONG_ARRAY_RESULT_BUILDER, false);
+        LONG_ARRAY_RESULT_BUILDER, false, optimistic);
   }
 
   /// General logic for finding floor positions for the given position.
@@ -669,7 +718,8 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       int limit,
       final AtomicOperation atomicOperation,
       final PositionResultBuilder<T> resultBuilder,
-      final boolean reverseOrder) throws IOException {
+      final boolean reverseOrder,
+      final boolean optimistic) throws IOException {
     if (collectionPosition < 0) {
       return resultBuilder.emptyResult();
     }
@@ -680,7 +730,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
     var pageIndex = collectionPosition / CollectionPositionMapBucket.MAX_ENTRIES + 1;
     var index = (int) (collectionPosition % CollectionPositionMapBucket.MAX_ENTRIES);
 
-    final var lastPage = getLastPage(atomicOperation);
+    final var lastPage = scanLastPage(atomicOperation, optimistic);
 
     if (pageIndex > lastPage) {
       pageIndex = lastPage;
@@ -693,9 +743,10 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
 
     T result;
     do {
-      try (final var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
-        final var bucket = new CollectionPositionMapBucket(cacheEntry);
-        var bucketSize = bucket.getSize();
+      try (final var cacheEntry = optimistic ? null
+          : loadPageForRead(atomicOperation, fileId, pageIndex)) {
+        final var bucket = scanBucket(atomicOperation, pageIndex, cacheEntry, optimistic);
+        var bucketSize = scanBucketSize(bucket, atomicOperation, optimistic);
         if (index == Integer.MIN_VALUE) {
           index = bucketSize - 1;
         }
@@ -704,7 +755,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
         var entriesCount = 0;
 
         final var startPosition =
-            (long) (cacheEntry.getPageIndex() - 1) * CollectionPositionMapBucket.MAX_ENTRIES;
+            (pageIndex - 1) * CollectionPositionMapBucket.MAX_ENTRIES;
         var currentLimit = Math.min(resultSize, limit);
         result = resultBuilder.newResultOfSize(resultSize);
 
@@ -722,6 +773,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
         } else {
           result = resultBuilder.copyResult(result, entriesCount);
         }
+        validateScanPage(atomicOperation, optimistic);
       }
     } while (result == null && pageIndex >= 1);
 
@@ -740,24 +792,12 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
    * {@link RID#COLLECTION_POS_INVALID} if the map is empty.
    */
   long getFirstPosition(final AtomicOperation atomicOperation) throws IOException {
-    final var lastPage = getLastPage(atomicOperation);
+    return getFirstPosition(atomicOperation, false);
+  }
 
-    for (long pageIndex = 1; pageIndex <= lastPage; pageIndex++) {
-      try (final var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
-        final var bucket = new CollectionPositionMapBucket(cacheEntry);
-        final var bucketSize = bucket.getSize();
-
-        for (var index = 0; index < bucketSize; index++) {
-          if (bucket.exists(index)) {
-            return pageIndex * CollectionPositionMapBucket.MAX_ENTRIES
-                + index
-                - CollectionPositionMapBucket.MAX_ENTRIES;
-          }
-        }
-      }
-    }
-
-    return RID.COLLECTION_POS_INVALID;
+  long getFirstPosition(final AtomicOperation atomicOperation, boolean optimistic)
+      throws IOException {
+    return findEndpoint(atomicOperation, true, optimistic);
   }
 
   /**
@@ -790,25 +830,68 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
    * {@link RID#COLLECTION_POS_INVALID} if the map is empty.
    */
   public long getLastPosition(final AtomicOperation atomicOperation) throws IOException {
-    final var lastPage = getLastPage(atomicOperation);
+    return getLastPosition(atomicOperation, false);
+  }
 
-    for (var pageIndex = lastPage; pageIndex >= 1; pageIndex--) {
+  long getLastPosition(final AtomicOperation atomicOperation, boolean optimistic)
+      throws IOException {
+    return findEndpoint(atomicOperation, false, optimistic);
+  }
 
-      try (final var cacheEntry = loadPageForRead(atomicOperation, fileId, pageIndex)) {
-        final var bucket = new CollectionPositionMapBucket(cacheEntry);
-        final var bucketSize = bucket.getSize();
-
-        for (var index = bucketSize - 1; index >= 0; index--) {
-          if (bucket.exists(index)) {
-            return pageIndex * CollectionPositionMapBucket.MAX_ENTRIES
-                + index
-                - CollectionPositionMapBucket.MAX_ENTRIES;
-          }
+  private long findEndpoint(AtomicOperation operation, boolean forwards, boolean optimistic)
+      throws IOException {
+    final var lastPage = scanLastPage(operation, optimistic);
+    final int step = forwards ? 1 : -1;
+    for (long page = forwards ? 1 : lastPage; page >= 1 && page <= lastPage; page += step) {
+      try (final var entry = optimistic ? null : loadPageForRead(operation, fileId, page)) {
+        final var bucket = scanBucket(operation, page, entry, optimistic);
+        final var size = scanBucketSize(bucket, operation, optimistic);
+        int slot = forwards ? 0 : size - 1;
+        while (slot >= 0 && slot < size && !bucket.exists(slot)) {
+          slot += step;
+        }
+        validateScanPage(operation, optimistic);
+        if (slot >= 0 && slot < size) {
+          return (page - 1) * CollectionPositionMapBucket.MAX_ENTRIES + slot;
         }
       }
     }
-
     return RID.COLLECTION_POS_INVALID;
+  }
+
+  private long scanLastPage(AtomicOperation operation, boolean optimistic) throws IOException {
+    if (!optimistic) {
+      return getLastPage(operation);
+    }
+    if (!hasRoot(operation)) {
+      return 0;
+    }
+    final var lastPage = getLastPageOptimistic(operation);
+    validateScanPage(operation, true);
+    return lastPage;
+  }
+
+  private CollectionPositionMapBucket scanBucket(
+      AtomicOperation operation, long page, @Nullable CacheEntry pinned, boolean optimistic) {
+    return optimistic ? new CollectionPositionMapBucket(loadPageOptimistic(operation, fileId, page))
+        : new CollectionPositionMapBucket(pinned);
+  }
+
+  private static int scanBucketSize(CollectionPositionMapBucket bucket,
+      AtomicOperation operation, boolean optimistic) {
+    final var size = bucket.getSize();
+    validateScanPage(operation, optimistic);
+    if (optimistic && (size < 0 || size > CollectionPositionMapBucket.MAX_ENTRIES)) {
+      throw OptimisticReadFailedException.INSTANCE;
+    }
+    return size;
+  }
+
+  // Check only the current page. The outer wrapper validates every page at the end.
+  private static void validateScanPage(AtomicOperation operation, boolean optimistic) {
+    if (optimistic) {
+      operation.getOptimisticReadScope().validateLastOrThrow();
+    }
   }
 
   @Override

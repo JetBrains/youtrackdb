@@ -14,6 +14,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Consumer;
 import org.mockito.invocation.InvocationOnMock;
 
 /** Records requests before they can be served from a cache hit or an operation overlay. */
@@ -28,6 +29,8 @@ final class CollectionAccessProbe {
   final List<Long> extents = Collections.synchronizedList(new ArrayList<>());
   /** Every extent query on an observed operation, including answers from local state. */
   final List<Long> operationExtents = Collections.synchronizedList(new ArrayList<>());
+  Consumer<PageRequest> beforeOptimisticLookup = ignored -> {
+  };
   private final WriteCache writeCache;
   private PageRequest invalidOnValidation;
   private boolean bucketReadPending;
@@ -40,6 +43,7 @@ final class CollectionAccessProbe {
     var observed = mock(ReadCache.class, delegatesTo(reads));
     doAnswer(call -> {
       var request = record("optimistic", call);
+      beforeOptimisticLookup.accept(request);
       var entry = reads.getCacheEntryOptimistic(request.file(), request.page());
       if (entry != null && request.equals(invalidOnValidation)) {
         // Keep the frame readable. Model eviction after the bucket copies out its payload.

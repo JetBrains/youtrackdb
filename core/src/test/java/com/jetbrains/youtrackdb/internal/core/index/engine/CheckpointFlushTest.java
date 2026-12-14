@@ -524,7 +524,7 @@ public class CheckpointFlushTest {
   /**
    * Verifies that flushIfDirty() succeeds even when a rebalance is in
    * progress. The checkpoint path does not interact with the
-   * rebalanceInProgress flag — it writes the current CHM snapshot
+   * rebalance guard. It writes the current CHM snapshot
    * independently. Both paths write complete snapshots (not partial
    * updates), so concurrent writes are safe (last writer wins, both
    * are WAL-protected).
@@ -547,13 +547,12 @@ public class CheckpointFlushTest {
         fixture.manager.getDirtyMutations() > 0);
 
     // Simulate rebalance in progress via reflection
-    var rebalanceField =
-        IndexHistogramManager.class.getDeclaredField("rebalanceInProgress");
+    var rebalanceField = IndexHistogramManager.class.getDeclaredField("rebalanceOwner");
     rebalanceField.setAccessible(true);
-    var rebalanceFlag =
-        (java.util.concurrent.atomic.AtomicBoolean) rebalanceField.get(
-            fixture.manager);
-    rebalanceFlag.set(true);
+    @SuppressWarnings("unchecked")
+    var owner =
+        (java.util.concurrent.atomic.AtomicReference<Object>) rebalanceField.get(fixture.manager);
+    owner.set(new Object());
 
     try {
       // Checkpoint flush should still succeed — it's independent of
@@ -564,7 +563,7 @@ public class CheckpointFlushTest {
       assertEquals("Dirty mutations should be zeroed after checkpoint flush",
           0, fixture.manager.getDirtyMutations());
     } finally {
-      rebalanceFlag.set(false);
+      owner.set(null);
     }
   }
 

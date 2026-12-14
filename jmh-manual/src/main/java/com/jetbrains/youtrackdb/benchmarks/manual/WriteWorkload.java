@@ -5,8 +5,13 @@ import com.jetbrains.youtrackdb.api.YouTrackDB;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.api.gremlin.YTDBGraphTraversalSource;
+import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
+import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -16,6 +21,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.LockSupport;
 import org.openjdk.jmh.annotations.AuxCounters;
@@ -68,19 +74,24 @@ public class WriteWorkload {
   public String extra;
   @Param("true")
   public boolean fileEvents;
+  @Param("1")
+  public int recordsPerCommit;
+  @Param("UNCHECKED")
+  public CacheState cacheState;
 
   private Path directory;
   private YouTrackDB instance;
   private IterationMetrics metrics;
   private final List<String> created = new ArrayList<>();
   private final List<Worker> workers = new ArrayList<>();
-  private Object[] records;
+  private Object[][] records;
   private byte[][] busyPayloads;
   private byte[][] quietPayloads;
   private long fsyncMillis;
 
   @Setup(Level.Trial)
-  public void open(BenchmarkParams params) throws IOException {
+  public void open(BenchmarkParams params) throws Exception {
+    require(recordsPerCommit > 0, "recordsPerCommit must be positive");
     require(databases > 0, "databases must be positive");
     require(busyDatabases >= 0 && busyDatabases <= databases,
         "busyDatabases must be in 0..databases");
@@ -116,7 +127,7 @@ public class WriteWorkload {
       validateIteration(params.getMeasurement());
       busyPayloads = payloads(recordBytes, 42);
       quietPayloads = payloads(64, 43);
-      records = new Object[writers];
+      records = new Object[writers][recordsPerCommit];
       int before = ManagementFactory.getThreadMXBean().getThreadCount();
       instance = YourTracks.instance(directory);
       for (int db = 0; db < databases; db++) {
@@ -126,6 +137,9 @@ public class WriteWorkload {
       }
       metrics = new IterationMetrics(directory, created, fileEvents);
       seed(writers);
+      if (cacheState != CacheState.UNCHECKED) {
+        verifyCache(true);
+      }
       int observed = Math.max(0, ManagementFactory.getThreadMXBean().getThreadCount() - before);
       System.out.println("JVM " + System.getProperty("java.runtime.version")
           + " args=" + ManagementFactory.getRuntimeMXBean().getInputArguments()
@@ -142,12 +156,8 @@ public class WriteWorkload {
         System.out.println("CONFIG " + setting.getKey() + "="
             + (setting.isHidden() ? "<hidden>" : String.valueOf((Object) setting.getValue())));
       }
-    } catch (IOException | RuntimeException | Error failure) {
-      try {
-        close();
-      } catch (Exception cleanup) {
-        failure.addSuppressed(cleanup);
-      }
+    } catch (Exception | Error failure) {
+      cleanupAfterFailure(failure);
       throw failure;
     }
   }
@@ -163,8 +173,12 @@ public class WriteWorkload {
         for (int writer = 0; writer < writers; writer++) {
           if (databaseFor(writer) == db) {
             final int index = writer;
-            graphs.get(db).executeInTx(tx -> records[index] = tx.addV("Bench")
-                .property("payload", writerPayload(index)[0]).next().id());
+            graphs.get(db).executeInTx(tx -> {
+              for (int record = 0; record < recordsPerCommit; record++) {
+                records[index][record] = tx.addV("Bench")
+                    .property("payload", writerPayload(index)[0]).next().id();
+              }
+            });
           }
         }
       }
@@ -172,6 +186,111 @@ public class WriteWorkload {
       for (var graph : graphs) {
         graph.close();
       }
+    }
+  }
+
+  // Resolve only the cache methods dynamically. The baseline has the same reader transaction API.
+  private void verifyCache(boolean setup)
+      throws ReflectiveOperationException, InterruptedException {
+    Method getter;
+    try {
+      getter = AbstractStorage.class.getMethod("getRecordCache");
+    } catch (NoSuchMethodException absent) {
+      cacheState.verifyStorage(false, false);
+      System.out.println("CACHE setup verified " + cacheState);
+      return;
+    }
+    if (setup && cacheState == CacheState.FULL) {
+      verifyFullCache(fill -> visitCaches(getter, fill), WriteWorkload::awaitCacheMaintenance);
+    } else {
+      visitCaches(getter, false);
+    }
+    System.out.println("CACHE " + (setup ? "setup" : "teardown") + " verified " + cacheState);
+  }
+
+  static void verifyFullCache(CachePass visit, MaintenanceWait awaitMaintenance)
+      throws ReflectiveOperationException, InterruptedException {
+    visit.run(true);
+    awaitMaintenance.run();
+    visit.run(false);
+  }
+
+  @FunctionalInterface
+  interface CachePass {
+
+    void run(boolean fill) throws ReflectiveOperationException;
+  }
+
+  @FunctionalInterface
+  interface MaintenanceWait {
+
+    void run() throws InterruptedException;
+  }
+
+  private static void awaitCacheMaintenance() throws InterruptedException {
+    var pool = ForkJoinPool.commonPool();
+    // StorageRecordCache submits Caffeine maintenance to the common pool. Poll for idleness
+    // instead of running tasks on the setup thread, where a task could exceed the deadline.
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (!pool.isQuiescent()) {
+      require(System.nanoTime() - deadline < 0,
+          "FULL: record cache maintenance did not finish within 10 seconds");
+      Thread.sleep(1);
+    }
+  }
+
+  private void visitCaches(Method getter, boolean fill) throws ReflectiveOperationException {
+    for (int db = 0; db < created.size(); db++) {
+      try (var session = ((YouTrackDBImpl) instance).open(
+          created.get(db), BENCH_USER, BENCH_PASSWORD)) {
+        var storage = session.getStorage();
+        cacheState.verifyStorage(true, getter.invoke(storage) != null);
+        if (cacheState.checksEntries()) {
+          visitEntries(storage, db, fill);
+        }
+      }
+    }
+  }
+
+  private void visitEntries(AbstractStorage storage, int db, boolean fill)
+      throws ReflectiveOperationException {
+    var access = AbstractStorage.class.getMethod(fill ? "readRecordAndCache" : "lookupRecordCache",
+        RecordIdInternal.class, AtomicOperation.class);
+    var operation = storage.startStorageTx();
+    try {
+      for (int writer = 0; writer < records.length; writer++) {
+        if (databaseFor(writer) == db) {
+          for (var record : records[writer]) {
+            var result = access.invoke(storage, record, operation);
+            if (!fill) {
+              cacheState.verifyEntry(record, result != null);
+            }
+          }
+        }
+      }
+    } finally {
+      operation.deactivate();
+      storage.resetTsMin();
+    }
+  }
+
+  public enum CacheState {
+    UNCHECKED, BASELINE, OFF, EMPTY, FULL;
+
+    boolean checksEntries() {
+      return this == EMPTY || this == FULL;
+    }
+
+    void verifyStorage(boolean available, boolean enabled) {
+      require(available == (this != BASELINE), this + " needs "
+          + (this == BASELINE ? "no record cache API" : "the record cache API"));
+      require(enabled == checksEntries(), this + " needs the record cache "
+          + (checksEntries() ? "enabled" : "disabled"));
+    }
+
+    void verifyEntry(Object record, boolean present) {
+      require(present == (this == FULL), this + ": unexpected cache state for " + record
+          + ", entry present=" + present);
     }
   }
 
@@ -311,7 +430,11 @@ public class WriteWorkload {
     // The nominal end excludes overrun calls. Completion can cross that end.
     boolean measured = worker.windowStart != 0 && start < worker.windowEnd
         && !control.stopMeasurement;
-    worker.graph.executeInTx(g -> g.V(worker.record).property("payload", payload).iterate());
+    if (worker.batch == null) {
+      worker.graph.executeInTx(g -> g.V(worker.record).property("payload", payload).iterate());
+    } else {
+      worker.graph.executeInTx(g -> g.V(worker.batch).property("payload", payload).iterate());
+    }
     long end = System.nanoTime();
     if (worker.quiet) {
       worker.next = intended + TimeUnit.MICROSECONDS.toNanos(quietPaceMicros);
@@ -374,7 +497,27 @@ public class WriteWorkload {
   }
 
   @TearDown(Level.Trial)
-  public void close() throws IOException {
+  public void close() throws Exception {
+    try {
+      if (cacheState.checksEntries()) {
+        verifyCache(false);
+      }
+    } catch (Exception | Error failure) {
+      cleanupAfterFailure(failure);
+      throw failure;
+    }
+    cleanup();
+  }
+
+  private void cleanupAfterFailure(Throwable failure) {
+    try {
+      cleanup();
+    } catch (Exception | Error cleanupFailure) {
+      failure.addSuppressed(cleanupFailure);
+    }
+  }
+
+  private void cleanup() throws IOException {
     try {
       if (metrics != null) {
         metrics.close();
@@ -416,6 +559,7 @@ public class WriteWorkload {
     public long quietCommits;
     private YTDBGraphTraversalSource graph;
     private Object record;
+    private Object[] batch;
     private byte[][] payloads;
     private boolean quiet;
     private int sequence;
@@ -435,7 +579,10 @@ public class WriteWorkload {
       int index = thread.getThreadIndex();
       if (state.busyThreads + state.quietThreads > 0) {
         quiet = index >= state.busyThreads;
-        record = state.records[index];
+        record = state.records[index][0];
+        if (state.recordsPerCommit > 1) {
+          batch = state.records[index];
+        }
         payloads = state.writerPayload(index);
         graph = state.instance.openTraversal("bench" + state.databaseFor(index),
             BENCH_USER, BENCH_PASSWORD);

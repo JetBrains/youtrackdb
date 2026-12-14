@@ -22,6 +22,7 @@ package com.jetbrains.youtrackdb.internal.core.index.engine;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.comparator.DefaultComparator;
+import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedException;
 import com.jetbrains.youtrackdb.internal.common.hash.MurmurHash3;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.BinarySerializer;
@@ -29,9 +30,11 @@ import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSeria
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.ShortSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.UTF8Serializer;
+import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
+import com.jetbrains.youtrackdb.internal.core.storage.Storage;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
@@ -41,14 +44,18 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.function.LongSupplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 import javax.annotation.Nonnull;
@@ -138,14 +145,37 @@ public class IndexHistogramManager extends StorageComponent {
   /** Counts unsaved changes. Clear replaces the counter to discard claims from earlier saves. */
   private volatile AtomicLong dirtyMutations = new AtomicLong();
 
-  /** Prevents concurrent rebalances for the same index. */
-  private final AtomicBoolean rebalanceInProgress = new AtomicBoolean(false);
+  // Null is idle. Each queued task and running scan has its own identity.
+  private static final Object REBALANCE_BLOCKED = new Object();
+
+  private static final class QueuedRebalance {
+
+    // Allocate both identities before installing the queue reservation.
+    private final Object runningOwner = new Object();
+  }
+
+  private final AtomicReference<Object> rebalanceOwner = new AtomicReference<>();
+  private final Object rebalanceMonitor = new Object();
+
+  // Waiters retain this notice if a failed teardown replaces it on resume.
+  private TeardownNotice teardownNotice = new TeardownNotice();
+
+  private static final class TeardownNotice {
+
+    @Nullable private String reason;
+    private int treeAttempts;
+    private boolean finalNotice;
+  }
+
+  @Nullable private Runnable beforeAnalyzeWaitForTest;
 
   /** Permanently blocks publication and background work after this manager loses its engine slot. */
   private volatile boolean detached;
 
   /** Runs immediately before a publication remap. Tests use it to stage slot reuse. */
   @Nullable private volatile Runnable prePublicationTestHook;
+  @Nullable private volatile BiConsumer<Boolean, RebuildScan> rebuildScanListener;
+  private volatile LongSupplier rebuildScanClock = System::nanoTime;
 
   /**
    * Monotonic timestamp ({@link System#nanoTime()}) of last rebalance failure.
@@ -279,6 +309,18 @@ public class IndexHistogramManager extends StorageComponent {
     prePublicationTestHook = hook;
   }
 
+  /** Test listener for completed scans. The first argument is true for ANALYZE INDEX. */
+  void setRebuildScanListener(@Nullable BiConsumer<Boolean, RebuildScan> listener) {
+    rebuildScanListener = listener;
+  }
+
+  void setRebuildScanClock(LongSupplier clock) {
+    rebuildScanClock = clock;
+  }
+
+  record RebuildScan(long beforeCount, long scannedCount, long scanNanos) {
+  }
+
   boolean isDetached() {
     return detached;
   }
@@ -314,11 +356,14 @@ public class IndexHistogramManager extends StorageComponent {
 
   /** Permanently blocks this manager from publishing into its former engine slot. */
   public void detach() {
-    if (detached) {
-      return;
+    synchronized (rebalanceMonitor) {
+      if (detached) {
+        return;
+      }
+      announceTeardown("the index was detached");
+      detached = true;
+      cache.remove(engineId);
     }
-    detached = true;
-    cache.remove(engineId);
   }
 
   /**
@@ -393,25 +438,24 @@ public class IndexHistogramManager extends StorageComponent {
    * {@link #closeStatsFileAfterStorageCheckpoint()} only after success.
    *
    * <p>Waits for any in-progress background rebalance to finish before
-   * cleanup, then permanently blocks future rebalances by leaving
-   * {@code rebalanceInProgress = true}. This prevents a background task
-   * from installing a phantom CHM entry or writing to a closed file.
+   * cleanup. New analysis fails once close begins.
    */
   public void closeStatsFile() {
-    // Acquire exclusive rebalance guard — wait for any in-progress
-    // background rebalance to finish, then block future ones.
-    waitForAndBlockRebalance();
+    waitForAndBlockRebalance("the index is closing or being rebuilt");
     closeBlockedStatsFile();
   }
 
-  /** Blocks background rebalances without discarding statistics before a fallible checkpoint. */
+  /** Blocks rebalances without discarding statistics before a fallible checkpoint. */
   public void blockRebalancesForStorageShutdown() {
-    waitForAndBlockRebalance();
+    waitForAndBlockRebalance("the storage is shutting down");
   }
 
   /** Restores normal histogram use when the shutdown checkpoint fails. */
   public void resumeRebalancesAfterFailedStorageShutdown() {
-    rebalanceInProgress.set(false);
+    synchronized (rebalanceMonitor) {
+      teardownNotice = new TeardownNotice();
+      rebalanceOwner.set(null);
+    }
   }
 
   /** Closes a statistics file whose rebalance guard was acquired before the checkpoint. */
@@ -432,6 +476,34 @@ public class IndexHistogramManager extends StorageComponent {
     detach();
   }
 
+  /** Announces index delete or rebuild. The returned action withdraws a failed tree attempt. */
+  public Runnable announceIndexDelete() {
+    return announceIndexTeardown("the index is being dropped or rebuilt");
+  }
+
+  /** Announces index close. The returned action withdraws a failed tree attempt. */
+  public Runnable announceIndexClose() {
+    return announceIndexTeardown("the index is closing");
+  }
+
+  private Runnable announceIndexTeardown(String reason) {
+    synchronized (rebalanceMonitor) {
+      var notice = teardownNotice;
+      var nextNotice = new TeardownNotice();
+      Runnable withdraw = () -> {
+        synchronized (rebalanceMonitor) {
+          // New commands can run again. Current waiters keep the failed attempt's reason.
+          if (--notice.treeAttempts == 0 && !notice.finalNotice && teardownNotice == notice) {
+            teardownNotice = nextNotice;
+          }
+        }
+      };
+      notice.treeAttempts++;
+      signalTeardown(reason);
+      return withdraw;
+    }
+  }
+
   /**
    * Deletes the .ixs file. Called by the engine during index deletion.
    *
@@ -439,7 +511,7 @@ public class IndexHistogramManager extends StorageComponent {
    * deletion, then permanently blocks future rebalances.
    */
   public void deleteStatsFile(AtomicOperation op) throws IOException {
-    waitForAndBlockRebalance();
+    waitForAndBlockRebalance("the index is being dropped or rebuilt");
     if (identity != null) {
       storage.getAtomicOperationsManager().acquireExclusiveLockTillOperationComplete(op, this);
     }
@@ -460,17 +532,19 @@ public class IndexHistogramManager extends StorageComponent {
    * waiting for a potentially long-running rebalance scan. Logs a warning
    * if the wait exceeds 30 seconds.
    */
-  private void waitForAndBlockRebalance() {
+  private void waitForAndBlockRebalance(String reason) {
+    synchronized (rebalanceMonitor) {
+      announceTeardown(reason);
+    }
     long waitStartNanos = System.nanoTime();
     boolean warned = false;
-    while (!rebalanceInProgress.compareAndSet(false, true)) {
+    while (!rebalanceOwner.compareAndSet(null, REBALANCE_BLOCKED)) {
       if (Thread.interrupted()) {
         Thread.currentThread().interrupt();
         logger.warn("Interrupted while waiting for rebalance to"
             + " complete during close/delete of {}", getName());
-        // Force-acquire the flag to prevent future schedules even
-        // though we were interrupted — the close/delete must proceed.
-        rebalanceInProgress.set(true);
+        // Close or delete must proceed even if the scan still owns the slot.
+        rebalanceOwner.set(REBALANCE_BLOCKED);
         return;
       }
       LockSupport.parkNanos(1_000_000L); // 1 ms
@@ -481,7 +555,26 @@ public class IndexHistogramManager extends StorageComponent {
         warned = true;
       }
     }
-    // Leave rebalanceInProgress == true to block future schedules.
+  }
+
+  private void announceTeardown(String reason) {
+    teardownNotice.finalNotice = true;
+    signalTeardown(reason);
+  }
+
+  private void signalTeardown(String reason) {
+    if (teardownNotice.reason == null) {
+      teardownNotice.reason = reason;
+    }
+    rebalanceMonitor.notifyAll();
+  }
+
+  private void releaseRebalance(Object owner) {
+    synchronized (rebalanceMonitor) {
+      if (rebalanceOwner.compareAndSet(owner, null)) {
+        rebalanceMonitor.notifyAll();
+      }
+    }
   }
 
   // ---- Incremental updates ----
@@ -808,7 +901,8 @@ public class IndexHistogramManager extends StorageComponent {
    * <p>Implements the equi-depth construction algorithm with:
    * <ul>
    *   <li>MCV tracking (one extra comparison per key transition)</li>
-   *   <li>Adaptive bucket count (sqrt cap + NDV cap)</li>
+   *   <li>Bucket target based on the square root of the scanned entry count.
+   *       The configured maximum and the serialization limit cap the target.</li>
    *   <li>Boundary truncation for variable-length keys (Strategy 1)</li>
    *   <li>Dynamic bucket count reduction if boundaries still exceed page
    *       space after truncation (Strategy 2)</li>
@@ -818,8 +912,9 @@ public class IndexHistogramManager extends StorageComponent {
    * @param op           atomic operation for page I/O
    * @param sortedKeys   non-null keys only (sorted by DefaultComparator).
    *                     The caller is responsible for closing this stream.
-   * @param totalCount   total entries including nulls (may be approximate —
-   *                     used only for bucket sizing and early-exit threshold)
+   * @param totalCount   total entries including nulls (may be approximate).
+   *                     The build uses this count for the early-exit check and the
+   *                     statistics snapshot.
    * @param nullCount    number of null entries (may be approximate)
    * @param keyFieldCnt  number of key fields (1 for simple, >1 for composite)
    * @return for the normal path: exact count of non-null keys consumed from the
@@ -862,12 +957,7 @@ public class IndexHistogramManager extends StorageComponent {
       effectiveKeys = sortedKeys;
     }
 
-    // Determine target bucket count (adaptive)
-    int targetBuckets =
-        GlobalConfiguration.QUERY_STATS_HISTOGRAM_BUCKETS.getValueAsInteger();
-    targetBuckets =
-        Math.min(targetBuckets, (int) Math.floor(Math.sqrt(nonNullCount)));
-    targetBuckets = Math.max(targetBuckets, MINIMUM_BUCKET_COUNT);
+    int configuredBuckets = GlobalConfiguration.QUERY_STATS_HISTOGRAM_BUCKETS.getValueAsInteger();
 
     // For multi-value indexes, create the HLL sketch before the scan so
     // scanAndBuild can populate it during the single pass over all keys.
@@ -881,8 +971,9 @@ public class IndexHistogramManager extends StorageComponent {
     }
 
     // Build histogram via single-pass scan (also populates HLL if non-null)
-    var result = scanAndBuild(
-        effectiveKeys, nonNullCount, targetBuckets, hll, hasher);
+    var scan = scanKeys(effectiveKeys, new RankGrid(candidateCapacity(configuredBuckets)),
+        hll, hasher);
+    var result = scan.build(targetBucketCount(configuredBuckets, scan.entryCount(), 0));
     if (result == null) {
       // Empty key stream (all entries are null) — stay in uniform mode.
       // distinctCount = 0 because there are no non-null keys.
@@ -892,11 +983,7 @@ public class IndexHistogramManager extends StorageComponent {
       return new PreparedHistogram(snapshot, 0);
     }
 
-    // Compute actual non-null count from scan (consistent with frequencies)
-    long scannedNonNull = 0;
-    for (int i = 0; i < result.actualBucketCount; i++) {
-      scannedNonNull += result.frequencies[i];
-    }
+    long scannedNonNull = scan.entryCount();
 
     // Apply boundary truncation and page budget check
     var fitResult = fitToPage(result, scannedNonNull);
@@ -981,28 +1068,36 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   /**
-   * Runs a synchronous histogram rebuild. Called by ANALYZE INDEX command.
-   * Bypasses the storage-level semaphore and HISTOGRAM_MIN_SIZE threshold.
+   * Runs its own synchronous scan after any running rebalance. Replaces queued work.
+   * Bypasses the storage-level semaphore and minimum size threshold.
    *
-   * @return the refreshed snapshot, or null if the index is empty
+   * @return this scan's publication, or the current snapshot if no histogram can be built
+   * @throws StorageException if the index or storage is closing or closed
+   * @throws ThreadInterruptedException if interrupted while waiting for a running scan
    */
   @Nullable public HistogramSnapshot analyzeIndex() {
-    if (detached || keyStreamSupplier == null) {
-      return null;
+    var owner = new Object();
+    final TeardownNotice notice;
+    synchronized (rebalanceMonitor) {
+      notice = teardownNotice;
+      checkAnalyzeTeardown(notice);
+      if (keyStreamSupplier == null) {
+        return null;
+      }
+      claimAnalyze(owner, notice);
     }
-
-    // If a background rebalance is already running, wait for it
-    if (!rebalanceInProgress.compareAndSet(false, true)) {
-      return waitForRebalanceAndReturn();
-    }
-
     try {
-      // Run the rebalance logic synchronously, bypassing min-size threshold
-      doRebalance(true);
+      var published = doRebalance(notice);
+      if (published != null) {
+        return published;
+      }
+      synchronized (rebalanceMonitor) {
+        checkAnalyzeTeardown(notice);
+        return cache.get(engineId);
+      }
     } finally {
-      rebalanceInProgress.set(false);
+      releaseRebalance(owner);
     }
-    return cache.get(engineId);
   }
 
   // ---- Reset ----
@@ -1134,151 +1229,205 @@ public class IndexHistogramManager extends StorageComponent {
     }
   }
 
-  /**
-   * Single-pass equi-depth histogram construction from a sorted key stream.
-   * Overload without HLL population — for tests and single-value indexes.
-   *
-   * @param effectiveKeys sorted non-null effective keys (leading field for
-   *                      composite)
-   * @param nonNullCount  expected count of non-null entries
-   * @param targetBuckets target number of buckets
-   * @return the build result, or null if the key stream is empty
-   */
-  @Nullable static BuildResult scanAndBuild(
-      Stream<Object> effectiveKeys, long nonNullCount, int targetBuckets) {
-    return scanAndBuild(effectiveKeys, nonNullCount, targetBuckets, null, null);
+  // The bucket setting is a target. The grid may supply fewer cuts after a long equal-key
+  // run or when the target exceeds the number of retained candidates.
+  static int targetBucketCount(int configuredBuckets, long entryCount, long prevDistinct) {
+    int target = Math.min(configuredBuckets, (int) Math.sqrt(entryCount));
+    target = Math.min(target, EquiDepthHistogram.MAX_DESERIALIZE_BUCKET_COUNT);
+    if (prevDistinct > 0 && prevDistinct < target) {
+      target = (int) prevDistinct;
+    }
+    return Math.max(target, MINIMUM_BUCKET_COUNT);
   }
 
-  /**
-   * Functional interface for hashing a key into a long value for HLL.
-   * Injected to keep {@code scanAndBuild} static and testable without
-   * requiring a real serializer.
-   */
+  static int candidateCapacity(int configuredBuckets) {
+    return (int) Math.min(32L * Math.max(MINIMUM_BUCKET_COUNT, configuredBuckets), 16_384);
+  }
+
+  /** Builds with an explicit target for tests of the cut rule. */
+  @Nullable static BuildResult scanAndBuild(Stream<Object> keys, int targetBuckets) {
+    return scanAndBuild(keys, targetBuckets, null, null);
+  }
+
+  @Nullable static BuildResult scanAndBuild(Stream<Object> keys, int targetBuckets,
+      @Nullable HyperLogLogSketch hll, @Nullable KeyHasher hasher) {
+    return scanKeys(keys, new RankGrid(candidateCapacity(targetBuckets)), hll, hasher)
+        .build(targetBuckets);
+  }
+
   @FunctionalInterface
   interface KeyHasher {
     long hash(Object key);
   }
 
   /**
-   * Single-pass equi-depth histogram construction from a sorted key stream.
-   * When {@code hll} and {@code hasher} are non-null, each key is hashed
-   * and added to the HLL during the scan so that the sketch reflects the
-   * full index NDV after construction.
-   *
-   * @param effectiveKeys sorted non-null effective keys (leading field for
-   *                      composite)
-   * @param nonNullCount  expected count of non-null entries
-   * @param targetBuckets target number of buckets
-   * @param hll           optional HLL sketch to populate during the scan
-   * @param hasher        hash function for HLL; required when hll is non-null
-   * @return the build result, or null if the key stream is empty
+   * Retains the first key change at or after each rank-grid mark. One change may cover several
+   * marks. Rank zero holds the minimum key. The grid only coarsens when another candidate would
+   * overflow the capacity.
    */
-  @Nullable @SuppressWarnings("unchecked")
-  static BuildResult scanAndBuild(
-      Stream<Object> effectiveKeys, long nonNullCount, int targetBuckets,
+  static final class RankGrid {
+    private final int capacity;
+    private Comparable<?>[] keys = new Comparable<?>[0];
+    private long[] ranks = new long[0];
+    private long[] previousRanks = new long[0];
+    private long[] distinctCounts = new long[0];
+    private int size;
+    private long step = 1;
+
+    RankGrid(int capacity) {
+      this.capacity = capacity;
+    }
+
+    int allocatedSize() {
+      return keys.length;
+    }
+
+    long step() {
+      return step;
+    }
+
+    void offer(Comparable<?> key, long rank, long previousRank, long distinctCount) {
+      while (rank == 0 || crossesMark(rank, previousRank)) {
+        if (size == capacity) {
+          coarsen();
+          continue;
+        }
+        if (size == keys.length) {
+          int length = Math.min(capacity, Math.max(1, size * 2));
+          keys = Arrays.copyOf(keys, length);
+          ranks = Arrays.copyOf(ranks, length);
+          previousRanks = Arrays.copyOf(previousRanks, length);
+          distinctCounts = Arrays.copyOf(distinctCounts, length);
+        }
+        keys[size] = key;
+        ranks[size] = rank;
+        previousRanks[size] = previousRank;
+        distinctCounts[size] = distinctCount;
+        size++;
+        return;
+      }
+    }
+
+    private boolean crossesMark(long rank, long previousRank) {
+      // The power-of-two step lets us compare grid cells without dividing.
+      return (rank & -step) != (previousRank & -step);
+    }
+
+    private void coarsen() {
+      step *= 2;
+      int kept = 1;
+      // A coarser mark is also a finer mark. Retain a change exactly when the preceding
+      // run crosses a coarser mark, even if the change itself is not on that mark.
+      for (int i = 1; i < size; i++) {
+        if (crossesMark(ranks[i], previousRanks[i])) {
+          keys[kept] = keys[i];
+          ranks[kept] = ranks[i];
+          previousRanks[kept] = previousRanks[i];
+          distinctCounts[kept++] = distinctCounts[i];
+        }
+      }
+      Arrays.fill(keys, kept, size, null);
+      size = kept;
+    }
+  }
+
+  static KeyScan scanKeys(Stream<Object> effectiveKeys, RankGrid grid,
       @Nullable HyperLogLogSketch hll, @Nullable KeyHasher hasher) {
-    var boundaries = new Comparable<?>[targetBuckets + 1];
-    var frequencies = new long[targetBuckets];
-    var distinctCounts = new long[targetBuckets];
-
     var comparator = DefaultComparator.INSTANCE;
-
     long totalSeen = 0;
-    int currentBucket = 0;
-    long currentCount = 0;
-    long currentNDV = 0;
-    long totalDistinct = 0;
+    long distinctCount = 0;
     Comparable<?> prevKey = null;
-    boolean first = true;
-
-    // MCV tracking
     long currentRunLength = 0;
-    Comparable<?> mcvValue = null;
+    Comparable<?> mcv = null;
     long mcvFrequency = 0;
-
     var iterator = effectiveKeys.iterator();
+
     while (iterator.hasNext()) {
       var rawKey = iterator.next();
       var key = (Comparable<?>) rawKey;
-
-      // Populate HLL during the scan so it reflects the full index NDV.
       if (hll != null) {
         hll.add(hasher.hash(rawKey));
       }
 
-      if (first) {
-        boundaries[0] = key;
-        first = false;
-        prevKey = key;
-        totalSeen++;
-        currentCount++;
-        currentRunLength++;
-        currentNDV++;
-        totalDistinct++;
-        continue;
-      }
-
-      totalSeen++;
-
-      if (comparator.compare(key, prevKey) != 0) {
-        // Key transition: check MCV, maybe start new bucket
+      if (totalSeen == 0 || comparator.compare(key, prevKey) != 0) {
         if (currentRunLength > mcvFrequency) {
-          mcvValue = prevKey;
+          mcv = prevKey;
           mcvFrequency = currentRunLength;
         }
+        grid.offer(key, totalSeen, totalSeen - currentRunLength, distinctCount);
         currentRunLength = 0;
-
-        // Check if we should start a new bucket (cumulative threshold)
-        if (totalSeen * targetBuckets
-            >= (long) (currentBucket + 1) * nonNullCount
-            && currentBucket < targetBuckets - 1) {
-          boundaries[currentBucket + 1] = key; // lower bound of next bucket
-          frequencies[currentBucket] = currentCount;
-          distinctCounts[currentBucket] = currentNDV;
-          currentBucket++;
-          currentCount = 0;
-          currentNDV = 0;
-        }
-        currentNDV++;
-        totalDistinct++;
+        distinctCount++;
         prevKey = key;
       }
-      currentCount++;
+      totalSeen++;
       currentRunLength++;
     }
 
-    // Guard: empty key stream
-    if (first) {
-      return null;
-    }
-
-    // Final MCV check for the last run
     if (currentRunLength > mcvFrequency) {
-      mcvValue = prevKey;
+      mcv = prevKey;
       mcvFrequency = currentRunLength;
     }
+    return new KeyScan(grid, totalSeen, distinctCount, prevKey, mcv, mcvFrequency);
+  }
 
-    // Close last bucket
-    frequencies[currentBucket] = currentCount;
-    distinctCounts[currentBucket] = currentNDV;
-    boundaries[currentBucket + 1] = prevKey; // upper bound = max key
-    int actualBucketCount = currentBucket + 1;
+  record KeyScan(RankGrid grid, long entryCount, long distinctCount, Comparable<?> maxKey,
+      Comparable<?> mcv, long mcvFrequency) {
 
-    // Trim arrays to actual size if fewer buckets were used
-    if (actualBucketCount < targetBuckets) {
-      var trimmedBounds = new Comparable<?>[actualBucketCount + 1];
-      System.arraycopy(boundaries, 0, trimmedBounds, 0,
-          actualBucketCount + 1);
-      var trimmedFreqs = new long[actualBucketCount];
-      System.arraycopy(frequencies, 0, trimmedFreqs, 0, actualBucketCount);
-      var trimmedNDV = new long[actualBucketCount];
-      System.arraycopy(distinctCounts, 0, trimmedNDV, 0, actualBucketCount);
-      return new BuildResult(trimmedBounds, trimmedFreqs, trimmedNDV,
-          actualBucketCount, totalDistinct, mcvValue, mcvFrequency);
+    /**
+     * Builds equi-depth buckets from the scanned entry count and the retained key changes.
+     * With step one every key change is eligible. Coarser grids can provide fewer cuts after
+     * long runs of equal keys or when the target exceeds the available candidates.
+     * The 16,384-key limit counts candidate boundaries. The scan can retain two more keys:
+     * the most common key and the last key.
+     *
+     * <p>Before page fitting, the grid can shift a bucket's entry count from the ideal
+     * by at most about 6 percent plus one run of equal keys up to 512 target buckets.
+     * Above 512 target buckets the candidate limit stays at 16,384, so the grid's share
+     * of this bound grows in proportion to the target. It is about 12 percent at 1,024
+     * buckets and about 25 percent at 2,048 buckets.
+     */
+    @Nullable BuildResult build(int targetBuckets) {
+      if (entryCount == 0) {
+        return null;
+      }
+
+      int limit = Math.min(targetBuckets, grid.size);
+      var boundaries = new Comparable<?>[limit + 1];
+      var frequencies = new long[limit];
+      var distinctCounts = new long[limit];
+      boundaries[0] = grid.keys[0];
+      long lastRank = 0;
+      long lastDistinct = 0;
+      int bucket = 0;
+      long quotient = entryCount / targetBuckets;
+      long remainder = entryCount % targetBuckets;
+      for (int i = 1; i < grid.size && bucket < limit - 1; i++) {
+        long rank = grid.ranks[i];
+        long cut = bucket + 1L;
+        // Compare entries including the triggering key against ceil(cut * N / target).
+        // Split the calculation to avoid overflowing the product with N.
+        long threshold = cut * quotient + (cut * remainder + targetBuckets - 1) / targetBuckets;
+        if (rank + 1 >= threshold) {
+          long distinctBefore = grid.distinctCounts[i];
+          frequencies[bucket] = rank - lastRank;
+          distinctCounts[bucket] = distinctBefore - lastDistinct;
+          boundaries[++bucket] = grid.keys[i];
+          lastRank = rank;
+          lastDistinct = distinctBefore;
+        }
+      }
+      frequencies[bucket] = entryCount - lastRank;
+      distinctCounts[bucket] = distinctCount - lastDistinct;
+      int count = bucket + 1;
+      boundaries[count] = maxKey;
+      if (count < limit) {
+        boundaries = Arrays.copyOf(boundaries, count + 1);
+        frequencies = Arrays.copyOf(frequencies, count);
+        distinctCounts = Arrays.copyOf(distinctCounts, count);
+      }
+      return new BuildResult(boundaries, frequencies, distinctCounts, count, distinctCount, mcv,
+          mcvFrequency);
     }
-
-    return new BuildResult(boundaries, frequencies, distinctCounts,
-        actualBucketCount, totalDistinct, mcvValue, mcvFrequency);
   }
 
   /**
@@ -1672,8 +1821,11 @@ public class IndexHistogramManager extends StorageComponent {
     return threshold;
   }
 
-  private void scheduleRebalance(
-      ExecutorService executor) {
+  /**
+   * Reserves work for the executor. The work counts as running once the executor thread claims it,
+   * even before it opens the key stream.
+   */
+  private void scheduleRebalance(ExecutorService executor) {
     // Check cooldown — only enforce when a failure has actually occurred
     // (lastRebalanceFailureNanos != 0). Without this guard, on JVM startup
     // System.nanoTime() - 0 could theoretically be negative (nanoTime spec
@@ -1683,27 +1835,28 @@ public class IndexHistogramManager extends StorageComponent {
             < rebalanceFailureCooldownNs) {
       return;
     }
-    // At-most-one guard
-    if (!rebalanceInProgress.compareAndSet(false, true)) {
+    var queued = new QueuedRebalance();
+    if (!rebalanceOwner.compareAndSet(null, queued)) {
       return;
     }
     try {
       executor.submit(() -> {
+        var running = queued.runningOwner;
+        if (!rebalanceOwner.compareAndSet(queued, running)) {
+          return;
+        }
         try {
           lastRebalanceFailureNanos = 0;
-          doRebalance(false);
+          doRebalance(null);
         } catch (Exception e) {
           lastRebalanceFailureNanos = System.nanoTime();
           logger.error("Histogram rebalance failed for {}", getName(), e);
         } finally {
-          rebalanceInProgress.set(false);
+          releaseRebalance(running);
         }
       });
     } catch (Exception e) {
-      // Any failure to submit (RejectedExecutionException on shutdown,
-      // OOME on lambda allocation, etc.) — reset the CAS guard so future
-      // schedules are not permanently blocked.
-      rebalanceInProgress.set(false);
+      releaseRebalance(queued);
       if (!(e instanceof RejectedExecutionException)) {
         logger.warn("Failed to schedule histogram rebalance for {}",
             getName(), e);
@@ -1715,23 +1868,24 @@ public class IndexHistogramManager extends StorageComponent {
    * Performs the actual rebalance: scan keys, build histogram, install in
    * CHM cache.
    *
-   * @param bypassMinSize true for ANALYZE INDEX (always build)
+   * @param notice the teardown notice retained by ANALYZE INDEX, or null for background work
    */
-  private void doRebalance(boolean bypassMinSize) {
+  @Nullable private HistogramSnapshot doRebalance(@Nullable TeardownNotice notice) {
+    boolean bypassMinSize = notice != null;
     if (keyStreamSupplier == null || fileId == -1) {
-      return;
+      return null;
     }
 
     // Acquire semaphore if available (bypass for ANALYZE INDEX)
     Semaphore sem = bypassMinSize ? null : rebalanceSemaphore;
     if (sem != null && !sem.tryAcquire()) {
-      return; // deferred — will re-trigger on next planner read
+      return null; // deferred — will re-trigger on next planner read
     }
 
     try {
       var snapshot = cache.get(engineId);
       if (snapshot == null) {
-        return;
+        return null;
       }
 
       long totalCount = snapshot.stats().totalCount();
@@ -1739,27 +1893,10 @@ public class IndexHistogramManager extends StorageComponent {
       long nonNullCount = totalCount - nullCount;
 
       if (!bypassMinSize && nonNullCount < histogramMinSize) {
-        return;
+        return null;
       }
 
-      // Adaptive bucket count
-      int targetBuckets =
-          GlobalConfiguration.QUERY_STATS_HISTOGRAM_BUCKETS
-              .getValueAsInteger();
-      if (nonNullCount > 0) {
-        targetBuckets = Math.min(targetBuckets,
-            (int) Math.floor(Math.sqrt(nonNullCount)));
-      }
-      // NDV cap: avoid over-allocation when distinct values are few.
-      // Use the previous snapshot's distinctCount as an upper bound.
-      // On the initial build this is 0 or unknown — skip (scan trims
-      // naturally). For single-value indexes distinctCount == nonNullCount,
-      // so this cap never fires (the sqrt cap already governs).
-      long prevDistinct = snapshot.stats().distinctCount();
-      if (prevDistinct > 0 && prevDistinct < targetBuckets) {
-        targetBuckets = (int) prevDistinct;
-      }
-      targetBuckets = Math.max(targetBuckets, MINIMUM_BUCKET_COUNT);
+      int configuredBuckets = GlobalConfiguration.QUERY_STATS_HISTOGRAM_BUCKETS.getValueAsInteger();
 
       // For multi-value indexes, create the HLL before the scan so it gets
       // populated during the single pass (same approach as buildHistogram).
@@ -1773,9 +1910,11 @@ public class IndexHistogramManager extends StorageComponent {
       // Scan sorted keys. A lightweight read-only atomic operation is created
       // on this thread for snapshot visibility and tsMin tracking, then
       // deactivated after the stream is consumed.
-      IndexHistogramManager.BuildResult result;
+      KeyScan scan;
       var atomicOp = storage.getAtomicOperationsManager().startAtomicOperation();
       try {
+        var scanClock = rebuildScanClock;
+        long start = scanClock.getAsLong();
         try (Stream<Object> keyStream = keyStreamSupplier.apply(atomicOp)) {
           Stream<Object> effectiveKeys;
           if (keyFieldCount > 1) {
@@ -1784,37 +1923,40 @@ public class IndexHistogramManager extends StorageComponent {
           } else {
             effectiveKeys = keyStream;
           }
-          result = scanAndBuild(
-              effectiveKeys, nonNullCount, targetBuckets, newHll, hasher);
+          scan = scanKeys(effectiveKeys, new RankGrid(candidateCapacity(configuredBuckets)),
+              newHll, hasher);
+          var record = new RebuildScan(
+              nonNullCount, scan.entryCount(), scanClock.getAsLong() - start);
+          logger.debug("Histogram scan for engine {}: {}", engineId, record);
+          var listener = rebuildScanListener;
+          if (listener != null) {
+            listener.accept(bypassMinSize, record);
+          }
         }
       } finally {
         atomicOp.deactivate();
       }
+      var result = scan.build(targetBucketCount(
+          configuredBuckets, scan.entryCount(), snapshot.stats().distinctCount()));
       if (result == null) {
-        return;
+        return null;
       }
 
-      // Use the actual scanned count (sum of frequencies) rather than the
-      // snapshot's nonNullCount. Under concurrent writes the snapshot counter
-      // and the B-tree contents can diverge, leading to nonNullCount !=
-      // sum(frequencies) in the resulting histogram.
-      long scannedNonNullCount = 0;
-      for (int i = 0; i < result.actualBucketCount; i++) {
-        scannedNonNullCount += result.frequencies[i];
-      }
-      var fitResult = fitToPage(result, scannedNonNullCount);
+      var fitResult = fitToPage(result, scan.entryCount());
       if (fitResult == null) {
         // Keep the earlier snapshot and bound repeated scans and warnings with
         // the same cooldown used for rebalance failures.
         lastRebalanceFailureNanos = System.nanoTime();
-        return;
+        return null;
       }
 
-      // A detached manager must not request admission or wait for the manager lock.
-      if (detached) {
-        return;
+      // Skip write admission if teardown has already made publication impossible.
+      synchronized (rebalanceMonitor) {
+        if (cannotPublishRebalance(notice)) {
+          return null;
+        }
       }
-      publishAndStoreRebalance(fitResult, result.totalDistinct, newHll);
+      return publishAndStoreRebalance(fitResult, result.totalDistinct, newHll, notice);
     } finally {
       if (sem != null) {
         sem.release();
@@ -1822,16 +1964,16 @@ public class IndexHistogramManager extends StorageComponent {
     }
   }
 
-  private void publishAndStoreRebalance(FitResult fit, long distinctCount,
-      @Nullable HyperLogLogSketch hll) {
-    // The callback runs on this thread. Keep its publication status if completion fails.
-    var published = new boolean[1];
+  @Nullable private HistogramSnapshot publishAndStoreRebalance(FitResult fit, long distinctCount,
+      @Nullable HyperLogLogSketch hll, @Nullable TeardownNotice notice) {
+    // Keep the exact publication even if a commit replaces it or the write fails.
+    var published = new HistogramSnapshot[1];
     try {
       // Admit the write before taking the manager lock. The scan has finished.
       boolean written = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
           op -> calculateInsideComponentOperation(op, lockedOp -> {
-            published[0] = publishRebalanceUnderLock(fit, distinctCount, hll);
-            if (!published[0]) {
+            published[0] = publishRebalanceUnderLock(fit, distinctCount, hll, notice);
+            if (published[0] == null) {
               return false;
             }
             // A commit can update the cached counters without the manager lock.
@@ -1846,11 +1988,11 @@ public class IndexHistogramManager extends StorageComponent {
         dirtyMutations.set(0L);
       }
     } catch (IOException e) {
-      if (!published[0] && !detached) {
+      if (published[0] == null && !detached) {
         // Keep the fitted image for readers and a later flush. Do not start a write here.
         lockExclusive();
         try {
-          publishRebalanceUnderLock(fit, distinctCount, hll);
+          published[0] = publishRebalanceUnderLock(fit, distinctCount, hll, notice);
         } finally {
           unlockExclusive();
         }
@@ -1858,37 +2000,91 @@ public class IndexHistogramManager extends StorageComponent {
       dirtyMutations.incrementAndGet();
       logger.error("Failed to persist rebalanced histogram for {}", getName(), e);
     }
+    return published[0];
   }
 
-  private boolean publishRebalanceUnderLock(FitResult fit, long distinctCount,
-      @Nullable HyperLogLogSketch hll) {
-    if (!canPublishBuild()) {
-      return false;
+  @Nullable private HistogramSnapshot publishRebalanceUnderLock(FitResult fit, long distinctCount,
+      @Nullable HyperLogLogSketch hll, @Nullable TeardownNotice notice) {
+    var hook = prePublicationTestHook;
+    if (hook != null) {
+      hook.run();
     }
-    // Keep scalar counters from commits that occurred during the scan.
-    var published = publish(old -> old == null ? null : new HistogramSnapshot(
-        new IndexStatistics(old.stats().totalCount(), distinctCount, old.stats().nullCount()),
-        fit.histogram, 0, old.stats().totalCount(), old.version() + 1, false,
-        hll, !isSingleValue && fit.hllOnPage1));
-    return published != null && !detached;
+    // Order the cache remap with teardown announcement, not with file I/O.
+    synchronized (rebalanceMonitor) {
+      if (cannotPublishRebalance(notice)) {
+        return null;
+      }
+      // Keep scalar counters from commits that occurred during the scan.
+      return cache.computeIfPresent(engineId, (slot, old) -> new HistogramSnapshot(
+          new IndexStatistics(old.stats().totalCount(), distinctCount, old.stats().nullCount()),
+          fit.histogram, 0, old.stats().totalCount(), old.version() + 1, false,
+          hll, !isSingleValue && fit.hllOnPage1));
+    }
   }
 
-  /**
-   * Waits for an in-progress rebalance to complete (for ANALYZE INDEX).
-   */
-  @Nullable private HistogramSnapshot waitForRebalanceAndReturn() {
-    // Poll with bounded timeout (100ms intervals, 30s max)
-    for (int i = 0; i < 300; i++) {
-      if (!rebalanceInProgress.get()) {
-        return cache.get(engineId);
+  private boolean cannotPublishRebalance(@Nullable TeardownNotice notice) {
+    return notice == null ? detached : analyzeTeardownReason(notice) != null;
+  }
+
+  @Nullable private String analyzeTeardownReason(TeardownNotice notice) {
+    var status = storage.getStatus();
+    if (status == Storage.STATUS.CLOSING) {
+      return "the storage is shutting down";
+    }
+    if (status == Storage.STATUS.CLOSED) {
+      return "the storage is closed";
+    }
+    if (notice.reason != null) {
+      return notice.reason;
+    }
+    return detached ? "the index was detached" : null;
+  }
+
+  private void checkAnalyzeTeardown(TeardownNotice notice) {
+    var reason = analyzeTeardownReason(notice);
+    if (reason != null) {
+      throw new StorageException(storage.getName(), "Cannot analyze index " + getDisplayName()
+          + " because " + reason);
+    }
+  }
+
+  /** Claims a scan slot while holding the rebalance monitor. */
+  private void claimAnalyze(Object owner, TeardownNotice notice) {
+    long warnAt = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    boolean warned = false;
+    while (true) {
+      checkAnalyzeTeardown(notice);
+      var current = rebalanceOwner.get();
+      if (current == null || current instanceof QueuedRebalance) {
+        if (rebalanceOwner.compareAndSet(current, owner)) {
+          return;
+        }
+        continue;
       }
-      if (Thread.interrupted()) {
+      try {
+        if (beforeAnalyzeWaitForTest != null) {
+          beforeAnalyzeWaitForTest.run();
+        }
+        long remaining = warnAt - System.nanoTime();
+        if (!warned && remaining <= 0) {
+          logger.warn("Waiting >30s for histogram rebuild before analyzing {}", getDisplayName());
+          warned = true;
+        }
+        // Shutdown may set CLOSING while it drains a different index.
+        long statusCheckNanos = TimeUnit.MILLISECONDS.toNanos(25);
+        TimeUnit.NANOSECONDS.timedWait(rebalanceMonitor,
+            warned ? statusCheckNanos : Math.min(statusCheckNanos, remaining));
+        if (Thread.interrupted()) {
+          throw new InterruptedException();
+        }
+      } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
-        return cache.get(engineId);
+        throw BaseException.wrapException(
+            new ThreadInterruptedException(
+                "Interrupted while waiting to analyze " + getDisplayName()),
+            e, storage.getName());
       }
-      LockSupport.parkNanos(100_000_000L); // 100 ms
     }
-    return cache.get(engineId);
   }
 
   // ---- Internal: page I/O ----
@@ -2162,7 +2358,7 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   boolean isRebalanceInProgress() {
-    return rebalanceInProgress.get();
+    return rebalanceOwner.get() != null;
   }
 
   long getLastRebalanceFailureNanos() {
@@ -2182,6 +2378,10 @@ public class IndexHistogramManager extends StorageComponent {
   }
 
   void resetRebalanceInProgressForTest() {
-    rebalanceInProgress.set(false);
+    rebalanceOwner.set(null);
+  }
+
+  void setBeforeAnalyzeWaitForTest(Runnable hook) {
+    beforeAnalyzeWaitForTest = hook;
   }
 }

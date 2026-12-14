@@ -70,7 +70,7 @@ public class HistogramConstructionTest {
         .mapToObj(i -> (Object) (i / 10));
 
     // When: build with 10 target buckets
-    var result = IndexHistogramManager.scanAndBuild(keys, 1000, 10);
+    var result = IndexHistogramManager.scanAndBuild(keys, 10);
 
     // Then: all buckets should have exactly 100 entries (perfect equi-depth)
     assertNotNull(result);
@@ -96,7 +96,7 @@ public class HistogramConstructionTest {
     var keys = IntStream.rangeClosed(5, 95)
         .mapToObj(i -> (Object) i);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 91, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     // Then: boundaries[0] = 5 (min), boundaries[last] = 95 (max)
     assertNotNull(result);
@@ -111,7 +111,7 @@ public class HistogramConstructionTest {
     var keys = IntStream.range(0, 500)
         .mapToObj(i -> (Object) (i / 10));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 500, 8);
+    var result = IndexHistogramManager.scanAndBuild(keys, 8);
 
     assertNotNull(result);
     long totalFreq = 0;
@@ -147,7 +147,7 @@ public class HistogramConstructionTest {
     Arrays.sort(data);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 1000, 4);
+        Arrays.stream(data), 4);
 
     // Then: histogram captures the skew
     assertNotNull(result);
@@ -169,7 +169,7 @@ public class HistogramConstructionTest {
     var keys = IntStream.range(0, 200)
         .mapToObj(i -> (Object) (i / 10));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 200, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals(4, result.actualBucketCount);
@@ -196,7 +196,7 @@ public class HistogramConstructionTest {
     Arrays.sort(data);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 100, 4);
+        Arrays.stream(data), 4);
 
     // Then: no bucket boundary splits value 5 — all 50 entries of
     // value 5 appear in a single bucket's frequency
@@ -218,7 +218,7 @@ public class HistogramConstructionTest {
     // Given: 500 entries, all value 42
     var keys = Stream.generate(() -> (Object) 42).limit(500);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 500, 10);
+    var result = IndexHistogramManager.scanAndBuild(keys, 10);
 
     assertNotNull(result);
     assertEquals(1, result.actualBucketCount);
@@ -236,7 +236,7 @@ public class HistogramConstructionTest {
     // scanAndBuild itself doesn't enforce min-size — that's done by
     // buildHistogram(). Verify it still works with very small inputs.
     var result = IndexHistogramManager.scanAndBuild(
-        Stream.of((Object) 1, (Object) 2, (Object) 3), 3, 4);
+        Stream.of((Object) 1, (Object) 2, (Object) 3), 4);
 
     // With 3 entries and 4 target buckets, we get at most 3 actual buckets
     assertNotNull(result);
@@ -247,7 +247,7 @@ public class HistogramConstructionTest {
   @Test
   public void emptyStream_returnsNull() {
     var result = IndexHistogramManager.scanAndBuild(
-        Stream.empty(), 0, 4);
+        Stream.empty(), 4);
     assertNull(result);
   }
 
@@ -259,7 +259,7 @@ public class HistogramConstructionTest {
     var keys = IntStream.range(0, 100)
         .mapToObj(i -> (Object) (i / 10));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     // Then: boundaries array has exactly actualBucketCount + 1 elements
     assertNotNull(result);
@@ -274,7 +274,7 @@ public class HistogramConstructionTest {
     var keys = IntStream.rangeClosed(10, 99)
         .mapToObj(i -> (Object) i);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 90, 5);
+    var result = IndexHistogramManager.scanAndBuild(keys, 5);
 
     assertNotNull(result);
     assertEquals(10, result.boundaries[0]);
@@ -291,7 +291,7 @@ public class HistogramConstructionTest {
     var keys = IntStream.range(0, 100)
         .mapToObj(i -> (Object) i);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 10);
+    var result = IndexHistogramManager.scanAndBuild(keys, 10);
 
     assertNotNull(result);
     assertTrue(result.actualBucketCount <= 10);
@@ -304,7 +304,7 @@ public class HistogramConstructionTest {
         .mapToObj(i -> (Object) (i / 100));
 
     var result = IndexHistogramManager.scanAndBuild(
-        keys, 1000, IndexHistogramManager.MINIMUM_BUCKET_COUNT);
+        keys, IndexHistogramManager.MINIMUM_BUCKET_COUNT);
 
     assertNotNull(result);
     assertTrue("Expected <= " + IndexHistogramManager.MINIMUM_BUCKET_COUNT
@@ -332,7 +332,7 @@ public class HistogramConstructionTest {
     Arrays.sort(data);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 10000, 5);
+        Arrays.stream(data), 5);
 
     assertNotNull(result);
     assertEquals(5, result.actualBucketCount);
@@ -350,7 +350,7 @@ public class HistogramConstructionTest {
     Arrays.fill(data, 600, 1000, true);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 1000,
+        Arrays.stream(data),
         IndexHistogramManager.MINIMUM_BUCKET_COUNT);
 
     assertNotNull(result);
@@ -560,7 +560,7 @@ public class HistogramConstructionTest {
     Arrays.sort(data);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 1000, 4);
+        Arrays.stream(data), 4);
 
     assertNotNull(result);
     assertEquals("A", result.mcvValue);
@@ -576,7 +576,7 @@ public class HistogramConstructionTest {
     }
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 1000, 4);
+        Arrays.stream(data), 4);
 
     assertNotNull(result);
     assertNotNull(result.mcvValue);
@@ -587,7 +587,7 @@ public class HistogramConstructionTest {
   public void mcvTracking_allIdenticalKeys_mcvIsTheKey() {
     var keys = Stream.generate(() -> (Object) 42).limit(1000);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 1000, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals(42, result.mcvValue);
@@ -602,7 +602,7 @@ public class HistogramConstructionTest {
     Arrays.fill(data, 70, 100, 2);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 100, 4);
+        Arrays.stream(data), 4);
 
     assertNotNull(result);
     assertEquals(1, result.mcvValue);
@@ -630,7 +630,7 @@ public class HistogramConstructionTest {
     Arrays.fill(data, 10, 100, 2); // 90 entries of value 2 (last)
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 100, 4);
+        Arrays.stream(data), 4);
 
     assertNotNull(result);
     assertEquals(2, result.mcvValue);
@@ -640,20 +640,17 @@ public class HistogramConstructionTest {
   // ── Boundary array trimming ──
 
   @Test
-  public void arrayTrimming_fewerActualBucketsThanTarget_arraysTrimmed() {
-    // Given: 2 distinct values with 10 target buckets → at most 2 actual
-    Object[] data = new Object[100];
-    Arrays.fill(data, 0, 50, 0);
-    Arrays.fill(data, 50, 100, 1);
+  public void arrayTrimming_whenRetainedCandidatesSupplyNoCuts() {
+    // All three candidates fit, but both key changes precede the first cut at entry 25.
+    var keys = IntStream.range(0, 100).mapToObj(i -> (Object) Math.min(i, 2));
 
-    var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 100, 10);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
-    assertTrue(result.actualBucketCount <= 2);
-    assertEquals(result.actualBucketCount + 1, result.boundaries.length);
-    assertEquals(result.actualBucketCount, result.frequencies.length);
-    assertEquals(result.actualBucketCount, result.distinctCounts.length);
+    assertEquals(1, result.actualBucketCount);
+    assertArrayEquals(new Object[] {0, 2}, result.boundaries);
+    assertArrayEquals(new long[] {100}, result.frequencies);
+    assertArrayEquals(new long[] {3}, result.distinctCounts);
   }
 
   @Test
@@ -662,7 +659,7 @@ public class HistogramConstructionTest {
     var keys = IntStream.range(0, 400)
         .mapToObj(i -> (Object) i);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 400, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals(4, result.actualBucketCount);
@@ -676,7 +673,7 @@ public class HistogramConstructionTest {
   @Test
   public void singleEntry_producesOneBucket() {
     var result = IndexHistogramManager.scanAndBuild(
-        Stream.of((Object) 99), 1, 10);
+        Stream.of((Object) 99), 10);
 
     assertNotNull(result);
     assertEquals(1, result.actualBucketCount);
@@ -692,7 +689,7 @@ public class HistogramConstructionTest {
     Arrays.fill(data, 600, 1000, true);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 1000, 128);
+        Arrays.stream(data), 128);
 
     assertNotNull(result);
     assertTrue(result.actualBucketCount <= 2);
@@ -713,7 +710,7 @@ public class HistogramConstructionTest {
     Arrays.sort(data);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 10, 4);
+        Arrays.stream(data), 4);
 
     assertNotNull(result);
     assertEquals("alpha", result.boundaries[0]);
@@ -773,7 +770,7 @@ public class HistogramConstructionTest {
     var keys = IntStream.range(0, 10000)
         .mapToObj(i -> (Object) (i / 100));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 10000, 10);
+    var result = IndexHistogramManager.scanAndBuild(keys, 10);
 
     assertNotNull(result);
     assertEquals(10, result.actualBucketCount);
@@ -853,7 +850,7 @@ public class HistogramConstructionTest {
       return (Object) (ndv - 1);
     });
 
-    var result = IndexHistogramManager.scanAndBuild(keys, totalN, 32);
+    var result = IndexHistogramManager.scanAndBuild(keys, 32);
     assertNotNull(result);
 
     // The most frequent value (0) should be in a bucket with high frequency.
@@ -936,8 +933,7 @@ public class HistogramConstructionTest {
     // After bucket reduction via fitToPage, boundaries must still be sorted
     int buckets = 8;
     var scanResult = IndexHistogramManager.scanAndBuild(
-        IntStream.range(0, 800).mapToObj(i -> (Object) (i / 100)),
-        800, buckets);
+        IntStream.range(0, 800).mapToObj(i -> (Object) (i / 100)), buckets);
     assertNotNull(scanResult);
 
     // Use a boundary calculator that reports large sizes, forcing reduction
@@ -971,7 +967,7 @@ public class HistogramConstructionTest {
     int targetBuckets = Math.min(128, sqrtCap);
     var keys = IntStream.range(0, n).mapToObj(i -> (Object) i);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, n, targetBuckets);
+    var result = IndexHistogramManager.scanAndBuild(keys, targetBuckets);
     assertNotNull(result);
 
     assertTrue("Bucket count " + result.actualBucketCount
@@ -1005,7 +1001,7 @@ public class HistogramConstructionTest {
     var keys = IntStream.range(0, n).mapToObj(i -> (Object) (i / 157));
     // 157 distinct values, each appearing ~127 times
 
-    var result = IndexHistogramManager.scanAndBuild(keys, n, targetBuckets);
+    var result = IndexHistogramManager.scanAndBuild(keys, targetBuckets);
     assertNotNull(result);
 
     assertEquals("Large index should use full target bucket count",
@@ -1022,7 +1018,7 @@ public class HistogramConstructionTest {
     var keys = IntStream.range(0, n).mapToObj(i -> (Object) (i / 1000));
     // Values: 0,0,...,0 (1000x), 1,1,...,1 (1000x), ..., 4,4,...,4 (1000x)
 
-    var result = IndexHistogramManager.scanAndBuild(keys, n, 128);
+    var result = IndexHistogramManager.scanAndBuild(keys, 128);
     assertNotNull(result);
 
     // The scan naturally produces at most NDV=5 buckets (split condition
@@ -1046,7 +1042,7 @@ public class HistogramConstructionTest {
     var keys = IntStream.range(0, n).mapToObj(i -> (Object) (i < 3000 ? 0 : 1));
     // 3000 zeros, 7000 ones (sorted)
 
-    var result = IndexHistogramManager.scanAndBuild(keys, n, 128);
+    var result = IndexHistogramManager.scanAndBuild(keys, 128);
     assertNotNull(result);
 
     assertEquals("Boolean index should produce 2 buckets",
@@ -1219,8 +1215,7 @@ public class HistogramConstructionTest {
   public void fitToPage_fitsWithinBudget_returnsOriginalBucketCount() {
     // Given: 8 buckets with small boundaries that fit easily
     var scanResult = IndexHistogramManager.scanAndBuild(
-        IntStream.range(0, 800).mapToObj(i -> (Object) (i / 100)),
-        800, 8);
+        IntStream.range(0, 800).mapToObj(i -> (Object) (i / 100)), 8);
     assertNotNull(scanResult);
 
     // Boundary calculator: each boundary = 8 bytes (4-byte prefix + 4-byte
@@ -1240,8 +1235,7 @@ public class HistogramConstructionTest {
     // Given: 8 buckets with artificially large boundaries that exceed
     // page budget, forcing bucket count reduction
     var scanResult = IndexHistogramManager.scanAndBuild(
-        IntStream.range(0, 800).mapToObj(i -> (Object) (i / 100)),
-        800, 8);
+        IntStream.range(0, 800).mapToObj(i -> (Object) (i / 100)), 8);
     assertNotNull(scanResult);
 
     // Scale the synthetic boundaries so reduction is required at either page size.
@@ -1266,8 +1260,7 @@ public class HistogramConstructionTest {
     // Given: 6 buckets, single-value. Halving 6→3, 3 < MINIMUM (4),
     // single-value has no HLL spill → return null.
     var scanResult = IndexHistogramManager.scanAndBuild(
-        IntStream.range(0, 600).mapToObj(i -> (Object) (i / 100)),
-        600, 6);
+        IntStream.range(0, 600).mapToObj(i -> (Object) (i / 100)), 6);
     assertNotNull(scanResult);
 
     // Report huge boundary sizes to ensure 6 buckets don't fit.
@@ -1284,8 +1277,7 @@ public class HistogramConstructionTest {
   public void fitToPage_multiValue_spillsHllToPage1WhenNeeded() {
     // The original count fits only after the sketch moves to page 1.
     var scanResult = IndexHistogramManager.scanAndBuild(
-        IntStream.range(0, 600).mapToObj(i -> (Object) (i / 100)),
-        600, 6);
+        IntStream.range(0, 600).mapToObj(i -> (Object) (i / 100)), 6);
     assertNotNull(scanResult);
 
     int boundaryBytes = IndexHistogramManager.computeMaxBoundarySpace(6, 0, 0);
@@ -1307,7 +1299,7 @@ public class HistogramConstructionTest {
     Arrays.fill(data, 0, 80, 1);
     Arrays.fill(data, 80, 100, 2);
     var scanResult = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 100, 4);
+        Arrays.stream(data), 4);
     assertNotNull(scanResult);
     assertEquals(1, scanResult.mcvValue);
 
@@ -1324,8 +1316,7 @@ public class HistogramConstructionTest {
   public void fitToPage_afterMerge_boundariesAreMonotonic() {
     // Force a merge and verify the result histogram has valid boundaries
     var scanResult = IndexHistogramManager.scanAndBuild(
-        IntStream.range(0, 800).mapToObj(i -> (Object) (i / 100)),
-        800, 8);
+        IntStream.range(0, 800).mapToObj(i -> (Object) (i / 100)), 8);
     assertNotNull(scanResult);
 
     // Scale the synthetic boundaries so reduction is required at either page size.
@@ -1387,8 +1378,7 @@ public class HistogramConstructionTest {
   public void fitToPage_largestUnevenMerge_preservesTotals() {
     // A non-power-of-two target must preserve counts and ordered endpoints.
     var scanResult = IndexHistogramManager.scanAndBuild(
-        IntStream.range(0, 1600).mapToObj(i -> (Object) (i / 100)),
-        1600, 16);
+        IntStream.range(0, 1600).mapToObj(i -> (Object) (i / 100)), 16);
     assertNotNull(scanResult);
     assertEquals(16, scanResult.actualBucketCount);
 
@@ -1423,8 +1413,7 @@ public class HistogramConstructionTest {
   public void fitToPage_initialBucketCountEqualsMinimum_exceedsBudget() {
     // An oversized histogram must be rejected even when it starts at the minimum.
     var scanResult = IndexHistogramManager.scanAndBuild(
-        IntStream.range(0, 400).mapToObj(i -> (Object) (i / 100)),
-        400, 4);
+        IntStream.range(0, 400).mapToObj(i -> (Object) (i / 100)), 4);
     assertNotNull(scanResult);
 
     // Report boundaries larger than page budget

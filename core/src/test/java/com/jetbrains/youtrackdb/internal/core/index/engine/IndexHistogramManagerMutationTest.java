@@ -39,7 +39,7 @@ public class IndexHistogramManagerMutationTest {
     Stream<Object> keys = IntStream.range(0, 100)
         .mapToObj(i -> (Object) (i / 25)); // 0,0,...,1,1,...,2,2,...,3,3
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals("Should produce 4 buckets", 4, result.actualBucketCount);
@@ -58,7 +58,7 @@ public class IndexHistogramManagerMutationTest {
     Stream<Object> keys = IntStream.rangeClosed(1, 120)
         .mapToObj(i -> (Object) i);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 120, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals(4, result.actualBucketCount);
@@ -86,7 +86,7 @@ public class IndexHistogramManagerMutationTest {
         IntStream.rangeClosed(1, 9).mapToObj(i -> (Object) i),
         IntStream.range(0, 50).mapToObj(i -> (Object) 10));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 59, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals("MCV should be 10 (the last run)", 10, result.mcvValue);
@@ -103,7 +103,7 @@ public class IndexHistogramManagerMutationTest {
             IntStream.range(0, 100).mapToObj(i -> (Object) 5),
             Stream.of((Object) 10)));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 102, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals("MCV should be 5", 5, result.mcvValue);
@@ -117,7 +117,7 @@ public class IndexHistogramManagerMutationTest {
   @Test
   public void scanAndBuild_emptyStream_returnsNull() {
     var result = IndexHistogramManager.scanAndBuild(
-        Stream.empty(), 0, 4);
+        Stream.empty(), 4);
     assertNull(result);
   }
 
@@ -128,7 +128,7 @@ public class IndexHistogramManagerMutationTest {
   @Test
   public void scanAndBuild_singleEntry_oneBucket() {
     var result = IndexHistogramManager.scanAndBuild(
-        Stream.of((Object) 42), 1, 4);
+        Stream.of((Object) 42), 4);
 
     assertNotNull(result);
     assertEquals(1, result.actualBucketCount);
@@ -149,7 +149,7 @@ public class IndexHistogramManagerMutationTest {
         .mapToObj(i -> (Object) i);
 
     var result = IndexHistogramManager.scanAndBuild(
-        keys, 1000, 4, hll,
+        keys, 4, hll,
         key -> MurmurHash3.murmurHash3_x64_64(
             key.toString().getBytes(StandardCharsets.UTF_8), 0x9747b28c));
 
@@ -172,7 +172,7 @@ public class IndexHistogramManagerMutationTest {
     Stream<Object> keys = IntStream.range(0, 100)
         .mapToObj(i -> (Object) (i / 10));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals("totalDistinct should be 10", 10, result.totalDistinct);
@@ -480,7 +480,7 @@ public class IndexHistogramManagerMutationTest {
     Stream<Object> keys = IntStream.rangeClosed(1, 3)
         .mapToObj(i -> (Object) i);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 3, 8);
+    var result = IndexHistogramManager.scanAndBuild(keys, 8);
 
     assertNotNull(result);
     assertTrue("Should use fewer buckets than target",
@@ -503,7 +503,7 @@ public class IndexHistogramManagerMutationTest {
     Stream<Object> keys = IntStream.range(0, 100)
         .mapToObj(i -> (Object) 42);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     // With all same keys, should be 1 bucket (no splits triggered since
@@ -564,7 +564,7 @@ public class IndexHistogramManagerMutationTest {
     Stream<Object> keys = IntStream.range(0, 10000)
         .mapToObj(i -> (Object) (i / 100));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 10000, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals(4, result.actualBucketCount);
@@ -589,7 +589,7 @@ public class IndexHistogramManagerMutationTest {
     Stream<Object> keys = IntStream.range(0, 26)
         .mapToObj(i -> (Object) (String.valueOf((char) ('a' + i)).repeat(3)));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 26, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertTrue(result.actualBucketCount >= 1);

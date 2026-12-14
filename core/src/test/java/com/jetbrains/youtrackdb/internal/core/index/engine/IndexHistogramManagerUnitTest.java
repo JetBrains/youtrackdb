@@ -20,41 +20,65 @@
 
 package com.jetbrains.youtrackdb.internal.core.index.engine;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
+import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedException;
+import com.jetbrains.youtrackdb.internal.common.function.TxFunction;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.core.db.record.CurrentStorageComponentsFactory;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
+import com.jetbrains.youtrackdb.internal.core.storage.Storage;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
+import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.List;
+import java.util.Spliterator;
+import java.util.Spliterators;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import java.util.stream.StreamSupport;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -1141,6 +1165,394 @@ public class IndexHistogramManagerUnitTest {
         fixture.manager.isRebalanceInProgress());
   }
 
+  @Test(timeout = 10_000)
+  public void analyzeReplacesQueuedTaskWithoutConsumingNewerReservation() throws Exception {
+    var fixture = analysisFixture();
+    var scans = new AtomicInteger();
+    fixture.manager.setKeyStreamSupplier(op -> {
+      scans.incrementAndGet();
+      return Stream.of(1, 2, 3, 4);
+    });
+    var executor = new CapturingExecutor();
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    fixture.manager.analyzeIndex();
+    assertEquals(1, scans.get());
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    executor.submitted.get(0).run();
+    assertEquals(1, scans.get());
+    assertTrue(fixture.manager.isRebalanceInProgress());
+    executor.submitted.get(1).run();
+    assertEquals(2, scans.get());
+    assertFalse(fixture.manager.isRebalanceInProgress());
+  }
+
+  @Test(timeout = 10_000)
+  public void interruptedAnalyzeWaiterPreservesInterruptAndLeavesScanRunning() throws Exception {
+    exerciseAnalyzeWait(false, false);
+  }
+
+  @Test(timeout = 10_000)
+  public void shutdownRejectsWaitingAnalyzeBeforeRunningScanFinishes() throws Exception {
+    exerciseAnalyzeWait(true, false);
+  }
+
+  @Test(timeout = 10_000)
+  public void storageClosingRejectsWaitingAnalyzeBeforeItReachesThisIndex() throws Exception {
+    exerciseAnalyzeWait(true, true);
+  }
+
+  private void exerciseAnalyzeWait(boolean shutdown, boolean storageClosing) throws Exception {
+    var fixture = analysisFixture();
+    var status = new AtomicReference<>(Storage.STATUS.OPEN);
+    when(fixture.storage.getStatus()).thenAnswer(invocation -> status.get());
+    var scanning = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var waiting = new CountDownLatch(1);
+    var scanEnded = new CountDownLatch(1);
+    fixture.manager.setBeforeAnalyzeWaitForTest(waiting::countDown);
+    fixture.manager.setKeyStreamSupplier(op -> {
+      scanning.countDown();
+      awaitRelease(release);
+      return Stream.<Object>of(1, 2, 3, 4).onClose(scanEnded::countDown);
+    });
+    var executor = new CapturingExecutor();
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+      var background = threads.submit(executor.submitted.getFirst());
+      try {
+        await(scanning);
+        var result = new CompletableFuture<Void>();
+        var waiter = Thread.startVirtualThread(() -> {
+          try {
+            if (shutdown) {
+              var error = assertThrows(StorageException.class, fixture.manager::analyzeIndex);
+              assertTrue(error.getMessage().contains("storage is shutting down"));
+              assertTrue(error.getMessage().contains("logical-index"));
+            } else {
+              var error =
+                  assertThrows(ThreadInterruptedException.class, fixture.manager::analyzeIndex);
+              assertTrue(error.getMessage().contains("logical-index"));
+              assertTrue(Thread.currentThread().isInterrupted());
+            }
+            result.complete(null);
+          } catch (Throwable e) {
+            result.completeExceptionally(e);
+          }
+        });
+        try {
+          await(waiting);
+          if (storageClosing) {
+            // Storage is draining an earlier index and has not notified this manager.
+            status.set(Storage.STATUS.CLOSING);
+          }
+          var block = shutdown && !storageClosing
+              ? threads.submit(fixture.manager::blockRebalancesForStorageShutdown) : null;
+          if (!shutdown) {
+            waiter.interrupt();
+          }
+          result.get(5, TimeUnit.SECONDS);
+          if (storageClosing) {
+            var error = assertThrows(StorageException.class, fixture.manager::analyzeIndex);
+            assertTrue(error.getMessage().contains("storage is shutting down"));
+          }
+          assertFalse(background.isDone());
+          assertEquals(1, scanEnded.getCount());
+          assertTrue(fixture.manager.isRebalanceInProgress());
+          release.countDown();
+          background.get(5, TimeUnit.SECONDS);
+          assertEquals(0, scanEnded.getCount());
+          if (block != null) {
+            block.get(5, TimeUnit.SECONDS);
+            assertTrue(fixture.manager.isRebalanceInProgress());
+            assertThrows(StorageException.class, fixture.manager::analyzeIndex);
+            fixture.manager.resumeRebalancesAfterFailedStorageShutdown();
+          }
+        } finally {
+          waiter.interrupt();
+          assertTrue(waiter.join(Duration.ofSeconds(5)));
+        }
+      } finally {
+        release.countDown();
+      }
+    }
+  }
+
+  @Test
+  public void analyzeReturnsItsPublicationEvenWhenACommitReplacesItBeforeReturn() throws Exception {
+    var fixture = analysisFixture();
+    var operation = wireAnalysisWrite(fixture);
+    var publication = new AtomicReference<HistogramSnapshot>();
+    fixture.manager.setKeyStreamSupplier(op -> Stream.of(1, 2, 3, 4));
+    // The cache remap has finished by the time the writer reads the file extent.
+    when(operation.filledUpTo(1)).thenAnswer(invocation -> {
+      publication.set(fixture.cache.get(fixture.engineId));
+      var delta = new HistogramDelta();
+      delta.totalCountDelta = 1;
+      delta.mutationCount = 1;
+      fixture.manager.applyDelta(delta);
+      return 1L;
+    });
+    when(operation.loadPageForWrite(1, 0, 1, true)).thenThrow(new IOException("test write"));
+
+    var result = fixture.manager.analyzeIndex();
+
+    assertSame(publication.get(), result);
+    assertEquals(1, result.version());
+    assertNotSame(result, fixture.cache.get(fixture.engineId));
+    assertEquals(101, fixture.cache.get(fixture.engineId).stats().totalCount());
+  }
+
+  @Test(timeout = 10_000)
+  public void waiterRecheckingAfterFailedShutdownStillFailsAndNewCommandScans() throws Exception {
+    exerciseAnalyzeAfterWithdrawal(null, "storage is shutting down");
+  }
+
+  @Test(timeout = 10_000)
+  public void failedIndexDeleteRetainsOldWaitersNoticeButAllowsNewAnalyze() throws Exception {
+    exerciseAnalyzeAfterWithdrawal(IndexHistogramManager::announceIndexDelete,
+        "index is being dropped or rebuilt");
+  }
+
+  @Test(timeout = 10_000)
+  public void failedIndexCloseRetainsOldWaitersNoticeButAllowsNewAnalyze() throws Exception {
+    exerciseAnalyzeAfterWithdrawal(IndexHistogramManager::announceIndexClose, "index is closing");
+  }
+
+  private void exerciseAnalyzeAfterWithdrawal(
+      Function<IndexHistogramManager, Runnable> beginTeardown, String reason)
+      throws Exception {
+    var fixture = analysisFixture();
+    var scanning = new CountDownLatch(1);
+    var releaseScan = new CountDownLatch(1);
+    var waiting = new CountDownLatch(1);
+    var leavingHook = new CountDownLatch(1);
+    var allowRecheck = new CountDownLatch(1);
+    var scans = new AtomicInteger();
+    fixture.manager.setKeyStreamSupplier(op -> {
+      if (scans.incrementAndGet() == 1) {
+        scanning.countDown();
+        awaitRelease(releaseScan);
+      }
+      return Stream.of(1, 2, 3, 4);
+    });
+    var monitorField = IndexHistogramManager.class.getDeclaredField("rebalanceMonitor");
+    monitorField.setAccessible(true);
+    var monitor = monitorField.get(fixture.manager);
+    fixture.manager.setBeforeAnalyzeWaitForTest(() -> {
+      waiting.countDown();
+      // Let teardown and release acquire the monitor without letting the waiter recheck yet.
+      try {
+        while (allowRecheck.getCount() != 0) {
+          monitor.wait();
+        }
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      } finally {
+        leavingHook.countDown();
+      }
+    });
+    var executor = new CapturingExecutor();
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+      var background = threads.submit(executor.submitted.getFirst());
+      Future<StorageException> waiter = null;
+      try {
+        await(scanning);
+        waiter = threads
+            .submit(() -> assertThrows(StorageException.class, fixture.manager::analyzeIndex));
+        await(waiting);
+        if (beginTeardown == null) {
+          releaseScan.countDown();
+          background.get(5, TimeUnit.SECONDS);
+          fixture.manager.blockRebalancesForStorageShutdown();
+          fixture.manager.resumeRebalancesAfterFailedStorageShutdown();
+        } else {
+          beginTeardown.apply(fixture.manager).run();
+          releaseScan.countDown();
+          background.get(5, TimeUnit.SECONDS);
+        }
+        synchronized (monitor) {
+          allowRecheck.countDown();
+          monitor.notifyAll();
+        }
+        await(leavingHook);
+        synchronized (monitor) {
+          // Wake the outer wait after the hook has returned.
+          monitor.notifyAll();
+        }
+        assertTrue(waiter.get(5, TimeUnit.SECONDS).getMessage().contains(reason));
+        assertEquals(1, scans.get());
+        fixture.manager.analyzeIndex();
+        assertEquals(2, scans.get());
+      } finally {
+        releaseScan.countDown();
+        if (waiter != null) {
+          waiter.cancel(true);
+        }
+      }
+    }
+  }
+
+  @Test(timeout = 10_000)
+  public void lateSubmitFailureCannotReleaseTheReplacingAnalyzeReservation() throws Exception {
+    var fixture = analysisFixture();
+    var submitting = new CountDownLatch(1);
+    var reject = new CountDownLatch(1);
+    var scanning = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var executor = new CapturingExecutor() {
+      @Override
+      public Future<?> submit(Runnable task) {
+        submitting.countDown();
+        awaitRelease(reject);
+        throw new RejectedExecutionException("test rejection");
+      }
+    };
+    fixture.manager.setKeyStreamSupplier(op -> {
+      scanning.countDown();
+      awaitRelease(release);
+      return Stream.of(1, 2, 3, 4);
+    });
+    try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+      var submit = threads.submit(() -> fixture.manager.maybeScheduleHistogramWork(executor));
+      try {
+        await(submitting);
+        var analyze = threads.submit(fixture.manager::analyzeIndex);
+        await(scanning);
+        reject.countDown();
+        submit.get(5, TimeUnit.SECONDS);
+        assertTrue(fixture.manager.isRebalanceInProgress());
+        release.countDown();
+        analyze.get(5, TimeUnit.SECONDS);
+        assertFalse(fixture.manager.isRebalanceInProgress());
+      } finally {
+        reject.countDown();
+        release.countDown();
+      }
+    }
+  }
+
+  @Test(timeout = 10_000)
+  public void closeDrainsAnalyzesOwnScanAndPreventsItsPublication() throws Exception {
+    var cache = spy(new ConcurrentHashMap<Integer, HistogramSnapshot>());
+    var fixture = analysisFixture(cache);
+    var operation = wireAnalysisWrite(fixture);
+    var scanning = new CountDownLatch(1);
+    var scanEnded = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var waiting = new CountDownLatch(1);
+    var previous = cache.get(fixture.engineId);
+    doAnswer(invocation -> {
+      // Close must not detach the manager until the running stream has closed.
+      assertEquals(0, scanEnded.getCount());
+      assertSame(previous, cache.get(fixture.engineId));
+      return invocation.callRealMethod();
+    }).when(cache).remove(fixture.engineId);
+    fixture.manager.setBeforeAnalyzeWaitForTest(waiting::countDown);
+    fixture.manager.setKeyStreamSupplier(op -> {
+      scanning.countDown();
+      awaitRelease(release);
+      return Stream.<Object>of(1, 2, 3, 4).onClose(scanEnded::countDown);
+    });
+    try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+      var analyze =
+          threads.submit(() -> assertThrows(StorageException.class, fixture.manager::analyzeIndex));
+      try {
+        await(scanning);
+        var waiter = threads
+            .submit(() -> assertThrows(StorageException.class, fixture.manager::analyzeIndex));
+        await(waiting);
+        var close = threads.submit(fixture.manager::closeStatsFile);
+        assertTrue(waiter.get(5, TimeUnit.SECONDS).getMessage().contains("index is closing"));
+        assertFalse(close.isDone());
+        assertFalse(fixture.manager.isDetached());
+        release.countDown();
+        assertTrue(analyze.get(5, TimeUnit.SECONDS).getMessage().contains("index is closing"));
+        close.get(5, TimeUnit.SECONDS);
+        assertTrue(fixture.manager.isDetached());
+        verify(cache).remove(fixture.engineId);
+        verify(operation, never()).filledUpTo(1);
+      } finally {
+        release.countDown();
+      }
+    }
+  }
+
+  @Test
+  public void storageClosingBeforeThisManagerIsDrainedPreventsAnalyzePublication()
+      throws Exception {
+    var fixture = analysisFixture();
+    var previous = fixture.cache.get(fixture.engineId);
+    var ops = fixture.storage.getAtomicOperationsManager();
+    fixture.manager.setKeyStreamSupplier(op -> Stream.<Object>of(1, 2, 3, 4)
+        .onClose(() -> when(fixture.storage.getStatus()).thenReturn(Storage.STATUS.CLOSING)));
+
+    var error = assertThrows(StorageException.class, fixture.manager::analyzeIndex);
+
+    assertTrue(error.getMessage().contains("storage is shutting down"));
+    assertSame(previous, fixture.cache.get(fixture.engineId));
+    verify(ops, never()).calculateInsideAtomicOperation(any());
+  }
+
+  @Test
+  public void analyzeAfterStorageCloseFailsWithoutOpeningAStream() throws Exception {
+    var fixture = analysisFixture();
+    when(fixture.storage.getStatus()).thenReturn(Storage.STATUS.CLOSED);
+    fixture.manager.setKeyStreamSupplier(op -> {
+      throw new AssertionError("Closed storage must not be scanned");
+    });
+
+    var error = assertThrows(StorageException.class, fixture.manager::analyzeIndex);
+
+    assertTrue(error.getMessage().contains("storage is closed"));
+  }
+
+  private static AtomicOperation wireAnalysisWrite(Fixture fixture) throws IOException {
+    var operation = mock(AtomicOperation.class);
+    var ops = fixture.storage.getAtomicOperationsManager();
+    doAnswer(inv -> inv.<TxFunction<Boolean>>getArgument(0).accept(operation))
+        .when(ops).calculateInsideAtomicOperation(any());
+    doAnswer(inv -> inv.<TxFunction<Boolean>>getArgument(2).accept(operation))
+        .when(ops).calculateInsideComponentOperation(any(), any(), any());
+    return operation;
+  }
+
+  private Fixture analysisFixture() throws Exception {
+    return analysisFixture(new ConcurrentHashMap<>());
+  }
+
+  private Fixture analysisFixture(ConcurrentHashMap<Integer, HistogramSnapshot> cache)
+      throws Exception {
+    setConfig(GlobalConfiguration.QUERY_STATS_HISTOGRAM_MIN_SIZE, 4);
+    var fixture = new Fixture(true, cache);
+    fixture.manager.setFileIdForTest(1);
+    fixture.manager.setDisplayName("logical-index");
+    fixture.cache.put(fixture.engineId, new HistogramSnapshot(
+        new IndexStatistics(100, 100, 0), null, 0, 0, 0, false, null, false));
+    var ops = fixture.storage.getAtomicOperationsManager();
+    when(ops.startAtomicOperation()).thenReturn(mock(AtomicOperation.class));
+    when(ops.calculateInsideAtomicOperation(any())).thenReturn(false);
+    return fixture;
+  }
+
+  private static void awaitRelease(CountDownLatch latch) {
+    try {
+      latch.await();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(e);
+    }
+  }
+
+  private static void await(CountDownLatch latch) {
+    try {
+      assertTrue(latch.await(5, TimeUnit.SECONDS));
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError(e);
+    }
+  }
+
   // ═══════════════════════════════════════════════════════════════════════
   // computeRebalanceThreshold — drift bias (tested via
   // maybeScheduleHistogramWork)
@@ -1821,7 +2233,7 @@ public class IndexHistogramManagerUnitTest {
     var keys = java.util.stream.Stream.<Object>of(
         1, 1, 1, 2, 2, 2, 3);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 7, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     // key 1 has run length 3, key 2 has run length 3. Since the
@@ -1835,7 +2247,7 @@ public class IndexHistogramManagerUnitTest {
     // 100 entries [0..99], 4 buckets → ~25 per bucket
     var keys = IntStream.range(0, 100).boxed().map(i -> (Object) i);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     // Verify we got the expected bucket count
@@ -2754,16 +3166,290 @@ public class IndexHistogramManagerUnitTest {
   // ═══════════════════════════════════════════════════════════════════════
 
   @Test
+  public void backgroundScanSurplus_usesScannedCountForCutsAndRecordsBothCounts() {
+    var fixture = fixtureForScan(100, 10, 4);
+    var scans = new ArrayList<IndexHistogramManager.RebuildScan>();
+    fixture.manager.setRebuildScanListener((analyze, scan) -> {
+      assertFalse(analyze);
+      scans.add(scan);
+    });
+    fixture.manager.setKeyStreamSupplier(op -> distinctKeys(120));
+    runBackgroundScan(fixture);
+
+    var histogram = fixture.cache.get(fixture.engineId).histogram();
+    assertArrayEquals(new Object[] {0, 29, 59, 89, 119}, histogram.boundaries());
+    assertArrayEquals(new long[] {29, 30, 30, 31}, histogram.frequencies());
+    assertScan(scans, 100, 120);
+  }
+
+  @Test
+  public void analyzeShortfall_usesScannedCountForTargetAndCutsBelowAdmissionMinimum() {
+    var fixture = fixtureForScan(400, 500, 8);
+    var scans = new ArrayList<IndexHistogramManager.RebuildScan>();
+    fixture.manager.setRebuildScanListener((analyze, scan) -> {
+      assertTrue(analyze);
+      scans.add(scan);
+    });
+    fixture.manager.setKeyStreamSupplier(op -> distinctKeys(25));
+
+    var executor = new CapturingExecutor();
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    assertTrue(executor.submitted.isEmpty());
+    assertTrue(scans.isEmpty());
+
+    var histogram = fixture.manager.analyzeIndex().histogram();
+    assertArrayEquals(new Object[] {0, 4, 9, 14, 19, 24}, histogram.boundaries());
+    assertArrayEquals(new long[] {4, 5, 5, 5, 6}, histogram.frequencies());
+    assertScan(scans, 400, 25);
+  }
+
+  @Test
+  public void fillWithOneConfiguredBucket_sizesGridForTheFourBucketFloor() {
+    var fixture = fixtureForScan(1029, 10, 1);
+    var histogram = fixture.manager.prepareHistogram(distinctKeys(1029), 1029, 0, 1)
+        .snapshot().histogram();
+
+    assertArrayEquals(new Object[] {0, 272, 528, 784, 1028}, histogram.boundaries());
+    assertArrayEquals(new long[] {272, 256, 256, 245}, histogram.frequencies());
+  }
+
+  @Test
+  public void targetBucketCount_capsAtThePageReadersLimit() {
+    int limit = EquiDepthHistogram.MAX_DESERIALIZE_BUCKET_COUNT;
+    assertEquals(limit,
+        IndexHistogramManager.targetBucketCount(limit + 1, (limit + 1L) * (limit + 1L), 0));
+  }
+
+  @Test
+  public void backgroundScan_timesStreamOpeningThroughExhaustion() {
+    var fixture = fixtureForScan(100, 10, 4);
+    var scans = new ArrayList<IndexHistogramManager.RebuildScan>();
+    var events = new ArrayList<String>();
+    fixture.manager.setRebuildScanClock(() -> {
+      events.add("clock");
+      return events.size() == 1 ? 11 : 48;
+    });
+    fixture.manager.setRebuildScanListener((analyze, scan) -> scans.add(scan));
+    fixture.manager.setKeyStreamSupplier(op -> {
+      events.add("open");
+      var keys = new Spliterators.AbstractSpliterator<Object>(Long.MAX_VALUE, Spliterator.ORDERED) {
+        private int next;
+
+        @Override
+        public boolean tryAdvance(Consumer<? super Object> action) {
+          if (next == 100) {
+            events.add("exhausted");
+            return false;
+          }
+          action.accept(next++);
+          return true;
+        }
+      };
+      return StreamSupport.stream(keys, false);
+    });
+
+    runBackgroundScan(fixture);
+
+    assertScan(scans, 100, 100);
+    assertEquals(List.of("clock", "open", "exhausted", "clock"), events);
+    assertEquals(37, scans.getFirst().scanNanos());
+  }
+
+  @Test
+  public void emptyBackgroundScan_isRecordedButFillIsNot() {
+    var fixture = fixtureForScan(100, 10, 4);
+    var scans = new ArrayList<IndexHistogramManager.RebuildScan>();
+    fixture.manager.setRebuildScanListener((analyze, scan) -> scans.add(scan));
+    var filled = fixture.manager.prepareHistogram(distinctKeys(120), 100, 0, 1)
+        .snapshot().histogram();
+    assertArrayEquals(new Object[] {0, 29, 59, 89, 119}, filled.boundaries());
+    assertArrayEquals(new long[] {29, 30, 30, 31}, filled.frequencies());
+    assertTrue(scans.isEmpty());
+
+    fixture.manager.setKeyStreamSupplier(op -> Stream.empty());
+    runBackgroundScan(fixture);
+    assertScan(scans, 100, 0);
+  }
+
+  private Fixture fixtureForScan(long cached, int minSize, int target) {
+    setConfig(GlobalConfiguration.QUERY_STATS_HISTOGRAM_MIN_SIZE, minSize);
+    setConfig(GlobalConfiguration.QUERY_STATS_HISTOGRAM_BUCKETS, target);
+    var storage = createMockStorage();
+    var operations = RebalanceTriggerTest.mockRebalanceOperations();
+    when(storage.getAtomicOperationsManager()).thenReturn(operations);
+    var fixture = new Fixture(true, new ConcurrentHashMap<>(), storage);
+    fixture.manager.setFileIdForTest(1);
+    var stats = new IndexStatistics(cached, cached, 0);
+    fixture.cache.put(fixture.engineId, new HistogramSnapshot(
+        stats, null, 0, 0, 0, false, null, false));
+    return fixture;
+  }
+
+  private static void runBackgroundScan(Fixture fixture) {
+    var executor = new CapturingExecutor();
+    fixture.manager.maybeScheduleHistogramWork(executor);
+    assertEquals(1, executor.submitted.size());
+    executor.submitted.getFirst().run();
+  }
+
+  private static void assertScan(List<IndexHistogramManager.RebuildScan> scans,
+      long before, long scanned) {
+    assertEquals(1, scans.size());
+    var record = scans.getFirst();
+    assertEquals(before, record.beforeCount());
+    assertEquals(scanned, record.scannedCount());
+    assertTrue(record.scanNanos() >= 0);
+  }
+
+  private static Stream<Object> distinctKeys(int count) {
+    return IntStream.range(0, count).mapToObj(i -> i);
+  }
+
+  @Test
+  public void exactGrid_matchesTheTrueCountCutLoopForUniqueAndDuplicateKeys() {
+    assertExactReplay(IntStream.range(0, 120).toArray(), 4);
+    assertExactReplay(IntStream.range(0, 100).map(i -> i / 5).toArray(), 4);
+    assertExactReplay(IntStream.range(0, 1003).map(i -> Math.max(0, i - 999)).toArray(), 4);
+    var uniform = assertExactReplay(IntStream.range(0, 1024).toArray(), 32);
+    assertEquals(31, uniform.boundaries[1]);
+    assertEquals(31, uniform.frequencies[0]);
+  }
+
+  @Test
+  public void exactGrid_keepsCatchUpCutsAfterADuplicateRunWithoutSplittingTheRun() {
+    var keys = IntStream.range(0, 1003).map(i -> Math.max(0, i - 999)).mapToObj(i -> (Object) i);
+    var build = IndexHistogramManager.scanAndBuild(keys, 4);
+    assertArrayEquals(new Object[] {0, 1, 2, 3, 3}, build.boundaries);
+    assertArrayEquals(new long[] {1000, 1, 1, 1}, build.frequencies);
+    assertArrayEquals(new long[] {1, 1, 1, 1}, build.distinctCounts);
+  }
+
+  private static IndexHistogramManager.BuildResult assertExactReplay(int[] keys, int target) {
+    var actual = IndexHistogramManager.scanAndBuild(
+        Arrays.stream(keys).mapToObj(i -> (Object) i), target);
+
+    // Reference cut loop. Count the triggering entry before deciding whether to split.
+    var boundaries = new ArrayList<Integer>();
+    boundaries.add(keys[0]);
+    var frequencies = new long[target];
+    var distinctCounts = new long[target];
+    int bucket = 0;
+    long totalDistinct = 1;
+    int run = 0;
+    int longestRun = 0;
+    int mcv = keys[0];
+    distinctCounts[0] = 1;
+    for (int i = 0; i < keys.length; i++) {
+      if (i > 0 && keys[i] != keys[i - 1]) {
+        if (run > longestRun) {
+          longestRun = run;
+          mcv = keys[i - 1];
+        }
+        run = 0;
+        if (bucket < target - 1 && (i + 1L) * target >= (bucket + 1L) * keys.length) {
+          boundaries.add(keys[i]);
+          bucket++;
+        }
+        distinctCounts[bucket]++;
+        totalDistinct++;
+      }
+      frequencies[bucket]++;
+      run++;
+    }
+    boundaries.add(keys[keys.length - 1]);
+    if (run > longestRun) {
+      longestRun = run;
+      mcv = keys[keys.length - 1];
+    }
+
+    assertEquals(bucket + 1, actual.actualBucketCount);
+    assertArrayEquals(boundaries.toArray(), actual.boundaries);
+    assertArrayEquals(Arrays.copyOf(frequencies, bucket + 1), actual.frequencies);
+    assertArrayEquals(Arrays.copyOf(distinctCounts, bucket + 1), actual.distinctCounts);
+    assertEquals(totalDistinct, actual.totalDistinct);
+    assertEquals(mcv, actual.mcvValue);
+    assertEquals(longestRun, actual.mcvFrequency);
+    return actual;
+  }
+
+  @Test
+  public void coarseGrid_usesEntryRanksRatherThanPairingCandidatesByPosition() {
+    int entries = 36_992;
+    int target = 128;
+    var grid = new IndexHistogramManager.RankGrid(IndexHistogramManager.candidateCapacity(target));
+    var keys = IntStream.range(0, entries).mapToObj(
+        i -> (Object) (i < 8192 ? i / 2 : i - 4096));
+    var build = IndexHistogramManager.scanKeys(keys, grid, null, null).build(target);
+    assertEquals(16, grid.step());
+    assertEquals(target, build.actualBucketCount);
+    for (int i = 1; i < target; i++) {
+      int rank = ((i * 289 - 1 + 15) / 16) * 16;
+      assertEquals(rank < 8192 ? rank / 2 : rank - 4096, build.boundaries[i]);
+    }
+    for (long frequency : build.frequencies) {
+      assertTrue(Math.abs(frequency - 289) <= 289.0 * 2 * target / 4096);
+    }
+  }
+
+  @Test
+  public void candidateGrid_coarsensOnOverflowAndGrowsOnlyAsNeededUpToTheHardCap() {
+    assertGrid(4, 128, 128, 1);
+    assertGrid(4, 129, 128, 2);
+    assertGrid(4, 1025, 128, 16);
+    assertGrid(Integer.MAX_VALUE, 0, 0, 1);
+    assertGrid(Integer.MAX_VALUE, 3, 4, 1);
+    assertGrid(Integer.MAX_VALUE, 16_385, 16_384, 2);
+  }
+
+  private static void assertGrid(int configured, int entries, int allocated, long step) {
+    var grid = new IndexHistogramManager.RankGrid(
+        IndexHistogramManager.candidateCapacity(configured));
+    IndexHistogramManager.scanKeys(distinctKeys(entries), grid, null, null);
+    assertEquals(allocated, grid.allocatedSize());
+    assertEquals(step, grid.step());
+  }
+
+  @Test
+  public void coarsening_keepsAnOffGridChangeWhenItsPrecedingRunCoversAMark() {
+    var grid = new IndexHistogramManager.RankGrid(4);
+    // The grid already holds key 2 at rank 3 when key 4 triggers coarsening.
+    // Keep rank 3 because the run of key 1 includes the mark at rank 2.
+    var keys = Stream.<Object>of(0, 1, 1, 2, 3, 4);
+    var build = IndexHistogramManager.scanKeys(keys, grid, null, null).build(4);
+    assertEquals(2, grid.step());
+    assertArrayEquals(new Object[] {0, 2, 3, 4}, build.boundaries);
+    assertArrayEquals(new long[] {3, 1, 2}, build.frequencies);
+  }
+
+  @Test
+  public void coarseGrid_canSkipCatchUpCutsAfterALongDuplicateRun() {
+    var keys = IntStream.range(0, 1003).map(
+        i -> i < 200 ? i : i < 1000 ? 200 : i - 799).mapToObj(i -> (Object) i);
+    var build = IndexHistogramManager.scanAndBuild(keys, 4);
+    assertArrayEquals(new Object[] {0, 201, 203, 203}, build.boundaries);
+    assertArrayEquals(new long[] {1000, 2, 1}, build.frequencies);
+  }
+
+  @Test
+  public void coarseGrid_capsTheActualCountWhenTheTargetExceedsTheCandidateSupply() {
+    var grid = new IndexHistogramManager.RankGrid(3);
+    var build = IndexHistogramManager.scanKeys(distinctKeys(100), grid, null, null).build(10);
+    assertEquals(2, build.actualBucketCount);
+    assertArrayEquals(new Object[] {0, 64, 99}, build.boundaries);
+    assertArrayEquals(new long[] {64, 36}, build.frequencies);
+  }
+
+  @Test
   public void scanAndBuild_emptyStream_returnsNull() {
     var result = IndexHistogramManager.scanAndBuild(
-        Stream.empty(), 0, 4);
+        Stream.empty(), 4);
     assertNull(result);
   }
 
   @Test
   public void scanAndBuild_singleKey_oneBucket() {
     var result = IndexHistogramManager.scanAndBuild(
-        Stream.<Object>of(42), 1, 4);
+        Stream.<Object>of(42), 4);
     assertNotNull(result);
     assertEquals(1, result.actualBucketCount);
     assertEquals(1, result.frequencies[0]);
@@ -2779,7 +3465,7 @@ public class IndexHistogramManagerUnitTest {
   public void scanAndBuild_mcvTracking_lastRunChecked() {
     // MCV should be detected even if it's the last run in the stream
     var keys = Stream.<Object>of(1, 2, 2, 3, 3, 3);
-    var result = IndexHistogramManager.scanAndBuild(keys, 6, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
     assertNotNull(result);
     // key 3 has run length 3 (last run), which is > key 2's run length 2
     assertEquals(3, result.mcvValue);
@@ -2787,15 +3473,12 @@ public class IndexHistogramManagerUnitTest {
   }
 
   @Test
-  public void scanAndBuild_trimArrays_whenFewerBucketsThanTarget() {
-    // With 5 unique keys and target 8 buckets, fewer than 8 buckets
-    // will be produced. Arrays should be trimmed.
+  public void scanAndBuild_capsArraySizesAtTheNumberOfCandidates() {
+    // Five candidates supply five buckets even when the target is eight.
     var keys = Stream.<Object>of(1, 2, 3, 4, 5);
-    var result = IndexHistogramManager.scanAndBuild(keys, 5, 8);
+    var result = IndexHistogramManager.scanAndBuild(keys, 8);
     assertNotNull(result);
-    assertTrue("Fewer buckets than target",
-        result.actualBucketCount < 8);
-    // Verify arrays are trimmed to actual size
+    assertTrue(result.actualBucketCount < 8);
     assertEquals(result.actualBucketCount + 1, result.boundaries.length);
     assertEquals(result.actualBucketCount, result.frequencies.length);
     assertEquals(result.actualBucketCount, result.distinctCounts.length);
@@ -2812,7 +3495,7 @@ public class IndexHistogramManagerUnitTest {
 
     var keys = IntStream.range(0, 100).boxed().map(i -> (Object) i);
     var result = IndexHistogramManager.scanAndBuild(
-        keys, 100, 4, hll, hasher);
+        keys, 4, hll, hasher);
 
     assertNotNull(result);
     // HLL should have been populated during scan
@@ -2827,7 +3510,7 @@ public class IndexHistogramManagerUnitTest {
   public void scanAndBuild_exactBucketCount_matchesTarget() {
     // With 100 entries and 4 buckets, all 4 should be used
     var keys = IntStream.range(0, 100).boxed().map(i -> (Object) i);
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
     assertNotNull(result);
     assertEquals(4, result.actualBucketCount);
     // Boundaries array should not be trimmed
@@ -2842,7 +3525,7 @@ public class IndexHistogramManagerUnitTest {
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
         2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
         3, 3, 3, 3, 3, 3, 3, 3, 3, 3);
-    var result = IndexHistogramManager.scanAndBuild(keys, 30, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
     assertNotNull(result);
     assertEquals(3, result.totalDistinct);
     // Sum of frequencies must equal 30
@@ -2910,29 +3593,14 @@ public class IndexHistogramManagerUnitTest {
   }
 
   // ═══════════════════════════════════════════════════════════════════════
-  // waitForRebalanceAndReturn — interrupt path (indirect)
+  // Planner read before a histogram is available
   // ═══════════════════════════════════════════════════════════════════════
 
   @Test
-  public void waitForRebalanceAndReturn_interruptedWhileWaiting() {
-    // This test indirectly exercises the interrupted path in
-    // waitForRebalanceAndReturn by setting rebalanceInProgress=true
-    // and interrupting the current thread before calling getHistogram
-    // with a snapshot that would trigger the wait path.
-    // Since waitForRebalanceAndReturn is private, we test it through
-    // the public getHistogram() path.
-
-    // Note: waitForRebalanceAndReturn is only called when
-    // rebalanceInProgress is true AND the caller requests a histogram.
-    // Direct testing would need reflection. Instead, we test the thread
-    // interrupt flag preservation behavior.
+  public void getHistogramReturnsNullBeforeFirstBuild() {
     var fixture = new Fixture();
     installSnapshot(fixture, 100, 100, 0, null);
-
-    // Verify the manager handles the case where no rebalance is in
-    // progress gracefully (getHistogram returns without waiting)
-    var histogram = fixture.manager.getHistogram();
-    assertNull(histogram); // no histogram built yet
+    assertNull(fixture.manager.getHistogram());
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -3122,10 +3790,8 @@ public class IndexHistogramManagerUnitTest {
       cache.put(0, previous);
       manager.setFileIdForTest(1);
       manager.setKeyStreamSupplier(atomicOp -> keys.get());
-      var rebalance = IndexHistogramManager.class.getDeclaredMethod("doRebalance", boolean.class);
-      rebalance.setAccessible(true);
-      rebalance.invoke(manager, true);
-      org.junit.Assert.assertSame(previous, cache.get(0));
+      assertSame(previous, manager.analyzeIndex());
+      assertSame(previous, cache.get(0));
       assertEquals(2,
           records.stream().filter(
               record -> record.getLevel().intValue() >= java.util.logging.Level.WARNING.intValue()
@@ -3295,16 +3961,27 @@ public class IndexHistogramManagerUnitTest {
 
   private static class Fixture {
     final int engineId = 0;
-    final ConcurrentHashMap<Integer, HistogramSnapshot> cache =
-        new ConcurrentHashMap<>();
+    final ConcurrentHashMap<Integer, HistogramSnapshot> cache;
     final IndexHistogramManager manager;
 
     Fixture() {
       this(true);
     }
 
+    final AbstractStorage storage;
+
     Fixture(boolean isSingleValue) {
-      var storage = createMockStorage();
+      this(isSingleValue, new ConcurrentHashMap<>());
+    }
+
+    Fixture(boolean isSingleValue, ConcurrentHashMap<Integer, HistogramSnapshot> cache) {
+      this(isSingleValue, cache, createMockStorage());
+    }
+
+    Fixture(boolean isSingleValue, ConcurrentHashMap<Integer, HistogramSnapshot> cache,
+        AbstractStorage storage) {
+      this.storage = storage;
+      this.cache = cache;
       var serializerFactory = BinarySerializerFactory.create(
           BinarySerializerFactory.CURRENT_BINARY_FORMAT_VERSION);
       manager = new IndexHistogramManager(

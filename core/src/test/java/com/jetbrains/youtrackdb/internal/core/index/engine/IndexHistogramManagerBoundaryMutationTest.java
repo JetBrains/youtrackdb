@@ -28,46 +28,37 @@ public class IndexHistogramManagerBoundaryMutationTest {
           BinarySerializerFactory.currentBinaryFormatVersion());
 
   // ═══════════════════════════════════════════════════════════════
-  // Line 1067: changed conditional boundary in scanAndBuild
-  // totalSeen * targetBuckets >= (long)(currentBucket + 1) * nonNullCount
-  // If >= mutated to >, splits happen one element later.
+  // The replay cuts only at a key change that reaches the cumulative threshold.
   // ═══════════════════════════════════════════════════════════════
 
   @Test
   public void scanAndBuild_exactBoundarySplit_detectsBoundaryMutation() {
-    // 8 entries, 2 target buckets → split at entry 4.
-    // Keys: 1,1,1,1,2,2,2,2. At entry 4, totalSeen=4:
-    // 4 * 2 = 8 >= (0+1) * 8 = 8 → true → split happens.
-    // If >= mutated to >: 8 > 8 → false → no split.
+    // The only key change is on entry 4, exactly at the threshold.
+    // Include the triggering entry in the threshold check but put it in the next bucket.
     Stream<Object> keys = Stream.of(
-        (Object) 1, 1, 1, 1, 2, 2, 2, 2);
+        (Object) 1, 1, 1, 2, 2, 2, 2, 2);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 8, 2);
+    var result = IndexHistogramManager.scanAndBuild(keys, 2);
 
     assertNotNull(result);
     assertEquals("Should produce 2 buckets on exact boundary",
         2, result.actualBucketCount);
-    assertEquals("Bucket 0 should have 4 entries", 4, result.frequencies[0]);
-    assertEquals("Bucket 1 should have 4 entries", 4, result.frequencies[1]);
+    assertEquals("Bucket 0 should have 3 entries", 3, result.frequencies[0]);
+    assertEquals("Bucket 1 should have 5 entries", 5, result.frequencies[1]);
   }
 
   @Test
   public void scanAndBuild_justBeforeSplit_remainsOneBucket() {
-    // 7 entries, 2 target buckets → split at entry 3.5 (i.e., after entry 3).
-    // Keys: 1,1,1,2,2,2,2. Key transition at entry 4 (from 1→2):
-    // totalSeen=4, 4*2=8 >= (0+1)*7=7 → true → split.
+    // For seven entries and two target buckets, the first cut requires entry 4.
+    // The only key change arrives on entry 3, so no cut is possible.
     Stream<Object> keys = Stream.of(
-        (Object) 1, 1, 1, 2, 2, 2, 2);
+        (Object) 1, 1, 2, 2, 2, 2, 2);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 7, 2);
+    var result = IndexHistogramManager.scanAndBuild(keys, 2);
 
     assertNotNull(result);
-    // Verify total entries sum correctly
-    long totalFreq = 0;
-    for (int i = 0; i < result.actualBucketCount; i++) {
-      totalFreq += result.frequencies[i];
-    }
-    assertEquals("Total frequency should be 7", 7, totalFreq);
+    assertEquals(1, result.actualBucketCount);
+    assertEquals(7, result.frequencies[0]);
   }
 
   // ═══════════════════════════════════════════════════════════════
@@ -84,7 +75,7 @@ public class IndexHistogramManagerBoundaryMutationTest {
         IntStream.range(0, 5).mapToObj(i -> (Object) 1),
         IntStream.range(0, 5).mapToObj(i -> (Object) 2));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 10, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals("MCV should be first value on tie", 1, result.mcvValue);
@@ -99,7 +90,7 @@ public class IndexHistogramManagerBoundaryMutationTest {
         IntStream.range(0, 3).mapToObj(i -> (Object) 1),
         IntStream.range(0, 7).mapToObj(i -> (Object) 2));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 10, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals("MCV should be 2 (largest run)", 2, result.mcvValue);
@@ -454,7 +445,7 @@ public class IndexHistogramManagerBoundaryMutationTest {
         IntStream.range(0, 50).mapToObj(i -> (Object) 1),
         IntStream.range(0, 50).mapToObj(i -> (Object) 2));
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertTrue("Should produce at least 1 bucket",
@@ -467,22 +458,13 @@ public class IndexHistogramManagerBoundaryMutationTest {
   }
 
   // ═══════════════════════════════════════════════════════════════
-  // Line 1622: removed conditional (nonNullCount > 0 for sqrt cap)
-  // Line 1632: removed conditional (prevDistinct > 0 for NDV cap)
+  // The square-root cap limits the target when there is no prior NDV to apply.
   // ═══════════════════════════════════════════════════════════════
 
   @Test
-  public void scanAndBuild_sqrtCap_reducesTargetBuckets() {
-    // 9 entries with 3 distinct keys → sqrt(9) = 3, target buckets capped at 3
-    Stream<Object> keys = Stream.of(
-        (Object) 1, 1, 1, 2, 2, 2, 3, 3, 3);
-
-    var result = IndexHistogramManager.scanAndBuild(keys, 9, 100);
-
-    assertNotNull(result);
-    // With 3 distinct values and sqrt cap, should have <= 3 buckets
-    assertTrue("Should cap buckets to sqrt(nonNullCount)",
-        result.actualBucketCount <= 3);
+  public void targetBucketCount_sqrtCap_reducesTargetBuckets() {
+    // 81 entries cap a target of 100 at nine buckets, above the minimum of four.
+    assertEquals(9, IndexHistogramManager.targetBucketCount(100, 81, 0));
   }
 
   // ═══════════════════════════════════════════════════════════════

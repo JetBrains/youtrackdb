@@ -193,13 +193,21 @@ public final class BTreeMultiValueIndexEngine
 
   @Override
   public void delete(@Nonnull AtomicOperation atomicOperation) {
+    var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexDelete();
     try {
-      clearSVTree(atomicOperation);
-      // Retain regular and null-key history for failed-DROP reconstruction under
-      // the same file base id. Low-water-mark eviction reclaims it after readers finish.
-      svTree.delete(atomicOperation);
-      nullTree.delete(atomicOperation);
-      var mgr = histogramManager;
+      try {
+        clearSVTree(atomicOperation);
+        // Retain regular and null-key history for failed-DROP reconstruction under
+        // the same file base id. Low-water-mark eviction reclaims it after readers finish.
+        svTree.delete(atomicOperation);
+        nullTree.delete(atomicOperation);
+      } catch (IOException | RuntimeException | Error failure) {
+        if (withdraw != null) {
+          withdraw.run();
+        }
+        throw failure;
+      }
       if (mgr != null) {
         mgr.deleteStatsFile(atomicOperation);
       }
@@ -427,9 +435,17 @@ public final class BTreeMultiValueIndexEngine
 
   @Override
   public void close() {
-    svTree.close();
-    nullTree.close();
     var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexClose();
+    try {
+      svTree.close();
+      nullTree.close();
+    } catch (RuntimeException | Error failure) {
+      if (withdraw != null) {
+        withdraw.run();
+      }
+      throw failure;
+    }
     if (mgr != null) {
       mgr.closeStatsFile();
     }
@@ -696,7 +712,8 @@ public final class BTreeMultiValueIndexEngine
       return;
     }
 
-    // Use approximate count for bucket sizing, scan for exact count + keys.
+    // The input counts serve the early-exit check and the statistics snapshot.
+    // If the build scans the keys, it derives the exact non-null count and bucket sizes.
     long approxTotal = approximateIndexEntriesCount.get();
     long approxNull = approximateNullCount.get();
 

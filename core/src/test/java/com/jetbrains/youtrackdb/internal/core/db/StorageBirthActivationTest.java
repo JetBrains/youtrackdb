@@ -25,10 +25,13 @@ import com.jetbrains.youtrackdb.internal.core.tx.Transaction;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -57,6 +60,7 @@ public class StorageBirthActivationTest {
   private static final String PASSWORD = "adminpwd";
   private static final String LOCK_FILE_NAME = "storage-bootstrap.bsml";
   private static final String NORMAL_DATABASE_LOCK_FILE_NAME = "dirty.fl";
+  private static final String STARTUP_METADATA_BACKUP_FILE_NAME = "dirty.flb";
 
   private Path directory;
 
@@ -380,20 +384,21 @@ public class StorageBirthActivationTest {
   }
 
   /**
-   * A live-source copy omits only the locked root startup metadata file.
+   * A live-source copy omits both root startup metadata files.
    *
-   * <p>The scenario holds the normal database lock during a test-only directory copy. The
-   * expected outcome is that the locked file is absent from the copy while authority evidence,
-   * startup backup data, histogram content, and a nested file with the same name are preserved.
+   * <p>The test holds the normal database lock during the copy. The copy omits the locked file
+   * and its backup. It retains the authority record, histogram, similarly named root file,
+   * and nested metadata namesake.
    */
   @Test
-  public void copyDirectoryOmitsOnlyLockedRootNormalMetadata() throws IOException {
+  public void copyDirectoryOmitsOnlyRootStartupMetadata() throws IOException {
     var source = directory.resolve("copySource");
     var target = directory.resolve("copyTarget");
     Files.createDirectories(source.resolve("nested"));
     var normalLockFile = Files.writeString(source.resolve(NORMAL_DATABASE_LOCK_FILE_NAME), "dirty");
     Files.writeString(source.resolve("storage-bootstrap-0.bsm"), "birth-record");
-    Files.writeString(source.resolve("dirty.flb"), "startup-backup");
+    Files.writeString(source.resolve(STARTUP_METADATA_BACKUP_FILE_NAME), "startup-backup");
+    Files.writeString(source.resolve("dirty.flc"), "similar-name");
     Files.writeString(source.resolve("index.ixs"), "histogram");
     Files.writeString(source.resolve("nested").resolve(NORMAL_DATABASE_LOCK_FILE_NAME), "nested");
 
@@ -404,8 +409,9 @@ public class StorageBirthActivationTest {
     }
 
     assertFalse(Files.exists(target.resolve(NORMAL_DATABASE_LOCK_FILE_NAME)));
+    assertFalse(Files.exists(target.resolve(STARTUP_METADATA_BACKUP_FILE_NAME)));
     assertEquals("birth-record", Files.readString(target.resolve("storage-bootstrap-0.bsm")));
-    assertEquals("startup-backup", Files.readString(target.resolve("dirty.flb")));
+    assertEquals("similar-name", Files.readString(target.resolve("dirty.flc")));
     assertEquals("histogram", Files.readString(target.resolve("index.ixs")));
     assertEquals("nested",
         Files.readString(target.resolve("nested").resolve(NORMAL_DATABASE_LOCK_FILE_NAME)));
@@ -823,26 +829,55 @@ public class StorageBirthActivationTest {
     return sizes;
   }
 
-  /** Copies live storage content without reading the locked root startup metadata file. */
+  /** Copies live storage content for bootstrap admission and histogram checks. */
   private static void copyDirectory(Path source, Path target) throws IOException {
-    try (var paths = Files.walk(source)) {
-      for (var path : paths.toList()) {
+    Files.walkFileTree(source, new SimpleFileVisitor<Path>() {
+      private boolean isRootStartupMetadata(Path path) {
+        return path.equals(source.resolve(NORMAL_DATABASE_LOCK_FILE_NAME))
+            || path.equals(source.resolve(STARTUP_METADATA_BACKUP_FILE_NAME));
+      }
+
+      @Override
+      public FileVisitResult preVisitDirectory(Path path, BasicFileAttributes attrs)
+          throws IOException {
+        Files.createDirectories(target.resolve(source.relativize(path).toString()));
+        return FileVisitResult.CONTINUE;
+      }
+
+      @Override
+      public FileVisitResult visitFile(Path path, BasicFileAttributes attrs) throws IOException {
+        // Windows blocks reads of locked dirty.fl. The live backup can disappear.
+        if (isRootStartupMetadata(path)) {
+          return FileVisitResult.CONTINUE;
+        }
+
         var destination = target.resolve(source.relativize(path).toString());
-        if (Files.isDirectory(path)) {
+        // Represent a directory symlink as an empty directory without walking its target.
+        if (attrs.isSymbolicLink() && Files.isDirectory(path)) {
           Files.createDirectories(destination);
-        } else if (!path.equals(source.resolve(NORMAL_DATABASE_LOCK_FILE_NAME))) {
-          // Windows forbids reading dirty.fl under the live storage lock. These copies test
-          // bootstrap admission and histogram content, never startup recovery of the copy.
-          Files.createDirectories(destination.getParent());
+        } else {
           Files.copy(path, destination, StandardCopyOption.REPLACE_EXISTING);
         }
+        return FileVisitResult.CONTINUE;
       }
-    }
+
+      @Override
+      public FileVisitResult visitFileFailed(Path path, IOException exc) throws IOException {
+        // The live backup can disappear before the walker reads its attributes.
+        if (isRootStartupMetadata(path)) {
+          return FileVisitResult.CONTINUE;
+        }
+        throw exc;
+      }
+    });
     assertTrue(
         "the copied birth must retain its durable authority record",
         Files.isRegularFile(target.resolve("storage-bootstrap-0.bsm")));
     assertFalse(
-        "the copy must omit the locked startup metadata, not attempt startup recovery",
+        "the copy must omit the locked startup metadata",
         Files.exists(target.resolve(NORMAL_DATABASE_LOCK_FILE_NAME)));
+    assertFalse(
+        "the copy must omit the startup metadata backup",
+        Files.exists(target.resolve(STARTUP_METADATA_BACKUP_FILE_NAME)));
   }
 }

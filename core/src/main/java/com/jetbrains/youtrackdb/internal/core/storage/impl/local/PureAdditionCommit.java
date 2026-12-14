@@ -266,8 +266,10 @@ final class PureAdditionCommit {
       }
       if (write.merge != null) {
         var merge = write.merge;
+        var type = merge.recordType();
         merge.collection().updateRecord(write.rid.getCollectionPosition(), merge.content(),
-            merge.recordType(), operation);
+            type, operation);
+        storage.stageRecordCacheWrite(operation, write.rid, type, false, true);
       }
       storage.stagePureAddition(operation, write.rid, write.replacedVersion,
           operation.getCommitTs());

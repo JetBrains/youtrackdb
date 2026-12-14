@@ -640,6 +640,8 @@ state.ic1FirstName(i)  // name paired with that person
 
 ## Configuration
 
+The benchmarks turn off the record cache and reject a database whose saved setting turns it on.
+
 All settings are JVM system properties. For the uber-jar, add `-D` options before `-jar`.
 Use the heap and module access settings from [Two steps](#two-steps-package--dskiptests-then-java--jar).
 

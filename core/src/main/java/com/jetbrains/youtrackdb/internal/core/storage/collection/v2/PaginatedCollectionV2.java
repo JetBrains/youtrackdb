@@ -1083,6 +1083,27 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
     return result;
   }
 
+  @Override
+  public @Nonnull StorageReadResult readRecordForCache(long collectionPosition,
+      AtomicOperation atomicOperation, ReadHead head) throws IOException {
+    final var result = executeOptimisticStorageRead(
+        atomicOperation,
+        () -> hasPositionMapRoot(atomicOperation)
+            ? doReadRecordOptimistic(collectionPosition, atomicOperation) : null,
+        () -> {
+          // The fallback holds the collection shared lock for both the map and the payload.
+          var entry = collectionPositionMap.getWithStatus(collectionPosition, atomicOperation);
+          var buffer = doReadRecord(collectionPosition, atomicOperation, entry);
+          head.current = entry.status() == CollectionPositionMapBucket.FILLED
+              && entry.entry().getRecordVersion() == buffer.recordVersion();
+          return buffer;
+        });
+    if (result == null) {
+      throw new RecordNotFoundException(storageName, new RecordId(id, collectionPosition));
+    }
+    return result;
+  }
+
   /**
    * Reads current structural metadata through this operation's page changes, without history.
    * The caller must hold storage state protection that excludes structural writers.
@@ -1139,8 +1160,12 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
   /// @throws RecordNotFoundException if the record does not exist at the specified position
   private @Nonnull RawBuffer doReadRecord(long collectionPosition,
       @Nonnull AtomicOperation atomicOperation) throws IOException {
-    var entryWithStatus =
-        collectionPositionMap.getWithStatus(collectionPosition, atomicOperation);
+    return doReadRecord(collectionPosition, atomicOperation,
+        collectionPositionMap.getWithStatus(collectionPosition, atomicOperation));
+  }
+
+  private @Nonnull RawBuffer doReadRecord(long collectionPosition, AtomicOperation atomicOperation,
+      CollectionPositionMapBucket.EntryWithStatus entryWithStatus) throws IOException {
     var snapshot = atomicOperation.getAtomicOperationsSnapshot();
     var commitTs = atomicOperation.getCommitTsUnsafe();
     var status = entryWithStatus.status();
@@ -2233,7 +2258,8 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
   public long getFirstPosition(@Nonnull AtomicOperation atomicOperation) throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> collectionPositionMap.getFirstPosition(atomicOperation),
+        () -> collectionPositionMap.getFirstPosition(atomicOperation,
+            useOptimisticPositionScan(atomicOperation)),
         () -> collectionPositionMap.getFirstPosition(atomicOperation));
   }
 
@@ -2241,7 +2267,8 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
   public long getLastPosition(@Nonnull AtomicOperation atomicOperation) throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> collectionPositionMap.getLastPosition(atomicOperation),
+        () -> collectionPositionMap.getLastPosition(atomicOperation,
+            useOptimisticPositionScan(atomicOperation)),
         () -> collectionPositionMap.getLastPosition(atomicOperation));
   }
 
@@ -2281,15 +2308,16 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> doHigherPositions(position, limit, atomicOperation),
-        () -> doHigherPositions(position, limit, atomicOperation));
+        () -> doHigherPositions(position, limit, atomicOperation,
+            useOptimisticPositionScan(atomicOperation)),
+        () -> doHigherPositions(position, limit, atomicOperation, false));
   }
 
   private PhysicalPosition[] doHigherPositions(final PhysicalPosition position, int limit,
-      @Nonnull AtomicOperation atomicOperation) throws IOException {
+      @Nonnull AtomicOperation atomicOperation, boolean optimistic) throws IOException {
     final var collectionPositions =
         collectionPositionMap.higherPositions(position.collectionPosition,
-            atomicOperation, limit);
+            atomicOperation, limit, optimistic);
     return convertToPhysicalPositions(collectionPositions);
   }
 
@@ -2299,15 +2327,16 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> doCeilingPositions(position, limit, atomicOperation),
-        () -> doCeilingPositions(position, limit, atomicOperation));
+        () -> doCeilingPositions(position, limit, atomicOperation,
+            useOptimisticPositionScan(atomicOperation)),
+        () -> doCeilingPositions(position, limit, atomicOperation, false));
   }
 
   private PhysicalPosition[] doCeilingPositions(final PhysicalPosition position, int limit,
-      @Nonnull AtomicOperation atomicOperation) throws IOException {
+      @Nonnull AtomicOperation atomicOperation, boolean optimistic) throws IOException {
     final var collectionPositions =
         collectionPositionMap.ceilingPositions(position.collectionPosition,
-            atomicOperation, limit);
+            atomicOperation, limit, optimistic);
     return convertToPhysicalPositions(collectionPositions);
   }
 
@@ -2317,15 +2346,16 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> doLowerPositions(position, limit, atomicOperation),
-        () -> doLowerPositions(position, limit, atomicOperation));
+        () -> doLowerPositions(position, limit, atomicOperation,
+            useOptimisticPositionScan(atomicOperation)),
+        () -> doLowerPositions(position, limit, atomicOperation, false));
   }
 
   private PhysicalPosition[] doLowerPositions(final PhysicalPosition position, int limit,
-      @Nonnull AtomicOperation atomicOperation) throws IOException {
+      @Nonnull AtomicOperation atomicOperation, boolean optimistic) throws IOException {
     final var collectionPositions =
         collectionPositionMap.lowerPositions(position.collectionPosition,
-            atomicOperation, limit);
+            atomicOperation, limit, optimistic);
     return convertToPhysicalPositions(collectionPositions);
   }
 
@@ -2335,15 +2365,16 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       throws IOException {
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> doFloorPositions(position, limit, atomicOperation),
-        () -> doFloorPositions(position, limit, atomicOperation));
+        () -> doFloorPositions(position, limit, atomicOperation,
+            useOptimisticPositionScan(atomicOperation)),
+        () -> doFloorPositions(position, limit, atomicOperation, false));
   }
 
   private PhysicalPosition[] doFloorPositions(final PhysicalPosition position, int limit,
-      @Nonnull AtomicOperation atomicOperation) throws IOException {
+      @Nonnull AtomicOperation atomicOperation, boolean optimistic) throws IOException {
     final var collectionPositions =
         collectionPositionMap.floorPositions(position.collectionPosition,
-            atomicOperation, limit);
+            atomicOperation, limit, optimistic);
     return convertToPhysicalPositions(collectionPositions);
   }
 
@@ -2836,18 +2867,29 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
     final long effectivePrevPagePosition = prevPagePosition < 0 ? -1 : prevPagePosition;
     return executeOptimisticStorageRead(
         atomicOperation,
-        () -> doNextPage(effectivePrevPagePosition, forwards, atomicOperation),
-        () -> doNextPage(effectivePrevPagePosition, forwards, atomicOperation));
+        () -> doNextPage(effectivePrevPagePosition, forwards, atomicOperation,
+            useOptimisticPositionScan(atomicOperation)),
+        () -> doNextPage(effectivePrevPagePosition, forwards, atomicOperation, false));
+  }
+
+  private boolean useOptimisticPositionScan(AtomicOperation operation) {
+    if (!readCache.supportsOptimisticReads()) {
+      return false;
+    }
+    requireActiveForOptimisticLookup(operation);
+    return true;
   }
 
   @Nullable private CollectionBrowsePage doNextPage(
       long effectivePrevPagePosition,
       boolean forwards,
-      @Nonnull AtomicOperation atomicOperation) throws IOException {
+      @Nonnull AtomicOperation atomicOperation,
+      boolean optimistic) throws IOException {
+    // The map validates the copied batch before its pointers can select data pages.
     final var nextPositions = forwards ? collectionPositionMap.higherPositionsEntries(
-        effectivePrevPagePosition, atomicOperation)
+        effectivePrevPagePosition, atomicOperation, optimistic)
         : collectionPositionMap.lowerPositionsEntriesReversed(
-            effectivePrevPagePosition, atomicOperation);
+            effectivePrevPagePosition, atomicOperation, optimistic);
 
     if (nextPositions.length > 0) {
       var snapshot = atomicOperation.getAtomicOperationsSnapshot();

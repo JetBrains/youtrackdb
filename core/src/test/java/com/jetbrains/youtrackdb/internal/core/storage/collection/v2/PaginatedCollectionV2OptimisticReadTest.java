@@ -31,6 +31,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.collection.PaginatedCollec
 import com.jetbrains.youtrackdb.internal.core.storage.collection.PaginatedCollection.RECORD_STATUS;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.CollectionAccessProbe.PageRequest;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.CollectionBrowsePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationTestBridge;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
@@ -39,6 +40,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CountDownLatch;
@@ -56,10 +58,9 @@ import org.junit.Test;
 import org.junit.experimental.categories.Category;
 
 /**
- * Tests for optimistic read paths in {@link PaginatedCollectionV2}. Each test inserts records in
- * one atomic operation, commits, then reads in a separate atomic operation with no pending
- * changes. This exercises the optimistic (lock-free) read path that
- * {@code executeOptimisticStorageRead} tries before falling back to the pinned (locked) path.
+ * Tests for optimistic read paths in {@link PaginatedCollectionV2}. The collection tries an
+ * optimistic read before falling back to the pinned path under lock. Browse reads the map
+ * optimistically but uses pinned reads for record contents.
  *
  * <p>Each test gets a fresh database and collection to ensure full isolation — no state leaks
  * between tests.
@@ -469,18 +470,7 @@ public class PaginatedCollectionV2OptimisticReadTest {
       Assert.assertTrue(expectedExists);
       var expectedRecord = collection.readRecord(record.collectionPosition, observed).toRawBuffer();
 
-      var instrumentation = ByteBuddyAgent.install();
-      var strategy = AgentBuilder.RedefinitionStrategy.RETRANSFORMATION;
-      var transformer = new AgentBuilder.Default().disableClassFormatChanges()
-          .with(strategy)
-          .type(named(CollectionPositionMapBucket.class.getName()))
-          .transform((builder, type, loader, module, domain) -> builder.visit(
-              Advice.to(BucketReadAdvice.class).on(
-                  named("getEntryWithStatus").and(takesArguments(int.class)))))
-          .installOn(instrumentation);
-
-      bucketReadProbe.set(probe);
-      try {
+      afterBucketRead("getEntryWithStatus", probe::finishOptimisticBucketRead, () -> {
         probe.invalidateOptimisticPageOnValidation(map, 1);
         var traces = new SoftAssertions();
         probe.clear();
@@ -496,10 +486,7 @@ public class PaginatedCollectionV2OptimisticReadTest {
             collection.readRecord(record.collectionPosition, observed).toRawBuffer());
         assertInvalidBucketRetry(traces, probe, "readRecord", retry);
         traces.assertAll();
-      } finally {
-        bucketReadProbe.remove();
-        Assert.assertTrue(transformer.reset(instrumentation, strategy));
-      }
+      });
     });
   }
 
@@ -511,16 +498,41 @@ public class PaginatedCollectionV2OptimisticReadTest {
     traces.assertThat(probe.pages).as("%s requests", lookup).containsExactlyElementsOf(retry);
   }
 
-  private static final ThreadLocal<CollectionAccessProbe> bucketReadProbe = new ThreadLocal<>();
+  private static final ThreadLocal<Runnable> bucketReadAction = new ThreadLocal<>();
+
+  @FunctionalInterface
+  private interface BucketReadCheck {
+
+    void run() throws IOException;
+  }
+
+  private static void afterBucketRead(String method, Runnable action, BucketReadCheck check)
+      throws IOException {
+    var instrumentation = ByteBuddyAgent.install();
+    var strategy = AgentBuilder.RedefinitionStrategy.RETRANSFORMATION;
+    var transformer = new AgentBuilder.Default().disableClassFormatChanges()
+        .with(strategy)
+        .type(named(CollectionPositionMapBucket.class.getName()))
+        .transform((builder, type, loader, module, domain) -> builder.visit(
+            Advice.to(BucketReadAdvice.class).on(named(method).and(takesArguments(int.class)))))
+        .installOn(instrumentation);
+
+    bucketReadAction.set(action);
+    try {
+      check.run();
+    } finally {
+      bucketReadAction.remove();
+      Assert.assertTrue(transformer.reset(instrumentation, strategy));
+    }
+  }
 
   public static class BucketReadAdvice {
 
-    // Leave the real payload intact. Invalidate only after the real bucket read returns.
     @Advice.OnMethodExit(inline = false)
     public static void afterBucketRead() {
-      var probe = bucketReadProbe.get();
-      if (probe != null) {
-        probe.finishOptimisticBucketRead();
+      var action = bucketReadAction.get();
+      if (action != null) {
+        action.run();
       }
     }
   }
@@ -603,31 +615,38 @@ public class PaginatedCollectionV2OptimisticReadTest {
 
   private void assertLookupAfterOpen(CollectionAccessProbe probe, PointLookupCheck check,
       long... requestFiles) throws IOException {
-    collection.close();
-    atomicOps().executeInsideAtomicOperation(collection::open);
-    Assert.assertFalse(rootsPresent());
-
     var optimistic = new ArrayList<PageRequest>();
     for (int i = 0; i < requestFiles.length; i++) {
       optimistic.add(new PageRequest("optimistic", requestFiles[i], i == 0 ? 0 : 1));
     }
+    assertReadAfterOpen(probe, check, optimistic);
+  }
+
+  private void assertReadAfterOpen(CollectionAccessProbe probe, PointLookupCheck check,
+      List<PageRequest> publishedRequests) throws IOException {
+    collection.close();
+    atomicOps().executeInsideAtomicOperation(collection::open);
+    Assert.assertFalse(rootsPresent());
+
+    var map = publishedRequests.getFirst().file();
     atomicOps().executeInsideAtomicOperation(op -> {
       var observed = probe.observe(op);
       probe.clear();
       check.read(observed);
+      Assertions.assertThat(probe.pages)
+          .containsExactlyElementsOf(pinnedRequests(publishedRequests));
+      Assertions.assertThat(probe.extents).startsWith(map, map);
       Assert.assertTrue(rootsPresent());
-      Assertions.assertThat(probe.pages).containsExactlyElementsOf(pinnedRequests(optimistic));
-      Assertions.assertThat(probe.extents).startsWith(requestFiles[0], requestFiles[0]);
 
       probe.clear();
       check.read(observed);
-      Assertions.assertThat(probe.pages).containsExactlyElementsOf(optimistic);
+      Assertions.assertThat(probe.pages).containsExactlyElementsOf(publishedRequests);
       Assertions.assertThat(probe.extents).isEmpty();
     });
   }
 
-  private static List<PageRequest> pinnedRequests(List<PageRequest> optimistic) {
-    return optimistic.stream()
+  private static List<PageRequest> pinnedRequests(List<PageRequest> requests) {
+    return requests.stream()
         .map(r -> new PageRequest("pinned", r.file(), r.page()))
         .toList();
   }
@@ -1348,6 +1367,377 @@ public class PaginatedCollectionV2OptimisticReadTest {
     var exists = atomicOps().calculateInsideAtomicOperation(
         op -> collection.exists(pos.collectionPosition, op));
     Assert.assertFalse("Deleted record should not exist", exists);
+  }
+
+  @Test
+  public void scansAndBrowseReadOptimisticMapPagesThenRetryPinnedOnEpochOverlap()
+      throws IOException {
+    var first = createPointLookupRecord();
+    var last = createPointLookupRecord();
+    flushToReadCache();
+    var probe = new CollectionAccessProbe(storage, collection);
+    var map = fileId(".cpm");
+    var requests = List.of(new PageRequest("optimistic", map, 0),
+        new PageRequest("optimistic", map, 1));
+
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> assertScanPositions(collection.higherPositions(first, 1, op),
+            last.collectionPosition));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> assertScanPositions(collection.ceilingPositions(new PhysicalPosition(-5), 0, op),
+            first.collectionPosition, last.collectionPosition));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> assertScanPositions(collection.lowerPositions(new PhysicalPosition(Long.MAX_VALUE),
+            -2, op), first.collectionPosition, last.collectionPosition));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> assertScanPositions(collection.floorPositions(last, 0, op),
+            first.collectionPosition, last.collectionPosition));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> Assert.assertEquals(first.collectionPosition, collection.getFirstPosition(op)));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> Assert.assertEquals(last.collectionPosition, collection.getLastPosition(op)));
+
+    var dataPage = new PageRequest("pinned", collection.getFileId(), 1);
+    var epoch = AtomicOperationTestBridge.applyPhaseEpoch(atomicOps(), collection.getLockName());
+    atomicOps().executeInsideAtomicOperation(op -> {
+      var observed = probe.observe(op);
+      for (boolean forwards : new boolean[] {true, false}) {
+        var cursor = forwards ? -9L : Long.MAX_VALUE;
+        var expected = forwards ? new long[] {first.collectionPosition, last.collectionPosition}
+            : new long[] {last.collectionPosition, first.collectionPosition};
+        probe.clear();
+        assertBrowsePositions(collection.nextPage(cursor, forwards, observed), expected);
+        Assertions.assertThat(probe.pages).containsExactly(
+            requests.get(0), requests.get(1), dataPage, dataPage);
+
+        probe.clear();
+        epoch.enterApplyPhase();
+        try {
+          assertBrowsePositions(collection.nextPage(cursor, forwards, observed), expected);
+          Assertions.assertThat(probe.pages).containsExactly(
+              requests.get(0), requests.get(1), dataPage, dataPage,
+              new PageRequest("pinned", map, 0), new PageRequest("pinned", map, 1),
+              dataPage, dataPage);
+        } finally {
+          epoch.exitApplyPhase();
+        }
+      }
+    });
+
+    assertWithAndWithoutEpoch(probe, List.of(requests.getFirst()), List.of(), List.of(), op -> {
+      assertScanPositions(collection.ceilingPositions(new PhysicalPosition(Long.MAX_VALUE), 1, op));
+    });
+    assertWithAndWithoutEpoch(probe, List.of(), List.of(), List.of(), op -> {
+      assertScanPositions(collection.higherPositions(new PhysicalPosition(Long.MAX_VALUE), 1, op));
+      assertScanPositions(collection.floorPositions(new PhysicalPosition(-2), 1, op));
+    });
+  }
+
+  @Test
+  public void populatedMemoryScansAndBrowseUseOnePinnedTraversal() throws IOException {
+    var memory = DB_NAME + "_positionScans";
+    youTrackDB.create(memory, DatabaseType.MEMORY,
+        new LocalUserCredential("admin", "admin", PredefinedLocalRole.ADMIN));
+    try (var session = youTrackDB.open(memory, "admin", "admin")) {
+      storage = (AbstractStorage) session.getStorage();
+      createStandaloneCollection("memoryPositionScans");
+      var record = createPointLookupRecord();
+      assertRecord(record, new byte[] {9});
+      // Publish the roots first so an unsupported cache lookup cannot be masked by discovery.
+      Assert.assertTrue(rootsPresent());
+
+      // The memory cache's fileIdByName returns an internal ID, not the ID used in page loads.
+      var map = storage.getWriteCache().loadFile(collection.getName() + ".cpm");
+      var root = new PageRequest("pinned", map, 0);
+      var bucket = new PageRequest("pinned", map, 1);
+      var data = new PageRequest("pinned", collection.getFileId(), 1);
+      var probe = new CollectionAccessProbe(storage, collection);
+      atomicOps().executeInsideAtomicOperation(op -> {
+        var observed = probe.observe(op);
+        assertScanPositions(collection.ceilingPositions(record, 1, observed),
+            record.collectionPosition);
+        Assertions.assertThat(probe.pages).containsExactly(root, bucket);
+
+        probe.clear();
+        Assert.assertEquals(record.collectionPosition, collection.getLastPosition(observed));
+        Assertions.assertThat(probe.pages).containsExactly(root, bucket);
+
+        probe.clear();
+        assertBrowsePositions(collection.nextPage(-1, true, observed), record.collectionPosition);
+        Assertions.assertThat(probe.pages).containsExactly(root, bucket, data);
+      });
+    }
+  }
+
+  @Test
+  public void scanAndBrowsePinMapBeforePublishingReopenedRoots() throws IOException {
+    var record = createPointLookupRecord();
+    flushToReadCache();
+    var map = fileId(".cpm");
+    var root = new PageRequest("optimistic", map, 0);
+    var bucket = new PageRequest("optimistic", map, 1);
+    var data = new PageRequest("pinned", collection.getFileId(), 1);
+    var probe = new CollectionAccessProbe(storage, collection);
+    assertReadAfterOpen(probe,
+        op -> assertScanPositions(collection.ceilingPositions(record, 1, op),
+            record.collectionPosition),
+        List.of(root, bucket));
+    assertReadAfterOpen(probe,
+        op -> assertBrowsePositions(collection.nextPage(-1, true, op), record.collectionPosition),
+        List.of(root, bucket, data));
+  }
+
+  @Test
+  public void warmScanAndBrowseRejectEndedOperationThroughPinnedMapRead() throws IOException {
+    createPointLookupRecord();
+    flushToReadCache();
+    var map = fileId(".cpm");
+    Assert.assertTrue(rootsPresent());
+    Assert.assertNotNull(storage.getReadCache().getCacheEntryOptimistic(map, 0));
+    Assert.assertNotNull(storage.getReadCache().getCacheEntryOptimistic(map, 1));
+    var probe = new CollectionAccessProbe(storage, collection);
+    var operation = startOperation();
+    var observed = probe.observe(operation);
+    endOperation(operation, true);
+    Assert.assertFalse(operation.isActive());
+
+    var pinnedRoot = new PageRequest("pinned", map, 0);
+    var inactiveMessage = "Atomic operation is not active and can not be used";
+    var errors = new SoftAssertions();
+    errors.assertThat(Assertions.catchThrowable(() -> collection.getFirstPosition(observed)))
+        .as("getFirstPosition").isInstanceOf(DatabaseException.class)
+        .hasMessageContaining(inactiveMessage);
+    errors.assertThat(probe.pages).as("getFirstPosition requests").containsExactly(pinnedRoot);
+
+    probe.clear();
+    errors.assertThat(Assertions.catchThrowable(() -> collection.nextPage(-1, true, observed)))
+        .as("nextPage").isInstanceOf(DatabaseException.class).hasMessageContaining(inactiveMessage);
+    errors.assertThat(probe.pages).as("nextPage requests").containsExactly(pinnedRoot);
+    errors.assertAll();
+  }
+
+  @Test
+  public void forwardBrowseRetriesInvalidBucketBeforeRequestingData() throws IOException {
+    assertBrowseRetriesInvalidBucketBeforeRequestingData(true);
+  }
+
+  @Test
+  public void backwardBrowseRetriesInvalidBucketBeforeRequestingData() throws IOException {
+    assertBrowseRetriesInvalidBucketBeforeRequestingData(false);
+  }
+
+  private void assertBrowseRetriesInvalidBucketBeforeRequestingData(boolean forwards)
+      throws IOException {
+    var record = createPointLookupRecord();
+    atomicOps().executeInsideAtomicOperation(op -> collection.allocatePosition((byte) 7, op));
+    flushToReadCache();
+    var map = fileId(".cpm");
+    var reads = storage.getReadCache();
+    var bucket = reads.loadForRead(map, 1, storage.getWriteCache(), true);
+    Assert.assertNotNull(bucket);
+    try {
+      var probe = new CollectionAccessProbe(storage, collection);
+      atomicOps().executeInsideAtomicOperation(op -> {
+        var observed = probe.observe(op);
+        afterBucketRead("get", () -> {
+          // The pointer has been copied. Change an unused slot to invalidate the real stamp
+          // without disturbing the record that the pinned retry must return.
+          bucketReadAction.remove();
+          setBucketSlotStatus(bucket, CollectionPositionMapBucket.REMOVED);
+        }, () -> {
+          var cursor = forwards ? -1L : Long.MAX_VALUE;
+          var page = collection.nextPage(cursor, forwards, observed);
+          Assert.assertNull("The bucket read must trigger the injection", bucketReadAction.get());
+          Assertions.assertThat(probe.pages).containsExactly(
+              new PageRequest("optimistic", map, 0), new PageRequest("optimistic", map, 1),
+              new PageRequest("pinned", map, 0), new PageRequest("pinned", map, 1),
+              new PageRequest("pinned", collection.getFileId(), 1));
+          assertBrowsePositions(page, record.collectionPosition);
+        });
+      });
+    } finally {
+      try {
+        setBucketSlotStatus(bucket, CollectionPositionMapBucket.ALLOCATED);
+      } finally {
+        reads.releaseFromRead(bucket);
+      }
+    }
+  }
+
+  @Test
+  public void backwardScanAndLastPositionSkipAllocatedOnlyTailBucket() throws IOException {
+    var first = createPointLookupRecord();
+    var last = createPointLookupRecord();
+    atomicOps().executeInsideAtomicOperation(op -> {
+      // Fill the rest of bucket 1 with allocations, then put one allocation in bucket 2.
+      for (int i = 2; i <= CollectionPositionMapBucket.MAX_ENTRIES; i++) {
+        Assert.assertEquals(i, collection.allocatePosition((byte) 7, op).collectionPosition);
+      }
+    });
+    flushToReadCache();
+    var map = fileId(".cpm");
+    var probe = new CollectionAccessProbe(storage, collection);
+    var requests = List.of(new PageRequest("optimistic", map, 0),
+        new PageRequest("optimistic", map, 2), new PageRequest("optimistic", map, 1));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> assertScanPositions(collection.floorPositions(new PhysicalPosition(Long.MAX_VALUE),
+            -1, op), first.collectionPosition, last.collectionPosition));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> Assert.assertEquals(last.collectionPosition, collection.getLastPosition(op)));
+  }
+
+  @Test
+  public void scanAndBrowseRetryWhenTheFirstBucketContainsOwnWrites() throws IOException {
+    createPointLookupRecord();
+    var reserved = atomicOps().calculateInsideAtomicOperation(
+        op -> collection.allocatePosition((byte) 7, op));
+    flushToReadCache();
+    var probe = new CollectionAccessProbe(storage, collection);
+    var map = fileId(".cpm");
+    var retry = List.of(new PageRequest("optimistic", map, 0),
+        new PageRequest("pinned", map, 0), new PageRequest("pinned", map, 1));
+    atomicOps().executeInsideAtomicOperation(op -> {
+      collection.createRecord(new byte[] {9}, (byte) 7, reserved, op);
+      var observed = probe.observe(op);
+      probe.clear();
+      assertScanPositions(collection.ceilingPositions(reserved, 1, observed),
+          reserved.collectionPosition);
+      Assertions.assertThat(probe.pages).containsExactlyElementsOf(retry);
+
+      probe.clear();
+      assertBrowsePositions(collection.nextPage(reserved.collectionPosition - 1, true, observed),
+          reserved.collectionPosition);
+      var browseRetry = new ArrayList<>(retry);
+      browseRetry.add(new PageRequest("pinned", collection.getFileId(), 1));
+      Assertions.assertThat(probe.pages).containsExactlyElementsOf(browseRetry);
+    });
+  }
+
+  @Test
+  public void scanRetriesWhenAnEarlierBucketChangesAfterItWasRead() throws IOException {
+    var last = atomicOps().calculateInsideAtomicOperation(op -> {
+      var removed = collection.createRecord(new byte[] {9}, (byte) 7, null, op);
+      Assert.assertTrue(collection.deleteRecord(op, removed.collectionPosition));
+      for (int i = 1; i < CollectionPositionMapBucket.MAX_ENTRIES; i++) {
+        collection.allocatePosition((byte) 7, op);
+      }
+      return collection.createRecord(new byte[] {9}, (byte) 7, null, op);
+    });
+    flushToReadCache();
+    var probe = new CollectionAccessProbe(storage, collection);
+    var map = fileId(".cpm");
+    var reads = storage.getReadCache();
+    // Keep the fixture pinned outside the probe until restoration completes.
+    var earlier = reads.loadForRead(map, 1, storage.getWriteCache(), true);
+    Assert.assertNotNull(earlier);
+    try {
+      var requests = List.of(new PageRequest("optimistic", map, 0),
+          new PageRequest("optimistic", map, 1), new PageRequest("optimistic", map, 2));
+      assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+          op -> assertScanPositions(collection.ceilingPositions(new PhysicalPosition(0), -1, op),
+              last.collectionPosition));
+
+      // The later lookup leaves that page and the apply epoch intact. Change the earlier
+      // bucket under its frame lock after the scan has passed it.
+      probe.beforeOptimisticLookup = request -> {
+        if (request.equals(requests.getLast())) {
+          setBucketSlotStatus(earlier, CollectionPositionMapBucket.FILLED);
+        }
+      };
+      atomicOps().executeInsideAtomicOperation(op -> {
+        probe.clear();
+        var result = collection.ceilingPositions(new PhysicalPosition(0), -1, probe.observe(op));
+        assertScanPositions(result, 1);
+        Assertions.assertThat(probe.pages).containsExactly(
+            requests.get(0), requests.get(1), requests.get(2),
+            new PageRequest("pinned", map, 0), new PageRequest("pinned", map, 1));
+      });
+    } finally {
+      try {
+        setBucketSlotStatus(earlier, CollectionPositionMapBucket.ALLOCATED);
+      } finally {
+        reads.releaseFromRead(earlier);
+      }
+    }
+  }
+
+  private static void setBucketSlotStatus(CacheEntry entry, byte status) {
+    entry.acquireExclusiveLock();
+    try {
+      new CollectionPositionMapBucket(entry).updateStatus(1, status);
+    } finally {
+      entry.releaseExclusiveLock();
+    }
+  }
+
+  @Test
+  public void coldPositionScanLoadsMissingMapPagesWithoutLockedRetry() throws IOException {
+    var record = createPointLookupRecord();
+    flushToReadCache();
+    var map = fileId(".cpm");
+    storage.getReadCache().clear();
+    Assert.assertNull(storage.getReadCache().getCacheEntryOptimistic(map, 0));
+    Assert.assertNull(storage.getReadCache().getCacheEntryOptimistic(map, 1));
+    var probe = new CollectionAccessProbe(storage, collection);
+    atomicOps().executeInsideAtomicOperation(op -> {
+      assertScanPositions(collection.ceilingPositions(record, 1, probe.observe(op)),
+          record.collectionPosition);
+      Assertions.assertThat(probe.pages).containsExactly(
+          new PageRequest("optimistic", map, 0), new PageRequest("pinned", map, 0),
+          new PageRequest("optimistic", map, 1), new PageRequest("pinned", map, 1));
+      Assert.assertEquals(0,
+          storage.getReadCache().getCacheEntryOptimistic(map, 1).getUsagesCount());
+    });
+  }
+
+  @Test
+  public void browseOfInvisibleEntriesUsesOnlyMapPagesAndReturnsNull() throws IOException {
+    var reserved = atomicOps().calculateInsideAtomicOperation(
+        op -> collection.allocatePosition((byte) 7, op));
+    flushToReadCache();
+    var map = fileId(".cpm");
+    var reader = startOperation();
+    try {
+      atomicOps().executeInsideAtomicOperation(
+          op -> collection.createRecord(new byte[] {9}, (byte) 7, reserved, op));
+      var probe = new CollectionAccessProbe(storage, collection);
+      Assert.assertNull(collection.nextPage(-1, true, probe.observe(reader)));
+      Assertions.assertThat(probe.pages).containsExactly(
+          new PageRequest("optimistic", map, 0), new PageRequest("optimistic", map, 1));
+    } finally {
+      endOperation(reader, false);
+    }
+  }
+
+  @Test
+  public void truncatedMapReadsOnlyTheEntryPointAndReturnsEmpty() throws IOException {
+    createPointLookupRecord();
+    flushToReadCache();
+    var map = fileId(".cpm");
+    atomicOps().executeInsideAtomicOperation(op -> {
+      try (var entry = op.loadPageForWrite(map, 0, 1, true)) {
+        new MapEntryPoint(entry).setFileSize(0);
+      }
+    });
+    var probe = new CollectionAccessProbe(storage, collection);
+    assertWithAndWithoutEpoch(probe, List.of(new PageRequest("optimistic", map, 0)),
+        List.of(), List.of(), op -> assertScanPositions(
+            collection.floorPositions(new PhysicalPosition(0), -1, op)));
+  }
+
+  private static void assertScanPositions(PhysicalPosition[] positions, long... expected) {
+    Assert.assertArrayEquals(expected,
+        Arrays.stream(positions).mapToLong(p -> p.collectionPosition).toArray());
+  }
+
+  private static void assertBrowsePositions(CollectionBrowsePage page, long... expected) {
+    Assert.assertNotNull(page);
+    List<Long> positions = new ArrayList<>();
+    for (var entry : page) {
+      positions.add(entry.collectionPosition());
+      Assert.assertArrayEquals(new byte[] {9}, entry.buffer().buffer());
+    }
+    Assert.assertArrayEquals(expected, positions.stream().mapToLong(Long::longValue).toArray());
   }
 
   // --- getFirstPosition / getLastPosition optimistic paths ---

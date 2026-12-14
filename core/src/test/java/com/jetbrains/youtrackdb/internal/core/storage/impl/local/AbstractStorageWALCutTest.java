@@ -732,9 +732,9 @@ public class AbstractStorageWALCutTest {
     final var fileId = IndexHistogramManager.class.getDeclaredField("fileId");
     fileId.setAccessible(true);
     fileId.setLong(manager, 42L);
-    final var rebalanceGuard = IndexHistogramManager.class.getDeclaredField("rebalanceInProgress");
+    final var rebalanceGuard = IndexHistogramManager.class.getDeclaredField("rebalanceOwner");
     rebalanceGuard.setAccessible(true);
-    final var guard = (AtomicBoolean) rebalanceGuard.get(manager);
+    final var guard = (java.util.concurrent.atomic.AtomicReference<?>) rebalanceGuard.get(manager);
     final var engine = mock(BTreeSingleValueIndexEngine.class);
     when(engine.getHistogramManager()).thenReturn(manager);
     setPrivateField(storage, "indexEngines", new java.util.ArrayList<>(java.util.List.of(engine)));
@@ -744,12 +744,12 @@ public class AbstractStorageWALCutTest {
     assertThatThrownBy(storage::doShutdown)
         .hasMessageContaining("injected initial force failure");
     assertThat(storage.status).isEqualTo(Storage.STATUS.OPEN);
-    assertThat(guard.get()).isFalse();
+    assertThat(guard.get()).isNull();
     assertThat(fileId.getLong(manager)).isEqualTo(42L);
     verify(monitor, never()).stop();
     storage.doShutdown();
     assertThat(storage.status).isEqualTo(Storage.STATUS.CLOSED);
-    assertThat(guard.get()).isTrue();
+    assertThat(guard.get()).isNotNull();
     assertThat(fileId.getLong(manager)).isEqualTo(-1L);
     verify(monitor).stop();
     verify(storage, times(2)).flushAllData();
