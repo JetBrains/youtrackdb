@@ -15,7 +15,6 @@ import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.AbstractMetadataUpdateCache;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.CacheScope;
-import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared.ViewIdentity;
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
@@ -24,7 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiConsumer;
 import java.util.function.IntConsumer;
-import java.util.function.ToLongBiFunction;
+import java.util.function.LongConsumer;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
@@ -132,7 +131,8 @@ public final class GremlinPlanCache
   @Nullable volatile Runnable afterPlanPublication;
   @Nullable volatile Runnable afterTranslationPublication;
   @Nullable volatile Runnable afterCounterIncrement;
-  @Nullable volatile ToLongBiFunction<SchemaClassInternal, DatabaseSessionEmbedded> emptyClassCount;
+  @Nullable volatile Runnable beforeEmptyClassCount;
+  @Nullable volatile LongConsumer afterEmptyClassCount;
   @Nullable volatile Runnable beforePhysicalPeek;
   @Nullable volatile Runnable beforeEmptyTranslationStore;
 
@@ -395,9 +395,16 @@ public final class GremlinPlanCache
     if (type == null) {
       return false;
     }
+    var beforeCount = beforeEmptyClassCount;
+    if (beforeCount != null) {
+      beforeCount.run();
+    }
     // Match the planner's polymorphic count, including this session's pending changes.
-    var count = emptyClassCount;
-    var records = count == null ? type.approximateCount(db) : count.applyAsLong(type, db);
+    var records = type.approximateCount(db);
+    var afterCount = afterEmptyClassCount;
+    if (afterCount != null) {
+      afterCount.accept(records);
+    }
     // The cold planner also checks for an ordinary plan after counting.
     return records == 0 && peekEntry(guard.fingerprint(), db, scope) == null;
   }

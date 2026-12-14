@@ -75,11 +75,7 @@ public class EmptyClassTranslationCacheTest extends GraphBaseTest {
     session.getSchema().createClass(CHILD, job);
     cache = GremlinPlanCache.instance(enable(graph));
     cache.beforeUncachedPlanning = (inputs, context) -> builds.incrementAndGet();
-    cache.emptyClassCount = (type, db) -> {
-      var records = type.approximateCount(db);
-      lookupCounts.incrementAndGet();
-      return records;
-    };
+    cache.afterEmptyClassCount = records -> lookupCounts.incrementAndGet();
     cache.beforePhysicalPeek = physicalPeeks::incrementAndGet;
   }
 
@@ -87,7 +83,8 @@ public class EmptyClassTranslationCacheTest extends GraphBaseTest {
   public void removeObservers() {
     if (cache != null) {
       cache.beforeUncachedPlanning = null;
-      cache.emptyClassCount = null;
+      cache.beforeEmptyClassCount = null;
+      cache.afterEmptyClassCount = null;
       cache.beforePhysicalPeek = null;
       cache.beforeEmptyTranslationStore = null;
       cache.afterPlanPublication = null;
@@ -394,21 +391,19 @@ public class EmptyClassTranslationCacheTest extends GraphBaseTest {
     assertThat(keys(scheduler(graph, false, true))).isEmpty();
     var cap = GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP;
     var previous = cap.getValue();
-    var count = cache.emptyClassCount;
-    cache.emptyClassCount = (type, db) -> {
-      cache.emptyClassCount = count;
+    cache.beforeEmptyClassCount = () -> {
+      cache.beforeEmptyClassCount = null;
+      var reader = ((YTDBTransaction) graph.tx()).getDatabaseSession();
       try (var writer = independentGraph()) {
         enable(writer);
         addJob(writer, JOB, "private", "PENDING");
         assertThat(keys(scheduler(writer, false, true))).containsExactly("private");
         writer.tx().rollback();
       } finally {
-        db.activateOnCurrentThread();
+        reader.activateOnCurrentThread();
       }
       cap.setValue(0);
-      var records = count.applyAsLong(type, db);
-      assertThat(records).isZero();
-      return records;
+      assertNextGuardCountIsZero();
     };
     try {
       assertSortLimitError(cap);
@@ -427,9 +422,9 @@ public class EmptyClassTranslationCacheTest extends GraphBaseTest {
     enable(graph);
     var cap = GlobalConfiguration.QUERY_MAX_HEAP_ELEMENTS_ALLOWED_PER_OP;
     var previous = cap.getValue();
-    var count = cache.emptyClassCount;
-    cache.emptyClassCount = (type, db) -> {
-      cache.emptyClassCount = count;
+    cache.beforeEmptyClassCount = () -> {
+      cache.beforeEmptyClassCount = null;
+      var reader = ((YTDBTransaction) graph.tx()).getDatabaseSession();
       try (var writer = independentGraph()) {
         enable(writer);
         var query = scheduler(writer, false, true);
@@ -438,11 +433,9 @@ public class EmptyClassTranslationCacheTest extends GraphBaseTest {
         writer.traversal().V().hasLabel(JOB).drop().iterate();
         writer.tx().commit();
       } finally {
-        db.activateOnCurrentThread();
+        reader.activateOnCurrentThread();
       }
-      var records = count.applyAsLong(type, db);
-      assertThat(records).isZero();
-      return records;
+      assertNextGuardCountIsZero();
     };
     cap.setValue(0);
     try {
@@ -451,6 +444,16 @@ public class EmptyClassTranslationCacheTest extends GraphBaseTest {
     } finally {
       cap.setValue(previous);
     }
+  }
+
+  // Arm this after the writer finishes so its nested counts reach only the default observer.
+  private void assertNextGuardCountIsZero() {
+    var observer = cache.afterEmptyClassCount;
+    cache.afterEmptyClassCount = records -> {
+      cache.afterEmptyClassCount = observer;
+      observer.accept(records);
+      assertThat(records).isZero();
+    };
   }
 
   private void assertSortLimitError(GlobalConfiguration cap) {
