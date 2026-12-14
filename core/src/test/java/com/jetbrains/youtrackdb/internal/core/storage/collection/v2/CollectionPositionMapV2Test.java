@@ -17,6 +17,7 @@ import com.jetbrains.youtrackdb.internal.common.directmemory.DirectMemoryAllocat
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.exception.CollectionPositionMapException;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
+import com.jetbrains.youtrackdb.internal.core.exception.ValidationException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntryImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
@@ -1210,6 +1211,94 @@ public class CollectionPositionMapV2Test {
     // max(pageSize, (0 + 1) * pageSize) == pageSize. The cache layer's pre-flight
     // then makes the shrink itself a no-op at the WOWCache layer.
     verify(mockReadCache).shrinkFile(FILE_ID, (long) PAGE_SIZE_BYTES, mockWriteCache);
+  }
+
+  @Test
+  public void largeStartOffsetMapsAcrossBucketBoundaryAndCountsUnfilledTail() throws IOException {
+    long start = 5_000_000_000L;
+    assertThat(start).isGreaterThan(Integer.MAX_VALUE);
+    positionMap = new CollectionPositionMapV2(mockStorage, MAP_NAME, LOCK_NAME, EXTENSION,
+        null, null, start);
+    positionMap.create(atomicOperation);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(start);
+    assertThat(positionMap.getFirstPosition(atomicOperation)).isEqualTo(RID.COLLECTION_POS_INVALID);
+    assertThat(positionMap.getLastPosition(atomicOperation)).isEqualTo(RID.COLLECTION_POS_INVALID);
+
+    int capacity = CollectionPositionMapBucket.MAX_ENTRIES;
+    var positions = allocatePositions(capacity + 1);
+    long tail = start + capacity;
+    assertThat(positions.getFirst()).isEqualTo(start);
+    assertThat(positions.getLast()).isEqualTo(tail);
+    positionMap.update(start, new CollectionPositionMapBucket.PositionEntry(10, 7, 1),
+        atomicOperation);
+    positionMap.update(tail, new CollectionPositionMapBucket.PositionEntry(20, 8, 2),
+        atomicOperation);
+    positionMap.updateVersion(tail, 3, atomicOperation);
+
+    // Inspect the bucket bytes so matching errors in two point operations cannot pass.
+    try (var page = atomicOperation.loadPageForRead(FILE_ID, 2)) {
+      var entry = new CollectionPositionMapBucket(page).get(0);
+      assertThat(entry.getPageIndex()).isEqualTo(20);
+      assertThat(entry.getRecordPosition()).isEqualTo(8);
+      assertThat(entry.getRecordVersion()).isEqualTo(3);
+    }
+    assertThat(positionMap.get(start, atomicOperation).getPageIndex()).isEqualTo(10);
+    assertThat(positionMap.get(tail, atomicOperation).getPageIndex()).isEqualTo(20);
+    assertThat(positionMap.getFirstPosition(atomicOperation)).isEqualTo(start);
+    assertThat(positionMap.getLastPosition(atomicOperation)).isEqualTo(tail);
+    assertThat(positionMap.higherPositions(start, atomicOperation, 10)).containsExactly(tail);
+    assertThat(positionMap.lowerPositions(tail, atomicOperation, 10)).containsExactly(start);
+    assertThat(positionMap.ceilingPositions(Long.MIN_VALUE, atomicOperation, 10))
+        .containsExactly(start);
+    assertThat(positionMap.floorPositions(Long.MIN_VALUE, atomicOperation, 10)).isEmpty();
+
+    positionMap.remove(tail, 4, atomicOperation);
+    assertThat(positionMap.getStatus(tail, atomicOperation))
+        .isEqualTo(CollectionPositionMapBucket.REMOVED);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(tail + 1);
+    assertThat(positionMap.allocate(atomicOperation)).isEqualTo(tail + 1);
+    assertThat(positionMap.getStatus(tail + 1, atomicOperation))
+        .isEqualTo(CollectionPositionMapBucket.ALLOCATED);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(tail + 2);
+    assertThat(positionMap.getLastPosition(atomicOperation)).isEqualTo(start);
+
+    var visited = new ArrayList<Long>();
+    positionMap.forEachEntry(atomicOperation, (position, status, version) -> visited.add(position));
+    assertThat(visited).containsExactly(start, tail);
+  }
+
+  @Test
+  public void exhaustedEmptyMapDoesNotAllocateABucket() throws IOException {
+    long start = Long.MAX_VALUE;
+    assertThat(start).isPositive();
+    positionMap = new CollectionPositionMapV2(mockStorage, MAP_NAME, LOCK_NAME, EXTENSION,
+        null, null, start);
+    positionMap.create(atomicOperation);
+
+    assertThatThrownBy(() -> positionMap.allocate(atomicOperation))
+        .isInstanceOf(ValidationException.class).hasMessageContaining(MAP_NAME);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(start);
+    verify(atomicOperation, never()).allocatePageForWrite(FILE_ID, 1);
+  }
+
+  @Test
+  public void exhaustedFullBucketRejectsAllocationWithoutAddingAnotherBucket() throws IOException {
+    int capacity = CollectionPositionMapBucket.MAX_ENTRIES;
+    long start = Long.MAX_VALUE - capacity;
+    assertThat(start).isPositive();
+    positionMap = new CollectionPositionMapV2(mockStorage, MAP_NAME, LOCK_NAME, EXTENSION,
+        null, null, start);
+    positionMap.create(atomicOperation);
+
+    var positions = allocatePositions(capacity);
+    assertThat(positions.getFirst()).isEqualTo(start);
+    assertThat(positions.getLast()).isEqualTo(Long.MAX_VALUE - 1);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(Long.MAX_VALUE);
+
+    assertThatThrownBy(() -> positionMap.allocate(atomicOperation))
+        .isInstanceOf(ValidationException.class).hasMessageContaining(MAP_NAME);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(Long.MAX_VALUE);
+    verify(atomicOperation, never()).allocatePageForWrite(FILE_ID, 2);
   }
 
   // ---------------------------------------------------------------------------
