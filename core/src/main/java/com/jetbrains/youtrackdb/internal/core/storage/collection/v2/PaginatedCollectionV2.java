@@ -314,6 +314,7 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
 
   /** Strategy for resolving concurrent-modification conflicts on records in this collection. */
   private volatile RecordConflictStrategy recordConflictStrategy;
+  private final long startOffset;
 
   public PaginatedCollectionV2(
       @Nonnull final String name, @Nonnull final AbstractStorage storage) {
@@ -361,6 +362,7 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
         cpmExtension, dataIdentity == null ? null : new PageFileIdentity(
             PageFileRole.fromCode(dataIdentity.kind(), 1), dataIdentity.componentId()),
         this, startOffset);
+    this.startOffset = startOffset;
     freeSpaceMap = new FreeSpaceMap(storage, name, fsmExtension, getLockName(),
         dataIdentity == null ? null : new PageFileIdentity(
             PageFileRole.fromCode(dataIdentity.kind(), 2), dataIdentity.componentId()),
@@ -428,7 +430,8 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
             .map(RecordConflictStrategy::getName)
             .orElse(null),
         BINARY_VERSION,
-        componentId);
+        componentId,
+        startOffset);
   }
 
   @Override
@@ -436,13 +439,14 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       throws IOException {
     acquireExclusiveLock();
     try {
-      validateConfiguredIdentity(
-          ((StoragePaginatedCollectionConfiguration) config).getComponentId());
-      init(
-          config.id(),
-          config.name(),
-          ((StoragePaginatedCollectionConfiguration) config).conflictStrategy);
-      componentId = ((StoragePaginatedCollectionConfiguration) config).getComponentId();
+      final var paginated = (StoragePaginatedCollectionConfiguration) config;
+      if (paginated.getStartOffset() != startOffset) {
+        throw new StorageException(storageName,
+            "Cannot replace start offset for collection '" + config.name() + "'");
+      }
+      validateConfiguredIdentity(paginated.getComponentId());
+      init(config.id(), config.name(), paginated.conflictStrategy);
+      componentId = paginated.getComponentId();
     } finally {
       releaseExclusiveLock();
     }

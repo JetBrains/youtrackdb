@@ -5,6 +5,7 @@ import com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.ByteSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
+import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.StringSerializer;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.common.util.RawPairObjectInteger;
@@ -102,6 +103,10 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   private static final int COLLECTIONS_PROPERTY_VERSION = 0;
   // Version 1 appends a component id to the unchanged version 0 fields.
   private static final int COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION = 1;
+  // Positive offsets append a long after the fields of version 0 or 1.
+  private static final int COLLECTIONS_OFFSET_PROPERTY_VERSION = 2;
+  private static final int COLLECTIONS_COMPONENT_ID_OFFSET_PROPERTY_VERSION = 3;
+  private static final String GLOBAL_POSITION_OFFSET_PROPERTY = "global_position_offset";
   private static final String PROPERTY_PREFIX_PROPERTY = "property_";
 
   private static final String ENGINE_PREFIX_PROPERTY = "engine_";
@@ -1571,6 +1576,55 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     return value;
   }
 
+  /** Reads the committed offset and the caller's own writes under storage state protection. */
+  public long getGlobalPositionOffset(AtomicOperation operation) {
+    lock.readLock().lock();
+    try {
+      return readGlobalPositionOffset(operation);
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  /** Raises the offset inside an operation that holds the storage state write lock. */
+  public void raiseGlobalPositionOffset(AtomicOperation operation, long candidate) {
+    lock.writeLock().lock();
+    try {
+      if (candidate > readGlobalPositionOffset(operation)) {
+        final var bytes = new byte[Long.BYTES];
+        LongSerializer.serializeNative(candidate, bytes, 0);
+        storeProperty(operation, GLOBAL_POSITION_OFFSET_PROPERTY, bytes,
+            CONFIGURATION_PROPERTY_VERSION);
+      }
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  private long readGlobalPositionOffset(AtomicOperation operation) {
+    final var reference = btree.get(GLOBAL_POSITION_OFFSET_PROPERTY, operation);
+    if (reference == null) {
+      return 0;
+    }
+    try {
+      // A transaction can begin before another operation commits a raise.
+      final var bytes = ((PaginatedCollectionV2) collection)
+          .readCurrentRecord(reference.getCollectionPosition(), operation).buffer();
+      if (reference.getCollectionId() != CONFIGURATION_PROPERTY_VERSION
+          || bytes.length != Long.BYTES) {
+        throw new StorageException(storage.getName(), "Malformed global position offset");
+      }
+      final var offset = LongSerializer.deserializeNative(bytes, 0);
+      if (offset < 0) {
+        throw new StorageException(storage.getName(), "Negative global position offset: " + offset);
+      }
+      return offset;
+    } catch (IOException e) {
+      throw BaseException.wrapException(new StorageException(storage.getName(),
+          "Cannot read global position offset"), e, storage.getName());
+    }
+  }
+
   /** Writes the highest issued id in the caller's component creation operation. */
   public void setComponentIdCounter(PageFileKind kind, AtomicOperation atomicOperation, int value) {
     lock.writeLock().lock();
@@ -1693,8 +1747,11 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
         checked = checkCollectionName(atomicOperation, config.id(), config.name());
       }
       final var paginated = (StoragePaginatedCollectionConfiguration) config;
+      final var hasOffset = paginated.getStartOffset() > 0;
       final var entryVersion = paginated.getComponentId() == null
-          ? COLLECTIONS_PROPERTY_VERSION : COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION;
+          ? (hasOffset ? COLLECTIONS_OFFSET_PROPERTY_VERSION : COLLECTIONS_PROPERTY_VERSION)
+          : (hasOffset ? COLLECTIONS_COMPONENT_ID_OFFSET_PROPERTY_VERSION
+              : COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION);
       final var storedCollectionConfig = updateCollectionConfig(config);
       final var identity = btree.get(COLLECTIONS_PREFIX_PROPERTY + config.id(), atomicOperation);
       // storeProperty preserves an existing tag. Reject format changes before touching either
@@ -1710,12 +1767,17 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
         }
       }
       final StoragePaginatedCollectionConfiguration previous;
-      if (!indexed || identity == null) {
+      if (identity == null || (!indexed && !hasOffset)) {
         previous = null;
-      } else if (checked.previous != null) {
+      } else if (indexed && checked.previous != null) {
         previous = checked.previous;
       } else {
         previous = readCurrentCollection(config.id(), identity, atomicOperation);
+      }
+      // A matching tag does not guarantee that a positive offset is unchanged.
+      if (previous != null && previous.getStartOffset() != paginated.getStartOffset()) {
+        throw new StorageException(storage.getName(),
+            "Cannot change start offset for collection '" + config.name() + "'");
       }
       @SuppressWarnings("unchecked")
       final var collections =
@@ -2313,38 +2375,58 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       totalSize += componentData.length;
     }
 
+    final var startOffset = paginatedCollectionConfiguration.getStartOffset();
+    if (startOffset > 0) {
+      final var offsetData = new byte[Long.BYTES];
+      LongSerializer.serializeNative(startOffset, offsetData, 0);
+      entries.add(offsetData);
+      totalSize += offsetData.length;
+    }
+
     return mergeBinaryEntries(totalSize, entries);
   }
 
   private StorageCollectionConfiguration deserializeStorageCollectionConfig(
       final int id, final byte[] property, final int entryVersion) {
     var pos = 0;
+    final var hasOffset = entryVersion == COLLECTIONS_OFFSET_PROPERTY_VERSION
+        || entryVersion == COLLECTIONS_COMPONENT_ID_OFFSET_PROPERTY_VERSION;
 
+    validateCollectionEntryMarker(property[pos], hasOffset, id, "name");
     final var name = deserializeStringValue(property, pos);
     pos += getSerializedStringSize(property, pos);
 
-    if (entryVersion != COLLECTIONS_PROPERTY_VERSION
-        && entryVersion != COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION) {
+    if (entryVersion < COLLECTIONS_PROPERTY_VERSION
+        || entryVersion > COLLECTIONS_COMPONENT_ID_OFFSET_PROPERTY_VERSION) {
       throw new StorageException(storage.getName(),
           "Unknown entry version " + entryVersion + " for collection '" + name + "'");
     }
 
+    validateCollectionEntryMarker(property[pos], hasOffset, id, "useWal");
     final var useWal = (property[pos] == 1);
     pos++;
 
     final var binaryVersion = IntegerSerializer.deserializeNative(property, pos);
     pos += IntegerSerializer.INT_SIZE;
 
+    validateCollectionEntryMarker(property[pos], hasOffset, id, "encryption");
     final var encryption = deserializeStringValue(property, pos);
     pos += getSerializedStringSize(property, pos);
 
+    validateCollectionEntryMarker(property[pos], hasOffset, id, "conflict strategy");
     final var conflictStrategy = deserializeStringValue(property, pos);
     pos += getSerializedStringSize(property, pos);
 
+    validateCollectionEntryMarker(property[pos], hasOffset, id, "compression");
     final var compression = deserializeStringValue(property, pos);
-    Integer componentId = null;
+    pos += getSerializedStringSize(property, pos);
+    final var hasComponentId = entryVersion == COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION
+        || entryVersion == COLLECTIONS_COMPONENT_ID_OFFSET_PROPERTY_VERSION;
+    if (hasOffset && property.length - pos != Long.BYTES + (hasComponentId ? Integer.BYTES : 0)) {
+      throw new StorageException(storage.getName(),
+          "Invalid offset entry length for collection '" + name + "'");
+    }
     if (entryVersion == COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION) {
-      pos += getSerializedStringSize(property, pos);
       if (property.length - pos < IntegerSerializer.INT_SIZE) {
         throw new StorageException(storage.getName(),
             "Missing component id for collection '" + name + "'");
@@ -2353,8 +2435,17 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
         throw new StorageException(storage.getName(),
             "Trailing bytes after component id for collection '" + name + "'");
       }
+    }
+    Integer componentId = null;
+    if (hasComponentId) {
       componentId = IntegerSerializer.deserializeNative(property, pos);
       PageFileNames.validateLayout28ComponentIdEvidence(componentId, "collection '" + name + "'");
+      pos += Integer.BYTES;
+    }
+    final var startOffset = hasOffset ? LongSerializer.deserializeNative(property, pos) : 0;
+    if (hasOffset && startOffset <= 0) {
+      throw new StorageException(storage.getName(),
+          "Nonpositive start offset for collection '" + name + "': " + startOffset);
     }
 
     return new StoragePaginatedCollectionConfiguration(
@@ -2369,7 +2460,17 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
         configuration.getValueAsString(GlobalConfiguration.STORAGE_ENCRYPTION_KEY),
         conflictStrategy,
         binaryVersion,
-        componentId);
+        componentId,
+        startOffset);
+  }
+
+  private void validateCollectionEntryMarker(
+      byte marker, boolean hasOffset, int collectionId, String field) {
+    // Only the offset formats require binary markers. Legacy entries keep their own decoding.
+    if (hasOffset && marker != 0 && marker != 1) {
+      throw new StorageException(storage.getName(),
+          "Invalid " + field + " marker " + marker + " for collection " + collectionId);
+    }
   }
 
   private void dropProperty(final AtomicOperation atomicOperation, final String name) {
