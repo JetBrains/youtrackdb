@@ -29,6 +29,7 @@ import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbeddedPooled;
+import com.jetbrains.youtrackdb.internal.core.db.SessionPoolImpl;
 import com.jetbrains.youtrackdb.internal.core.gremlin.GraphBaseTest;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBElementImpl;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphQuery;
@@ -44,6 +45,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.step.sideeffect.
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.optimization.YTDBGraphStepStrategy;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE;
 import com.jetbrains.youtrackdb.internal.core.query.RegisteredQuery;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.AbstractExecutionStep;
@@ -73,6 +75,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -91,6 +94,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traverser;
 import org.apache.tinkerpop.gremlin.process.traversal.TraverserGenerator;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.DefaultGraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.step.branch.OptionalStep;
@@ -366,6 +370,267 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
         GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.set(force);
       }
     }
+  }
+
+  /**
+   * User A warms a partial entry whose native suffix reads {@code secret}. A property policy hides
+   * {@code secret} from the reader. The reader then runs the same shape, and the users alternate.
+   * Each pull hits that entry, opens its prefix on the caller's session, and returns that user's
+   * own translator-off rows. The reused plan must not keep A's secret.
+   */
+  @Test
+  public void alternatingUsersHideTheSuffixPropertyAndReuseOnePartialEntry() throws Exception {
+    var force = GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.get();
+    GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.remove();
+    try {
+      session.createVertexClass("SecNote").createProperty("secret", PropertyType.STRING);
+      session.createEdgeClass("secNoteLink");
+      var note = graph.addVertex(T.label, "SecNote", "secret", "visible-secret");
+      graph.addVertex(T.label, "SecNoteStart").addEdge("secNoteLink", note);
+      graph.tx().commit();
+      restrictReader("secNoteSecret", "database.class.SecNote.secret", "secret = '__never__'");
+      var adminNative = nativeRows(graph.traversal(), this::suffixSecret);
+      try (var readerGraph = new SessionPoolImpl(youTrackDB, databaseName, readerUser,
+          readerPassword).asGraph()) {
+        readerGraph.tx().readWrite();
+        var readerNative = nativeRows(readerGraph.traversal(), this::suffixSecret);
+        assertThat(readerNative).as("the reader must not receive the admin secret")
+            .isNotEqualTo(adminNative);
+        var cache = GremlinPlanCache.instance(session);
+        cache.invalidate();
+        var hits = cache.getTranslationHits();
+        assertPartialUser("admin-cold", graph.traversal(), adminUser, this::suffixSecret,
+            adminNative);
+        assertThat(cache.getTranslationHits()).isEqualTo(hits);
+        assertPartialUser("reader-warm", readerGraph.traversal(), readerUser, this::suffixSecret,
+            readerNative);
+        assertThat(cache.getTranslationHits()).isGreaterThan(hits);
+        var afterReader = cache.getTranslationHits();
+        assertPartialUser("admin-again", graph.traversal(), adminUser, this::suffixSecret,
+            adminNative);
+        assertPartialUser("reader-again", readerGraph.traversal(), readerUser, this::suffixSecret,
+            readerNative);
+        assertThat(cache.getTranslationHits()).isGreaterThan(afterReader);
+      } finally {
+        session.activateOnCurrentThread();
+      }
+    } finally {
+      if (force != null) {
+        GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.set(force);
+      }
+    }
+  }
+
+  /**
+   * Two sources reach one readable target. A class policy hides one source from the reader. The
+   * reader must receive that target once, the same rows as translator-off, from a partial prefix
+   * opened on the reader session. Walking the hidden source would duplicate the target.
+   */
+  @Test
+  public void hiddenSourceContributesNoExtraTargetOnThePartialPrefix() throws Exception {
+    var force = GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.get();
+    GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.remove();
+    try {
+      session.createVertexClass("SecSource").createProperty("hidden", PropertyType.BOOLEAN);
+      session.createVertexClass("SecTarget").createProperty("label", PropertyType.STRING);
+      session.createEdgeClass("secReach");
+      session.createEdgeClass("secExtra");
+      var target = graph.addVertex(T.label, "SecTarget", "label", "shared");
+      graph.addVertex(T.label, "SecSource").addEdge("secReach", target);
+      graph.addVertex(T.label, "SecSource", "hidden", true).addEdge("secReach", target);
+      graph.tx().commit();
+      restrictReader("secSourceVisibility", "database.class.SecSource", "hidden IS NOT DEFINED");
+      var adminNative = nativeRows(graph.traversal(), this::hiddenSource);
+      assertThat(adminNative).containsExactly("shared", "shared");
+      try (var readerGraph = new SessionPoolImpl(youTrackDB, databaseName, readerUser,
+          readerPassword).asGraph()) {
+        readerGraph.tx().readWrite();
+        var readerNative = nativeRows(readerGraph.traversal(), this::hiddenSource);
+        assertThat(readerNative).containsExactly("shared");
+        assertPartialUser("admin-sources", graph.traversal(), adminUser, this::hiddenSource,
+            adminNative);
+        assertPartialUser("reader-sources", readerGraph.traversal(), readerUser, this::hiddenSource,
+            readerNative);
+      } finally {
+        session.activateOnCurrentThread();
+      }
+    } finally {
+      if (force != null) {
+        GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.set(force);
+      }
+    }
+  }
+
+  /**
+   * The prefix filters on a property the reader cannot read, then the suffix reads a public value.
+   * An indexed class and a class without that index must each stay on a partial prefix and match
+   * the same user's translator-off rows. The indexed plan has to actually fetch from the index.
+   */
+  @Test
+  public void hiddenPrefixFilterMatchesNativeOnIndexedAndRecordRoutes() throws Exception {
+    var force = GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.get();
+    GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.remove();
+    try {
+      var indexed = session.createVertexClass("SecIndexed");
+      indexed.createProperty("code", PropertyType.INTEGER).createIndex(INDEX_TYPE.NOTUNIQUE);
+      indexed.createProperty("publicName", PropertyType.STRING);
+      var scanned = session.createVertexClass("SecScanned");
+      scanned.createProperty("code", PropertyType.INTEGER);
+      scanned.createProperty("publicName", PropertyType.STRING);
+      session.createVertexClass("SecPublished").createProperty("publicName", PropertyType.STRING);
+      session.createEdgeClass("secPublish");
+      session.createEdgeClass("secTail");
+      seedFilterClass("SecIndexed");
+      seedFilterClass("SecScanned");
+      graph.tx().commit();
+      restrictReader("secIndexedCode", "database.class.SecIndexed.code", "code = -1");
+      restrictReader("secScannedCode", "database.class.SecScanned.code", "code = -1");
+      assertHiddenFilterRoute("SecIndexed", true);
+      assertHiddenFilterRoute("SecScanned", false);
+    } finally {
+      if (force != null) {
+        GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.set(force);
+      }
+    }
+  }
+
+  /**
+   * A warm partial entry must not remember the reader's old property mask. After the role loses
+   * the policy that hides {@code secret}, the next reader pull matches that user's new
+   * translator-off rows and still hits the entry warmed by the admin.
+   */
+  @Test
+  public void policyChangeOnAWarmPartialEntryFollowsTheReadersNewRule() throws Exception {
+    var force = GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.get();
+    GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.remove();
+    try {
+      session.createVertexClass("SecNote").createProperty("secret", PropertyType.STRING);
+      session.createEdgeClass("secNoteLink");
+      var note = graph.addVertex(T.label, "SecNote", "secret", "visible-secret");
+      graph.addVertex(T.label, "SecNoteStart").addEdge("secNoteLink", note);
+      graph.tx().commit();
+      restrictReader("secNoteSecretLive", "database.class.SecNote.secret", "secret = '__never__'");
+      var adminNative = nativeRows(graph.traversal(), this::suffixSecret);
+      var cache = GremlinPlanCache.instance(session);
+      cache.invalidate();
+      assertPartialUser("admin-warms", graph.traversal(), adminUser, this::suffixSecret,
+          adminNative);
+      try (var readerGraph = new SessionPoolImpl(youTrackDB, databaseName, readerUser,
+          readerPassword).asGraph()) {
+        readerGraph.tx().readWrite();
+        var hidden = nativeRows(readerGraph.traversal(), this::suffixSecret);
+        assertThat(hidden).isNotEqualTo(adminNative);
+        var hits = cache.getTranslationHits();
+        assertPartialUser("reader-hidden", readerGraph.traversal(), readerUser, this::suffixSecret,
+            hidden);
+        assertThat(cache.getTranslationHits()).isGreaterThan(hits);
+      } finally {
+        session.activateOnCurrentThread();
+      }
+      session.begin();
+      var security = session.getSharedContext().getSecurity();
+      security.removeSecurityPolicy(session, security.getRole(session, "reader"),
+          "database.class.SecNote.secret");
+      session.commit();
+      try (var readerGraph = new SessionPoolImpl(youTrackDB, databaseName, readerUser,
+          readerPassword).asGraph()) {
+        readerGraph.tx().readWrite();
+        var revealed = nativeRows(readerGraph.traversal(), this::suffixSecret);
+        assertThat(revealed).containsExactly("visible-secret");
+        var hits = cache.getTranslationHits();
+        assertPartialUser("reader-after-policy", readerGraph.traversal(), readerUser,
+            this::suffixSecret, revealed);
+        assertThat(cache.getTranslationHits()).isGreaterThan(hits);
+      } finally {
+        session.activateOnCurrentThread();
+      }
+    } finally {
+      if (force != null) {
+        GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.set(force);
+      }
+    }
+  }
+
+  private void seedFilterClass(String label) {
+    var shown = graph.addVertex(T.label, label, "code", 1, "publicName", "shown");
+    var other = graph.addVertex(T.label, label, "code", 2, "publicName", "other");
+    var published = graph.addVertex(T.label, "SecPublished", "publicName", "shown");
+    shown.addEdge("secPublish", published);
+    other.addEdge("secPublish", published);
+  }
+
+  private void assertHiddenFilterRoute(String label, boolean indexed) throws Exception {
+    var adminNative = nativeRows(graph.traversal(), source -> filteredPublic(source, label));
+    assertThat(adminNative).containsExactly("shown");
+    try (var readerGraph = new SessionPoolImpl(youTrackDB, databaseName, readerUser,
+        readerPassword).asGraph()) {
+      readerGraph.tx().readWrite();
+      var readerNative = nativeRows(readerGraph.traversal(),
+          source -> filteredPublic(source, label));
+      var adminPlan = assertPartialUser(label + "-admin", graph.traversal(), adminUser,
+          source -> filteredPublic(source, label), adminNative);
+      var readerPlan = assertPartialUser(label + "-reader", readerGraph.traversal(), readerUser,
+          source -> filteredPublic(source, label), readerNative);
+      var needle = "FETCH FROM INDEX";
+      if (indexed) {
+        assertThat(adminPlan).as(label).contains(needle);
+        assertThat(readerPlan).as(label).contains(needle);
+      } else {
+        assertThat(adminPlan).as(label).doesNotContain(needle);
+        assertThat(readerPlan).as(label).doesNotContain(needle);
+      }
+    } finally {
+      session.activateOnCurrentThread();
+    }
+  }
+
+  private void restrictReader(String policyName, String resource, String readRule) {
+    session.begin();
+    var security = session.getSharedContext().getSecurity();
+    var policy = security.createSecurityPolicy(session, policyName);
+    policy.setActive(true);
+    policy.setReadRule(readRule);
+    security.saveSecurityPolicy(session, policy);
+    security.setSecurityPolicy(session, security.getRole(session, "reader"), resource, policy);
+    session.commit();
+  }
+
+  private GraphTraversal<Vertex, String> suffixSecret(GraphTraversalSource source) {
+    return source.V().hasLabel("SecNoteStart").out("secNoteLink")
+        .optional(__.out("secNoteVisit")).values("secret");
+  }
+
+  private GraphTraversal<Vertex, String> hiddenSource(GraphTraversalSource source) {
+    return source.V().hasLabel("SecSource").out("secReach")
+        .optional(__.out("secExtra")).values("label");
+  }
+
+  private GraphTraversal<Vertex, String> filteredPublic(GraphTraversalSource source, String label) {
+    return source.V().hasLabel(label).has("code", 1).out("secPublish")
+        .optional(__.out("secTail")).values("publicName");
+  }
+
+  private <T> List<T> nativeRows(GraphTraversalSource source,
+      Function<GraphTraversalSource, GraphTraversal<?, T>> query) {
+    return query.apply(source.withoutStrategies(GremlinToMatchStrategy.class)).toList();
+  }
+
+  /** Installs the partial prefix, checks the caller's session, pulls, and returns the plan text. */
+  private <T> String assertPartialUser(String shape, GraphTraversalSource source, String user,
+      Function<GraphTraversalSource, GraphTraversal<?, T>> query, List<T> nativeRows) {
+    var traversal = query.apply(source);
+    var root = traversal.asAdmin();
+    root.applyStrategies();
+    assertThat(root.getStartStep()).as(shape).isInstanceOf(YTDBMatchPlanStep.class);
+    var boundary = (YTDBMatchPlanStep<?, ?>) root.getStartStep();
+    assertThat(boundary.isMixedBoundary()).as(shape).isTrue();
+    var caller = YTDBStrategyUtil.resolveYtdbSession(root);
+    assertThat(boundary.getPlan().getContext().getDatabaseSession()).as(shape).isSameAs(caller);
+    assertThat(caller.getCurrentUser().getName(caller)).as(shape).isEqualTo(user);
+    var plan = boundary.getPlan().prettyPrint(0, 2);
+    assertThat(traversal.toList()).as(shape).containsExactlyInAnyOrderElementsOf(nativeRows);
+    assertThat(root.getStartStep()).as(shape).isSameAs(boundary);
+    return plan;
   }
 
   private static void runBinding(CountDownLatch start, AtomicReference<Throwable> failure,
