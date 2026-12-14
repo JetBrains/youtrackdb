@@ -119,11 +119,13 @@ The current change is complete when the first sub-issue is complete.
 
 For this initial split, keep the current worktree and its draft pull request for the first
 sub-issue. Follow the [rules above](#branch-title-and-template-conventions) for that sub-issue.
-Start each later sub-issue in its own worktree.
+Start each later sub-issue on its own branch, created from the current `develop`.
+A later sub-issue may reuse a worktree only after `slate_change close` ends the change that
+used the worktree. Two open changes never share a worktree.
 
 If a goal check leads to new sub-issues, start each one as a separate later change.
-Do not reuse the current request or worktree for any of them. Do not reuse the current branch
-or pull request for them either.
+Do not reuse the current request, branch, or pull request for any of them.
+Each of them follows the branch and worktree rules above for a later sub-issue.
 
 Follow Slate's
 [One draft pull request](../../.pi/npm/node_modules/ytdb-slate/docs/pr-publishing.md#one-draft-pull-request)
