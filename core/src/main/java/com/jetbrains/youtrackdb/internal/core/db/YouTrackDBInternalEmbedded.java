@@ -102,8 +102,6 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
       Collections.newSetFromMap(new ConcurrentHashMap<>());
 
   private final Map<String, AbstractStorage> storages = new ConcurrentHashMap<>();
-  // A startup record is consumed before any backend open or mutation of its disk target.
-  private final Set<String> coldStorageNames = ConcurrentHashMap.newKeySet();
   // Low bits count active transitions. High bits advance on completion, even on failure.
   private final AtomicLong resetLifecycle = new AtomicLong();
   private final ResetLifecycle finishResetLifecycle =
@@ -153,7 +151,6 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
       throw new IllegalArgumentException("Database disk usage cache duration must be positive");
     }
     var existingDiskDatabases = discoverDatabaseNames(basePath);
-    discoverColdStorageNames();
 
     youTrack.onEmbeddedFactoryInit(this);
     memory = youTrack.getEngine("memory");
@@ -668,7 +665,6 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   }
 
   private AbstractStorage getOrInitStorage(String name) {
-    noteStorageMutationForReset(name);
     var storage = storages.get(name);
     if (storage == null) {
       if (basePath == null) {
@@ -710,29 +706,6 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
     return storages.get(name);
   }
 
-  private void discoverColdStorageNames() {
-    var directories = basePath.toFile().listFiles(directory -> Files.isDirectory(directory.toPath(),
-        java.nio.file.LinkOption.NOFOLLOW_LINKS));
-    if (directories == null) {
-      return;
-    }
-    for (var directory : directories) {
-      // Use the disk engine's existence check, including its physical configuration file names.
-      // Aliases and directories whose contents cannot be checked are not verified startup entries.
-      try {
-        if (DiskStorage.exists(directory.toPath())) {
-          coldStorageNames.add(directory.getName());
-        }
-      } catch (StorageException ignored) {
-        // Leave the name unverified. A normal open can report the underlying storage problem.
-      }
-    }
-  }
-
-  private void noteStorageMutationForReset(String name) {
-    coldStorageNames.removeIf(candidate -> candidate.equalsIgnoreCase(name));
-  }
-
   @FunctionalInterface
   private interface ResetLifecycle extends AutoCloseable {
 
@@ -753,10 +726,6 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   // Reset brackets these concurrent registry observations with the lifecycle revision.
   @Nullable AbstractStorage storageForReset(String name) {
     return storages.get(name);
-  }
-
-  boolean isNeverOpenedForReset(String name) {
-    return open && !storages.containsKey(name) && coldStorageNames.contains(name);
   }
 
   @Nullable SharedContext readyContextForReset(String name, AbstractStorage storage) {
@@ -1011,7 +980,6 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
         requireInterruptedRestoreTarget(name, targetPath);
         // The registration of an earlier failed restore attempt of this process leaves now. The
         // registration would otherwise pin an open storage over the deleted files.
-        noteStorageMutationForReset(name);
         discardRestoreTargetRegistration(name, targetPath);
         try {
           DiskStorage.deleteInterruptedRestoreTarget(targetPath);
@@ -1161,7 +1129,6 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
             "Cannot restore database '" + name + "' because it already exists");
       }
       checkReservedDatabaseNamePrefixes(name);
-      noteStorageMutationForReset(name);
 
       var solvedConfig = solveConfig(config);
       var storage =
@@ -1298,7 +1265,6 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
       if (!exists(name)) {
         try {
           checkReservedDatabaseNamePrefixes(name);
-          noteStorageMutationForReset(name);
 
           config = solveConfig(config);
           AbstractStorage storage;
@@ -1843,8 +1809,6 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   public synchronized void initCustomStorage(String name, String path) {
     DatabaseSessionEmbedded embedded = null;
     try (var lifecycle = beginResetLifecycle()) {
-      // The custom path can alias a startup entry under another name.
-      coldStorageNames.clear();
       var exists = DiskStorage.exists(Paths.get(path));
       var storage =
           (AbstractStorage) disk.createStorage(
@@ -1896,7 +1860,6 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   @Override
   public synchronized void forceDatabaseClose(String iDatabaseName) {
     try (var lifecycle = beginResetLifecycle()) {
-      noteStorageMutationForReset(iDatabaseName);
       var storage = storages.remove(iDatabaseName);
       if (storage != null) {
         var ctx = sharedContexts.remove(iDatabaseName);

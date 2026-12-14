@@ -15,14 +15,17 @@ Turning the first setting off bypasses both modes. Turning only the second off l
 translation available. When a database has no override for a setting, the check uses the live
 global value.
 
-For an idle, uninstalled generated local `V()` root, reset is allowed when the manager can
-verify that the database is still cold, or verify that it is ready and either switch is off.
-Reset samples the full switch first and reads the partial switch only if full is on.
-These reads are sequential, not atomic. Preparation samples its own settings when it runs,
-even if reset previously succeeded. A root with an installed partial plan refuses reset
-even if a switch is now off. Reset also refuses if it cannot verify readiness or read
-needed live settings without waiting. Opening or closing another database in the same
-manager can cause refusal. Build a fresh traversal to retry.
+For an idle, uninstalled generated local `V()` root, reset is allowed when that pool name
+has no storage registered in this manager and the calling graph holds no session, or when
+the registered database is ready and either switch is off. A database that was opened and
+later unloaded qualifies again. Reset samples the full switch first and reads the partial
+switch only if full is on. These reads are sequential, not atomic. Preparation samples its
+own settings when it runs, even if reset previously succeeded. A root with an installed
+partial plan refuses reset even if a switch is now off or the database is no longer
+registered. Reset also refuses when a registered database is not ready, when open or close
+is still in progress, or when it cannot read the needed live settings without waiting.
+The check uses the pool's exact name. It does not look for the same files under another
+name. Build a fresh traversal to retry.
 
 ### Non-index ORDER BY evaluates keys on first demand
 

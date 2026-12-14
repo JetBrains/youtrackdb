@@ -109,7 +109,8 @@ public class DatabasePoolImplTest {
         var managerB = resetManager(b, 0, true)) {
       createDatabase(managerA, name);
       // A normal session exists in A with the same name and conflicting settings. B
-      // must use its own startup history and its own configuration after a normal open.
+      // has not registered that name, so reset does not read A's configuration.
+      // After B opens the name, reset reads B's own settings.
       try (var sessionA = managerA.open(name, "admin", PASSWORD);
           var poolB = new SessionPoolImpl(managerB, name, "admin", PASSWORD)) {
         var settingsA = sessionA.getStorage().getContextConfiguration();
@@ -202,7 +203,7 @@ public class DatabasePoolImplTest {
 
   @Test
   @Category(SequentialTest.class)
-  public void replacementAndEvictionCannotMakeAnOpenedDatabaseColdAgain() throws Exception {
+  public void completedEvictionAllowsResetWhenThePoolNameIsUnregistered() throws Exception {
     String name = "resetEviction";
     var directory = diskDirectories.newFolder("eviction").toPath();
     createDiskResetDatabase(directory, name);
@@ -268,8 +269,10 @@ public class DatabasePoolImplTest {
         evictDuringReset(manager, name, evicted, freshRoot);
         assertNull(manager.getStorage(name));
         assertFalse(replacement.isClosed());
-        assertResetRefused(freshRoot, "live translation settings are unavailable");
-        Mockito.verify(start, Mockito.never()).reset();
+        // The in-flight reset above was refused. A later call sees no registration and resets.
+        freshRoot.reset();
+        Mockito.verify(start).reset();
+        Mockito.clearInvocations(start);
         try (var session = replacement.acquire()) {
           assertNotSame(evicted, session.getStorage());
           assertSame(session.getStorage(), manager.getStorage(name));
@@ -369,7 +372,8 @@ public class DatabasePoolImplTest {
         defaultRoot.reset();
       }
       db.drop(name);
-      assertResetRefused(root, "live translation settings are unavailable");
+      assertNull(manager.getStorage(name));
+      root.reset();
     }
   }
 
@@ -393,7 +397,7 @@ public class DatabasePoolImplTest {
       var manager = (YouTrackDBInternalEmbedded) db.internal;
       var root = query.asAdmin();
       assertNull(manager.getStorage(name));
-      assertResetRefused(root, "live translation settings are unavailable");
+      root.reset();
       manager.restore(name, backup.toString(), YouTrackDBConfig.defaultConfig());
       var restored = manager.getStorage(name);
       assertTrue("restore registered storage", restored != null);
@@ -408,7 +412,7 @@ public class DatabasePoolImplTest {
 
   @Test
   @Category(SequentialTest.class)
-  public void customPathRegistrationRevokesStartupColdBeforeNormalSessionLoad() throws Exception {
+  public void customPathRegistrationRefusesResetUntilSettingsLoad() throws Exception {
     String name = "resetCustom";
     var defaultPath = diskDirectories.newFolder("custom-manager").toPath();
     var otherPath = diskDirectories.newFolder("custom-source").toPath();
@@ -442,7 +446,7 @@ public class DatabasePoolImplTest {
 
   @Test
   @Category(SequentialTest.class)
-  public void failedBackendOpenConsumesColdHistoryUntilANormalOpenSucceeds() throws Exception {
+  public void failedOpenThatUnregistersAllowsResetUntilSettingsLoad() throws Exception {
     String name = "resetFailedOpen";
     var directory = diskDirectories.newFolder("failed-open").toPath();
     createDiskResetDatabase(directory, name);
@@ -464,7 +468,7 @@ public class DatabasePoolImplTest {
               && cause.getMessage().contains(limit.getKey()));
       var manager = (YouTrackDBInternalEmbedded) db.internal;
       assertNull(manager.getStorage(name));
-      assertResetRefused(root, "live translation settings are unavailable");
+      root.reset();
 
       try (var session = db.open(name, "admin", PASSWORD)) {
         assertSame(session.getStorage(), manager.getStorage(name));

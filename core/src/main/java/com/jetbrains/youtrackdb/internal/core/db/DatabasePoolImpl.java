@@ -216,8 +216,11 @@ public class DatabasePoolImpl implements DatabasePoolInternal {
     }
     var borrowed = borrowedStorage.get();
     var storage = embedded.storageForReset(databaseName);
+    // No registration under this pool's exact name, and this graph holds no session.
+    // A database that was opened earlier and then unloaded qualifies. The lifecycle
+    // revision checked above and below refuses while open or close is in progress.
     if (storage == null) {
-      if (borrowed == null && embedded.isNeverOpenedForReset(databaseName)
+      if (borrowed == null
           && borrowedStorage.get() == null && pool.get() == currentPool
           && embedded.resetLifecycleRevision() == revision) {
         return true;
