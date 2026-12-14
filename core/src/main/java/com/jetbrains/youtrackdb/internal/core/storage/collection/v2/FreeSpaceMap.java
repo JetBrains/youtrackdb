@@ -1,11 +1,14 @@
 package com.jetbrains.youtrackdb.internal.core.storage.collection.v2;
 
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import java.io.IOException;
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 
 /**
  * A three-level free-space map (FSM) for a {@link PaginatedCollectionV2}.
@@ -15,7 +18,7 @@ import javax.annotation.Nonnull;
  *
  * <p>The file uses depth-first order: root, middle 0, its leaves, middle 1, its leaves, and so on.
  * Middle m is at 1 + m(N + 1). Leaf l is at l + l/N + 2. For D tracked data pages, the file
- * contains 1 + ceil(D/N^2) + ceil(D/N) pages, including the root when D is zero.
+ * contains 1 + ceil(D/N^2) + ceil(D/N) pages when initialized. A new file has no root until the collection receives data.
  *
  * <p>Free space is rounded down by {@link #NORMALIZATION_INTERVAL}. Requests use the same
  * divisor plus one, so a returned page always has enough room. Updates propagate a child maximum
@@ -33,8 +36,8 @@ public final class FreeSpaceMap extends StorageComponent {
 
   /**
    * Normalization divisor that converts raw free-space bytes to a 0..255 range. Computed as
-   * {@code floor(MAX_PAGE_SIZE_BYTES / 256)}. For the default 8 KB page size (8192 bytes),
-   * this equals 32, so each unit represents ~32 bytes of free space.
+   * {@code floor(MAX_PAGE_SIZE_BYTES / 256)}. For the default 4 KB page size (4,096 bytes),
+   * the divisor is 16 bytes per unit.
    */
   static final int NORMALIZATION_INTERVAL =
       (int) Math.floor(DurablePage.MAX_PAGE_SIZE_BYTES / 256.0);
@@ -50,31 +53,67 @@ public final class FreeSpaceMap extends StorageComponent {
   /** Internal file ID assigned by the disk cache when the .fsm file is opened/created. */
   private volatile long fileId;
 
+  private final @Nullable PageFileIdentity identity;
+  private final @Nullable PaginatedCollectionV2 owner;
+
   public FreeSpaceMap(
       @Nonnull AbstractStorage storage,
       @Nonnull String name,
       String extension,
       String lockName) {
+    this(storage, name, extension, lockName, null);
+  }
+
+  public FreeSpaceMap(AbstractStorage storage, String name, String extension, String lockName,
+      @Nullable PageFileIdentity identity) {
+    this(storage, name, extension, lockName, identity, null);
+  }
+
+  FreeSpaceMap(AbstractStorage storage, String name, String extension, String lockName,
+      @Nullable PageFileIdentity identity, @Nullable PaginatedCollectionV2 owner) {
     super(storage, name, extension, lockName, true);
+    validateIdentity(storage, extension, identity, PageFileRole.FREE_SPACE_MAP,
+        PageFileRole.CONFIG_FREE_SPACE_MAP);
+    this.identity = identity;
+    this.owner = owner;
   }
 
   public boolean exists(final AtomicOperation atomicOperation) {
-    return isFileExists(atomicOperation, getFullName());
+    return isFileExists(atomicOperation, getFullName(), identity);
   }
 
   public void create(final AtomicOperation atomicOperation) throws IOException {
-    fileId = addFile(atomicOperation, getFullName());
-    init(atomicOperation);
+    fileId = addFile(atomicOperation, getFullName(), identity);
+  }
+
+  /** Rebuilds an absent auxiliary after its collection owner has been opened. */
+  void reconstruct(final AtomicOperation atomicOperation) throws IOException {
+    if (identity == null) {
+      create(atomicOperation);
+      return;
+    }
+    fileId = reconstructAuxiliary(atomicOperation, identity);
   }
 
   public void open(final AtomicOperation atomicOperation) throws IOException {
-    fileId = openFile(atomicOperation, getFullName());
+    fileId = openFile(atomicOperation, getFullName(), identity);
   }
 
-  private void init(final AtomicOperation atomicOperation) throws IOException {
-    // A fresh file contains only the root at page index 0.
-    try (final var firstLevelCacheEntry = allocatePageForWrite(atomicOperation, fileId, 0)) {
-      final var page = new FreeSpaceMapPage(firstLevelCacheEntry);
+  @Override
+  protected long getFileId() {
+    return fileId;
+  }
+
+  void initRoot(final AtomicOperation atomicOperation) throws IOException {
+    initPage(atomicOperation, 0);
+  }
+
+  private void initPage(AtomicOperation operation, long pageIndex) throws IOException {
+    if (pageIndex == 0 && owner != null) {
+      owner.markRootAllocation(operation);
+    }
+    try (final var entry = allocatePageForWrite(operation, fileId, pageIndex)) {
+      final var page = new FreeSpaceMapPage(entry);
       page.init();
     }
   }
@@ -90,6 +129,15 @@ public final class FreeSpaceMap extends StorageComponent {
    */
   public int findFreePage(final int requiredSize, AtomicOperation atomicOperation)
       throws IOException {
+    return findFreePage(requiredSize, atomicOperation, false);
+  }
+
+  int findFreePage(final int requiredSize, AtomicOperation atomicOperation, boolean rootKnown)
+      throws IOException {
+    if (!rootKnown
+        && physicalSize(atomicOperation, fileId, PhysicalReadIntent.DEFENSIVE_PRESENCE) == 0) {
+      return -1;
+    }
     // Normalize the required size to the same scale used by the segment tree cells.
     // The +1 ensures we round up, so we never return a page with slightly less space than needed.
     final var normalizedSize = requiredSize / NORMALIZATION_INTERVAL + 1;
@@ -184,10 +232,7 @@ public final class FreeSpaceMap extends StorageComponent {
     final var filledUpTo =
         physicalSize(atomicOperation, fileId, PhysicalReadIntent.GROWTH_LOOP_PRE_READ);
     for (var i = filledUpTo; i <= leafFilePage; i++) {
-      try (final var cacheEntry = allocatePageForWrite(atomicOperation, fileId, i)) {
-        final var page = new FreeSpaceMapPage(cacheEntry);
-        page.init();
-      }
+      initPage(atomicOperation, i);
     }
 
     final int oldLeafMax;
@@ -221,11 +266,14 @@ public final class FreeSpaceMap extends StorageComponent {
   }
 
   public void delete(AtomicOperation atomicOperation) throws IOException {
-    deleteFile(atomicOperation, fileId);
+    deleteFile(atomicOperation, fileId, identity);
   }
 
   void rename(final String newName) throws IOException {
-    writeCache.renameFile(fileId, newName + getExtension());
+    // Explicit identities keep canonical file names independent of the collection name.
+    if (identity == null) {
+      writeCache.renameFile(fileId, newName + getExtension());
+    }
     setName(newName);
   }
 }

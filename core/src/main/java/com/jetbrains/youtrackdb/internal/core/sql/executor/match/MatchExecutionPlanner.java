@@ -22,7 +22,9 @@ import com.jetbrains.youtrackdb.internal.core.sql.executor.CostModel;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.DistinctExecutionStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.EmptyStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.ExecutionStepInternal;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.FetchFromRidsStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.FilterByClassStep;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.FilterStep;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.HardwiredCountOptimizations;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.IndexSearchDescriptor;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
@@ -337,6 +339,7 @@ public class MatchExecutionPlanner {
 
   /** Value-free direct sources are present only on the non-SQL input path. */
   private Map<String, RuntimeRidStart> runtimeRidStarts = Map.of();
+  @Nullable private FixedEndMatchRequest fixedEndRequest;
 
   /**
    * The subset of {@link #aliasPinnedRids} keys this planner promoted out of a static
@@ -574,6 +577,12 @@ public class MatchExecutionPlanner {
       if (!pattern.aliasToNode.containsKey(start.alias())) {
         throw new RuntimeRidStartPlanningException("Runtime RID start alias is not in the pattern");
       }
+      if (start.listLength() > 0 && (pattern.numOfEdges != 0 || inputs.hasChecks())) {
+        // The list shape uses a direct root and ordinary sorting. The ordered-edge planner
+        // treats a runtime slot as a singleton and detached checks can open another source.
+        throw new RuntimeRidStartPlanningException(
+            "Runtime RID list start requires an isolated alias without detached checks");
+      }
       if (!start.aliasClass().equals(inputs.aliasClasses().get(start.alias()))) {
         throw new RuntimeRidStartPlanningException(
             "Runtime RID start class differs from alias class");
@@ -616,6 +625,12 @@ public class MatchExecutionPlanner {
     this.returnPathElements = inputs.returnPathElements();
   }
 
+  /** Builds fresh planner inputs for a closed request without binding the parent. */
+  public MatchExecutionPlanner(@Nonnull FixedEndMatchRequest request) {
+    this(request.plannerInputs());
+    this.fixedEndRequest = request;
+  }
+
   /**
    * Builds the complete physical execution plan for this `MATCH` query.
    *
@@ -634,17 +649,29 @@ public class MatchExecutionPlanner {
    */
   public InternalExecutionPlan createExecutionPlan(
       CommandContext context, boolean enableProfiling, boolean useCache) {
+    return createExecutionPlan(context, enableProfiling, useCache && fixedEndRequest == null,
+        fixedEndRequest != null);
+  }
+
+  /** Request a fixed-end build. A FORWARD BUILD step in the plan confirms selection. */
+  InternalExecutionPlan createExecutionPlanWithForwardBuild(
+      CommandContext context, boolean enableProfiling) {
+    return createExecutionPlan(context, enableProfiling, false, true);
+  }
+
+  private InternalExecutionPlan createExecutionPlan(
+      CommandContext context, boolean enableProfiling, boolean useCache, boolean requestForward) {
     var scopeSession = context.getDatabaseSession();
     if (scopeSession == null) {
       // A context with no session reads no configuration, so there is no placement to scope.
-      return buildExecutionPlan(context, enableProfiling, useCache);
+      return buildExecutionPlan(context, enableProfiling, useCache, requestForward);
     }
     // Bracket the whole build in a null placement scope. The index-ordered traversal freezes a
     // placement into its step, and the plan published below carries that very pair as its stamp.
     var placements = scopeSession.getPlanNullPlacements();
     placements.open();
     try {
-      return buildExecutionPlan(context, enableProfiling, useCache);
+      return buildExecutionPlan(context, enableProfiling, useCache, requestForward);
     } finally {
       placements.close();
     }
@@ -652,7 +679,7 @@ public class MatchExecutionPlanner {
 
   /** Runs the MATCH planning phases inside an open null placement scope. */
   private InternalExecutionPlan buildExecutionPlan(
-      CommandContext context, boolean enableProfiling, boolean useCache) {
+      CommandContext context, boolean enableProfiling, boolean useCache, boolean requestForward) {
 
     var session = context.getDatabaseSession();
     // Capture before eligibility, alias inference, and any other metadata-derived inputs.
@@ -689,6 +716,10 @@ public class MatchExecutionPlanner {
     }
 
     var result = new SelectExecutionPlan(context);
+    var forwardBuild = requestForward ? planForwardBuild(context, enableProfiling) : null;
+    if (fixedEndRequest != null && forwardBuild == null) {
+      throw new FixedEndPlanningException();
+    }
 
     // Shared count short-circuit (SELECT + MATCH): single-node count(*) with no edges/filters
     // becomes CountFromClassStep before the MATCH scan pipeline is built.
@@ -731,7 +762,7 @@ public class MatchExecutionPlanner {
             .filter(x -> !dependsOnExecutionContext(x.getKey()))
             .map(Entry::getKey)
             .collect(Collectors.toSet())
-        : Set.<String>of();
+        : new HashSet<String>();
 
     // Short-circuit: if any non-optional alias has zero estimated records, the query
     // is guaranteed to produce no results, so skip pattern scheduling and return an empty plan.
@@ -747,6 +778,9 @@ public class MatchExecutionPlanner {
     for (var entry : estimatedRootEntries.entrySet()) {
       if (entry.getValue() == 0L && !isOptional(entry.getKey())) {
         result.chain(new EmptyStep(context, enableProfiling));
+        if (forwardBuild != null) {
+          result.chain(forwardBuild);
+        }
         if (isBareCountStarWithoutGroupBy()) {
           appendCustomReturnProjection(result, context, enableProfiling);
         }
@@ -775,8 +809,12 @@ public class MatchExecutionPlanner {
       observeRootPlanning(estimatedRootEntries, aliasesToPrefetch, probeEdges);
       indexOrderedCandidate = detectIndexOrderedCandidate(
           probeEdges, context, estimatedRootEntries);
-      if (indexOrderedCandidate != null && !runtimeRidStarts.isEmpty()) {
-        throw new RuntimeRidStartPlanningException("Index-ordered MATCH requires a literal start");
+      if (indexOrderedCandidate != null && !runtimeRidStarts.isEmpty()
+          && (!runtimeRidStarts.containsKey(indexOrderedCandidate.sourceAlias())
+              || indexOrderedCandidate.edgeTraversal() != probeEdges.getFirst())) {
+        // Only the first scheduled edge has the runtime slot as its singleton root.
+        throw new RuntimeRidStartPlanningException(
+            "Index-ordered MATCH requires the runtime RID start as its single root");
       }
       // Edge-free literal root: delegate property ordering to SELECT.
       if (indexOrderedCandidate == null && runtimeRidStarts.isEmpty()) {
@@ -866,10 +904,14 @@ public class MatchExecutionPlanner {
     manageExistsPatterns(result, pattern, existsMatchExpressions, aliasClasses, aliasFilters,
         estimateFilters, aliasPinnedRids, context, multiplyOuterEstimates(outerEstimates),
         new DetachedSlice(requiredRows, true), enableProfiling);
-    manageNotPatterns(
-        result, pattern, notMatchExpressions, aliasClasses, aliasFilters,
-        estimateFilters, aliasPinnedRids, context, multiplyOuterEstimates(outerEstimates),
-        new DetachedSlice(requiredRows, false), enableProfiling);
+    if (forwardBuild != null) {
+      result.chain(forwardBuild);
+    } else {
+      manageNotPatterns(
+          result, pattern, notMatchExpressions, aliasClasses, aliasFilters,
+          estimateFilters, aliasPinnedRids, context, multiplyOuterEstimates(outerEstimates),
+          new DetachedSlice(requiredRows, false), enableProfiling);
+    }
 
     if (booleanCheck != null) {
       result.chain(buildBooleanCheck(booleanCheck, context,
@@ -1418,6 +1460,121 @@ public class MatchExecutionPlanner {
     }
   }
 
+  private static boolean hasVertexClasses(CommandContext context, FixedEndMatchRequest request) {
+    // Use the planning session's schema so private builds see transaction-local classes.
+    // A non-vertex candidate cannot cross the Gremlin vertex boundary.
+    var schema = context.getDatabaseSession().getMetadata().getImmutableSchemaSnapshot();
+    var candidate = schema.getClass(request.candidateClass());
+    if (candidate == null || !candidate.isVertexType()) {
+      return false;
+    }
+    for (var hop : request.hops()) {
+      var reached = schema.getClass(hop.nodeClass());
+      if (reached == null || !reached.isVertexType()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @Nullable private HashJoinMatchStep planForwardBuild(CommandContext context, boolean profiling) {
+    // A LIMIT can stop before opening its predecessor.
+    // Require a single NOT check to preserve the order of eager work.
+    if (notMatchExpressions.size() != 1 || !existsMatchExpressions.isEmpty()
+        || booleanCheck != null || limit != null) {
+      return null;
+    }
+    // A positive hop can write metadata under an alias the detached check would bind.
+    for (var node : pattern.aliasToNode.values()) {
+      for (var edge : node.out) {
+        var filter = edge.item.getFilter();
+        if (filter != null && (filter.getDepthAlias() != null || filter.getPathAlias() != null)) {
+          return null;
+        }
+      }
+    }
+    var expression = notMatchExpressions.getFirst();
+    var origin = expression.getOrigin();
+    var nodes = new ArrayList<SQLMatchFilter>();
+    nodes.add(origin);
+    for (var item : expression.getItems()) {
+      nodes.add(item.getFilter());
+    }
+    var fixed = nodes.getLast();
+    if (nodes.size() < 2 || fixed == null) {
+      return null;
+    }
+    var literalRid = fixed.getRid(context);
+    if (fixedEndRequest == null
+        ? literalRid == null || !literalRid.toString().matches("#-?\\d+:-?\\d+")
+        : literalRid != null || !hasVertexClasses(context, fixedEndRequest)) {
+      return null;
+    }
+
+    var aliases = new HashSet<String>();
+    for (var node : nodes) {
+      var alias = node == null ? null : node.getAlias();
+      if (node == null || !aliases.add(alias) || node.isOptional()
+          || node.getWhileCondition() != null || node.getMaxDepth() != null
+          || node.getDepthAlias() != null || node.getPathAlias() != null
+          || node.getCollectionName(context) != null
+          || !DetachedCheckReadSet.forwardFilter(node.getFilter())
+          || (node != fixed && node.getRid(context) != null)
+          || (node != origin && pattern.aliasToNode.containsKey(alias))) {
+        return null;
+      }
+    }
+    if (!pattern.aliasToNode.containsKey(origin.getAlias()) || origin.getFilter() != null
+        || origin.getClassName(context) != null) {
+      return null;
+    }
+    for (var item : expression.getItems()) {
+      var method = item.getMethod();
+      if (item.getClass() != SQLMatchPathItem.class || method == null
+          || !Set.of("in", "out", "both").contains(
+              method.getMethodNameString().toLowerCase(Locale.ROOT))
+          || !method.getParams().stream()
+              .allMatch(param -> KnownEndpointExistsAccess.fixedExpression(param, context))) {
+        return null;
+      }
+    }
+
+    var source = new SelectExecutionPlan(context);
+    if (fixedEndRequest == null) {
+      var rid = literalRid.toRecordId((Result) null, context);
+      source.chain(new FetchFromRidsStep(List.of(rid), context, profiling));
+    } else {
+      source.chain(new RuntimeFixedEndFetchStep(fixedEndRequest.slot(), context, profiling));
+    }
+    var fixedClass = fixed.getClassName(context);
+    if (fixedClass != null) {
+      source.chain(new FilterByClassStep(new SQLIdentifier(fixedClass), context, profiling));
+    }
+    if (fixed.getFilter() != null) {
+      source.chain(new FilterStep(fixed.getFilter().copy(), context, 0, profiling));
+    }
+    var build = new SelectExecutionPlan(context);
+    var root = new PatternNode();
+    root.alias = fixed.getAlias();
+    build.chain(MatchFirstStep.fixedSource(context, root, source, profiling));
+    for (int i = expression.getItems().size() - 1; i >= 0; i--) {
+      var node = nodes.get(i);
+      var edge = new PatternEdge();
+      edge.item = expression.getItems().get(i);
+      edge.out = new PatternNode();
+      edge.out.alias = node.getAlias();
+      edge.in = new PatternNode();
+      edge.in.alias = nodes.get(i + 1).getAlias();
+      var reversed = new EdgeTraversal(edge, false);
+      reversed.setLeftClass(node == origin ? aliasClasses.get(node.getAlias())
+          : node.getClassName(context));
+      reversed.setLeftFilter(node.getFilter());
+      build.chain(new MatchStep(context, reversed, profiling, true));
+    }
+    return new HashJoinMatchStep(context, build, List.of(origin.getAlias()), JoinMode.ANTI_JOIN,
+        null, profiling, true);
+  }
+
   /** Uses the same eligibility, costs, build, and key as NOT, but keeps matching outer rows. */
   private void manageExistsPatterns(
       SelectExecutionPlan result,
@@ -1580,7 +1737,7 @@ public class MatchExecutionPlanner {
   /**
    * Checks whether a single WHERE clause references execution context variables.
    */
-  private static boolean filterDependsOnContext(@Nullable SQLWhereClause where) {
+  static boolean filterDependsOnContext(@Nullable SQLWhereClause where) {
     if (where == null) {
       return false;
     }
@@ -3006,7 +3163,8 @@ public class MatchExecutionPlanner {
     // cache for MatchFirstStep to read. Handing the sub-plan-free constructor to a prefetched
     // origin alias here makes the anti-join throw on its first row.
     var select = createSelectStatement(
-        originClass, originRids, originFilter == null ? null : originFilter.copy());
+        originClass, originRids, originFilter == null ? null : originFilter.copy(),
+        null, context);
 
     // Create PatternNode for the origin alias
     var originNode = new PatternNode();
@@ -3014,7 +3172,8 @@ public class MatchExecutionPlanner {
 
     var buildPlan = new SelectExecutionPlan(context);
     buildPlan.chain(new MatchFirstStep(
-        context, originNode, select.createExecutionPlan(context, enableProfiling),
+        context, originNode,
+        executionPlanForSelectOrEmpty(select, context, enableProfiling),
         enableProfiling));
 
     // Keep independent step chains for the build and the per-row fallback.
@@ -3057,7 +3216,7 @@ public class MatchExecutionPlanner {
     // upstream, so the prefetch cache does not exist yet and this sub-plan is the only source of
     // build rows.
     var select = createSelectStatement(
-        scanClass, scanRids, scanFilter == null ? null : scanFilter.copy());
+        scanClass, scanRids, scanFilter == null ? null : scanFilter.copy(), null, context);
     var scanNode = new PatternNode();
     scanNode.alias = scanAlias;
 
@@ -3069,7 +3228,8 @@ public class MatchExecutionPlanner {
 
     var buildPlan = new SelectExecutionPlan(context);
     buildPlan.chain(new MatchFirstStep(
-        context, scanNode, select.createExecutionPlan(subCtx, profilingEnabled),
+        context, scanNode,
+        executionPlanForSelectOrEmpty(select, subCtx, profilingEnabled),
         profilingEnabled));
 
     // Build a directed path from scanAlias through intermediates to the other
@@ -3319,12 +3479,15 @@ public class MatchExecutionPlanner {
             singleNodeIndexOrder != null && singleNodeIndexOrder.alias().equals(node.alias)
                 ? singleNodeIndexOrder.selectOrderBy()
                 : null;
-        var select = createSelectStatement(clazz, pinnedRids, filter, selectOrderBy);
-        var selectPlan = selectOrderBy == null
-            ? select.createExecutionPlan(context, profilingEnabled)
-            : new SelectExecutionPlanner(select).createExecutionPlanForOrderRequest(
-                context, profilingEnabled, singleNodeIndexOrder.hasRidTieBreak(), false);
-        if (selectOrderBy != null) {
+        var select = createSelectStatement(clazz, pinnedRids, filter, selectOrderBy, context);
+        InternalExecutionPlan selectPlan;
+        if (select == null) {
+          selectPlan = executionPlanForSelectOrEmpty(null, context, profilingEnabled);
+        } else if (selectOrderBy == null) {
+          selectPlan = select.createExecutionPlan(context, profilingEnabled);
+        } else {
+          selectPlan = new SelectExecutionPlanner(select).createExecutionPlanForOrderRequest(
+              context, profilingEnabled, singleNodeIndexOrder.hasRidTieBreak(), false);
           singleNodeIndexOrder.consume(((SelectExecutionPlan) selectPlan).getOrderReport());
         }
         var signalRidIndexOrder =
@@ -5609,7 +5772,7 @@ public class MatchExecutionPlanner {
           // A singleton RID cannot benefit from further index intersection,
           // so skip the index detection below.
           edgeJ.addIntersectionDescriptor(
-              new RidFilterDescriptor.DirectRid(ridExpr));
+              targetFilterDescriptor(targetFilter, aliasClasses.get(targetAliasJ), ctx));
           logger.debug(
               "MATCH pre-filter: DirectRid on edge[{}] for alias '{}'",
               j, targetAliasJ);
@@ -5642,22 +5805,9 @@ public class MatchExecutionPlanner {
         continue;
       }
 
-      // Split the filter: only the non-$matched part can use an index.
-      SQLWhereClause indexableFilter = targetFilter;
-      var matchedSplit = targetFilter.splitByMatchedReference();
-      if (matchedSplit != null) {
-        indexableFilter = matchedSplit.nonMatchedReferencing();
-      }
-      if (indexableFilter == null) {
-        boundAliases.add(targetAliasJ);
-        continue;
-      }
-
-      var indexDesc = TraversalPreFilterHelper.findIndexForFilter(
-          indexableFilter, targetClass, ctx);
-      if (indexDesc != null) {
-        edgeJ.addIntersectionDescriptor(
-            new RidFilterDescriptor.IndexLookup(indexDesc));
+      var descriptor = targetFilterDescriptor(targetFilter, targetClass, ctx);
+      if (descriptor != null) {
+        edgeJ.addIntersectionDescriptor(descriptor);
         hasIndexLookup = true;
         logger.debug(
             "MATCH pre-filter: IndexLookup on edge[{}] "
@@ -5669,6 +5819,35 @@ public class MatchExecutionPlanner {
       boundAliases.add(targetAliasJ);
     }
     return hasIndexLookup;
+  }
+
+  /**
+   * Derives only the prefilter owned by this target filter. Descriptors from other aliases
+   * are attached separately by the schedule optimizer.
+   */
+  @Nullable static RidFilterDescriptor targetFilterDescriptor(
+      @Nullable SQLWhereClause filter, @Nullable String targetClass, CommandContext ctx) {
+    if (filter == null) {
+      return null;
+    }
+    var ridExpr = filter.findRidEquality();
+    if (ridExpr != null) {
+      var aliases = ridExpr.getMatchPatternInvolvedAliases();
+      if (aliases == null || aliases.isEmpty()) {
+        // A singleton cannot benefit from an additional index intersection.
+        return new RidFilterDescriptor.DirectRid(ridExpr);
+      }
+    }
+    if (targetClass == null) {
+      return null;
+    }
+    var split = filter.splitByMatchedReference();
+    var indexable = split == null ? filter : split.nonMatchedReferencing();
+    if (indexable == null) {
+      return null;
+    }
+    var indexDescriptor = TraversalPreFilterHelper.findIndexForFilter(indexable, targetClass, ctx);
+    return indexDescriptor == null ? null : new RidFilterDescriptor.IndexLookup(indexDescriptor);
   }
 
   /**
@@ -6676,19 +6855,18 @@ public class MatchExecutionPlanner {
         // the RIDs, so a pattern root carrying both scanned the class and demoted the pinned list
         // to a post-filter — and the prefetch filter only spares aliases estimated under
         // THRESHOLD, so the aliases that reached here were exactly the large RID lists that most
-        // needed the fetch. createSelectStatement takes the RIDs first, which is safe because
-        // promoteStaticRidsFromFilters only pins RIDs it has proved are inside the alias's class
-        // (see pinnedRidsProvablyInClass); a parser `rid:` slot pins one RID and estimates at 1,
-        // so it is prefetched through the same builder and never arrives here.
+        // needed the fetch. createSelectStatement keeps the RID FROM when pins sit inside the
+        // class; out-of-class pins return null and the sub-plan is an EmptyStep.
         var select =
-            createSelectStatement(clazz, pinnedRids, where == null ? null : where.copy());
+            createSelectStatement(
+                clazz, pinnedRids, where == null ? null : where.copy(), null, context);
         var subContext = new BasicCommandContext();
         subContext.setParentWithoutOverridingChild(context);
         plan.chain(
             new MatchFirstStep(
                 context,
                 patternNode,
-                select.createExecutionPlan(subContext, profilingEnabled),
+                executionPlanForSelectOrEmpty(select, subContext, profilingEnabled),
                 profilingEnabled));
       }
     }
@@ -6787,7 +6965,7 @@ public class MatchExecutionPlanner {
           candidate.isEdgeTraversal(),
           candidate.downstreamEdgeCount(),
           candidate.ridTieBreakAccepted(),
-          profilingEnabled));
+          profilingEnabled).withTraversal(edge, context));
     } else {
       plan.chain(new MatchStep(context, edge, profilingEnabled));
     }
@@ -6816,12 +6994,12 @@ public class MatchExecutionPlanner {
       var pinnedRids = pinnedRidsForAlias(alias);
       var filter = fetchFilterFor(alias, pinnedRids);
       var prefetchStm =
-          createSelectStatement(targetClass, pinnedRids, filter);
+          createSelectStatement(targetClass, pinnedRids, filter, null, context);
 
       var step =
           new MatchPrefetchStep(
               context,
-              prefetchStm.createExecutionPlan(context, profilingEnabled),
+              executionPlanForSelectOrEmpty(prefetchStm, context, profilingEnabled),
               alias,
               profilingEnabled);
       result.chain(step);
@@ -6829,20 +7007,45 @@ public class MatchExecutionPlanner {
   }
 
   /**
-   * Builds a synthetic {@code SELECT} that fetches from a RID list, scans a class,
-   * or both (RID list plus {@code WHERE}). Used as the initial record source for
-   * {@link MatchFirstStep} and {@link MatchPrefetchStep}.
+   * Sub-plan for {@link MatchFirstStep} / {@link MatchPrefetchStep}: the select's plan, or a
+   * plan whose only step is {@link EmptyStep} when {@code select} is null (class+rid pins
+   * definitely outside the alias class).
    */
-  private static SQLSelectStatement createSelectStatement(
-      String targetClass, @Nullable List<SQLRid> targetRids, SQLWhereClause filter) {
-    return createSelectStatement(targetClass, targetRids, filter, null);
+  private static InternalExecutionPlan executionPlanForSelectOrEmpty(
+      @Nullable SQLSelectStatement select,
+      CommandContext context,
+      boolean profilingEnabled) {
+    if (select == null) {
+      var empty = new SelectExecutionPlan(context);
+      empty.chain(new EmptyStep(context, profilingEnabled));
+      return empty;
+    }
+    return select.createExecutionPlan(context, profilingEnabled);
   }
 
-  private static SQLSelectStatement createSelectStatement(
-      String targetClass,
+  /**
+   * Builds a synthetic {@code SELECT} that fetches from a RID list or scans a
+   * class. Used as the initial record source for {@link MatchFirstStep} and
+   * {@link MatchPrefetchStep}.
+   *
+   * <p>When the alias has pinned RIDs and a class, membership is one check:
+   * inside the class (or a subclass) → same RID FROM as before; outside the
+   * class → {@code null} so the caller chains an {@link EmptyStep} sub-plan.
+   * Unresolvable pins keep the RID FROM (same as before that edge case). No
+   * class → RID FROM. No RIDs → class scan.
+   */
+  @Nullable private static SQLSelectStatement createSelectStatement(
+      @Nullable String targetClass,
       @Nullable List<SQLRid> targetRids,
-      SQLWhereClause filter,
-      @Nullable SQLOrderBy orderBy) {
+      @Nullable SQLWhereClause filter,
+      @Nullable SQLOrderBy orderBy,
+      @Nullable CommandContext ctx) {
+    var hasRids = targetRids != null && !targetRids.isEmpty();
+    if (hasRids
+        && targetClass != null
+        && pinnedRidsDefinitelyOutsideClass(targetRids, targetClass, ctx)) {
+      return null;
+    }
     var prefetchStm = new SQLSelectStatement(-1);
     prefetchStm.setWhereClause(filter);
     if (orderBy != null) {
@@ -6850,7 +7053,7 @@ public class MatchExecutionPlanner {
     }
     var from = new SQLFromClause(-1);
     var fromItem = new SQLFromItem(-1);
-    if (targetRids != null && !targetRids.isEmpty()) {
+    if (hasRids) {
       fromItem.setRids(targetRids);
     } else if (targetClass != null) {
       fromItem.setIdentifier(new SQLIdentifier(targetClass));
@@ -6858,6 +7061,26 @@ public class MatchExecutionPlanner {
     from.setItem(fromItem);
     prefetchStm.setTarget(from);
     return prefetchStm;
+  }
+
+  /**
+   * True only when every pinned RID has a resolvable collection and at least one
+   * lies outside {@code className}'s hierarchy. Unresolvable pins, or a missing
+   * session/schema, return {@code false} so the caller keeps the RID FROM —
+   * uncertainty must not become an empty result.
+   */
+  private static boolean pinnedRidsDefinitelyOutsideClass(
+      List<SQLRid> rids, String className, @Nullable CommandContext ctx) {
+    if (ctx == null || ctx.getDatabaseSession() == null) {
+      return false;
+    }
+    for (var rid : rids) {
+      var collection = rid.getCollection();
+      if (collection == null || collection.getValue() == null) {
+        return false;
+      }
+    }
+    return !pinnedRidsProvablyInClass(rids, className, ctx);
   }
 
   /**
@@ -6926,11 +7149,11 @@ public class MatchExecutionPlanner {
     // schedule run. With a RID slot populated, the estimate collapses to the list
     // size, so a 2M-row class restricted to a few RIDs stops losing root selection
     // to a 10K-row unfiltered class.
-    // The promotion also lets createSelectStatement() take the FetchFromRids
-    // fast path instead of a class scan with post-filter. aliasClasses is passed in because that
-    // swap discards the alias's class — createSelectStatement treats RIDs and class as mutually
-    // exclusive — so the promoter declines whenever the pinned RIDs are not provably inside the
-    // class (see pinnedRidsProvablyInClass).
+    // The promotion also feeds createSelectStatement()'s RID list. In-class pins keep the RID
+    // FROM; out-of-class pins make createSelectStatement return null (EmptyStep sub-plan).
+    // aliasClasses is still passed in: the promoter declines pins that are not provably inside
+    // the class so estimateRootEntries and schedule cost stay honest (see
+    // pinnedRidsProvablyInClass).
     // Back-refs (`@rid = $matched.X.@rid`) are skipped: those are bound at
     // runtime and are handled by EdgeRidLookup or Pattern A back-ref hash
     // join in the pre-filter pass.
@@ -7089,14 +7312,13 @@ public class MatchExecutionPlanner {
   /**
    * Whether every pinned RID provably belongs to {@code className} or one of its subclasses.
    *
-   * <p>The promotion is only safe when it loses nothing. {@link #createSelectStatement} treats a
-   * RID list and a class as mutually exclusive — a non-empty RID list sets the FROM target and the
-   * class arm never runs — so promoting an alias that also carries a class silently drops that
-   * class from the plan. Where the class is the only type constraint the alias has, the fetch then
-   * resolves whatever record the RID names. A translated {@code g.V(rid).hasLabel(L)} under
-   * polymorphic mode is exactly that shape: {@code HasStepRecogniser} re-types the boundary node to
-   * {@code L} and deliberately adds no {@code @class} conjunct, so with the class gone the label
-   * stops being checked at all and a record from an unrelated class is emitted.
+   * <p>The promotion is only safe when it loses nothing for cost and schedule. A pin collapses
+   * {@link #estimateRootEntries} to the list size; pinning RIDs outside the alias class would make
+   * that alias look tiny and win root selection even though the fetch must still obey the class.
+   * A translated {@code g.V(rid).hasLabel(L)} under polymorphic mode is the sharp case:
+   * {@code HasStepRecogniser} re-types the boundary node to {@code L} with no {@code @class}
+   * conjunct, so a wrong pin would also skew the schedule. Fetch correctness for class-plus-RID
+   * is enforced in {@link #createSelectStatement}.
    *
    * <p>Proof is by collection ownership, the same zero-I/O route
    * {@code MatchEdgeTraverser.matchesClass} takes: a RID's collection is owned by at most one
@@ -7126,16 +7348,8 @@ public class MatchExecutionPlanner {
       collectionIds.add(collection.getValue().intValue());
     }
     var session = ctx == null ? null : ctx.getDatabaseSession();
-    if (session == null) {
-      return false;
-    }
-    var schema = session.getMetadata().getImmutableSchemaSnapshot();
-    if (schema == null) {
-      return false;
-    }
     for (var collectionId : collectionIds) {
-      var owner = schema.getClassByCollectionId(collectionId);
-      if (owner == null || !owner.isSubClassOf(className)) {
+      if (!MatchEdgeTraverser.collectionBelongsToClass(collectionId, className, session)) {
         return false;
       }
     }
@@ -7753,8 +7967,9 @@ public class MatchExecutionPlanner {
 
     Map<String, Long> result = new LinkedHashMap<>();
     for (var alias : allAliases) {
-      if (runtimeStarts.containsKey(alias)) {
-        result.put(alias, 1L);
+      var runtimeStart = runtimeStarts.get(alias);
+      if (runtimeStart != null) {
+        result.put(alias, Math.max(1L, runtimeStart.listLength()));
         continue;
       }
       var ridList = aliasPinnedRids.get(alias);

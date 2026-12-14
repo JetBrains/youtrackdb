@@ -7,6 +7,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
@@ -17,6 +18,8 @@ import com.jetbrains.youtrackdb.internal.core.metadata.MetadataDefault;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityHelper;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -295,6 +298,54 @@ public class DatabaseExportImportRoundTripTest extends DbTestBase {
     } finally {
       // Reactivate the YourTracks-managed handle so drop runs on the right session.
       youTrackDB.drop(importDbName);
+    }
+  }
+
+  /**
+   * Exports from both physical layouts report the build default. Imports accept the current
+   * value and the historical value 27 and restore the schema in a fresh database.
+   */
+  @Test
+  public void logicalImportIgnoresPhysicalLayoutNumber() throws Exception {
+    var mapper = new ObjectMapper();
+    for (var format : StorageFormat.values()) {
+      var sourceName = "export_layout_" + format.layoutVersion();
+      try (var birth = StorageBirthTestSupport.selectBirthFormat(youTrackDB, sourceName, format)) {
+        youTrackDB.create(sourceName, dbType, adminUser, adminPassword, "admin");
+      }
+      try {
+        var output = new ByteArrayOutputStream();
+        try (var source = youTrackDB.open(sourceName, adminUser, adminPassword)) {
+          assertEquals(format, source.getStorage().getStorageFormat());
+          source.getMetadata().getSchema().createClass(TEST_CLASS);
+          new DatabaseExport(source, output, message -> {
+          }).exportDatabase();
+        }
+        var dump = mapper.readTree(output.toByteArray());
+        var info = (ObjectNode) dump.get("info");
+        assertEquals(29, info.path("storage-config-version").asInt());
+        importLayoutFixture(format, output.toByteArray());
+
+        info.put("storage-config-version", 27);
+        importLayoutFixture(format, mapper.writeValueAsBytes(dump));
+      } finally {
+        youTrackDB.drop(sourceName);
+      }
+    }
+  }
+
+  private void importLayoutFixture(StorageFormat format, byte[] dump) throws Exception {
+    var targetName = "import_layout_" + format.layoutVersion();
+    try (var birth = StorageBirthTestSupport.selectBirthFormat(youTrackDB, targetName, format)) {
+      youTrackDB.create(targetName, dbType, adminUser, adminPassword, "admin");
+    }
+    try (var target = youTrackDB.open(targetName, adminUser, adminPassword)) {
+      assertEquals(format, target.getStorage().getStorageFormat());
+      new DatabaseImport(target, new ByteArrayInputStream(dump), message -> {
+      }).importDatabase();
+      assertTrue(target.getMetadata().getSchema().existsClass(TEST_CLASS));
+    } finally {
+      youTrackDB.drop(targetName);
     }
   }
 

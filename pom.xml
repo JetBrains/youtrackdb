@@ -64,6 +64,8 @@
     <module>embedded</module>
     <module>docker-tests</module>
     <module>jmh-ldbc</module>
+    <module>jmh-manual</module>
+    <module>jmh-telemetry</module>
   </modules>
 
   <scm>
@@ -111,6 +113,7 @@
     <slf4j.version>2.0.20</slf4j.version>
     <log4j.version>2.26.1</log4j.version>
     <jackson.verson>2.22.3</jackson.verson>
+    <caffeine.version>3.3.1</caffeine.version>
     <toolchain.jdk.version>[21,)</toolchain.jdk.version>
     <hamcrest.version>3.0</hamcrest.version>
     <cucumber.version>7.34.8</cucumber.version>
@@ -136,6 +139,13 @@
 
   <dependencyManagement>
     <dependencies>
+      <dependency>
+        <groupId>io.opentelemetry</groupId>
+        <artifactId>opentelemetry-bom</artifactId>
+        <version>1.66.0</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
       <dependency>
         <groupId>org.junit</groupId>
         <artifactId>junit-bom</artifactId>
@@ -182,6 +192,11 @@
         <groupId>it.unimi.dsi</groupId>
         <artifactId>fastutil</artifactId>
         <version>8.5.19</version>
+      </dependency>
+      <dependency>
+        <groupId>com.github.ben-manes.caffeine</groupId>
+        <artifactId>caffeine</artifactId>
+        <version>${caffeine.version}</version>
       </dependency>
       <dependency>
         <groupId>org.roaringbitmap</groupId>
@@ -869,6 +884,37 @@
             </executions>
           </plugin>
         </plugins>
+      </build>
+    </profile>
+
+    <!-- Keep skipTests available to both test plugins. This profile skips only unit runners. -->
+    <profile>
+      <id>skip-unit-tests</id>
+      <activation>
+        <property>
+          <name>skipUnitTests</name>
+          <value>true</value>
+        </property>
+      </activation>
+      <build>
+        <pluginManagement>
+          <plugins>
+            <plugin>
+              <groupId>org.apache.maven.plugins</groupId>
+              <artifactId>maven-surefire-plugin</artifactId>
+              <configuration>
+                <skipTests>true</skipTests>
+              </configuration>
+            </plugin>
+            <plugin>
+              <groupId>com.vmlens</groupId>
+              <artifactId>vmlens-maven-plugin</artifactId>
+              <configuration>
+                <skipTests>true</skipTests>
+              </configuration>
+            </plugin>
+          </plugins>
+        </pluginManagement>
       </build>
     </profile>
 

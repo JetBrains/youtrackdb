@@ -23,7 +23,7 @@ public final class LogRecordCollector implements AutoCloseable {
   private final Logger logger;
   private final Handler handler;
   private final Level previousLevel;
-  private final List<String> messages = Collections.synchronizedList(new ArrayList<>());
+  private final List<LogRecord> records = Collections.synchronizedList(new ArrayList<>());
 
   private LogRecordCollector(Class<?> requester) {
     logger = Logger.getLogger(requester.getName());
@@ -33,7 +33,7 @@ public final class LogRecordCollector implements AutoCloseable {
         new Handler() {
           @Override
           public void publish(LogRecord record) {
-            messages.add(record.getLevel().getName() + " " + record.getMessage());
+            records.add(record);
           }
 
           @Override
@@ -55,8 +55,15 @@ public final class LogRecordCollector implements AutoCloseable {
 
   /** Returns a snapshot of the captured messages, each prefixed by its level name. */
   public List<String> messages() {
-    synchronized (messages) {
-      return List.copyOf(messages);
+    return records().stream()
+        .map(record -> record.getLevel().getName() + " " + record.getMessage())
+        .toList();
+  }
+
+  /** Returns a snapshot of the records, including their causes. */
+  public List<LogRecord> records() {
+    synchronized (records) {
+      return List.copyOf(records);
     }
   }
 

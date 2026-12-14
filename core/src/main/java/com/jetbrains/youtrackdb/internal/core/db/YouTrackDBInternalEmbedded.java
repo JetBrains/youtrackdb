@@ -43,6 +43,9 @@ import com.jetbrains.youtrackdb.internal.core.storage.Storage;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageBootstrapMetadata;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
@@ -468,13 +471,16 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
   private AbstractStorage getAndOpenStorage(String name, YouTrackDBConfigImpl config) {
     var registeredStorage = storages.get(name);
     var storage = getOrInitStorage(name);
-    // THIS OPEN THE STORAGE ONLY THE FIRST TIME
+    final boolean wasClosed = storage.isClosed(null);
     try {
       // THIS OPEN THE STORAGE ONLY THE FIRST TIME
       storage.open(config.getConfiguration());
     } catch (RuntimeException e) {
-      storages.remove(storage.getName());
-      if (registeredStorage != storage) {
+      // A rejected reuse open must keep the live storage available to its sessions.
+      if (wasClosed) {
+        storages.remove(storage.getName());
+      }
+      if (wasClosed && registeredStorage != storage) {
         // This call created the storage, and the failed open leaves no usable storage behind.
         // The storage identifier therefore returns to the pool of free identifiers. A retained
         // identifier would leak one entry of the static identifier set on every failed open.
@@ -885,7 +891,9 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
     try (var prepared =
         DiskStorage.prepareBackupChain(name, ibuFilesSupplier, ibuInputStreamSupplier,
             expectedUUID, preparedCopyOutputDecoratorForTesting)) {
-      restoreStorage(name, (YouTrackDBConfigImpl) config, prepared.sourceFormat(),
+      var solvedConfig = solveConfig((YouTrackDBConfigImpl) config);
+      prepared.checkPageSize(solvedConfig.getConfiguration());
+      restoreStorage(name, solvedConfig, prepared.sourceFormat(),
           storage -> storage.restoreFromPreparedBackupChain(prepared));
     }
   }
@@ -978,6 +986,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
         // The repeated check runs immediately before the first destructive step. A target that
         // became a healthy database during the preparation therefore survives the restart.
         requireInterruptedRestoreTarget(name, targetPath);
+        prepared.checkPageSize(solvedConfig.getConfiguration());
         // The registration of an earlier failed restore attempt of this process leaves now. The
         // registration would otherwise pin an open storage over the deleted files.
         discardRestoreTargetRegistration(name, targetPath);
@@ -1605,7 +1614,10 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
       if (Files.isRegularFile(path.resolve("database.ocf"))
           || Files.isRegularFile(path.resolve(
               CollectionBasedStorageConfiguration.COMPONENT_NAME
-                  + CollectionBasedStorageConfiguration.DATA_FILE_EXTENSION))) {
+                  + CollectionBasedStorageConfiguration.DATA_FILE_EXTENSION))
+          || Files.isRegularFile(path.resolve(PageFileNames.layout28DiskName(
+              new PageFileIdentity(PageFileRole.CONFIG_DATA,
+                  PageFileIdentity.CONFIGURATION_COMPONENT_ID))))) {
         databases.add(child.getName());
       }
     }
@@ -1788,14 +1800,14 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
           if (db.isDirectory()) {
             for (var cf : db.listFiles()) {
               var fileName = cf.getName();
-              // The scanner recognizes the same bootstrap authority artifact set as the existence
-              // probe of the disk storage. A listing and an existence check therefore agree after
-              // an interrupted storage birth.
+              // Match the disk storage existence probe for bootstrap artifacts and canonical
+              // layout 30 page files. Listing also finds an interrupted storage birth.
               if (fileName.equals("database.ocf")
                   || (fileName.startsWith(CollectionBasedStorageConfiguration.COMPONENT_NAME)
                       && fileName.endsWith(
                           CollectionBasedStorageConfiguration.DATA_FILE_EXTENSION))
-                  || StorageBootstrapMetadata.isBootstrapArtifactName(fileName)) {
+                  || StorageBootstrapMetadata.isBootstrapArtifactName(fileName)
+                  || PageFileNames.parseLayout28DiskName(fileName).isPresent()) {
                 found.found(db.getName());
                 break;
               }

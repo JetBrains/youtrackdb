@@ -5,7 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AtomicOperationIdGen;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import com.vmlens.api.AllInterleavings;
 import com.vmlens.api.AllInterleavingsBuilder;
 import java.util.concurrent.CountDownLatch;
@@ -21,8 +26,8 @@ import org.junit.jupiter.api.Timeout;
  * systematic interleaving exploration. VMLens exhaustively explores thread
  * schedules, so small operation counts are sufficient for thorough coverage.
  *
- * <p>Each test focuses on a specific concurrent interaction with the cached
- * min field and snapshot scan range narrowing.
+ * <p>Each test exercises a different concurrent interaction with the snapshot
+ * capture field and snapshot scan range narrowing.
  *
  * <p>The class deadline turns a hang into a test failure. A deadlock between a registration, a
  * snapshot and a compaction would otherwise block the build without any report. The deadline is
@@ -439,7 +444,7 @@ public class AtomicOperationsTableMTTest {
         allInterleavings("concurrentStartWithSnapshotShouldBeConsistent")) {
       while (allInterleavings.hasNext()) {
         var table = new AtomicOperationsTable(100, 1);
-        // Pre-establish one operation and cached min
+        // Start one operation before the concurrent work.
         table.startOperation(1, 1);
         table.snapshotAtomicOperationTableState(100);
 
@@ -474,7 +479,7 @@ public class AtomicOperationsTableMTTest {
         // Pre-start two operations
         table.startOperation(1, 1);
         table.startOperation(2, 2);
-        // Establish cached min
+        // Capture the initial state.
         table.snapshotAtomicOperationTableState(100);
 
         // Thread 1 commits ts=1 (the min), Thread 2 starts ts=3
@@ -519,9 +524,8 @@ public class AtomicOperationsTableMTTest {
   }
 
   /**
-   * One thread commits the min (triggering a forward scan for the new min)
-   * while another thread takes a snapshot. Every interleaving must produce
-   * a self-consistent snapshot.
+   * One thread commits the oldest operation while another takes a snapshot.
+   * Every interleaving must produce a self-consistent snapshot.
    */
   @Test
   public void concurrentCommitMinWithSnapshotShouldBeConsistent()
@@ -533,12 +537,12 @@ public class AtomicOperationsTableMTTest {
         table.startOperation(1, 1);
         table.startOperation(2, 2);
         table.startOperation(3, 3);
-        // Establish cached min
+        // Capture the initial state.
         table.snapshotAtomicOperationTableState(100);
 
         var snapHolder = new AtomicOperationsTable.AtomicOperationsSnapshot[1];
 
-        // Thread 1 commits ts=1 (triggers forward scan for new min)
+        // Thread 1 commits the oldest operation.
         // Thread 2 takes a snapshot concurrently
         runConcurrently(
             () -> table.commitOperation(1),
@@ -643,8 +647,7 @@ public class AtomicOperationsTableMTTest {
 
   /**
    * One thread commits a non-boundary operation while another takes a snapshot.
-   * The cached min should remain unchanged since the committed operation is not
-   * the min. Every interleaving must produce a self-consistent snapshot.
+   * The minimum still reports the oldest operation, which stays in progress.
    */
   @Test
   public void concurrentNonBoundaryCommitWithSnapshotShouldBeConsistent()
@@ -656,7 +659,7 @@ public class AtomicOperationsTableMTTest {
         table.startOperation(1, 1);
         table.startOperation(3, 3);
         table.startOperation(5, 5);
-        // Establish cached min via snapshot
+        // Capture the initial state.
         table.snapshotAtomicOperationTableState(100);
 
         var snapHolder = new AtomicOperationsTable.AtomicOperationsSnapshot[1];
@@ -679,19 +682,8 @@ public class AtomicOperationsTableMTTest {
   }
 
   /**
-   * Regression test: verifies that a snapshot never reports a
-   * {@code maxActiveOperationTs} lower than any actually-found IN_PROGRESS
-   * entry. Before the fix, the snapshot scan used a cached upper bound
-   * ({@code cachedMaxActiveTs}) that could be stale when a new operation was
-   * concurrently started. The scan would stop too early and produce a snapshot
-   * with a {@code maxActiveOperationTs} that excluded the just-started entry.
-   * This caused committed operations between the stale max and the true max
-   * to be erroneously visible, violating Snapshot Isolation.
-   *
-   * <p>The test starts two operations, establishes cached scan bounds, then
-   * concurrently starts a third operation (beyond the cached max) while
-   * taking a snapshot. The snapshot's {@code maxActiveOperationTs} must be
-   * at least as high as every entry in its {@code inProgressTxs} set.
+   * The maximum must include every active identifier the capture observes during registration.
+   * A later capture must include all three identifiers.
    */
   @Test
   public void snapshotShouldNeverMissStartBeyondCachedMax()
@@ -700,7 +692,7 @@ public class AtomicOperationsTableMTTest {
         allInterleavings("snapshotShouldNeverMissStartBeyondCachedMax")) {
       while (allInterleavings.hasNext()) {
         var table = new AtomicOperationsTable(100, 1);
-        // Pre-establish two operations and populate the cached min bound.
+        // Start two operations before the concurrent registration.
         table.startOperation(1, 1);
         table.startOperation(2, 2);
         table.snapshotAtomicOperationTableState(100);
@@ -718,9 +710,6 @@ public class AtomicOperationsTableMTTest {
         verifySnapshotConsistency(snapHolder[0]);
 
         // Stronger check: maxActiveOperationTs must be >= every entry.
-        // With the old cachedMax-based scan, certain interleavings would
-        // produce a snapshot with max=2 even though ts=3 was IN_PROGRESS,
-        // because the scan stopped at the stale cachedMax=2.
         var snap = snapHolder[0];
         for (var it = snap.inProgressTxs().iterator(); it.hasNext();) {
           var ts = it.nextLong();
@@ -797,7 +786,6 @@ public class AtomicOperationsTableMTTest {
         var farGapTs = 1L << 32;
         table.startOperation(1, 1);
         table.startOperation(2, 2);
-        // This snapshot establishes the cached scan boundary at identifier 1.
         table.snapshotAtomicOperationTableState(100);
 
         var snapshotHolder = new AtomicOperationsTable.AtomicOperationsSnapshot[1];
@@ -826,15 +814,12 @@ public class AtomicOperationsTableMTTest {
    * A full range makes one thread publish a new descriptor through the capacity split, while a
    * second thread takes a snapshot and a third thread changes the status of an older entry.
    *
-   * <p>The test capacity of two entries fills the first range with identifiers 1 and 2, so the
-   * registration of identifier 3 must create a second range. Registration stays on one thread,
-   * which matches the serialized registration of the operation manager. The older entry
-   * transition commits identifier 1, which also moves the cached scan boundary while the split
-   * happens.
+   * <p>The setup finishes IDs 1 and 2 and proves that prefix through the manager. A second
+   * range of capacity two holds IDs 3 and 4. The registration of ID 5 splits this range while
+   * another thread commits ID 3.
    *
-   * <p>Operation 2 stays in progress during the whole run, so every snapshot must report it.
-   * A descriptor published before its first entry, or a lost cached boundary repair, would raise
-   * an exception in a worker thread, block a worker thread, or drop operation 2 from a snapshot.
+   * <p>ID 4 stays in progress during the whole run. The snapshot must not see a partly
+   * published descriptor or drop ID 4 when it skips the proved prefix.
    */
   @Test
   public void concurrentCapacitySplitWithSnapshotAndOlderTransitionShouldBeConsistent()
@@ -842,28 +827,41 @@ public class AtomicOperationsTableMTTest {
     try (var allInterleavings = allInterleavings(
         "concurrentCapacitySplitWithSnapshotAndOlderTransitionShouldBeConsistent")) {
       while (allInterleavings.hasNext()) {
-        // A capacity of two entries makes the first range full after two registrations.
-        var table = new AtomicOperationsTable(100, 1, 2);
-        table.startOperation(1, 1);
-        table.startOperation(2, 2);
-        table.snapshotAtomicOperationTableState(100);
+        var reads = new AtomicInteger();
+        var table = new AtomicOperationsTable(100, 1, 2, null, reads::incrementAndGet);
+        var idGen = new AtomicOperationIdGen();
+        var storage = mock(AbstractStorage.class);
+        var wal = mock(WriteAheadLog.class);
+        when(storage.getIdGen()).thenReturn(idGen);
+        when(storage.getWALInstance()).thenReturn(wal);
+        var manager = new AtomicOperationsManager(storage, table);
+        for (var id = 1; id <= 4; id++) {
+          table.startOperation(idGen.nextId(), id);
+          if (id <= 2) {
+            table.commitOperation(id);
+          }
+        }
+        manager.startAtomicOperation().deactivate();
+        reads.set(0);
+        manager.startAtomicOperation().deactivate();
+        assertEquals(2, reads.get(), "the setup must prove the first range is finished");
 
         var snapshotHolder = new AtomicOperationsTable.AtomicOperationsSnapshot[1];
         runConcurrently(
-            () -> table.startOperation(3, 3),
+            () -> table.startOperation(idGen.nextId(), 5),
             () -> snapshotHolder[0] = table.snapshotAtomicOperationTableState(Long.MAX_VALUE),
-            () -> table.commitOperation(1));
+            () -> table.commitOperation(3));
 
         verifySnapshotConsistency(snapshotHolder[0]);
-        assertTrue(snapshotHolder[0].inProgressTxs().contains(2),
-            "the concurrent snapshot must keep operation 2 visible");
+        assertTrue(snapshotHolder[0].inProgressTxs().contains(4),
+            "the concurrent snapshot must keep operation 4 visible");
 
         var snapshotAfter = table.snapshotAtomicOperationTableState(Long.MAX_VALUE);
         verifySnapshotConsistency(snapshotAfter);
         assertEquals(2, snapshotAfter.inProgressTxs().size());
-        assertTrue(snapshotAfter.inProgressTxs().contains(2));
-        assertTrue(snapshotAfter.inProgressTxs().contains(3));
-        assertEquals(2, table.rangeCount(), "the capacity split must create a second range");
+        assertTrue(snapshotAfter.inProgressTxs().contains(4));
+        assertTrue(snapshotAfter.inProgressTxs().contains(5));
+        assertEquals(3, table.rangeCount(), "the capacity split must create one more range");
       }
     }
   }

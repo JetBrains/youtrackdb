@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 
+import com.jetbrains.youtrackdb.internal.core.sql.executor.match.builder.MatchLiteralBuilder;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.match.builder.MatchWhereBuilder;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLBooleanExpression;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLPositionalParameter;
@@ -47,8 +48,8 @@ import org.apache.tinkerpop.gremlin.structure.T;
  *       node has one class);
  *   <li>an eligible root {@code ~id} container ({@code T.id} accessor) binds its RID at its container position
  *       in the parameter sequence. It adds no {@code @rid IN} filter and does not call {@code markRidBearing}.
- *       Its runtime-start plan may be cached. Other {@code ~id} containers contribute an
- *       {@code @rid IN [...]} filter via the builder shared with {@link StartStepRecogniser}.
+ *       Its runtime-start plan may be cached. An admitted link filter binds its target as
+ *       {@code @rid IN [?]}. Other ID filters inline their values in the same collection form.
  *       {@code hasId} is set
  *       membership, so a repeated id ({@code hasId(a, a)}) does <em>not</em> decline (unlike {@code
  *       g.V(ids)} seek semantics) — it calls {@link StartStepRecogniser#toRecordIds} without the
@@ -310,6 +311,14 @@ final class HasStepRecogniser implements StepRecogniser {
         if (!deferred && runtimeStart != null && runtimeStart.idContainer() == container) {
           // Ordinary recognition has validated the current alias before preparing contributions.
           ctx.bindRuntimeRidStart(ctx.boundaryAlias());
+          continue;
+        }
+        var target = ctx.linkTarget();
+        if (!deferred && target != null && target.container() == container) {
+          slots
+              .add(new HasBindingContext.Slot(index, GremlinPredicateAdapter.SlotRole.LINK_TARGET));
+          var parameter = MatchLiteralBuilder.toInputParameter(sink.bindParam(target.rid()));
+          whereExprs.add(StartStepRecogniser.buildRidInCollection(List.of(parameter)));
           continue;
         }
         ctx.markRidBearing();
@@ -671,8 +680,9 @@ final class HasStepRecogniser implements StepRecogniser {
       return false;
     }
     var containers = hasStep.getHasContainers();
-    encoder.appendToken("H", Integer.toString(containers.size()));
-    for (int index = 0; index < containers.size(); index++) {
+    int containerCount = containers.size();
+    encoder.appendToken("H", Integer.toString(containerCount));
+    for (int index = 0; index < containerCount; index++) {
       HasContainer container = containers.get(index);
       encoder.recordContainer(container, index);
       var key = container.getKey();
@@ -689,7 +699,7 @@ final class HasStepRecogniser implements StepRecogniser {
           encoder.appendToken("bi", Compare.eq.getClass().getName());
           encoder.appendToken(String.valueOf(Compare.eq));
           encoder.appendRuntimeRidStart();
-        } else {
+        } else if (!encoder.appendLinkTarget(hasStep, container, containerCount)) {
           encoder.appendPredicate(container.getPredicate(), true);
         }
         continue;
@@ -712,6 +722,8 @@ final class HasStepRecogniser implements StepRecogniser {
         if (runtimeStart != null && runtimeStart.idContainer() == container) {
           // Replay in container order, exactly as the walker allocates positional slots.
           encoder.bindRuntimeRidStart();
+        } else if (encoder.linkTarget() != null && encoder.linkTarget().container() == container) {
+          encoder.bindLinkTarget(index);
         }
         continue;
       }

@@ -4,6 +4,7 @@ import com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock;
 import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedException;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.CoreMetrics;
+import com.jetbrains.youtrackdb.internal.common.profiler.metrics.Counter;
 import com.jetbrains.youtrackdb.internal.common.profiler.metrics.TimeRate;
 import com.jetbrains.youtrackdb.internal.common.util.RawPairLongObject;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
@@ -46,7 +47,9 @@ public final class AsyncFile implements File {
   private final ExecutorService executor;
   private final String dbName;
   private final boolean callFsync;
+  private final Runnable creationNotification;
 
+  private final Counter dataFileFsyncCount;
   private final TimeRate diskReadMeter;
   private final TimeRate diskWriteMeter;
 
@@ -68,12 +71,23 @@ public final class AsyncFile implements File {
   public AsyncFile(
       final Path osFile, final int pageSize, boolean logFileDeletion, ExecutorService executor,
       String dbName, boolean callFsync) {
+    this(osFile, pageSize, logFileDeletion, executor, dbName, callFsync, () -> {
+    });
+  }
+
+  /** Notifies the observer after exclusive creation and before opening the file. */
+  public AsyncFile(
+      Path osFile, int pageSize, boolean logFileDeletion, ExecutorService executor,
+      String dbName, boolean callFsync, Runnable creationNotification) {
+    this.creationNotification = creationNotification;
     this.osFile = osFile;
     this.pageSize = pageSize;
     this.executor = executor;
     this.logFileDeletion = logFileDeletion;
     this.dbName = dbName;
     this.callFsync = callFsync;
+    this.dataFileFsyncCount = YouTrackDBEnginesManager.instance().getMetricsRegistry()
+        .globalMetric(CoreMetrics.DATA_FILE_FSYNC_COUNT);
 
     this.diskReadMeter = YouTrackDBEnginesManager.instance()
         .getMetricsRegistry()
@@ -92,43 +106,23 @@ public final class AsyncFile implements File {
       }
 
       Files.createFile(osFile);
-
+      creationNotification.run();
       doOpen();
+      // Synchronize the new file before the cache publishes its name and ID.
+      markForSynchronization();
     } finally {
       lock.exclusiveUnlock();
     }
   }
 
   private void initSize() throws IOException {
-    if (fileChannel.size() < HEADER_SIZE) {
-      final var buffer = ByteBuffer.allocate(HEADER_SIZE);
-
-      var written = 0;
-      do {
-        buffer.position(written);
-        final var writeFuture = fileChannel.write(buffer, written);
-        try {
-          written += writeFuture.get();
-        } catch (java.lang.InterruptedException e) {
-          throw BaseException.wrapException(
-              new ThreadInterruptedException("File write was interrupted"), e, dbName);
-        } catch (ExecutionException e) {
-          throw BaseException.wrapException(
-              new StorageException(dbName, "Error during write operation to the file " + osFile), e,
-              dbName);
-        }
-      } while (written < HEADER_SIZE);
-
-      dirtyCounter.incrementAndGet();
-    }
-
-    var currentSize = fileChannel.size() - HEADER_SIZE;
+    var currentSize = fileChannel.size();
 
     if (currentSize % pageSize != 0) {
       final var initialSize = currentSize;
 
       currentSize = (currentSize / pageSize) * pageSize;
-      fileChannel.truncate(currentSize + HEADER_SIZE);
+      fileChannel.truncate(currentSize);
 
       LogManager.instance()
           .warn(
@@ -142,14 +136,9 @@ public final class AsyncFile implements File {
 
     if (size.get() < 0) {
       size.set(currentSize);
-    } else {
-      if (fileChannel.size() - HEADER_SIZE > size.get()) {
-        throw new IllegalStateException(
-            "Physical size of the file "
-                + (fileChannel.size() - HEADER_SIZE)
-                + " but logical size is "
-                + size.get());
-      }
+    } else if (currentSize > size.get()) {
+      throw new IllegalStateException(
+          "Physical size of the file " + currentSize + " but logical size is " + size.get());
     }
   }
 
@@ -190,7 +179,7 @@ public final class AsyncFile implements File {
 
   @Override
   public long getUnderlyingFileSize() throws IOException {
-    return Files.size(osFile) - HEADER_SIZE;
+    return Files.size(osFile);
   }
 
   @Override
@@ -227,8 +216,7 @@ public final class AsyncFile implements File {
       var written = 0;
       do {
         buffer.position(written);
-        final var writeFuture =
-            fileChannel.write(buffer, offset + HEADER_SIZE + written);
+        final var writeFuture = fileChannel.write(buffer, offset + written);
         try {
           written += writeFuture.get();
         } catch (java.lang.InterruptedException e) {
@@ -267,7 +255,7 @@ public final class AsyncFile implements File {
       for (final var pair : buffers) {
         final var byteBuffer = pair.second;
         byteBuffer.rewind();
-        final var position = pair.first + HEADER_SIZE;
+        final var position = pair.first;
         final var handler = new WriteHandler(byteBuffer, asyncIOResult, position, syncSemaphore);
         // A callback may run inline before write returns. Count the slot only once.
         submitted++;
@@ -304,7 +292,7 @@ public final class AsyncFile implements File {
 
       do {
         buffer.position(read);
-        final var readFuture = fileChannel.read(buffer, offset + HEADER_SIZE + read);
+        final var readFuture = fileChannel.read(buffer, offset + read);
         final int bytesRead;
         try {
           bytesRead = readFuture.get();
@@ -380,10 +368,15 @@ public final class AsyncFile implements File {
       // Set the in-memory logical size to the target. A partial shrink must preserve
       // the size for subsequent allocateSpace calls.
       this.size.set(size);
-      fileChannel.truncate(size + HEADER_SIZE);
+      fileChannel.truncate(size);
     } finally {
       lock.exclusiveUnlock();
     }
+  }
+
+  /** Marks a file that needs a force even if no page write dirtied it. */
+  public void markForSynchronization() {
+    dirtyCounter.incrementAndGet();
   }
 
   @Override
@@ -405,6 +398,7 @@ public final class AsyncFile implements File {
         if (dirtyCounterValue > 0) {
           if (callFsync) {
             try {
+              dataFileFsyncCount.add(1);
               fileChannel.force(true);
             } catch (final IOException e) {
               // Keep the dirty count so the next synchronization tries this file again.

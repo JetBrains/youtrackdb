@@ -12,6 +12,8 @@ import com.jetbrains.youtrackdb.internal.core.sql.executor.ExecutionStepInternal
 import com.jetbrains.youtrackdb.internal.core.sql.executor.ResultInternal;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.SelectExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.FilterExecutionStream;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.FilterResult;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -24,7 +26,8 @@ import javax.annotation.Nullable;
 
 /**
  * Hash-based join step for MATCH patterns and eligible detached NOT/exists checks.
- * Detached checks retain their per-row traversal for early stop and overflow fallback.
+ * Ordinary detached checks retain their per-row traversal for early stop and overflow fallback.
+ * A requested forward build collects all keys without a threshold.
  *
  * <p>Execution has two phases:
  * <ol>
@@ -67,8 +70,10 @@ class HashJoinMatchStep extends AbstractExecutionStep {
   private final JoinMode joinMode;
   // Null selects full-plan evaluation for pattern-branch builds and fallbacks.
   @Nullable private final List<AbstractExecutionStep> detachedSteps;
+  private final boolean forwardBuild;
 
   @Nullable private Set<JoinKey> hashSet;
+  @Nullable private ForwardProbe forwardProbe;
   @Nullable private Map<JoinKey, List<Result>> hashMap;
 
   HashJoinMatchStep(
@@ -87,8 +92,18 @@ class HashJoinMatchStep extends AbstractExecutionStep {
       JoinMode joinMode,
       @Nullable List<AbstractExecutionStep> detachedSteps,
       boolean profilingEnabled) {
+    this(ctx, buildPlan, sharedAliases, joinMode, detachedSteps, profilingEnabled, false);
+  }
+
+  HashJoinMatchStep(CommandContext ctx, SelectExecutionPlan buildPlan,
+      List<String> sharedAliases, JoinMode joinMode,
+      @Nullable List<AbstractExecutionStep> detachedSteps, boolean profilingEnabled,
+      boolean forwardBuild) {
     super(ctx, profilingEnabled);
+    this.forwardBuild = forwardBuild;
     assert detachedSteps == null || joinMode != JoinMode.INNER_JOIN;
+    assert !forwardBuild || (joinMode == JoinMode.ANTI_JOIN && detachedSteps == null
+        && sharedAliases.size() == 1);
     assert MatchAssertions.checkNotNull(buildPlan, "build-side plan");
     assert MatchAssertions.checkNotNull(sharedAliases, "shared aliases");
     assert MatchAssertions.checkNotNull(joinMode, "join mode");
@@ -133,6 +148,13 @@ class HashJoinMatchStep extends AbstractExecutionStep {
       return upstream.filter((row, c) -> nestedLoopProbe(row, c));
     }
 
+    if (forwardBuild) {
+      // Keep the probe tied to this start, even if the step starts again.
+      var probe = new ForwardProbe(sharedAliases.getFirst(), hashSet);
+      forwardProbe = probe;
+      return probe.stream(prev.start(ctx));
+    }
+
     // Capture the reference locally so that the filter lambda is safe even if
     // close() nulls the field mid-stream (e.g., due to timeout).
     var builtSet = hashSet;
@@ -147,8 +169,8 @@ class HashJoinMatchStep extends AbstractExecutionStep {
    * Copies build steps into a fresh {@link BasicCommandContext}. Origin-only detached checks
    * scan origins and probe each one with early stop. Wider keys execute the full copied plan.
    *
-   * <p>Returns null if the build set exceeds the runtime threshold — the caller
-   * must fall back to per-row nested-loop evaluation.
+   * <p>An ordinary build returns null on overflow, so the caller uses per-row evaluation.
+   * A requested forward build always drains the build stream before returning the set.
    */
   @Nullable Set<JoinKey> buildHashSet(CommandContext ctx) {
     var isolatedCtx = new BasicCommandContext();
@@ -168,7 +190,7 @@ class HashJoinMatchStep extends AbstractExecutionStep {
       isolatedPlan = (SelectExecutionPlan) buildPlan.copy(isolatedCtx);
     }
     var set = new HashSet<JoinKey>();
-    var maxSize = MatchExecutionPlanner.getHashJoinThreshold();
+    var maxSize = forwardBuild ? 0 : MatchExecutionPlanner.getHashJoinThreshold();
 
     var stream = isolatedPlan.start();
     try {
@@ -313,14 +335,7 @@ class HashJoinMatchStep extends AbstractExecutionStep {
    */
   @Nullable JoinKey extractKey(Result row) {
     if (sharedAliases.size() == 1) {
-      var value = row.getProperty(sharedAliases.getFirst());
-      if (value instanceof RID rid) {
-        return JoinKey.ofRid(rid);
-      }
-      if (value == null) {
-        return null;
-      }
-      return JoinKey.ofObjectsOwned(new Object[] {value});
+      return singleKey(row, sharedAliases.getFirst());
     }
 
     // Multi-alias: try to populate RID[] directly, fall back to Object[] on
@@ -351,6 +366,57 @@ class HashJoinMatchStep extends AbstractExecutionStep {
       }
     }
     return JoinKey.ofRidsOwned(rids);
+  }
+
+  @Nullable private static JoinKey singleKey(Result row, String alias) {
+    var value = row.getProperty(alias);
+    if (value instanceof RID rid) {
+      return JoinKey.ofRid(rid);
+    }
+    return value == null ? null : JoinKey.ofObjectsOwned(new Object[] {value});
+  }
+
+  private static final class ForwardProbe implements FilterResult {
+
+    private final String alias;
+    @Nullable private Set<JoinKey> keys;
+
+    private ForwardProbe(String alias, Set<JoinKey> keys) {
+      this.alias = alias;
+      this.keys = keys;
+    }
+
+    private ExecutionStream stream(ExecutionStream upstream) {
+      // The filter can buffer a candidate before calling the probe. Reject retries at the stream.
+      return new FilterExecutionStream(upstream, this) {
+        @Override
+        public boolean hasNext(CommandContext ctx) {
+          requireKeys();
+          return super.hasNext(ctx);
+        }
+
+        @Override
+        public Result next(CommandContext ctx) {
+          requireKeys();
+          return super.next(ctx);
+        }
+      };
+    }
+
+    private Set<JoinKey> requireKeys() {
+      var activeKeys = keys;
+      if (activeKeys == null) {
+        throw new IllegalStateException("forward build execution is closed");
+      }
+      return activeKeys;
+    }
+
+    @Override
+    public Result filterMap(Result row, CommandContext context) {
+      var activeKeys = requireKeys();
+      var key = singleKey(row, alias);
+      return key != null && activeKeys.contains(key) ? null : row;
+    }
   }
 
   /**
@@ -447,6 +513,9 @@ class HashJoinMatchStep extends AbstractExecutionStep {
     var result = new StringBuilder();
     result.append(spaces);
     result.append("+ HASH ").append(joinMode).append(" on ").append(sharedAliases);
+    if (forwardBuild) {
+      result.append(" (FORWARD BUILD)");
+    }
     result.append(" (\n");
     result.append(buildPlan.prettyPrint(depth + 1, indent));
     result.append("\n");
@@ -458,6 +527,11 @@ class HashJoinMatchStep extends AbstractExecutionStep {
   @Override
   public void reset() {
     // Keep the build template. Each start builds fresh state, including after a partial read.
+    if (forwardProbe != null) {
+      // A retained stream can still hold the probe. Drop its set as well as ours.
+      forwardProbe.keys = null;
+      forwardProbe = null;
+    }
     hashSet = null;
     hashMap = null;
   }
@@ -481,6 +555,6 @@ class HashJoinMatchStep extends AbstractExecutionStep {
   public ExecutionStep copy(CommandContext ctx) {
     var planCopy = (SelectExecutionPlan) buildPlan.copy(ctx);
     return new HashJoinMatchStep(ctx, planCopy, sharedAliases, joinMode,
-        copyDetachedSteps(ctx), profilingEnabled);
+        copyDetachedSteps(ctx), profilingEnabled, forwardBuild);
   }
 }

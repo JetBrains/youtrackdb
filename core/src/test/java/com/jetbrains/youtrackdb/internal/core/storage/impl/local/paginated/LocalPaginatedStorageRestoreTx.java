@@ -240,7 +240,8 @@ public class LocalPaginatedStorageRestoreTx {
         copyToPath = copyToDir.getAbsolutePath() + File.separator + storageFile.getName();
       }
 
-      if (storageFile.getName().equals("dirty.fl")) {
+      // Omit startup metadata to request WAL recovery. The live backup can disappear.
+      if (storageFile.getName().equals("dirty.fl") || storageFile.getName().equals("dirty.flb")) {
         continue;
       }
 

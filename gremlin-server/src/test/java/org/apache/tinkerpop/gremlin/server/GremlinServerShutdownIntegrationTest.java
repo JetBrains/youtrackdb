@@ -42,7 +42,7 @@ public class GremlinServerShutdownIntegrationTest {
     @After
     public void after() {
         if (server != null) {
-            server.stop();
+            server.stop().join();
         }
     }
 
@@ -100,6 +100,6 @@ public class GremlinServerShutdownIntegrationTest {
         final Settings settings = getBaseSettings();
         settings.graphs.clear();
         settings.graphs.put("invalid", "conf/invalidPath");
-        startServer(settings);
+        startServer(settings).join();
     }
 }

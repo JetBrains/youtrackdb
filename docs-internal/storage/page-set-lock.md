@@ -61,6 +61,10 @@ It rejects duplicates and requires one write cache for the reservation.
 Apply reuses the already pinned entries instead of loading pages again.
 
 Existing component exclusive locks surround commit apply.
+To clear or delete a single-value index, the engine takes the exclusive tree lock before
+the first size read and before the scan. The multi-value engine also locks its trees before either size
+read. The atomic operation keeps these locks through commit apply.
+
 The operation already participates in the atomic-operation freezer, which controls admission of operations.
 No page load, eviction, or freezer admission may occur inside the frame-lock window.
 Pool return can take a frame lock, so cleanup must unlock all frames before releasing any pin.
@@ -121,6 +125,76 @@ For page-set commits, all frames lock before the first change.
 Frame stamps, cached-entry identity, and the pinned-load rules protect the reader against those commits.
 The epoch is not their cross-page guarantee.
 
+### Index B-tree cursor refills
+
+A refill fetches the next batch of stored entries for a scan. Both index engines use
+`BTree`, the version 3 single-value tree. For query scans, the engines filter entries by
+snapshot visibility. Raw histogram streams do not apply that filter.
+
+The continuation identifies where a scan resumes. `BTree.CursorContinuation` stores the
+last stored key that the previous refill placed in the cursor's batch. It stores that key
+as serialized bytes, along with the next slot on the leaf.
+In either direction, a refill can use that slot only if the adjacent key on the leaf matches
+the saved bytes. Otherwise the refill searches from the root and resumes past the saved key.
+The same rule applies to refills that take the shared tree lock, called locked refills.
+
+An optimistic attempt is one try to fetch and validate the batch. Before any page read,
+the cursor checks whether the refill can try an optimistic read. The cursor goes directly
+to a locked refill if any of these conditions hold:
+
+- The scan policy requires the shared tree lock. The storage configuration tree sets
+  `lockedRefills`. Histogram builds and rebuilds use `iterateEntriesMajorLockedForHistogram`.
+  It reads up to 1,000 physical entries per locked refill. Ordinary cursors use the configured
+  limit, which defaults to 10.
+- The atomic operation is inactive or the cache does not support optimistic reads.
+- An optimistic attempt is already active in the operation.
+- The tree has no known data file identifier, or the current operation records an add or delete
+  for that identifier. The refill checks the latter condition with `hasFileLifecycleChange`.
+- The calling thread holds the exclusive tree lock.
+- A lazy tree has no file binding, the binding identifies a different data file, or the bound
+  file's state is not `INITIALISED`. The refill records `LOCKED_FILE_NOT_READY`, as it does
+  for an unknown file identifier or a file add or delete by the current operation.
+
+The lazy format policy can defer page initialization until the first write. A lazy tree's
+file binding links its files to their tracked state. The eager format policy initializes
+pages at creation and does not use a file binding.
+
+An eligible forward or backward refill makes one attempt with no tree lock and no page pin.
+The cache lookup can briefly take the read lock for one segment of its map.
+The attempt keeps its batch and its next continuation private.
+The attempt validates each page before it uses the bytes it read from that page.
+The final check verifies every recorded page's identity and stamp, then checks the tree's apply epoch.
+
+After page and epoch validation, a lazy tree refill compares the current binding and state
+snapshot with those it captured before the attempt. A change to either discards the attempt
+and the refill records `FALLBACK_VALIDATION`.
+
+An ordinary optimistic read can load and briefly pin a page that is missing from the read cache.
+An optimistic refill never loads a missing page. It counts `LOOKUP_MISS` as the failure cause
+and records `FALLBACK_VALIDATION` as the refill outcome. The locked refill retries from the
+unchanged continuation and loads the pages it needs.
+
+The attempt rejects the batch if it needs a ninth page read. A search from the root for
+a key must also stay within the tree's search depth limit. The attempt rejects the batch
+if the current operation has changed a page that the attempt needs to read.
+
+Only an attempt that passes validation publishes the batch and the next continuation.
+A rejected attempt does not signal the end of the scan. The locked refill starts from the
+unchanged continuation.
+
+#### Limits of optimistic refills
+
+- If another transaction replaces the data file under the same identifier, a refill can run
+  between page apply and publication of the new file binding. Both binding checks can pass
+  in that interval (YTDB-1915). Production index code does not replace a file under the same
+  identifier.
+- The lifecycle exclusion in [Lock window](#lock-window) also applies to refills.
+  File close, `clearFile`, and file deletion outside the tree object must not overlap
+  an optimistic refill on that file.
+- If the sibling link on an empty outermost leaf incorrectly marks the end of the chain,
+  an optimistic scan can end early. The locked search for the first or last item can still
+  reach other leaves through the parent.
+
 ## Startup settings
 
 `GlobalConfiguration` owns both defaults. `EngineLocalPaginated.startup()` reads and validates both values.
@@ -158,7 +232,7 @@ Successful checks do no counter work. Samples are weakly consistent while reader
 | `STAMP` | Zero acquisition stamp, or invalid stamp at scope validation or zero-copy result extraction |
 | `EPOCH` | Fallback apply active at capture, fallback entered before final validation, or nested attempt in a different epoch domain |
 | `COORDINATES` | Looked-up frame has unassigned coordinates or belongs to another page |
-| `LOOKUP_MISS` | Missing shared entry/frame, out-of-range pinned load, or pinned load returning no page |
+| `LOOKUP_MISS` | Entry has no usable frame, the read path cannot load a missing page, or a load returns no page |
 | `LOCAL_CHANGES` | Transaction-private changes prohibit reading shared contents |
 | `FRAME_IDENTITY` | Recorded entry is dead, has no pointer, or no longer owns the recorded frame |
 | `LOAD` | Repeatable pinned-load exception or otherwise uncounted nested computation failure |
@@ -171,6 +245,18 @@ Zero-copy extraction uses the same identity/stamp validator and contributes to t
 Component-specific guards throw without incrementing these counters.
 Non-repeatable post-load effects propagate without a failure-counter increment.
 A successful locked read, a guard rejection, or an arbitrary outer speculative exception is not a fallback-total increment.
+
+### Refill outcomes
+
+An outcome classifies the route a refill takes. In either direction, `RefillOutcomeCounters`
+records one outcome per refill: optimistic success, fallback with its cause, or a direct
+locked refill with its reason. Unlike `OptimisticReadFailureCounters`, it counts refills, not
+individual failure detections. A count is visible only to the thread that recorded it.
+There is no process-wide total.
+
+The refill benchmark sums the differences between each reader's counts at the start and
+end of each measurement iteration. For each reader, the sum can include refills from one
+call before its scored loop and can miss refills from its last scored call.
 
 ### Commit outcomes
 
@@ -244,6 +330,8 @@ The acquisition, prepare, restore, publication, unlock, and release spies in `Co
 | `ApplyPhaseEpochTest` | Fallback epoch capture and validation, including overlapping writers |
 | `OptimisticReadScopeTest` | Recorded stamps and identity, reset and growth, and epoch validation |
 | `SharedLinkBagBTreeMixedApplyStateRegressionTest` | Deterministic real-tree split race with explicitly forced fallback |
+| `BTreeForwardRefillTest` | Forward continuation, rejection and replay, page limit, file binding, locked routes, and clear lock order |
+| `BTreeBackwardRefillTest` | Backward continuation, left sibling splits, empty leaves, rejection and replay, page limit, file binding, and locked routes |
 
 ## Manual benchmark limits
 
@@ -252,3 +340,5 @@ They expose protocol selection and cache progress without collecting natural app
 A valid run shows behavior for its configured workload, build, and machine.
 It does not prove correctness or throughput for production workloads.
 See [Manual page-lock runs](../../jmh-ldbc/README.md#manual-page-lock-runs) for paired build, seed, and run commands.
+See [Index cursor refill benchmark](../../jmh-manual/README.md#index-cursor-refill-benchmark)
+for the refill workloads and run commands.

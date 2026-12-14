@@ -27,8 +27,6 @@ import org.codehaus.groovy.tools.shell.IO
 import org.junit.Assume
 import org.junit.Test
 
-import java.nio.file.Paths
-
 import static org.junit.Assert.fail;
 
 class GremlinGroovyshTest extends AbstractGremlinServerIntegrationTest {
@@ -170,7 +168,7 @@ class GremlinGroovyshTest extends AbstractGremlinServerIntegrationTest {
         shell.setResultHook(handleResult)
         shell.register(new RemoteCommand(shell, shell.mediator))
         shell.mediator.addRemote(new DriverRemoteAcceptor(new MockGroovyGremlinShellEnvironment(shell)))
-        shell.mediator.currentRemote().connect([Paths.get(AbstractGremlinServerIntegrationTest.class.getResource("remote.yaml").toURI()).toString()])
+        shell.mediator.currentRemote().connect([remoteYaml()])
 
         server.getServerGremlinExecutor().getGremlinExecutor().getScriptEngineManager().put(
                 "g",

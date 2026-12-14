@@ -1,9 +1,24 @@
 package com.jetbrains.youtrackdb.internal.core.index.engine.v1;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 
+import com.jetbrains.youtrackdb.api.DatabaseType;
+import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.index.Indexes;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
+import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
 /**
  * Tests for {@link BTreeIndexEngine#persistCountDelta(AtomicOperation, long, long)}.
@@ -13,6 +28,160 @@ import org.junit.Test;
  * (non-null entries) and nullTree (null entries).
  */
 public class BTreeEnginePersistCountDeltaTest {
+
+  @Rule
+  public final TemporaryFolder directory = new TemporaryFolder();
+
+  @Test
+  public void loadedPageFreeEngineFindsACursorMissAndPersistsFirstPutCountInHookA()
+      throws Exception {
+    String database = "firstEngineWrite";
+    String indexName = "FirstWriteItem.name";
+    try (var db = (YouTrackDBImpl) YourTracks.instance(directory.newFolder().getPath())) {
+      try (var layout =
+          StorageBirthTestSupport.selectBirthFormat(db, database, StorageFormat.LAYOUT_29)) {
+        db.create(database, DatabaseType.DISK, "admin", "admin", "admin");
+      }
+      try (var session = db.open(database, "admin", "admin")) {
+        session.execute("create class FirstWriteItem").close();
+        session.execute("create property FirstWriteItem.name STRING").close();
+        session.execute("create index " + indexName + " on FirstWriteItem (name) UNIQUE").close();
+        var storage = session.getStorage();
+        var index = session.getSharedContext().getIndexManager().getIndex(indexName);
+        var engine = (BTreeSingleValueIndexEngine) storage.getIndexEngine(index.getIndexId());
+        var manager = storage.getAtomicOperationsManager();
+        var configField = AbstractStorage.class.getDeclaredField("configuration");
+        configField.setAccessible(true);
+        var config = (CollectionBasedStorageConfiguration) configField.get(storage);
+        var treeField = BTreeSingleValueIndexEngine.class.getDeclaredField("sbTree");
+        treeField.setAccessible(true);
+        var tree = (BTree<?>) treeField.get(engine);
+        assertThat(tree.getFormatPolicy()).isEqualTo(BTree.FormatPolicy.LAZY_PAGES);
+        assertThat(storage.getWriteCache().getFilledUpTo(tree.getFileId())).isZero();
+        manager.executeInsideAtomicOperation(
+            op -> engine.load(config.getIndexEngine(indexName, -1, op), op));
+        var rid = new RecordId(7, 11);
+        var writer = manager.startAtomicOperation();
+        manager.startToApplyOperations(writer);
+        try {
+          assertThat(tree.size(writer)).isZero();
+          assertThat(engine.validatedPut(writer, "new", rid, (key, old, value) -> {
+            throw new AssertionError("Unique engine validates only a cursor hit");
+          })).isTrue();
+          assertThat(tree.getApproximateEntriesCount(writer)).isZero();
+          assertThat(writer.getIndexCountDeltas().isPersisted()).isFalse();
+        } catch (Throwable failure) {
+          manager.endAtomicOperation(writer, failure);
+          throw failure;
+        }
+        var deltas = writer.getIndexCountDeltas();
+        manager.endAtomicOperation(writer, null);
+        assertThat(deltas.isPersisted()).isTrue();
+        manager.executeInsideAtomicOperation(op -> {
+          assertThat(tree.getApproximateEntriesCount(op)).isOne();
+          try (var entries = engine.get("new", op)) {
+            assertThat(entries.toList()).containsExactly(rid);
+          }
+        });
+      }
+    }
+  }
+
+  @Test
+  public void creatingUniqueEngineLoadsEmptyAndPersistsItsPrivatePutInHookA() throws Exception {
+    assertCreatingEngineLoadAndHookA(SchemaClass.INDEX_TYPE.UNIQUE, "value", "sbTree");
+  }
+
+  @Test
+  public void creatingMultiValueEngineLoadsEmptyAndPersistsItsPrivateNullPutInHookA()
+      throws Exception {
+    assertCreatingEngineLoadAndHookA(SchemaClass.INDEX_TYPE.NOTUNIQUE, null, "nullTree");
+  }
+
+  private void assertCreatingEngineLoadAndHookA(SchemaClass.INDEX_TYPE type, String key,
+      String treeName) throws Exception {
+    String database = "creatingEngine";
+    String indexName = "CreatingEngine.name";
+    var rid = new RecordId(7, 11);
+    try (var db = (YouTrackDBImpl) YourTracks.instance(directory.newFolder().getPath())) {
+      db.create(database, DatabaseType.DISK, "admin", "admin", "admin");
+      try (var session = db.open(database, "admin", "admin")) {
+        var cls = session.createClass("CreatingEngine");
+        cls.createProperty("name", PropertyType.STRING);
+        var storage = session.getStorage();
+        var configuration = AbstractStorage.class.getDeclaredField("configuration");
+        configuration.setAccessible(true);
+        var config = (CollectionBasedStorageConfiguration) configuration.get(storage);
+        storage.setPostEngineBuildTestHook(() -> {
+          try {
+            var op = session.getActiveTransaction().getAtomicOperation();
+            var engine =
+                (BTreeIndexEngine) storage.getIndexEngine(storage.loadIndexEngine(indexName));
+            var engineData = config.getIndexEngine(indexName, -1, op);
+            var alias = (BTreeIndexEngine) Indexes.createIndexEngine(storage, engineData);
+            alias.load(engineData, op);
+            var tree = tree(engine, treeName);
+            assertThat(tree.getFormatPolicy()).isEqualTo(BTree.FormatPolicy.LAZY_PAGES);
+            assertThat(alias.getTotalCount(op)).isZero();
+            assertThat(alias.getNullCount(op)).isZero();
+            try (var entries = alias.get(key, op)) {
+              assertThat(entries.toList()).isEmpty();
+            }
+            engine.clear(storage, op);
+            assertThat(op.filledUpTo(tree.getFileId())).isZero();
+            assertThat(engine.put(op, key, rid)).isTrue();
+            assertThat(tree.getApproximateEntriesCount(op)).isZero();
+            assertThat(op.getIndexCountDeltas().isPersisted()).isFalse();
+            // Versioned engine reads use the transaction's read timestamp. The raw tree
+            // view proves that the independently loaded handle sees the private pages.
+            assertThat(tree(alias, treeName).size(op)).isOne();
+          } catch (Exception e) {
+            throw new AssertionError(e);
+          }
+        });
+        try {
+          session.executeInTx(tx -> cls.createIndex(indexName, type, "name"));
+        } finally {
+          storage.setPostEngineBuildTestHook(null);
+        }
+        var engine = (BTreeIndexEngine) storage.getIndexEngine(storage.loadIndexEngine(indexName));
+        var tree = tree(engine, treeName);
+        var manager = storage.getAtomicOperationsManager();
+        manager.executeInsideAtomicOperation(op -> {
+          assertThat(tree.getApproximateEntriesCount(op)).isOne();
+          try (var entries = engine.get(key, op)) {
+            assertThat(entries.toList()).containsExactly(rid);
+          }
+          if (engine instanceof BTreeSingleValueIndexEngine single) {
+            assertThat(single.remove(op, key)).isTrue();
+          } else {
+            assertThat(((BTreeMultiValueIndexEngine) engine).remove(op, key, rid)).isTrue();
+          }
+        });
+        manager.executeInsideAtomicOperation(op -> {
+          assertThat(tree.getApproximateEntriesCount(op)).isZero();
+          try (var entries = engine.get(key, op)) {
+            assertThat(entries.toList()).isEmpty();
+          }
+        });
+
+        var emptyName = "CreatingEngine.empty";
+        cls.createIndex(emptyName, type, "name");
+        var empty = (BTreeIndexEngine) storage.getIndexEngine(storage.loadIndexEngine(emptyName));
+        var emptyTree = tree(empty, treeName);
+        assertThat(storage.getWriteCache().getFilledUpTo(emptyTree.getFileId())).isZero();
+        session.execute("drop index " + emptyName).close();
+        assertThat(storage.loadIndexEngine(emptyName)).isNegative();
+        assertThat(storage.getWriteCache().exists(emptyTree.getFileId())).isFalse();
+      }
+    }
+  }
+
+  private static BTree<?> tree(BTreeIndexEngine engine, String name) throws Exception {
+    var field = engine.getClass().getDeclaredField(name);
+    field.setAccessible(true);
+    return (BTree<?>) field.get(engine);
+  }
 
   // ═══════════════════════════════════════════════════════════════════════
   // Single-value engine

@@ -1337,7 +1337,7 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
   private String plannedCollation(DatabaseSessionEmbedded db,
       GremlinToMatchTranslator.TranslationResult translation) throws Exception {
     var plan = GremlinToMatchStrategy.buildPlanEntry(db, translation,
-        new GremlinToMatchStrategy.CacheScope(0, false, 0L)).value;
+        new GremlinToMatchStrategy.CacheScope(0, false, null, 0L)).value;
     try {
       return orderCollation(plan);
     } finally {
@@ -1585,7 +1585,8 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
       var prepare = probe.prepare();
       try (var initial = prepare.prepare(query(30, 40), policy)) {
         probe.cache.putInternal("physical-control", initial.plan(), probe.session,
-            probe.cache.getGeneration());
+            new GremlinToMatchStrategy.CacheScope(probe.cache.getGeneration(), true,
+                probe.session));
       }
       var physical = GremlinPlanCache.template("physical-control", probe.session);
       assertThat(physical).isNotNull();
@@ -1600,7 +1601,7 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
       verify(probe.cache, never()).getInternal(any(), any(), any());
       verify(probe.cache, never()).templateInternal(any(), any());
       verify(probe.cache, never()).putInternal(any(), any(), any(),
-          org.mockito.ArgumentMatchers.anyLong());
+          org.mockito.ArgumentMatchers.any(GremlinToMatchStrategy.CacheScope.class));
       assertThat(GremlinPlanCache.template("physical-control", probe.session)).isSameAs(physical);
     }
   }

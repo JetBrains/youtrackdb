@@ -2,13 +2,17 @@ package com.jetbrains.youtrackdb.internal.core.index.engine.v1;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
@@ -303,8 +307,30 @@ public class BTreeEngineHistogramWiringTest {
     // When delete is called
     fixture.engine.delete(fixture.op);
 
-    // Then deleteStatsFile is called
-    verify(fixture.manager).deleteStatsFile(fixture.op);
+    var order = inOrder(fixture.manager, fixture.sbTree);
+    order.verify(fixture.manager).announceIndexDelete();
+    order.verify(fixture.sbTree).acquireAtomicExclusiveLock(fixture.op);
+    order.verify(fixture.sbTree).delete(fixture.op);
+    order.verify(fixture.manager).deleteStatsFile(fixture.op);
+  }
+
+  @Test
+  public void singleValue_delete_treeFailureWithdrawsNoticeAndSkipsStatsDeletion()
+      throws IOException {
+    var fixture = new SingleValueFixture();
+    var withdraw = mock(Runnable.class);
+    var failure = new IllegalStateException("test tree delete failure");
+    when(fixture.manager.announceIndexDelete()).thenReturn(withdraw);
+    doThrow(failure).when(fixture.sbTree).delete(fixture.op);
+
+    assertSame(failure,
+        assertThrows(IllegalStateException.class, () -> fixture.engine.delete(fixture.op)));
+
+    var order = inOrder(fixture.manager, fixture.sbTree, withdraw);
+    order.verify(fixture.manager).announceIndexDelete();
+    order.verify(fixture.sbTree).delete(fixture.op);
+    order.verify(withdraw).run();
+    verify(fixture.manager, never()).deleteStatsFile(fixture.op);
   }
 
   @Test
@@ -329,8 +355,27 @@ public class BTreeEngineHistogramWiringTest {
     // When close is called
     fixture.engine.close();
 
-    // Then closeStatsFile is called
-    verify(fixture.manager).closeStatsFile();
+    var order = inOrder(fixture.manager, fixture.sbTree);
+    order.verify(fixture.manager).announceIndexClose();
+    order.verify(fixture.sbTree).close();
+    order.verify(fixture.manager).closeStatsFile();
+  }
+
+  @Test
+  public void singleValue_close_treeFailureWithdrawsNoticeAndSkipsStatsClose() {
+    var fixture = new SingleValueFixture();
+    var withdraw = mock(Runnable.class);
+    var failure = new IllegalStateException("test tree close failure");
+    when(fixture.manager.announceIndexClose()).thenReturn(withdraw);
+    doThrow(failure).when(fixture.sbTree).close();
+
+    assertSame(failure, assertThrows(IllegalStateException.class, fixture.engine::close));
+
+    var order = inOrder(fixture.manager, fixture.sbTree, withdraw);
+    order.verify(fixture.manager).announceIndexClose();
+    order.verify(fixture.sbTree).close();
+    order.verify(withdraw).run();
+    verify(fixture.manager, never()).closeStatsFile();
   }
 
   @Test
@@ -542,8 +587,62 @@ public class BTreeEngineHistogramWiringTest {
     // When delete is called
     fixture.engine.delete(fixture.op);
 
-    // Then deleteStatsFile is called
-    verify(fixture.manager).deleteStatsFile(fixture.op);
+    var order = inOrder(fixture.manager, fixture.svTree);
+    order.verify(fixture.manager).announceIndexDelete();
+    order.verify(fixture.svTree).acquireAtomicExclusiveLock(fixture.op);
+    order.verify(fixture.svTree).delete(fixture.op);
+    order.verify(fixture.manager).deleteStatsFile(fixture.op);
+  }
+
+  @Test
+  public void multiValue_delete_treeFailureWithdrawsNoticeAndSkipsStatsDeletion()
+      throws IOException {
+    var fixture = new MultiValueFixture();
+    var withdraw = mock(Runnable.class);
+    var failure = new IllegalStateException("test tree delete failure");
+    when(fixture.manager.announceIndexDelete()).thenReturn(withdraw);
+    doThrow(failure).when(fixture.svTree).delete(fixture.op);
+
+    assertSame(failure,
+        assertThrows(IllegalStateException.class, () -> fixture.engine.delete(fixture.op)));
+
+    var order = inOrder(fixture.manager, fixture.svTree, withdraw);
+    order.verify(fixture.manager).announceIndexDelete();
+    order.verify(fixture.svTree).delete(fixture.op);
+    order.verify(withdraw).run();
+    verify(fixture.manager, never()).deleteStatsFile(fixture.op);
+  }
+
+  @Test
+  public void multiValue_delete_locksEmptyMainBeforePopulatedNullTree() throws IOException {
+    var f = new MultiValueFixture();
+    var rid = new RecordId(1, 1);
+    var key = new CompositeKey(rid, 0L);
+    when(f.nullTree.size(f.op)).thenReturn(1L, 0L);
+    when(f.nullTree.firstKey(f.op)).thenReturn(key);
+    when(f.nullTree.lastKey(f.op)).thenReturn(key);
+    when(f.nullTree.iterateEntriesBetween(key, true, key, true, true, f.op))
+        .thenReturn(Stream.of(new RawPair<>(key, rid)));
+    when(f.nullTree.remove(f.op, key)).thenReturn(rid);
+
+    f.engine.delete(f.op);
+
+    var order = inOrder(f.svTree, f.nullTree, f.manager);
+    order.verify(f.manager).announceIndexDelete();
+    order.verify(f.svTree).acquireAtomicExclusiveLock(f.op);
+    order.verify(f.nullTree).acquireAtomicExclusiveLock(f.op);
+    order.verify(f.svTree).size(f.op);
+    order.verify(f.nullTree).size(f.op);
+    order.verify(f.nullTree).firstKey(f.op);
+    order.verify(f.nullTree).lastKey(f.op);
+    order.verify(f.nullTree).iterateEntriesBetween(key, true, key, true, true, f.op);
+    order.verify(f.nullTree).remove(f.op, key);
+    // Check the size after removal and again at the next loop condition.
+    order.verify(f.nullTree, times(2)).size(f.op);
+    order.verify(f.svTree).delete(f.op);
+    order.verify(f.nullTree).delete(f.op);
+    order.verify(f.manager).deleteStatsFile(f.op);
+    verifyNoMoreInteractions(f.svTree, f.nullTree, f.manager);
   }
 
   @Test
@@ -568,8 +667,29 @@ public class BTreeEngineHistogramWiringTest {
     // When close is called
     fixture.engine.close();
 
-    // Then closeStatsFile is called
-    verify(fixture.manager).closeStatsFile();
+    var order = inOrder(fixture.manager, fixture.svTree, fixture.nullTree);
+    order.verify(fixture.manager).announceIndexClose();
+    order.verify(fixture.svTree).close();
+    order.verify(fixture.nullTree).close();
+    order.verify(fixture.manager).closeStatsFile();
+  }
+
+  @Test
+  public void multiValue_close_treeFailureWithdrawsNoticeAndSkipsStatsClose() {
+    var fixture = new MultiValueFixture();
+    var withdraw = mock(Runnable.class);
+    var failure = new IllegalStateException("test tree close failure");
+    when(fixture.manager.announceIndexClose()).thenReturn(withdraw);
+    doThrow(failure).when(fixture.nullTree).close();
+
+    assertSame(failure, assertThrows(IllegalStateException.class, fixture.engine::close));
+
+    var order = inOrder(fixture.manager, fixture.svTree, fixture.nullTree, withdraw);
+    order.verify(fixture.manager).announceIndexClose();
+    order.verify(fixture.svTree).close();
+    order.verify(fixture.nullTree).close();
+    order.verify(withdraw).run();
+    verify(fixture.manager, never()).closeStatsFile();
   }
 
   @Test

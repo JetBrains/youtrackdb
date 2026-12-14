@@ -13,8 +13,10 @@ public interface StorageConfiguration {
   String DEFAULT_CHARSET = "UTF-8";
   String DEFAULT_DATE_FORMAT = "yyyy-MM-dd";
   String DEFAULT_DATETIME_FORMAT = "yyyy-MM-dd HH:mm:ss";
-  // Layout 27 uses the three-level free space map. Older layouts require export and import.
-  int CURRENT_VERSION = 27;
+  // Layouts 29, 30 and 31 use the three-level free-space map.
+  // Layouts 30 and 31 are test-only. In this version, layout 31 behaves like layout 30.
+  // Older layouts require export and import. Admission never converts an image.
+  int CURRENT_VERSION = 29;
   int CURRENT_BINARY_FORMAT_VERSION = 14;
 
   SimpleDateFormat getDateTimeFormatInstance();

@@ -149,6 +149,9 @@ public interface CommandContext {
 
   void setDatabaseSession(DatabaseSessionEmbedded session);
 
+  /** True for the context of an admitted cache template, which has no session. */
+  boolean isDetachedPlanTemplate();
+
   void declareScriptVariable(String varName);
 
   boolean isScriptVariableDeclared(String varName);

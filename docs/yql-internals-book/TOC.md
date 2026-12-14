@@ -113,10 +113,18 @@ Draws from: 10-runtime-traversal.md.
 The basic engine is a nested-loop machine. Part VI covers the two optimisation layers that replace — or accelerate — parts of it. The reader needs everything from Parts I–V in place before this makes sense.
 
 **Chapter 13 — When Nested Loops Are Not Enough: Hash Joins**
-The four hash-join variants and their selection rules. Detached NOT and exists share eligibility and cost guards (`MatchExecutionPlanner.java:1128–1181`, `1397–1489`). Covers LIMIT-aware costs and full-input fallbacks (`MatchExecutionPlanner.java:1493–1582`). Explains the eager build in `HashJoinMatchStep`, origin-only early stop, and detached overflow fallback (`HashJoinMatchStep.java:128–195`, `362–365`).
+The four hash-join variants and their selection rules. Without a forward build request,
+detached NOT and EXISTS share eligibility and cost guards in `MatchExecutionPlanner.canUseHashJoin`.
+See `detachedHashCostWins` for LIMIT-aware costs and comparison using the full input.
+See `HashJoinMatchStep.buildHashSet` for the eager build and early stop on origin-only keys.
+See `internalStart` and `nestedLoopProbe` for the overflow fallback.
+The [requested forward build][forward-build] starts at one fixed record.
+It completes an exclusion set before the candidate scan.
 The known-endpoint section explains plain-class-scan eligibility, reverse candidate discovery and retained per-row checks.
 It also covers first-row costs, scan order, normal sorting, discovery budgets, actual storage forms and security fallback.
 Draws from: 13-hash-joins.md.
+
+[forward-build]: chapters/13-hash-joins.md#requested-forward-build-from-a-fixed-end
 
 **Chapter 14 — Index-Assisted Traversal: Pre-Filtering Adjacency Lists**
 The `RidFilterDescriptor` optimisation: attaching a pre-filter to an `EdgeTraversal` so the traverser can skip non-matching adjacency-list entries before loading the target record. Explains when the planner applies it, what indexes it can use, and what the runtime effect is.

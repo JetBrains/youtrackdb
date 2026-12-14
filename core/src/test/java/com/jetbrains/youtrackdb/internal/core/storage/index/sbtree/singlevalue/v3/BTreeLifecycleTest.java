@@ -149,6 +149,11 @@ public class BTreeLifecycleTest {
         atomicOperation -> tree.delete(atomicOperation));
   }
 
+  @Test
+  public void fourArgumentConstructorDefaultsToEagerPages() {
+    assertThat(tree.getFormatPolicy()).isEqualTo(BTree.FormatPolicy.EAGER_PAGES);
+  }
+
   // ─────────────────────────────────────────────────────────────────────────
   // setApproximateEntriesCount / addToApproximateEntriesCount / getApproximateEntriesCount
   // ─────────────────────────────────────────────────────────────────────────

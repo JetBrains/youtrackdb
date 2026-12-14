@@ -182,7 +182,7 @@ final class GremlinPredicateAdapter {
 
   /** Each slot's role in the predicate adapter's emission order. */
   enum SlotRole {
-    OPERAND, PREFIX, DERIVED_UPPER_BOUND
+    OPERAND, PREFIX, DERIVED_UPPER_BOUND, LINK_TARGET
   }
 
   private interface RoleSink extends ParamSink {

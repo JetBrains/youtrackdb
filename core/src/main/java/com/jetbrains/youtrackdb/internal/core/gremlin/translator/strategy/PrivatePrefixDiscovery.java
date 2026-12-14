@@ -260,7 +260,7 @@ final class PrivatePrefixDiscovery {
     InternalExecutionPlan plan;
     try {
       var planned = builder.buildPlanEntry(session, candidate,
-          new GremlinToMatchStrategy.CacheScope(0, false, inputs.commandTimeout()));
+          new GremlinToMatchStrategy.CacheScope(0, false, null, inputs.commandTimeout()));
       // An uncached scope yields an owned plan. A shared template belongs to the cache, so the
       // caller could neither execute nor close it.
       if (planned.sharedPlanTemplate) {

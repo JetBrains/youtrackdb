@@ -7,6 +7,7 @@ import com.jetbrains.youtrackdb.internal.core.exception.CommandExecutionExceptio
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionStep;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLSelectStatement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -36,9 +37,13 @@ import javax.annotation.Nullable;
  *
  * <h2>Caching</h2>
  * Plans can be cached in the {@link com.jetbrains.youtrackdb.internal.core.sql.parser.YqlExecutionPlanCache}
- * for reuse across identical queries. Cached plans are deep-copied via {@link #copy(CommandContext)}
- * before each execution to ensure thread safety. A plan is cacheable only if every
- * step in the chain reports {@link ExecutionStepInternal#canBeCached()} as {@code true}.
+ * for reuse across identical queries. Copy-on-read copies the ordinary plan template via
+ * {@link #copy(CommandContext)}. For a shared lookup hit, a binder gives the caller a plan with
+ * its own {@link CommandContext}. Each caller runs the same step instances in the shared lookup
+ * chain. A step in that chain must not store run state in its fields.
+ *
+ * <p>A plan is cacheable only if every step reports {@link ExecutionStepInternal#canBeCached()}
+ * as {@code true}. That result alone does not permit sharing a step instance.
  *
  * @see SelectExecutionPlanner
  * @see ExecutionStepInternal
@@ -51,7 +56,7 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
   protected CommandContext ctx;
 
   /** Ordered list of all steps in the chain (index 0 = source, last = terminal). */
-  protected List<ExecutionStepInternal> steps = new ArrayList<>();
+  protected List<ExecutionStepInternal> steps;
 
   /** Reference to the last step in the chain (the one whose start() kicks off execution). */
   private ExecutionStepInternal lastStep = null;
@@ -71,7 +76,7 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
   public record OrderReport(boolean fullOrderCovered, boolean ridOrderWithinEqualKeys) {
   }
 
-  private OrderReport orderReport = new OrderReport(false, false);
+  private OrderReport orderReport;
 
   public OrderReport getOrderReport() {
     return orderReport;
@@ -82,7 +87,18 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
   }
 
   public SelectExecutionPlan(CommandContext ctx) {
+    this(ctx, new ArrayList<>());
+    orderReport = new OrderReport(false, false);
+  }
+
+  // The shared run delegates its order report to the template.
+  SelectExecutionPlan(CommandContext ctx, List<ExecutionStepInternal> steps) {
     this.ctx = ctx;
+    this.steps = steps;
+  }
+
+  ExecutionStream startWithContext(CommandContext runContext) {
+    return lastStep.start(runContext);
   }
 
   @Override
@@ -296,6 +312,11 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
     copy.orderReport = this.orderReport;
   }
 
+  // The SQL statement assigns text after publication. Generic text is reset by copyOn.
+  boolean hasUnpublishedLookupMetadata() {
+    return location == null && statement == null;
+  }
+
   @Override
   public boolean canBeCached() {
     for (var step : steps) {
@@ -319,6 +340,11 @@ public class SelectExecutionPlan implements InternalExecutionPlan {
   @Override
   public String getGenericStatement() {
     return this.genericStatement;
+  }
+
+  @Override
+  public void setGenericStatementFrom(SQLSelectStatement statement) {
+    this.genericStatement = statement.toGenericStatement();
   }
 
   @Override

@@ -5,9 +5,17 @@ import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLAndBlock;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLBaseExpression;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLBinaryCondition;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLBooleanExpression;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLEqualsOperator;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLExpression;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLGeOperator;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLGtOperator;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLIsDefinedCondition;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLeOperator;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLtOperator;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLMatchExpression;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLMatchFilter;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLNeOperator;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLNeqOperator;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLNotBlock;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLOrBlock;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLWhereClause;
@@ -15,6 +23,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import javax.annotation.Nullable;
 
 /** Shared binding dependencies of a detached check, derived from its condition syntax. */
 record DetachedCheckReadSet(List<String> aliases, boolean independent, boolean rememberable,
@@ -99,19 +108,54 @@ record DetachedCheckReadSet(List<String> aliases, boolean independent, boolean r
 
   // Whitelist syntax, not merely the aliases reported by the parser. An empty alias list
   // says nothing about arbitrary context variables or functions that read hidden state.
+  static boolean forwardFilter(@Nullable SQLWhereClause where) {
+    if (where == null) {
+      return true;
+    }
+    var expression = where.getBaseExpression();
+    var reads = expression.getMatchPatternInvolvedAliases();
+    return !MatchExecutionPlanner.filterDependsOnContext(where)
+        && (reads == null || reads.isEmpty())
+        && recognised(expression, true);
+  }
+
   private static boolean recognised(SQLBooleanExpression expression) {
+    return recognised(expression, false);
+  }
+
+  private static boolean recognised(SQLBooleanExpression expression, boolean forward) {
     if (expression == SQLBooleanExpression.TRUE || expression == SQLBooleanExpression.FALSE) {
       return true;
     }
     return switch (expression) {
       case SQLAndBlock and ->
-          and.getSubBlocks().stream().allMatch(DetachedCheckReadSet::recognised);
-      case SQLOrBlock or -> or.getSubBlocks().stream().allMatch(DetachedCheckReadSet::recognised);
-      case SQLNotBlock not -> not.getSub() != null && recognised(not.getSub());
+          and.getSubBlocks().stream().allMatch(block -> recognised(block, forward));
+      case SQLOrBlock or ->
+          or.getSubBlocks().stream().allMatch(block -> recognised(block, forward));
+      case SQLNotBlock not -> not.getSub() != null && recognised(not.getSub(), forward);
+      case SQLIsDefinedCondition defined ->
+          forward && defined.getExpression().isBaseIdentifier()
+              && recognised(defined.getExpression());
       case SQLBinaryCondition binary ->
-          recognised(binary.getLeft()) && recognised(binary.getRight());
+          (!forward || forwardComparison(binary))
+              && recognised(binary.getLeft()) && recognised(binary.getRight());
       default -> false;
     };
+  }
+
+  private static boolean forwardComparison(SQLBinaryCondition binary) {
+    var operator = binary.getOperator();
+    return (operator instanceof SQLEqualsOperator || operator instanceof SQLNeOperator
+        || operator instanceof SQLNeqOperator || operator instanceof SQLGeOperator
+        || operator instanceof SQLGtOperator || operator instanceof SQLLeOperator
+        || operator instanceof SQLLtOperator)
+        && literalOrNoRid(binary.getLeft()) && literalOrNoRid(binary.getRight());
+  }
+
+  private static boolean literalOrNoRid(SQLExpression expression) {
+    var rid = expression.getRid();
+    // The parser treats any RID as early-calculable, even one with an inner expression.
+    return rid == null || rid.toString().matches("#-?\\d+:-?\\d+");
   }
 
   private static boolean recognised(SQLExpression expression) {

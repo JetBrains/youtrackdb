@@ -66,8 +66,7 @@ public class SecurityEngine {
     return SQLBooleanExpression.FALSE;
   }
 
-  @Nullable
-  private static SQLBooleanExpression getPredicateForFunction(
+  @Nullable private static SQLBooleanExpression getPredicateForFunction(
       DatabaseSessionEmbedded session,
       SecurityShared security,
       SecurityResourceFunction resource,
@@ -98,8 +97,7 @@ public class SecurityEngine {
     return result;
   }
 
-  @Nullable
-  private static SQLBooleanExpression getPredicateForProperty(
+  @Nullable private static SQLBooleanExpression getPredicateForProperty(
       DatabaseSessionEmbedded session,
       SecurityShared security,
       SecurityResourceProperty resource,
@@ -133,8 +131,7 @@ public class SecurityEngine {
     return result;
   }
 
-  @Nullable
-  private static SQLBooleanExpression getPredicateForClass(
+  @Nullable private static SQLBooleanExpression getPredicateForClass(
       DatabaseSessionEmbedded session,
       SecurityShared security,
       SecurityResourceClass resource,
@@ -406,6 +403,11 @@ public class SecurityEngine {
       return true; // TODO check!
     }
     try {
+      // Record the check on the requesting transaction, not the evaluator's transaction.
+      var requestingTx = session.getActiveTransactionOrNull();
+      if (requestingTx != null) {
+        requestingTx.markRecordLevelSecurityCondition();
+      }
       // Create a new instance of EntityImpl with a user record id, this will lazy load the user data
       // at the first access with the same execution permission of the policy
       var user = session.getCurrentUser().getIdentity();
@@ -440,6 +442,9 @@ public class SecurityEngine {
       // at the first access with the same execution permission of the policy
       var identifiable = session.getCurrentUser().getIdentity();
       var transaction = session.getActiveTransaction();
+      if (predicate != null) {
+        transaction.markRecordLevelSecurityCondition();
+      }
       final EntityImpl user = transaction.loadOrNull(identifiable);
 
       return session

@@ -764,6 +764,9 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
   private void openArming() {
     var startup = partialStartup;
     var partialGraph = startup == null ? null : admitPartialFirstUse(startup);
+    var graph = partialGraph == null ? resolveArmingGraph() : partialGraph;
+    var tx = graph.tx();
+    tx.checkCommitOutcomeListenerAccess();
     executionPlanBound = false;
     // Supersession ends the old cursor and handle, not the plan needed by live rewind.
     try {
@@ -781,7 +784,7 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
       throw failure;
     }
     preparePlanForArming();
-    armingGraph = partialGraph == null ? resolveArmingGraph() : partialGraph;
+    armingGraph = graph;
     if (state == State.REARMED_AFTER_CLOSE) {
       // Swap the closed plan for a fresh copy BEFORE planContext() is read below. Today the swap is
       // invisible to planContext(): both hooks copy against the closed plan's own context, so the
@@ -799,7 +802,6 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
     // same database and share the schema/statistics the plan was compiled against, so the swap is
     // execution-safe. Unconditional (every arming): a re-iteration after reset() may run on a
     // different thread than the first pass.
-    var tx = armingGraph.tx();
     // Transaction admission has not started execution. A MANUAL-mode rejection stays retryable.
     if (startup == null) {
       tx.readWrite();

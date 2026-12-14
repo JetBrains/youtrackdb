@@ -37,6 +37,7 @@ import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLExpression;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLGeOperator;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLGtOperator;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLInCondition;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLInputParameter;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLeOperator;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLtOperator;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLValueExpression;
@@ -116,6 +117,9 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   /** Sort direction for the index scan (true = ascending, false = descending). */
   private boolean orderAsc;
 
+  private Runnable beforeRangeLookup = () -> {
+  };
+
   /**
    * Whether null-key index entries are emitted before non-null keys. Independent of {@link
    * #orderAsc} when the ORDER BY item specifies {@code NULLS FIRST}/{@code NULLS LAST}; otherwise
@@ -141,6 +145,14 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     this.nullsFirst = nullsFirst;
   }
 
+  /** Creates a lookup that reserves work before acquiring each individual range stream. */
+  public FetchFromIndexStep(
+      IndexSearchDescriptor desc, boolean orderAsc, CommandContext ctx, boolean profilingEnabled,
+      Runnable beforeRangeLookup) {
+    this(desc, orderAsc, ctx, profilingEnabled);
+    this.beforeRangeLookup = beforeRangeLookup;
+  }
+
   @Override
   public ExecutionStream internalStart(CommandContext ctx) throws TimeoutException {
     var prev = this.prev;
@@ -152,7 +164,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     var tx = session.getTransactionInternal();
     tx.preProcessRecordsAndExecuteCallCallbacks();
 
-    var streams = init(desc, orderAsc, nullsFirst, ctx);
+    var streams = init(desc, orderAsc, nullsFirst, ctx, beforeRangeLookup);
     var res =
         new ExecutionStreamProducer() {
           private final Iterator<Stream<RawPair<Object, RID>>> iter = streams.iterator();
@@ -183,6 +195,95 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
           }
         };
     return new MultipleExecutionStream(res);
+  }
+
+  /** Source used only in the detached shared lookup chain. */
+  static final class SharedEqualityStep extends FetchFromIndexStep {
+
+    // Either a decoded literal or a detached parameter that uses the normal binding rule.
+    private final Object operand;
+
+    SharedEqualityStep(IndexSearchDescriptor descriptor, Object operand) {
+      super(descriptor, true, null, false);
+      this.operand = operand;
+    }
+
+    @Override
+    public ExecutionStream internalStart(CommandContext ctx) {
+      var session = ctx.getDatabaseSession();
+      var tx = session.getTransactionInternal();
+      tx.preProcessRecordsAndExecuteCallCallbacks();
+
+      var streams = prepare(ctx);
+      // Keep the ordinary source untouched. Use the same pull and close protocol here.
+      return new MultipleExecutionStream(new ExecutionStreamProducer() {
+        private final Iterator<Stream<RawPair<Object, RID>>> iter = streams.iterator();
+
+        @Override
+        public ExecutionStream next(CommandContext ctx) {
+          var stream = iter.next();
+          return ExecutionStream.resultIterator(stream.map(entry -> {
+            tx.preProcessRecordsAndExecuteCallCallbacks();
+            return readResult(ctx, entry);
+          }).iterator()).onClose(closeCtx -> stream.close());
+        }
+
+        @Override
+        public boolean hasNext(CommandContext ctx) {
+          tx.preProcessRecordsAndExecuteCallCallbacks();
+          return iter.hasNext();
+        }
+
+        @Override
+        public void close(CommandContext ctx) {
+          while (iter.hasNext()) {
+            iter.next().close();
+          }
+        }
+      });
+    }
+
+    private List<Stream<RawPair<Object, RID>>> prepare(CommandContext ctx) {
+      var index = desc.getIndex();
+      var definition = index.getDefinition();
+      if (definition == null) {
+        return List.of();
+      }
+      var value = operand instanceof SQLInputParameter parameter
+          ? parameter.getValue(ctx.getInputParameters()) : operand;
+      var callback = ((FetchFromIndexStep) this).beforeRangeLookup;
+      if (!(value instanceof String string)) {
+        // Do not reuse the value read for the choice. General preparation evaluates its bounds.
+        return FetchFromIndexStep.init(desc, true, true, ctx, callback);
+      }
+
+      var session = ctx.getDatabaseSession();
+      var transaction = session.getActiveTransaction();
+      Object converted;
+      try {
+        converted = convertToIndexDefinitionTypes(session, desc.getKeyCondition(), string,
+            definition.getTypes());
+      } catch (Exception e) {
+        // General preparation skips a scalar combination when its type conversion fails.
+        return List.of();
+      }
+
+      var key = toBetweenIndexKey(transaction, definition, converted);
+      // Let the index collate the full logical key and shorten its lower bound.
+      callback.run();
+      var stream = key == null
+          ? getStreamForNullKey(session, index, true)
+          : index.streamEntriesBetween(session, key, true, key, true, true);
+      if (stream == null) {
+        return List.of();
+      }
+      try {
+        return List.of(stream);
+      } catch (RuntimeException | Error e) {
+        closeSuppressing(stream, e);
+        throw e;
+      }
+    }
   }
 
   protected Result readResult(CommandContext ctx, RawPair<Object, RID> nextEntry) {
@@ -229,6 +330,13 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   static List<Stream<RawPair<Object, RID>>> init(
       IndexSearchDescriptor desc, boolean isOrderAsc, boolean nullsFirst, CommandContext ctx) {
 
+    return init(desc, isOrderAsc, nullsFirst, ctx, () -> {
+    });
+  }
+
+  private static List<Stream<RawPair<Object, RID>>> init(
+      IndexSearchDescriptor desc, boolean isOrderAsc, boolean nullsFirst, CommandContext ctx,
+      Runnable beforeRangeLookup) {
     var index = desc.getIndex();
     var condition = desc.getKeyCondition();
     var additionalRangeCondition = desc.getAdditionalRangeCondition();
@@ -239,7 +347,8 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     return switch (condition) {
       case null -> processFlatIteration(ctx.getDatabaseSession(), index, isOrderAsc, nullsFirst);
       case SQLAndBlock ignored ->
-          processAndBlock(index, condition, additionalRangeCondition, isOrderAsc, ctx);
+          processAndBlock(index, condition, additionalRangeCondition, isOrderAsc, ctx,
+              beforeRangeLookup);
       default -> throw new CommandExecutionException(ctx.getDatabaseSession(),
           "search for index for " + condition + " is not supported yet");
     };
@@ -258,7 +367,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       SQLBooleanExpression condition,
       SQLBinaryCondition additionalRangeCondition,
       boolean isOrderAsc,
-      CommandContext ctx) {
+      CommandContext ctx, Runnable beforeRangeLookup) {
     var fromKey = indexKeyFrom((SQLAndBlock) condition, additionalRangeCondition);
     var toKey = indexKeyTo((SQLAndBlock) condition, additionalRangeCondition);
     var fromKeyIncluded = indexKeyFromIncluded((SQLAndBlock) condition,
@@ -272,7 +381,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
         toKeyIncluded,
         condition,
         isOrderAsc,
-        ctx);
+        ctx, beforeRangeLookup);
   }
 
   /**
@@ -397,7 +506,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       boolean toKeyIncluded,
       SQLBooleanExpression condition,
       boolean isOrderAsc,
-      CommandContext ctx) {
+      CommandContext ctx, Runnable beforeRangeLookup) {
     List<Stream<RawPair<Object, RID>>> streams = new ArrayList<>();
     // Acquire streams into `streams` across all range combinations. If a later acquisition throws
     // partway through, the streams already acquired would leak: the caller closes streams only once
@@ -407,7 +516,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
     try {
       collectRangeStreams(
           streams, index, fromKey, fromKeyIncluded, toKey, toKeyIncluded, condition, isOrderAsc,
-          ctx);
+          ctx, beforeRangeLookup);
     } catch (RuntimeException | Error e) {
       closeAllSuppressing(streams, e);
       throw e;
@@ -429,7 +538,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       boolean toKeyIncluded,
       SQLBooleanExpression condition,
       boolean isOrderAsc,
-      CommandContext ctx) {
+      CommandContext ctx, Runnable beforeRangeLookup) {
     var session = ctx.getDatabaseSession();
     Set<Stream<RawPair<Object, RID>>> acquiredStreams =
         Collections.newSetFromMap(new IdentityHashMap<>());
@@ -489,9 +598,11 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
                       // manage null value explicitly, as the index API does not seem to work
                       // correctly in this
                       // case
+                      beforeRangeLookup.run();
                       stream = getStreamForNullKey(session, index, isOrderAsc);
                       addStreamIfNew(stream, streams, acquiredStreams);
                     } else {
+                      beforeRangeLookup.run();
                       stream =
                           index.streamEntriesBetween(session,
                               from, fromKeyIncluded, to, toKeyIncluded, isOrderAsc);
@@ -521,6 +632,7 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
       if (from == null && to == null) {
         // manage null value explicitly, as the index API does not seem to work correctly in this
         // case
+        beforeRangeLookup.run();
         stream = getStreamForNullKey(session, index, isOrderAsc);
         addStreamIfNew(stream, streams, acquiredStreams);
       } else {
@@ -539,12 +651,14 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
             var fromVal = fromIter.next();
             var toVal = toIter.next();
 
+            beforeRangeLookup.run();
             stream = index.streamEntriesBetween(session, fromVal, fromKeyIncluded, toVal,
                 toKeyIncluded,
                 isOrderAsc);
             addStreamIfNew(stream, streams, acquiredStreams);
           }
         } else {
+          beforeRangeLookup.run();
           stream = index.streamEntriesBetween(session, from, fromKeyIncluded, to, toKeyIncluded,
               isOrderAsc);
           addStreamIfNew(stream, streams, acquiredStreams);
@@ -953,6 +1067,11 @@ public class FetchFromIndexStep extends AbstractExecutionStep {
   @Override
   public void close() {
     super.close();
+  }
+
+  FetchFromIndexStep lookupCopy(IndexSearchDescriptor descriptor, CommandContext context) {
+    // Ordinary plan copies also drop the optional range callback.
+    return new FetchFromIndexStep(descriptor, orderAsc, nullsFirst, context, false);
   }
 
   public String getIndexName() {

@@ -76,8 +76,7 @@ public class CacheLocalTaskWrappersTest {
     }
   }
 
-  /** Verifies {@link EnsurePageIsValidInFileTask#run()} forwards the captured (internalFileId,
-   * pageIndex) pair to {@code writeValidPageInFile} exactly once. */
+  /** The task forwards the captured internal file ID and page index exactly once. */
   @Test
   public void testEnsurePageIsValidInFileTaskDelegatesToWriteValidPageInFile() throws Exception {
     var cache = mock(WOWCache.class);

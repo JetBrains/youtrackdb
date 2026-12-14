@@ -75,7 +75,7 @@ public class CompositeIndexHistogramTest {
 
     // When scanAndBuild is called on the extracted leading fields
     var result = IndexHistogramManager.scanAndBuild(
-        leadingFields, 200, 10);
+        leadingFields, 10);
 
     // Then a histogram is built with leading-field boundaries
     assertNotNull(result);
@@ -101,7 +101,7 @@ public class CompositeIndexHistogramTest {
         .flatMap(s -> s);
 
     var result = IndexHistogramManager.scanAndBuild(
-        leadingFields, 400, 10);
+        leadingFields, 10);
 
     assertNotNull(result);
 
@@ -128,7 +128,7 @@ public class CompositeIndexHistogramTest {
     Stream<Object> extracted = compositeKeys
         .map(k -> ((CompositeKey) k).getKeys().getFirst());
 
-    var result = IndexHistogramManager.scanAndBuild(extracted, 200, 10);
+    var result = IndexHistogramManager.scanAndBuild(extracted, 10);
 
     assertNotNull(result);
     assertEquals("Alice", result.boundaries[0]);
@@ -149,7 +149,7 @@ public class CompositeIndexHistogramTest {
         .map(k -> ((CompositeKey) k).getKeys().getFirst());
 
     var result = IndexHistogramManager.scanAndBuild(
-        leadingFields, 300, 10);
+        leadingFields, 10);
 
     assertNotNull(result);
     assertEquals("Engineering", result.boundaries[0]);
@@ -408,7 +408,7 @@ public class CompositeIndexHistogramTest {
         Stream.generate(() -> (Object) "Bob").limit(20));
 
     var result = IndexHistogramManager.scanAndBuild(
-        leadingFields, 200, 10);
+        leadingFields, 10);
     assertNotNull(result);
 
     var h = new EquiDepthHistogram(
@@ -441,7 +441,7 @@ public class CompositeIndexHistogramTest {
         .flatMap(s -> s);
 
     var result = IndexHistogramManager.scanAndBuild(
-        leadingFields, 400, 10);
+        leadingFields, 10);
     assertNotNull(result);
 
     var h = new EquiDepthHistogram(

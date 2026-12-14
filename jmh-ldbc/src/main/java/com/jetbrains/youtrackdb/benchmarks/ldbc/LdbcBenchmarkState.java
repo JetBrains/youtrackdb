@@ -3,7 +3,9 @@ package com.jetbrains.youtrackdb.benchmarks.ldbc;
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YouTrackDB;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.api.gremlin.YTDBGraphTraversalSource;
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -19,6 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
+import org.apache.commons.configuration2.BaseConfiguration;
 import org.openjdk.jmh.annotations.Level;
 import org.openjdk.jmh.annotations.Scope;
 import org.openjdk.jmh.annotations.Setup;
@@ -404,6 +407,12 @@ public class LdbcBenchmarkState {
     }
   }
 
+  static BaseConfiguration databaseConfiguration() {
+    var configuration = new BaseConfiguration();
+    configuration.setProperty(GlobalConfiguration.STORAGE_RECORD_CACHE_ENABLED.getKey(), false);
+    return configuration;
+  }
+
   @Setup(Level.Trial)
   public void setup() throws Exception {
     String scaleFactor = System.getProperty("ldbc.scale.factor", "1");
@@ -412,7 +421,7 @@ public class LdbcBenchmarkState {
     String dbPath = System.getProperty("ldbc.db.path", "./target/ldbc-bench-db");
     int batchSize = Integer.getInteger("ldbc.batch.size", DEFAULT_BATCH_SIZE);
 
-    db = YourTracks.instance(dbPath);
+    db = YourTracks.instance(dbPath, databaseConfiguration());
 
     if (!db.exists(DB_NAME)) {
       // No pre-built database — load from CSV dataset
@@ -439,6 +448,8 @@ public class LdbcBenchmarkState {
       traversal = db.openTraversal(DB_NAME, "admin", "admin");
     }
 
+    requireRecordCacheOff();
+
     curatedParams = ParameterCurator.curate(this, Path.of(dbPath));
     log.info(
         "Benchmark state ready: {} IS persons, {} IS messages,"
@@ -447,6 +458,21 @@ public class LdbcBenchmarkState {
         curatedParams.isMessageIds().length,
         curatedParams.ic1().length,
         curatedParams.ic3().length);
+  }
+
+  private void requireRecordCacheOff() {
+    var tx = (YTDBTransaction) traversal.tx();
+    tx.open();
+    try {
+      if (tx.getDatabaseSession().getStorage().getRecordCache() != null) {
+        throw new IllegalStateException(
+            "LDBC benchmarks require the record cache off. Set the stored "
+                + GlobalConfiguration.STORAGE_RECORD_CACHE_ENABLED.getKey() + " option to false "
+                + "or remove it from the benchmark database.");
+      }
+    } finally {
+      tx.rollback();
+    }
   }
 
   @TearDown(Level.Trial)

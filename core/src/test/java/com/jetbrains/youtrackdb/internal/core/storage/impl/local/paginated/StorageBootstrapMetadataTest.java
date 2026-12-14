@@ -69,6 +69,148 @@ public class StorageBootstrapMetadataTest {
     assertThat(StorageBootstrapMetadata.processLockCountForTests()).isZero();
   }
 
+  /** Every ordinary admission reason keeps the base choice of operator message, byte for byte. */
+  @Test
+  public void ordinaryAdmissionMessagesKeepBaseSelection() {
+    for (var reason : Reason.values()) {
+      var rejection = new StorageAdmissionException(reason, directory, "specific detail");
+      assertThat(rejection.operatorMessage()).isEqualTo(
+          reason == Reason.UNSUPPORTED_STORAGE_LAYOUT_VERSION
+              ? "specific detail" : reason.description());
+    }
+    var pageSize = StorageAdmissionException.pageSizeFailure(directory, "size-specific advice");
+    assertThat(pageSize.reason()).isEqualTo(Reason.AUTHORITY_INVALID_CONTENT);
+    assertThat(pageSize.operatorMessage()).isEqualTo("size-specific advice");
+  }
+
+  /** Birth records the process page size in encoding two without changing the record length. */
+  @Test
+  public void birthRecordsProcessPageSize() throws IOException {
+    metadata().createBirth(STORAGE, LINEAGE_ONE);
+    var bytes = Files.readAllBytes(authorityPath(0));
+    assertThat(bytes).hasSize(80);
+    assertThat(ByteBuffer.wrap(bytes).getInt(8)).isEqualTo(2);
+    assertThat(ByteBuffer.wrap(bytes).getInt(12) >>> 16).isEqualTo(
+        com.jetbrains.youtrackdb.api.config.GlobalConfiguration.DISK_CACHE_PAGE_SIZE
+            .getValueAsInteger());
+  }
+
+  /** A checksum-valid encoding-two record without a size fails instead of assuming eight. */
+  @Test
+  public void missingNewPageSizeIsRejectedWithoutWrites() throws IOException {
+    metadata().createBirth(STORAGE, LINEAGE_ONE);
+    var bytes = Files.readAllBytes(authorityPath(0));
+    ByteBuffer.wrap(bytes).putInt(8, 2).putInt(12, FORMAT.version());
+    updateChecksum(bytes);
+    Files.write(authorityPath(0), bytes);
+    var before = Files.readAllBytes(authorityPath(0));
+
+    var rejection = admissionRejection(metadata()::readRequired);
+
+    assertThat(rejection.reason()).isEqualTo(Reason.AUTHORITY_INVALID_CONTENT);
+    assertThat(rejection).hasMessageContaining("Invalid database page size 0 KB")
+        .hasMessageContaining("Configured page size is " + ProcessPageSize.kibibytes() + " KB")
+        .hasMessageContaining("youtrackdb.storage.diskCache.pageSize");
+    assertThat(Files.readAllBytes(authorityPath(0))).isEqualTo(before);
+    assertThat(authorityFiles()).containsExactly(authorityPath(0));
+  }
+
+  /** Encoding two accepts its smallest and largest power-of-two sizes without truncation. */
+  @Test
+  public void recordedPageSizeBoundariesRoundTrip() throws IOException {
+    metadata().createBirth(STORAGE, LINEAGE_ONE);
+    for (int size : new int[] {1, 32768}) {
+      var bytes = Files.readAllBytes(authorityPath(0));
+      ByteBuffer.wrap(bytes).putInt(12, (size << 16) | FORMAT.version());
+      updateChecksum(bytes);
+      Files.write(authorityPath(0), bytes);
+      assertThat(metadata().readRequired().pageSizeKiB()).isEqualTo(size);
+    }
+  }
+
+  /** A checksum-valid non-power-of-two size fails without repair or file changes. */
+  @Test
+  public void nonPowerOfTwoRecordedPageSizeIsRejectedWithoutWrites() throws IOException {
+    metadata().createBirth(STORAGE, LINEAGE_ONE);
+    var bytes = Files.readAllBytes(authorityPath(0));
+    ByteBuffer.wrap(bytes).putInt(12, (3 << 16) | FORMAT.version());
+    updateChecksum(bytes);
+    Files.write(authorityPath(0), bytes);
+    assertThatThrownBy(metadata()::readRequired)
+        .isInstanceOf(StorageAdmissionException.class)
+        .hasMessageContaining("Invalid database page size 3 KB")
+        .hasMessageContaining("Configured page size is " + ProcessPageSize.kibibytes() + " KB")
+        .hasMessageContaining("youtrackdb.storage.diskCache.pageSize");
+    assertThat(Files.readAllBytes(authorityPath(0))).isEqualTo(bytes);
+    assertThat(authorityFiles()).containsExactly(authorityPath(0));
+  }
+
+  /** Encoding two rejects feature overflow and sizes outside its unsigned power-of-two field. */
+  @Test
+  public void newSnapshotRejectsUnrepresentableFields() {
+    var floor = new LogicalSequenceFloor(STORAGE, LINEAGE_ONE, 0);
+    for (int size : new int[] {-1, 3, 65536}) {
+      assertThatThrownBy(() -> new StorageBootstrapMetadata.Snapshot(
+          FORMAT, StorageFormat.LAYOUT_29, 1, StorageBootstrapMetadata.State.ACTIVE, floor, size))
+          .isInstanceOf(IllegalArgumentException.class)
+          .hasMessageContaining("Invalid recorded page size");
+    }
+    assertThatThrownBy(() -> new StorageBootstrapMetadata.Snapshot(
+        new FeatureFormatIdentity(65536), StorageFormat.LAYOUT_29, 1,
+        StorageBootstrapMetadata.State.ACTIVE, floor, 4))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("Feature version does not fit encoding two");
+    assertThat(new StorageBootstrapMetadata.Snapshot(
+        new FeatureFormatIdentity(65535), StorageFormat.LAYOUT_29, 1,
+        StorageBootstrapMetadata.State.ACTIVE, floor, 4).format().version()).isEqualTo(65535);
+  }
+
+  /** Copies must agree on page size even when their generations are not consecutive. */
+  @Test
+  public void conflictingPageSizesAreRejectedWithoutWrites() throws IOException {
+    var metadata = metadata();
+    metadata.activate(metadata.createBirth(STORAGE, LINEAGE_ONE));
+    var bytes = Files.readAllBytes(authorityPath(1));
+    var buffer = ByteBuffer.wrap(bytes);
+    int size = buffer.getInt(12) >>> 16;
+    buffer.putInt(12, ((size == 4 ? 8 : 4) << 16) | FORMAT.version());
+    buffer.putLong(16, 5);
+    updateChecksum(bytes);
+    Files.write(authorityPath(1), bytes);
+    var before = Files.readAllBytes(authorityPath(0));
+
+    assertThatThrownBy(metadata()::readRequired)
+        .isInstanceOf(StorageAdmissionException.class)
+        .hasMessageContaining("database page size: " + size + " KB and "
+            + (size == 4 ? 8 : 4) + " KB")
+        .hasMessageContaining("Configured page size is " + ProcessPageSize.kibibytes() + " KB")
+        .hasMessageContaining("youtrackdb.storage.diskCache.pageSize");
+    assertThat(Files.readAllBytes(authorityPath(0))).isEqualTo(before);
+    assertThat(Files.readAllBytes(authorityPath(1))).isEqualTo(bytes);
+  }
+
+  /** Repair and a later generation retain encoding one and never add an assumed size. */
+  @Test
+  public void legacyRepairAndAdvanceKeepOriginalEncoding() throws IOException {
+    var metadata = metadata();
+    metadata.activate(metadata.createBirth(STORAGE, LINEAGE_ONE));
+    for (var path : authorityFiles()) {
+      var bytes = Files.readAllBytes(path);
+      ByteBuffer.wrap(bytes).putInt(8, 1).putInt(12, FORMAT.version());
+      updateChecksum(bytes);
+      Files.write(path, bytes);
+    }
+    var reopened = metadata();
+    var active = reopened.readActiveRequired();
+    reopened.advanceFloor(active,
+        new LogicalSequenceFloor(STORAGE, LINEAGE_ONE, 7));
+    for (var path : authorityFiles()) {
+      var bytes = Files.readAllBytes(path);
+      assertThat(ByteBuffer.wrap(bytes).getInt(8)).isEqualTo(1);
+      assertThat(ByteBuffer.wrap(bytes).getInt(12)).isEqualTo(FORMAT.version());
+    }
+  }
+
   /** Initial establishment writes only durable BIRTH_IN_PROGRESS authority in the first slot. */
   @Test
   public void birthEstablishesOnlyPendingAuthority() throws IOException {
@@ -82,8 +224,8 @@ public class StorageBootstrapMetadataTest {
     assertThat(Files.size(authorityPath(0))).isEqualTo(80);
     // Storage birth writes the storage layout version into the former spare field at offset 28.
     assertThat(readStorageLayoutVersion(authorityPath(0)))
-        .isEqualTo(27);
-    assertThat(birth.storageFormat()).isEqualTo(StorageFormat.LAYOUT_27);
+        .isEqualTo(29);
+    assertThat(birth.storageFormat()).isEqualTo(StorageFormat.LAYOUT_29);
   }
 
   /**
@@ -1703,10 +1845,22 @@ public class StorageBootstrapMetadataTest {
         .isInstanceOf(IllegalArgumentException.class);
   }
 
-  /** Layout 27 survives all lifecycle publications and repair. */
+  /** Layout 29 survives all lifecycle publications and repair. */
   @Test
-  public void publicationsAndRepairKeepLayout27() throws IOException {
-    assertPublicationLayout(StorageFormat.LAYOUT_27, 27);
+  public void publicationsAndRepairKeepLayout29() throws IOException {
+    assertPublicationLayout(StorageFormat.LAYOUT_29, 29);
+  }
+
+  /** Literal 30 checks prevent the production birth default from masking a relabelled image. */
+  @Test
+  public void publicationsAndRepairKeepLayout30() throws IOException {
+    assertPublicationLayout(StorageFormat.LAYOUT_30, 30);
+  }
+
+  /** Every authority publication and repair keeps the persisted layout 31. */
+  @Test
+  public void publicationsAndRepairKeepLayout31() throws IOException {
+    assertPublicationLayout(StorageFormat.LAYOUT_31, 31);
   }
 
   private void assertPublicationLayout(final StorageFormat format, final int literal)
@@ -1749,12 +1903,12 @@ public class StorageBootstrapMetadataTest {
     assertPersistedLayout(recovered, literal);
   }
 
-  /** Fresh restore birth and its repeat-safe transition preserve layout 27. */
+  /** Fresh restore birth and its repeat-safe transition preserve both selected layouts. */
   @Test
-  public void freshRestorePublicationsKeepLayout27() throws IOException {
+  public void freshRestorePublicationsKeepBothLayouts() throws IOException {
     final var root = directory;
     try {
-      for (var literal : List.of(27)) {
+      for (var literal : List.of(29, 30)) {
         directory = Files.createDirectory(root.resolve("restore-" + literal));
         final var creator = metadata();
         final var birth = creator.createBirth(STORAGE, LINEAGE_ONE, StorageFormat.resolve(literal));
@@ -1778,10 +1932,10 @@ public class StorageBootstrapMetadataTest {
    * selected literal layout, and recovery selects the old or new lifecycle state without conversion.
    */
   @Test
-  public void interruptedPublicationsKeepLayout27() throws IOException {
+  public void interruptedPublicationsKeepBothLayouts() throws IOException {
     final var root = directory;
     try {
-      for (var literal : List.of(27)) {
+      for (var literal : List.of(29, 30)) {
         for (var failAt = 1; failAt <= 4; failAt++) {
           for (var afterMove : List.of(false, true)) {
             directory = Files.createDirectory(root.resolve(
@@ -1832,6 +1986,60 @@ public class StorageBootstrapMetadataTest {
   }
 
   /**
+   * Supported layouts conflict at equal, adjacent, and gapped generations in either order.
+   * Active admission must reject without touching authority bytes or candidate residue.
+   */
+  @Test
+  public void supportedLayoutConflictsRejectEveryGenerationRelationship() throws IOException {
+    final var root = directory;
+    try {
+      for (var distance : List.of(0, 1, 3)) {
+        for (var firstLayout : List.of(29, 30)) {
+          directory =
+              Files.createDirectory(root.resolve("conflict-" + distance + "-" + firstLayout));
+          final var creator = metadata();
+          creator.activate(creator.createBirth(STORAGE, LINEAGE_ONE));
+          final var active = Files.readAllBytes(authorityPath(1));
+          writeLayoutFixture(0, active, firstLayout, 2);
+          writeLayoutFixture(1, active, firstLayout == 29 ? 30 : 29, 2 + distance);
+          Files.write(temporaryPath(2), new byte[] {7, 8});
+          final var before = authorityBytes();
+
+          final var rejection = admissionRejection(metadata()::readActiveRequired);
+
+          assertThat(rejection.reason()).isEqualTo(Reason.AUTHORITY_STORAGE_LAYOUT_CONFLICT);
+          assertThat(rejection).hasMessageContaining("AUTHORITY_STORAGE_LAYOUT_CONFLICT")
+              .hasMessageContaining(directory.toRealPath().toString());
+          assertThat(rejection.reason().description()).isEqualTo(
+              "Two bootstrap authority records name different on-disk storage layouts.");
+          assertAuthorityBytesUnchanged(before);
+          assertThat(Files.readAllBytes(temporaryPath(2))).containsExactly(7, 8);
+        }
+      }
+    } finally {
+      directory = root;
+    }
+  }
+
+  /** Foreign identity retains precedence even if an earlier copy also conflicts on layout. */
+  @Test
+  public void foreignIdentityPrecedesSupportedLayoutConflict() throws IOException {
+    final var creator = metadata();
+    creator.activate(creator.createBirth(STORAGE, LINEAGE_ONE));
+    final var active = Files.readAllBytes(authorityPath(1));
+    writeLayoutFixture(0, active, 29, 2);
+    writeLayoutFixture(1, active, 30, 3);
+    final var foreign = active.clone();
+    ByteBuffer.wrap(foreign).putLong(32, 123);
+    writeLayoutFixture(2, foreign, 29, 5);
+    final var before = authorityBytes();
+
+    assertThat(admissionRejection(metadata()::readActiveRequired).reason())
+        .isEqualTo(Reason.FOREIGN_AUTHORITY_COPY);
+    assertAuthorityBytesUnchanged(before);
+  }
+
+  /**
    * An integrity-valid unsupported predecessor is fatal even beside a newer supported active copy.
    * Rejection leaves authority and candidate bytes intact for every unsupported boundary value.
    */
@@ -1839,8 +2047,8 @@ public class StorageBootstrapMetadataTest {
   public void unsupportedOlderLayoutsRejectWithoutRepair() throws IOException {
     final var root = directory;
     try {
-      for (var supported : List.of(27)) {
-        for (var unsupported : List.of(Integer.MIN_VALUE, -1, 0, 24, 25, 26, 28, 99,
+      for (var supported : List.of(29, 30)) {
+        for (var unsupported : List.of(Integer.MIN_VALUE, -1, 0, 24, 25, 26, 27, 28, 32, 99,
             Integer.MAX_VALUE)) {
           directory =
               Files.createDirectory(root.resolve("unsupported-" + supported + "-" + unsupported));
@@ -1857,6 +2065,11 @@ public class StorageBootstrapMetadataTest {
           assertThat(rejection.reason()).isEqualTo(Reason.UNSUPPORTED_STORAGE_LAYOUT_VERSION);
           assertThat(rejection)
               .hasMessageContaining("Unsupported storage layout version: " + unsupported);
+          if (unsupported >= 25 && unsupported <= 28) {
+            assertThat(rejection).hasMessageContaining(
+                "Export the database with the older YouTrackDB version."
+                    + " Import that export with the new YouTrackDB version.");
+          }
           assertAuthorityBytesUnchanged(before);
           assertThat(Files.readAllBytes(temporaryPath(2))).containsExactly(9);
         }
@@ -1870,19 +2083,19 @@ public class StorageBootstrapMetadataTest {
   @Test
   public void explicitBirthLayoutCannotOverrideExistingAuthority() throws IOException {
     final var creator = metadata();
-    final var birth = creator.createBirth(STORAGE, LINEAGE_ONE, StorageFormat.LAYOUT_27);
+    final var birth = creator.createBirth(STORAGE, LINEAGE_ONE, StorageFormat.LAYOUT_30);
     final var before = authorityBytes();
-    assertThatThrownBy(() -> metadata().createBirth(STORAGE, LINEAGE_ONE, StorageFormat.LAYOUT_27))
+    assertThatThrownBy(() -> metadata().createBirth(STORAGE, LINEAGE_ONE, StorageFormat.LAYOUT_29))
         .isInstanceOf(IOException.class).hasMessageContaining("already exists");
     assertAuthorityBytesUnchanged(before);
-    assertPersistedLayout(birth, 27);
+    assertPersistedLayout(birth, 30);
 
     final var ordinary = Files.createDirectory(directory.resolve("ordinary"));
     final var defaultBirth = new StorageBootstrapMetadata(ordinary, FORMAT)
         .createBirth(STORAGE, LINEAGE_ONE);
-    assertThat(defaultBirth.storageFormat()).isEqualTo(StorageFormat.LAYOUT_27);
+    assertThat(defaultBirth.storageFormat()).isEqualTo(StorageFormat.LAYOUT_29);
     assertThat(readStorageLayoutVersion(
-        ordinary.resolve(StorageBootstrapMetadata.AUTHORITY_FILE_NAMES.get(0)))).isEqualTo(27);
+        ordinary.resolve(StorageBootstrapMetadata.AUTHORITY_FILE_NAMES.get(0)))).isEqualTo(29);
   }
 
   private void assertPersistedLayout(

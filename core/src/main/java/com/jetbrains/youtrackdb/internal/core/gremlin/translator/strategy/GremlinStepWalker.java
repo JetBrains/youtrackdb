@@ -559,9 +559,21 @@ final class GremlinStepWalker {
       @Nullable Boolean polymorphicSetting, boolean rootWalk,
       @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart,
       @Nullable TranslationEnvironment environment) {
+    return walk(traversal, childScopeBoundary, orderIncludesMissingKey, orderByNullsPlacements,
+        polymorphicSetting, rootWalk, runtimeRidStart, environment, null);
+  }
+
+  @Nullable GremlinToMatchTranslator.TranslationResult walk(
+      Traversal.Admin<?, ?> traversal, int childScopeBoundary,
+      @Nullable Boolean orderIncludesMissingKey,
+      @Nullable ResolvedOrderByNullsPlacement orderByNullsPlacements,
+      @Nullable Boolean polymorphicSetting, boolean rootWalk,
+      @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart,
+      @Nullable TranslationEnvironment environment,
+      @Nullable GremlinShapeEncoder.LinkTarget linkTarget) {
     return walkObserved(traversal, childScopeBoundary, orderIncludesMissingKey,
         orderByNullsPlacements, polymorphicSetting, rootWalk, runtimeRidStart, null, null,
-        environment);
+        environment, linkTarget);
   }
 
   @Nullable GremlinToMatchTranslator.TranslationResult walkOrdered(
@@ -569,7 +581,7 @@ final class GremlinStepWalker {
       @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart,
       java.util.function.IntConsumer completion) {
     return walkObserved(traversal, NO_CHILD_SCOPE, inputs.includesMissing(), inputs.nulls(),
-        inputs.polymorphic(), true, runtimeStart, completion, inputs, environment);
+        inputs.polymorphic(), true, runtimeStart, completion, inputs, environment, null);
   }
 
   /** Observes only this invocation's root dispatch, after all unit admission and latch updates. */
@@ -581,7 +593,7 @@ final class GremlinStepWalker {
   @Nullable GremlinToMatchTranslator.TranslationResult walkFork(
       Traversal.Admin<?, ?> traversal, int childScopeBoundary, WalkInputs inputs) {
     return walkObserved(traversal, childScopeBoundary, inputs.includesMissing(), inputs.nulls(),
-        inputs.polymorphic(), false, null, null, inputs, null);
+        inputs.polymorphic(), false, null, null, inputs, null, null);
   }
 
   /** Inputs captured once for a private full attempt and its fresh prefix walks. */
@@ -619,7 +631,7 @@ final class GremlinStepWalker {
       Traversal.Admin<?, ?> traversal, WalkInputs inputs,
       @Nullable java.util.function.IntConsumer completion) {
     return walkObserved(traversal, NO_CHILD_SCOPE, inputs.includesMissing(), inputs.nulls(),
-        inputs.polymorphic(), false, null, completion, inputs, null);
+        inputs.polymorphic(), false, null, completion, inputs, null, null);
   }
 
   private @Nullable GremlinToMatchTranslator.TranslationResult walkObserved(
@@ -629,7 +641,7 @@ final class GremlinStepWalker {
       @Nullable Boolean polymorphicSetting,
       @Nullable java.util.function.IntConsumer completion) {
     return walkObserved(traversal, childScopeBoundary, orderIncludesMissingKey,
-        orderByNullsPlacements, polymorphicSetting, false, null, completion, null, null);
+        orderByNullsPlacements, polymorphicSetting, false, null, completion, null, null, null);
   }
 
   private @Nullable GremlinToMatchTranslator.TranslationResult walkObserved(
@@ -639,8 +651,10 @@ final class GremlinStepWalker {
       @Nullable Boolean polymorphicSetting, boolean rootWalk,
       @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart,
       @Nullable java.util.function.IntConsumer completion,
-      @Nullable WalkInputs inputs, @Nullable TranslationEnvironment environment) {
+      @Nullable WalkInputs inputs, @Nullable TranslationEnvironment environment,
+      @Nullable GremlinShapeEncoder.LinkTarget linkTarget) {
     GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.RECOGNISE);
+    GremlinShapeBuffer.count(counters -> counters.stepWalks++);
     // Empty-traversal gate, before any per-step work. A step-less traversal has nothing to translate
     // and could never pin a boundary, so decline it here rather than let it fall through to the
     // terminator invariant below — an empty traversal is a normal shape, not a recogniser bug.
@@ -697,6 +711,7 @@ final class GremlinStepWalker {
     ctx.setWalkedTraversal(traversal);
     ctx.environment = environment;
     ctx.runtimeRidStart = rootWalk ? runtimeRidStart : null;
+    ctx.linkTarget = linkTarget;
     // Resolve ProductiveByStrategy's productive-key set once, for the same reason the two flags
     // above are resolved once: every by(...) modulator would otherwise re-scan the strategy list.
     ctx.setProductiveByKeys(inputs != null ? inputs.productiveKeys()
@@ -1638,9 +1653,12 @@ final class GremlinStepWalker {
       if (ctx.runtimeStartAlias == null || ctx.runtimeStartSlot < 0 || ctx.ridBearing()) {
         throw new IllegalStateException("Runtime RID start binding is incomplete");
       }
-      runtimeStarts = Map.of(ctx.runtimeStartAlias,
-          new RuntimeRidStart(ctx.runtimeStartAlias,
-              ir.aliasClasses().get(ctx.runtimeStartAlias), ctx.runtimeStartSlot));
+      var alias = ctx.runtimeStartAlias;
+      var aliasClass = ir.aliasClasses().get(alias);
+      var list = ctx.runtimeRidStart.list();
+      runtimeStarts = Map.of(alias, list == null
+          ? new RuntimeRidStart(alias, aliasClass, ctx.runtimeStartSlot)
+          : RuntimeRidStart.forList(alias, aliasClass, ctx.runtimeStartSlot, list.size()));
     }
     var inputs =
         MatchPlanInputs.builder(ir.pattern())

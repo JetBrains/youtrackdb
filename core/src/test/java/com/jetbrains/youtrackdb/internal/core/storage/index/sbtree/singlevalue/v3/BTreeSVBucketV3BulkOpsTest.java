@@ -1,17 +1,31 @@
 package com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3;
 
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
 import com.jetbrains.youtrackdb.internal.common.directmemory.DirectMemoryAllocator.Intention;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
+import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
+import com.jetbrains.youtrackdb.internal.common.serialization.types.ShortSerializer;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
+import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.id.TombstoneRID;
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
+import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.impl.index.IndexMultiValuKeySerializer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntryImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.CacheEntryChanges;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecordsFactory;
@@ -674,6 +688,125 @@ public class BTreeSVBucketV3BulkOpsTest {
     } finally {
       delegate.releaseExclusiveLock();
       cachePointer.decrementReferrer();
+    }
+  }
+
+  @Test
+  public void testRedoResetRejectsTrackedPageWithoutChangesOrOperations() {
+    var bufferPool = ByteBufferPool.instance(null);
+    var pointer = new CachePointer(
+        bufferPool.acquireDirect(true, Intention.TEST), bufferPool, 42, 7);
+    pointer.incrementReferrer();
+    var entry = new CacheEntryImpl(42, 7, pointer, false, null);
+    entry.acquireExclusiveLock();
+    try {
+      var leaf = new CellBTreeSingleValueBucketV3<>(entry);
+      leaf.init(true);
+      leaf.addAll(List.of(new byte[Integer.BYTES + Short.BYTES + Long.BYTES]), null);
+      var before = new byte[pointer.getBuffer().capacity()];
+      pointer.getBuffer().get(0, before);
+
+      var atomicOp = mock(AtomicOperation.class);
+      var changes = new CacheEntryChanges(false, atomicOp);
+      changes.setDelegate(entry);
+      var tracked = new CellBTreeSingleValueBucketV3<>(changes);
+      Assert.assertThrows(IllegalStateException.class, () -> tracked.resetAndAddAll(List.of()));
+
+      // Include pending writes in the comparison so it also detects a partial reset.
+      new DurablePage(entry).restoreChanges(changes.getChanges());
+      Assert.assertEquals(ByteBuffer.wrap(before), pointer.getBuffer());
+      org.mockito.Mockito.verifyNoInteractions(atomicOp);
+    } finally {
+      entry.releaseExclusiveLock();
+      pointer.decrementReferrer();
+    }
+  }
+
+  @Test
+  public void testCleanupReplayMatchesCommittedLeafWithoutRemovedTombstone() throws Exception {
+    var factory =
+        BinarySerializerFactory.create(BinarySerializerFactory.currentBinaryFormatVersion());
+    var serializer = new IndexMultiValuKeySerializer();
+    var storage = mock(AbstractStorage.class);
+    when(storage.getAtomicOperationsManager()).thenReturn(mock(AtomicOperationsManager.class));
+    when(storage.computeGlobalLowWaterMark()).thenReturn(2L);
+    var tree = new BTree<CompositeKey>("cleanup", ".cbt", ".nbt", storage, factory);
+    var keySerializer = BTree.class.getDeclaredField("keySerializer");
+    keySerializer.setAccessible(true);
+    keySerializer.set(tree, serializer);
+    var cleanup = BTree.class.getDeclaredMethod("filterAndRebuildBucket",
+        CellBTreeSingleValueBucketV3.class);
+    cleanup.setAccessible(true);
+
+    var bufferPool = ByteBufferPool.instance(null);
+    var forwardPointer = new CachePointer(
+        bufferPool.acquireDirect(true, Intention.TEST), bufferPool, 42, 7);
+    var replayPointer = new CachePointer(
+        bufferPool.acquireDirect(true, Intention.TEST), bufferPool, 42, 7);
+    forwardPointer.incrementReferrer();
+    replayPointer.incrementReferrer();
+    var forwardEntry = new CacheEntryImpl(42, 7, forwardPointer, false, null);
+    var replayEntry = new CacheEntryImpl(42, 7, replayPointer, false, null);
+    forwardEntry.acquireExclusiveLock();
+    replayEntry.acquireExclusiveLock();
+
+    try {
+      // Set up the original leaf before tracking starts so only cleanup registers operations.
+      var forward = new CellBTreeSingleValueBucketV3<CompositeKey>(forwardEntry);
+      forward.init(true);
+      List<RID> values = List.of(new RecordId(3, 10), new TombstoneRID(3, 20),
+          new RecordId(3, 30));
+      var keyTypes = new PropertyTypeInternal[] {PropertyTypeInternal.STRING,
+          PropertyTypeInternal.LONG};
+      for (var i = 0; i < values.size(); i++) {
+        var key = new CompositeKey("key" + i, 1L);
+        var rawKey = serializer.serializeNativeAsWhole(factory, key, (Object[]) keyTypes);
+        var value = values.get(i);
+        var rawValue = new byte[Short.BYTES + Long.BYTES];
+        ShortSerializer.INSTANCE.serializeNative((short) value.getCollectionId(), rawValue, 0);
+        LongSerializer.serializeNative(value.getCollectionPosition(), rawValue, Short.BYTES);
+        Assert.assertTrue(forward.addLeafEntry(i, rawKey, rawValue));
+      }
+      replayPointer.getBuffer().duplicate().put(forwardPointer.getBuffer().duplicate());
+
+      var atomicOp = mock(AtomicOperation.class);
+      var changes = new CacheEntryChanges(false, atomicOp);
+      changes.setDelegate(forwardEntry);
+      changes.setInitialLSN(new LogSequenceNumber(1, 100));
+      var tracked = new CellBTreeSingleValueBucketV3<CompositeKey>(changes);
+      Assert.assertEquals(1, cleanup.invoke(tree, tracked));
+      new DurablePage(forwardEntry).restoreChanges(changes.getChanges());
+      Assert.assertEquals(2, forward.size());
+      Assert.assertEquals(new CompositeKey("key0", 1L), forward.getKey(0, serializer, factory));
+      Assert.assertEquals(new CompositeKey("key2", 1L), forward.getKey(1, serializer, factory));
+
+      var operations = ArgumentCaptor.forClass(PageOperation.class);
+      verify(atomicOp, atLeastOnce()).registerPageOperation(eq(42L), eq(7L), operations.capture());
+      var replay = new CellBTreeSingleValueBucketV3<CompositeKey>(replayEntry);
+      for (var operation : operations.getAllValues()) {
+        operation.redo(replay);
+      }
+
+      // Compare the active layout without requiring unused bytes to match.
+      Assert.assertEquals("Replayed leaf size", forward.size(), replay.size());
+      var freePointer = CellBTreeSingleValueBucketV3.class.getDeclaredMethod("getFreePointer");
+      freePointer.setAccessible(true);
+      Assert.assertEquals("Replayed free pointer", freePointer.invoke(forward),
+          freePointer.invoke(replay));
+      var slotPointer =
+          CellBTreeSingleValueBucketV3.class.getDeclaredMethod("getPointer", int.class);
+      slotPointer.setAccessible(true);
+      for (var i = 0; i < forward.size(); i++) {
+        Assert.assertEquals("Replayed slot " + i, slotPointer.invoke(forward, i),
+            slotPointer.invoke(replay, i));
+        Assert.assertArrayEquals("Replayed entry " + i, forward.getRawEntry(i, serializer, factory),
+            replay.getRawEntry(i, serializer, factory));
+      }
+    } finally {
+      forwardEntry.releaseExclusiveLock();
+      replayEntry.releaseExclusiveLock();
+      forwardPointer.decrementReferrer();
+      replayPointer.decrementReferrer();
     }
   }
 

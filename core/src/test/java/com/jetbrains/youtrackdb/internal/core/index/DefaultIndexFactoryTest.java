@@ -2,6 +2,7 @@ package com.jetbrains.youtrackdb.internal.core.index;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -9,12 +10,12 @@ import static org.mockito.Mockito.when;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
 import com.jetbrains.youtrackdb.internal.core.config.IndexEngineData;
 import com.jetbrains.youtrackdb.internal.core.exception.ConfigurationException;
-import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeMultiValueIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeSingleValueIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import com.jetbrains.youtrackdb.internal.core.storage.Storage;
 import com.jetbrains.youtrackdb.internal.core.storage.index.engine.RemoteIndexEngine;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
 import org.junit.Test;
 
 /**
@@ -93,13 +94,10 @@ public class DefaultIndexFactoryTest extends DbTestBase {
   //  getLastVersion
   // -----------------------------------------------------------------------
 
-  /**
-   * getLastVersion for BTREE must return the same version constant as BTreeIndexEngine.VERSION.
-   */
   @Test
-  public void getLastVersion_btreeAlgorithm_returnsBtreeVersion() {
-    assertEquals("BTREE version must match BTreeIndexEngine.VERSION",
-        BTreeIndexEngine.VERSION, factory.getLastVersion(DefaultIndexFactory.BTREE_ALGORITHM));
+  public void getLastVersion_btreeAlgorithm_returnsVersion4ForImplicitIndexes() {
+    // A negative version in a stored B-tree index still means version 4.
+    assertEquals(4, factory.getLastVersion(DefaultIndexFactory.BTREE_ALGORITHM));
   }
 
   /**
@@ -116,6 +114,11 @@ public class DefaultIndexFactoryTest extends DbTestBase {
 
   /** Build a minimal IndexEngineData for the given multivalue flag using the full constructor. */
   private static IndexEngineData buildEngineData(int id, String name, boolean multivalue) {
+    return buildEngineData(id, name, multivalue, -1);
+  }
+
+  private static IndexEngineData buildEngineData(int id, String name, boolean multivalue,
+      int version) {
     // Full constructor: indexId, fileBaseId, name, algorithm, indexType, durableInNonTxMode,
     // version, apiVersion, multivalue, valueSerializerId, keySerializedId, isAutomatic,
     // keyTypes, nullValuesSupport, keySize, encryption, encryptionOptions, engineProperties
@@ -124,7 +127,7 @@ public class DefaultIndexFactoryTest extends DbTestBase {
             ? SchemaClass.INDEX_TYPE.NOTUNIQUE.toString()
             : SchemaClass.INDEX_TYPE.UNIQUE.toString(),
         true, // durableInNonTxMode (deprecated, unused by engine ctor)
-        -1, // version: -1 → factory calls getLastVersion(BTREE)
+        version,
         1, // apiVersion
         multivalue,
         (byte) 0, (byte) 0,
@@ -143,12 +146,13 @@ public class DefaultIndexFactoryTest extends DbTestBase {
    * that returns a different (or null) engine for the SV path is caught here.
    */
   @Test
-  public void createIndexEngine_singleValueBtree_returnsSingleValueEngine() {
+  public void createIndexEngine_implicitVersionCreatesEagerSingleValueEngine() throws Exception {
     var storage = session.getStorage();
     var engine = factory.createIndexEngine(storage, buildEngineData(0, "sv_engine_test", false));
     assertNotNull("createIndexEngine must not return null for single-value BTREE", engine);
     assertTrue("Single-value BTREE must return BTreeSingleValueIndexEngine",
         engine instanceof BTreeSingleValueIndexEngine);
+    assertEagerPolicy(engine, "sbTree");
   }
 
   /**
@@ -156,12 +160,78 @@ public class DefaultIndexFactoryTest extends DbTestBase {
    * BTreeMultiValueIndexEngine instance — pin the type for the same reason as the SV variant.
    */
   @Test
-  public void createIndexEngine_multivalueBtree_returnsMultiValueEngine() {
+  public void createIndexEngine_implicitVersionResolvesToVersion4() throws Exception {
     var storage = session.getStorage();
     var engine = factory.createIndexEngine(storage, buildEngineData(1, "mv_engine_test", true));
     assertNotNull("createIndexEngine must not return null for multi-value BTREE", engine);
     assertTrue("Multi-value BTREE must return BTreeMultiValueIndexEngine",
         engine instanceof BTreeMultiValueIndexEngine);
+    // Version 4 is the only supported multi-value version with the eager policy.
+    assertEagerPolicy(engine, "svTree");
+    assertEagerPolicy(engine, "nullTree");
+  }
+
+  @Test
+  public void createIndexEngine_negativeVersionOtherThanMinusOneResolvesToVersion4()
+      throws Exception {
+    var engine = factory.createIndexEngine(session.getStorage(),
+        buildEngineData(1, "mv_negative_version", true, -2));
+    // Version 4 is the only supported multi-value version with the eager policy.
+    assertEagerPolicy(engine, "svTree");
+    assertEagerPolicy(engine, "nullTree");
+  }
+
+  @Test
+  public void inheritedCreateIndexEngine_usesOverrideForImplicitSingleValueVersion()
+      throws Exception {
+    var subclass = new Version3Factory();
+    var engine = subclass.createIndexEngine(session.getStorage(),
+        buildEngineData(0, "sv_overridden_version", false));
+
+    assertEquals(DefaultIndexFactory.BTREE_ALGORITHM, subclass.requestedAlgorithm);
+    assertTrue(engine instanceof BTreeSingleValueIndexEngine);
+    assertEagerPolicy(engine, "sbTree");
+  }
+
+  @Test
+  public void inheritedCreateIndexEngine_rejectsOverriddenVersion3ForMultiValue() {
+    var subclass = new Version3Factory();
+    var storage = session.getStorage();
+    var data = buildEngineData(1, "mv_overridden_version", true);
+
+    var error = assertThrows(IllegalArgumentException.class,
+        () -> subclass.createIndexEngine(storage, data));
+    assertEquals("Unsupported version of index : 3", error.getMessage());
+  }
+
+  @Test
+  public void inheritedCreateIndexEngine_withoutOverrideResolvesImplicitVersionTo4()
+      throws Exception {
+    var subclass = new DefaultIndexFactory() {
+    };
+    var engine = subclass.createIndexEngine(session.getStorage(),
+        buildEngineData(1, "mv_inherited_version", true));
+
+    // Version 4 is the only supported multi-value version with the eager policy.
+    assertEagerPolicy(engine, "svTree");
+    assertEagerPolicy(engine, "nullTree");
+  }
+
+  private static final class Version3Factory extends DefaultIndexFactory {
+
+    private String requestedAlgorithm;
+
+    @Override
+    public int getLastVersion(String algorithm) {
+      requestedAlgorithm = algorithm;
+      return 3;
+    }
+  }
+
+  private static void assertEagerPolicy(Object engine, String fieldName) throws Exception {
+    var field = engine.getClass().getDeclaredField(fieldName);
+    field.setAccessible(true);
+    assertEquals(BTree.FormatPolicy.EAGER_PAGES, ((BTree<?>) field.get(engine)).getFormatPolicy());
   }
 
   /**
@@ -175,6 +245,18 @@ public class DefaultIndexFactoryTest extends DbTestBase {
         SchemaClass.INDEX_TYPE.UNIQUE.toString(),
         true, -1, 1, false, (byte) 0, (byte) 0, true, null, true, 1, null, null, null);
     factory.createIndexEngine(storage, data);
+  }
+
+  @Test
+  public void createIndexEngine_unknownAlgorithmWithImplicitVersionUsesVersionLookupError() {
+    var storage = session.getStorage();
+    var data = new IndexEngineData(2, 2, "unknown_algo_test", "UNKNOWN_ALGO",
+        SchemaClass.INDEX_TYPE.UNIQUE.toString(),
+        true, -1, 1, false, (byte) 0, (byte) 0, true, null, true, 1, null, null, null);
+
+    var error = assertThrows(IllegalStateException.class,
+        () -> factory.createIndexEngine(storage, data));
+    assertEquals("Invalid algorithm name UNKNOWN_ALGO", error.getMessage());
   }
 
   /**

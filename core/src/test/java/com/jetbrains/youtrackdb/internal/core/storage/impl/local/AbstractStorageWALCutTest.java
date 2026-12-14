@@ -50,6 +50,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.M
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.EmptyWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import java.io.DataInputStream;
@@ -112,6 +113,11 @@ public class AbstractStorageWALCutTest {
     storage.writeCache = writeCache;
     storage.atomicOperationsTable = atomicOperationsTable;
     // CALLS_REAL_METHODS skips constructor field initializers.
+    for (var field : new String[] {
+        "walVacuumRunCount", "walVacuumTimeNanos", "walVacuumRemovalRunCount"}) {
+      setPrivateField(storage, field,
+          com.jetbrains.youtrackdb.internal.common.profiler.metrics.Counter.NOOP);
+    }
     for (var field : new String[] {"idGen", "atomicOperationsManager"}) {
       setPrivateField(storage, field,
           mock(AbstractStorage.class.getDeclaredField(field).getType()));
@@ -279,6 +285,54 @@ public class AbstractStorageWALCutTest {
     verify(writeCache, never()).syncDataFiles();
     verify(storage, never()).checkpointChangedPages(anyLong());
     verify(writeAheadLog, never()).cutAllSegmentsSmallerThan(anyLong());
+  }
+
+  /** A task observes only the replacement WAL under the state lock and clears after failure. */
+  @Test
+  public void vacuumObservesCurrentWalAndCountsRemovalBeforeFailure() throws Exception {
+    prepareOnlineMaintenance();
+    final var oldWal = writeAheadLog;
+    final var task = new WALVacuum(storage);
+    final var currentWal = mock(WriteAheadLog.class);
+    storage.writeAheadLog = currentWal;
+    final var runs = com.jetbrains.youtrackdb.internal.common.profiler.metrics.Counter.create();
+    final var time = com.jetbrains.youtrackdb.internal.common.profiler.metrics.Counter.create();
+    final var removals = com.jetbrains.youtrackdb.internal.common.profiler.metrics.Counter.create();
+    setPrivateField(storage, "walVacuumRunCount", runs);
+    setPrivateField(storage, "walVacuumTimeNanos", time);
+    setPrivateField(storage, "walVacuumRemovalRunCount", removals);
+    final var lockField = AbstractStorage.class.getDeclaredField("stateLock");
+    lockField.setAccessible(true);
+    final var lock = (ScalableRWLock) lockField.get(storage);
+    final var listener = new AtomicReference<Runnable>();
+    doAnswer(call -> {
+      assertThat(lock.isReadLockedByCurrentThread()).isTrue();
+      listener.set(call.getArgument(0));
+      return null;
+    }).when(currentWal).setSegmentRemovalListener(org.mockito.ArgumentMatchers.any());
+    when(currentWal.nonActiveSegments()).thenAnswer(call -> {
+      listener.get().run();
+      listener.get().run();
+      throw new IllegalStateException("failure after segment removal");
+    });
+    task.run();
+    assertThat(runs.getValue()).isEqualTo(1);
+    assertThat(time.getValue()).isPositive();
+    assertThat(removals.getValue()).isEqualTo(1);
+    assertThat(listener.get()).isNull();
+    verify(oldWal, never()).setSegmentRemovalListener(org.mockito.ArgumentMatchers.any());
+    final long previousTime = time.getValue();
+    org.mockito.Mockito.doReturn(new long[0]).when(currentWal).nonActiveSegments();
+    task.run();
+    assertThat(runs.getValue()).isEqualTo(2);
+    assertThat(time.getValue()).isGreaterThan(previousTime);
+    assertThat(removals.getValue()).isEqualTo(1);
+    assertThat(listener.get()).isNull();
+    storage.status = Storage.STATUS.CLOSED;
+    task.run();
+    assertThat(runs.getValue()).isEqualTo(3);
+    assertThat(time.getValue()).isGreaterThan(previousTime);
+    verify(currentWal, times(2)).nonActiveSegments();
   }
 
   /** A final cache sample newer than vacuum's early active segment cannot raise the cut cap. */
@@ -678,9 +732,9 @@ public class AbstractStorageWALCutTest {
     final var fileId = IndexHistogramManager.class.getDeclaredField("fileId");
     fileId.setAccessible(true);
     fileId.setLong(manager, 42L);
-    final var rebalanceGuard = IndexHistogramManager.class.getDeclaredField("rebalanceInProgress");
+    final var rebalanceGuard = IndexHistogramManager.class.getDeclaredField("rebalanceOwner");
     rebalanceGuard.setAccessible(true);
-    final var guard = (AtomicBoolean) rebalanceGuard.get(manager);
+    final var guard = (java.util.concurrent.atomic.AtomicReference<?>) rebalanceGuard.get(manager);
     final var engine = mock(BTreeSingleValueIndexEngine.class);
     when(engine.getHistogramManager()).thenReturn(manager);
     setPrivateField(storage, "indexEngines", new java.util.ArrayList<>(java.util.List.of(engine)));
@@ -690,12 +744,12 @@ public class AbstractStorageWALCutTest {
     assertThatThrownBy(storage::doShutdown)
         .hasMessageContaining("injected initial force failure");
     assertThat(storage.status).isEqualTo(Storage.STATUS.OPEN);
-    assertThat(guard.get()).isFalse();
+    assertThat(guard.get()).isNull();
     assertThat(fileId.getLong(manager)).isEqualTo(42L);
     verify(monitor, never()).stop();
     storage.doShutdown();
     assertThat(storage.status).isEqualTo(Storage.STATUS.CLOSED);
-    assertThat(guard.get()).isTrue();
+    assertThat(guard.get()).isNotNull();
     assertThat(fileId.getLong(manager)).isEqualTo(-1L);
     verify(monitor).stop();
     verify(storage, times(2)).flushAllData();
@@ -1761,6 +1815,8 @@ public class AbstractStorageWALCutTest {
       final var declared = AbstractStorage.class.getDeclaredField(field);
       setPrivateField(storage, field, mock(declared.getType()));
     }
+    when(storage.atomicOperationsManager.getBTreeFileStates())
+        .thenReturn(new BTreeFileStates.Registry(writeCache));
     storage.status = Storage.STATUS.OPEN;
   }
 

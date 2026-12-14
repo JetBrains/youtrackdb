@@ -29,6 +29,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Identifiable;
 import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.InvalidIndexEngineIdException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexBuildStateStore;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.TxSchemaState;
@@ -427,6 +428,40 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
       DatabaseSessionEmbedded session, final String className, final Collection<Index> indexes) {
     resolveClassIndexesWithOverlay(session, className, indexes,
         (name, committed) -> super.getClassIndexes(session, name, committed));
+  }
+
+  /**
+   * Checks point-in-time membership by identity under the given owner. A match requires a
+   * single-property definition type that reports exactly one property. False means membership is
+   * not proven, including when the session has transaction-local schema state.
+   */
+  public boolean isRegisteredForProperty(DatabaseSessionEmbedded session, String className,
+      String propertyName, Index index) {
+    if (session.getTxSchemaState() != null) {
+      return false;
+    }
+
+    var propertyIndexes = getIndexOnProperty(className);
+    if (propertyIndexes == null) {
+      return false;
+    }
+
+    // The single-property key takes fixed-size work, and only its bucket needs scanning.
+    var bucket = propertyIndexes.get(new MultiKey(List.of(propertyName)));
+    if (bucket == null) {
+      return false;
+    }
+
+    for (var registered : bucket) {
+      if (registered == index) {
+        // Reject composite prefixes before reading the properties. The involved-index lookup
+        // uses the reported property count to decide whether this is an exact match.
+        var definition = registered.getDefinition();
+        return definition instanceof PropertyIndexDefinition
+            && definition.getProperties().size() == 1;
+      }
+    }
+    return false;
   }
 
   /**
@@ -873,6 +908,8 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
       algorithm = Indexes.chooseDefaultIndexAlgorithm(type);
     }
 
+    final int indexVersion = newIndexVersion(type, algorithm);
+
     if (session.getTransactionInternal().isActive()) {
       // De-guarded: a schema transaction no longer throws here. A create is itself a schema write,
       // so seed the tx-local schema state and record the index definition against its owning class
@@ -936,7 +973,8 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
       var deferredCollections =
           resolveDeferredCollectionNames(collectionIdsToIndex, session);
       deferredHandle.markDeferred(
-          new IndexMetadata(iName, indexDefinition, deferredCollections, type, algorithm, -1,
+          new IndexMetadata(iName, indexDefinition, deferredCollections, type, algorithm,
+              indexVersion,
               metadata));
       // Record the created index into the tx-local overlay so the owning class's raw index set
       // resolves the new index during the transaction, then force-rebuild the snapshot so the next
@@ -975,7 +1013,7 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
                 collectionsToIndex,
                 indexType,
                 indexAlgorithm,
-                -1,
+                indexVersion,
                 metadata);
 
         index = createIndexFromMetadata(transaction, storage, im);
@@ -1000,6 +1038,24 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
     idx.fillIndex(session, progressListener);
 
     return idx;
+  }
+
+  private static int newIndexVersion(String type, @Nullable String algorithm) {
+    if (!DefaultIndexFactory.BTREE_ALGORITHM.equals(algorithm) || type.isEmpty()) {
+      return -1;
+    }
+
+    // Match the creation lookup's case-sensitive pair in registry order.
+    // The creation path reports an unsupported pair.
+    var factories = Indexes.getAllFactories();
+    while (factories.hasNext()) {
+      var factory = factories.next();
+      if (factory.getTypes().contains(type) && factory.getAlgorithms().contains(algorithm)) {
+        return factory.getClass() == DefaultIndexFactory.class
+            ? BTreeIndexEngine.LAZY_PAGES_VERSION : -1;
+      }
+    }
+    return -1;
   }
 
   /**
@@ -1458,8 +1514,9 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
   /**
    * Rejects a tx-created index whose source collection already holds committed rows (the v1
    * empty-class build bound). Reads the collection's record count lock-free (the caller holds
-   * {@code stateLock.writeLock()}), so it never re-acquires the non-reentrant state lock. A
-   * same-transaction-created source collection is empty by construction and passes.
+   * {@code stateLock.writeLock()}). Read re-entry is supported, but this caller-held path avoids
+   * an extra counted read hold. A same-transaction-created source collection is empty by
+   * construction and passes.
    *
    * <p>Two-stage check so the bound never silently ships an incomplete index. The approximate count
    * is a fast pre-check: an approximate {@code > 0} rejects immediately, and because the approximate
@@ -1528,8 +1585,9 @@ public class IndexManagerEmbedded extends IndexManagerAbstract {
    * apply has assigned the transaction's records persistent RIDs: builds the engine for each
    * tx-created index and populates it from the transaction's final record state, and deletes the
    * engine for each tx-dropped index. The build feeds {@code doPut} directly with no copied session
-   * or nested transaction (both would re-enter the non-reentrant {@code stateLock}). Because the v1
-   * bound guarantees an empty source collection, the committed-row population scan is empty and the
+   * or nested transaction. Read re-entry by the write owner is supported, but the build keeps the
+   * caller-held state-lock path and the existing atomic-operation window. Because the v1 bound
+   * guarantees an empty source collection, the committed-row population scan is empty and the
    * whole population comes from the final-state re-derivation over the transaction's own record
    * operations: each created or updated entity of the index's collections contributes its key,
    * deletes are skipped.

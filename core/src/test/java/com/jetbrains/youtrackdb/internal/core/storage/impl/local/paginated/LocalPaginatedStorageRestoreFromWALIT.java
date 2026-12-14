@@ -250,8 +250,7 @@ public class LocalPaginatedStorageRestoreFromWALIT {
       }
     }
     try (var file = new RandomAccessFile(copyPath.resolve(nativeName[0]).toFile(), "rw")) {
-      var offset = com.jetbrains.youtrackdb.internal.core.storage.fs.File.HEADER_SIZE
-          + pageIndex[0] * pageSize;
+      var offset = pageIndex[0] * pageSize;
       if (file.length() < offset + pageSize) {
         file.setLength(offset + pageSize);
       }
@@ -327,7 +326,8 @@ public class LocalPaginatedStorageRestoreFromWALIT {
 
     for (var storageFile : storageFiles) {
       var copyToPath = copyToDir.getAbsolutePath() + File.separator + storageFile.getName();
-      if (storageFile.getName().equals("dirty.fl")) {
+      // Omit startup metadata to request WAL recovery. The live backup can disappear.
+      if (storageFile.getName().equals("dirty.fl") || storageFile.getName().equals("dirty.flb")) {
         continue;
       }
 

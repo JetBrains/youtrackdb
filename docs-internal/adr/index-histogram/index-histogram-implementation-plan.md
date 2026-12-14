@@ -4189,8 +4189,10 @@ Existing parameters relevant to histogram I/O:
 |---|---|---|
 | `youtrackdb.storage.diskCache.pageSize` | 8 (KB) | Determines statistics page capacity |
 | `youtrackdb.btree.maxKeySize` | -1 (auto) | Upper bound on boundary key size |
-| `youtrackdb.index.stream.prefetchSize` | 10 | Spliterator batch size during histogram build |
 | `youtrackdb.storage.wal.fuzzyCheckpointInterval` | 300 (sec) | Fuzzy checkpoint interval; also flushes dirty histogram state |
+
+A histogram scan reads up to 1,000 physical entries per shared tree lock hold.
+Ordinary cursors use `youtrackdb.index.stream.prefetchSize`, which defaults to 10.
 
 ---
 

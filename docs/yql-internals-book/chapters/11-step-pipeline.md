@@ -287,10 +287,12 @@ eligibility, cost guards, and LIMIT-aware choice.
 
 The *origin alias* is the positive alias where the check starts.
 Hash uses `ANTI_JOIN` for NOT and `SEMI_JOIN` for exists.
-Origin-only detached builds stop each origin's probe at its first
-match. Wider keys enumerate all paths (`HashJoinMatchStep.java:151–195`).
-A distinct-key overflow returns detached checks to the shared per-row probe
-(`HashJoinMatchStep.java:358–365`).
+Without a forward build request, an origin-only build stops each origin's probe at its
+first match. Wider keys enumerate all paths (`HashJoinMatchStep.buildHashSet`).
+A distinct-key overflow returns these detached checks to the shared per-row probe
+(`HashJoinMatchStep.internalStart` and `nestedLoopProbe`).
+The [requested forward build](13-hash-joins.md#requested-forward-build-from-a-fixed-end) starts at the fixed record instead.
+It completes the set without an overflow fallback.
 
 ## 11.8 The return-step family
 

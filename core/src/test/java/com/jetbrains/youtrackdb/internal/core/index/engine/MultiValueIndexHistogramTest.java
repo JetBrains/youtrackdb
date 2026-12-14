@@ -67,7 +67,7 @@ public class MultiValueIndexHistogramTest {
     Stream<Object> sortedKeys = Stream.of(1, 1, 1, 1, 1, 2, 2, 2, 3, 3);
 
     // When we build a histogram via scanAndBuild
-    var result = IndexHistogramManager.scanAndBuild(sortedKeys, 10, 4);
+    var result = IndexHistogramManager.scanAndBuild(sortedKeys, 4);
 
     // Then the histogram operates on original keys (not CompositeKeys)
     assertNotNull(result);
@@ -88,7 +88,7 @@ public class MultiValueIndexHistogramTest {
         .mapToObj(i -> (Object) (i / 20));
 
     // When we build a histogram
-    var result = IndexHistogramManager.scanAndBuild(sortedKeys, 100, 8);
+    var result = IndexHistogramManager.scanAndBuild(sortedKeys, 8);
 
     // Then NDV = 5, not 100
     assertNotNull(result);
@@ -334,7 +334,7 @@ public class MultiValueIndexHistogramTest {
     // to be spilled to page 1 and the original bucket count to be restored.
     Stream<Object> sortedKeys = IntStream.range(0, 100)
         .mapToObj(i -> (Object) i);
-    var result = IndexHistogramManager.scanAndBuild(sortedKeys, 100, 5);
+    var result = IndexHistogramManager.scanAndBuild(sortedKeys, 5);
     assertNotNull(result);
     assertEquals("Need 5 buckets for this test",
         5, result.actualBucketCount);
@@ -371,7 +371,7 @@ public class MultiValueIndexHistogramTest {
     // Given a scan result with small boundaries that fit on page 0
     Stream<Object> sortedKeys = IntStream.range(0, 100)
         .mapToObj(i -> (Object) i);
-    var result = IndexHistogramManager.scanAndBuild(sortedKeys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(sortedKeys, 4);
     assertNotNull(result);
 
     // When fitToPage is called with small boundary sizes (easily fits)
@@ -429,7 +429,7 @@ public class MultiValueIndexHistogramTest {
     // Single-value indexes have hllSize=0, so HLL never spills.
     Stream<Object> sortedKeys = IntStream.range(0, 100)
         .mapToObj(i -> (Object) i);
-    var result = IndexHistogramManager.scanAndBuild(sortedKeys, 100, 8);
+    var result = IndexHistogramManager.scanAndBuild(sortedKeys, 8);
     assertNotNull(result);
 
     var sfFactory = BinarySerializerFactory.create(
@@ -767,7 +767,7 @@ public class MultiValueIndexHistogramTest {
 
     // When scanAndBuild is called with the HLL
     var result = IndexHistogramManager.scanAndBuild(
-        keys, 100, 8, hll, hasher);
+        keys, 8, hll, hasher);
 
     // Then the HLL is populated during the scan and estimates ~100 distinct
     assertNotNull(result);
@@ -792,7 +792,7 @@ public class MultiValueIndexHistogramTest {
 
     // When scanAndBuild is called
     var result = IndexHistogramManager.scanAndBuild(
-        keys, 10, 4, hll, hasher);
+        keys, 4, hll, hasher);
 
     // Then HLL estimates ~3 distinct values
     assertNotNull(result);
@@ -809,7 +809,7 @@ public class MultiValueIndexHistogramTest {
     Stream<Object> keys = IntStream.range(0, 50).mapToObj(i -> (Object) i);
 
     // When the 3-arg overload is called (no HLL)
-    var result = IndexHistogramManager.scanAndBuild(keys, 50, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     // Then it works normally — same as before
     assertNotNull(result);

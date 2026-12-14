@@ -245,7 +245,13 @@ public interface ExecutionStepInternal extends ExecutionStep {
 
   /**
    * Deep-copies this step (and its sub-steps/sub-plans) for use in a new execution context.
-   * Required for plan caching: a cached plan is copied before each execution.
+   * Copy-on-read uses this method to copy each step of the ordinary plan template.
+   *
+   * <p>A binder gives each caller a plan with its own {@link CommandContext} for a shared lookup.
+   * Each caller runs the same step instances in the shared lookup chain. A step that
+   * {@link SharedLookupPlan} puts in that chain must not store run state in its fields.
+   * Returning {@code true} from {@link #canBeCached()} alone does not permit sharing a step
+   * instance.
    */
   ExecutionStep copy(CommandContext ctx);
 

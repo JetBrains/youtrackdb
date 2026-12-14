@@ -320,7 +320,7 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
   }
 
   /**
-   * Deleting a durable file produces a FileDeletedWALRecord as before.
+   * Only the final durable drop logs a deletion and reaches the read cache.
    */
   @Test
   public void deleteDurableFileProducesWALRecord() throws IOException {
@@ -331,9 +331,15 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
     when(writeCache.fileNameById(existingFileId))
         .thenReturn("durable-existing.dat");
 
+    var reused = composeFileId(11, STORAGE_ID);
+    when(writeCache.fileNameById(reused)).thenReturn("reused.dat");
+    op.deleteFile(reused);
+    assertThat(op.addFile("reused.dat", false)).isEqualTo(reused);
+    op.deleteFile(existingFileId);
+    assertThat(op.addFile("durable-existing.dat", false)).isEqualTo(existingFileId);
     op.deleteFile(existingFileId);
 
-    op.commitChanges(42L, wal);
+    var endLsn = op.commitChanges(42L, wal);
 
     var deletedRecords = loggedRecords.stream()
         .filter(r -> r instanceof FileDeletedWALRecord)
@@ -341,6 +347,42 @@ public class AtomicOperationBinaryTrackingWALSkipTest {
     assertThat(deletedRecords).hasSize(1);
     assertThat(((FileDeletedWALRecord) deletedRecords.get(0)).getFileId())
         .isEqualTo(existingFileId);
+    assertThat(loggedRecords.getLast()).isInstanceOf(AtomicUnitEndRecord.class);
+    assertThat(endLsn).isEqualTo(loggedRecords.getLast().getLsn());
+    verify(readCache).deleteFile(existingFileId, writeCache);
+    verify(readCache, never()).deleteFile(reused, writeCache);
+  }
+
+  /** Cancelling a new durable file never sends a file deletion to the read cache at commit. */
+  @Test
+  public void createAndCancelDurableFileDoesNotDeleteFromCacheAtCommit() throws IOException {
+    var op = createOperationWithWAL();
+    long fileId = composeFileId(12, STORAGE_ID);
+    when(writeCache.bookFileId("cancelled.dat")).thenReturn(fileId);
+    assertThat(op.addFile("cancelled.dat", false)).isEqualTo(fileId);
+    op.deleteFile(fileId);
+
+    op.commitChanges(42L, wal);
+
+    verify(readCache, never()).deleteFile(eq(fileId), any());
+  }
+
+  @Test
+  public void repeatedCancellationKeepsLoggedEagerDelete()
+      throws IOException {
+    var op = createOperationWithWAL();
+    long fileId = composeFileId(12, STORAGE_ID);
+    when(writeCache.bookFileId("cancelled.dat")).thenReturn(fileId);
+    assertThat(op.addFile("cancelled.dat", false)).isEqualTo(fileId);
+    op.deleteFile(fileId);
+    op.deleteFile(fileId);
+
+    op.commitChanges(42L, wal);
+
+    assertThat(loggedRecords.stream().filter(FileDeletedWALRecord.class::isInstance)
+        .map(FileDeletedWALRecord.class::cast).map(FileDeletedWALRecord::getFileId).toList())
+        .containsExactly(fileId);
+    verify(readCache).deleteFile(fileId, writeCache);
   }
 
   /**

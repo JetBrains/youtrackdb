@@ -17,12 +17,18 @@ import com.jetbrains.youtrackdb.internal.common.function.TxConsumer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.UTF8Serializer;
 import com.jetbrains.youtrackdb.internal.core.db.record.CurrentStorageComponentsFactory;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntryImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.ProcessPageSize;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
@@ -65,8 +71,7 @@ public class BTreeVerifyAndTruncateOrphansTest {
   private static final long FILE_ID = 1L;
   private static final long NULL_BUCKET_FILE_ID = 2L;
   private static final String TREE_NAME = "testTree";
-  // Aligned with the production default (DISK_CACHE_PAGE_SIZE=8 KB).
-  private static final int PAGE_SIZE_BYTES = 8 * 1024;
+  private static final int PAGE_SIZE_BYTES = ProcessPageSize.bytes();
 
   private ByteBufferPool bufferPool;
   private ReadCache mockReadCache;
@@ -103,6 +108,8 @@ public class BTreeVerifyAndTruncateOrphansTest {
         org.mockito.ArgumentMatchers.any(AtomicOperation.class),
         org.mockito.ArgumentMatchers.any(StorageComponent.class),
         org.mockito.ArgumentMatchers.any(TxConsumer.class));
+    when(mockAtomicOperationsManager.getBTreeFileStates())
+        .thenReturn(new BTreeFileStates.Registry(mockWriteCache));
     when(mockStorage.getReadCache()).thenReturn(mockReadCache);
     when(mockStorage.getWriteCache()).thenReturn(mockWriteCache);
     when(mockStorage.getAtomicOperationsManager()).thenReturn(mockAtomicOperationsManager);
@@ -160,6 +167,36 @@ public class BTreeVerifyAndTruncateOrphansTest {
 
     final long expectedTarget = 5L * PAGE_SIZE_BYTES; // (pagesSize=4 + 1) * pageSize
     verify(mockReadCache).shrinkFile(FILE_ID, expectedTarget, mockWriteCache);
+  }
+
+  @Test
+  public void lazyTrimReadsExtentBeforeLogicalAndReusesItForShrink() throws IOException {
+    var lazy = createLazyTree();
+    pageCount = 5;
+    var order = org.mockito.Mockito.inOrder(atomicOperation, mockReadCache);
+    lazy.verifyAndTruncateOrphans(atomicOperation, mockReadCache, mockWriteCache);
+    order.verify(atomicOperation).filledUpTo(FILE_ID);
+    order.verify(atomicOperation).loadPageForRead(FILE_ID, 0);
+    order.verify(mockReadCache).shrinkFile(FILE_ID, 2L * PAGE_SIZE_BYTES, mockWriteCache);
+    verify(atomicOperation).filledUpTo(FILE_ID);
+  }
+
+  @Test
+  public void eagerTrimReadsLogicalBeforeExtentAndDoesNotShortcutZero() throws IOException {
+    pageCount = 0;
+    var order = org.mockito.Mockito.inOrder(atomicOperation, mockReadCache);
+    tree.verifyAndTruncateOrphans(atomicOperation, mockReadCache, mockWriteCache);
+    order.verify(atomicOperation).loadPageForRead(FILE_ID, 0);
+    order.verify(atomicOperation).filledUpTo(FILE_ID);
+    order.verify(mockReadCache).shrinkFile(FILE_ID, 2L * PAGE_SIZE_BYTES, mockWriteCache);
+  }
+
+  private BTree<String> createLazyTree() throws IOException {
+    var lazy = new BTree<String>(TREE_NAME, ".sbt", ".nbt", BTree.FormatPolicy.LAZY_PAGES,
+        mockStorage);
+    lazy.create(atomicOperation, UTF8Serializer.INSTANCE, null, 1);
+    org.mockito.Mockito.clearInvocations(atomicOperation);
+    return lazy;
   }
 
   // ---------------------------------------------------------------------------
@@ -229,6 +266,7 @@ public class BTreeVerifyAndTruncateOrphansTest {
   // contains the "Storage corruption signal" substring + the BTree component anchor.
   @Test
   public void verifyAndTruncateOrphansSkipsOnCorruptionSignal() throws IOException {
+    tree = createLazyTree();
     setPagesSizeOnEntryPoint(0);
     // physical = 3 pages (EP + 2 phantoms), all > 1 page so the second clause of the
     // corruption guard is satisfied.
@@ -299,6 +337,33 @@ public class BTreeVerifyAndTruncateOrphansTest {
             + " present in the captured handler events (capturedRecords=%s)",
             capturedRecords)
         .isNotNull();
+  }
+
+  // Explicit bootstrap ownership must cover both files in create and load, not only the data stem.
+  @Test
+  public void propertyBootstrapUsesBothRoleIdentitiesInCreateAndLoad() throws IOException {
+    var data = new PageFileIdentity(PageFileRole.PROPERTY_DATA, 0);
+    var nullBucket = new PageFileIdentity(PageFileRole.PROPERTY_NULL_BUCKET, 0);
+    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
+    when(mockWriteCache.getId()).thenReturn(17);
+    for (var identity : new PageFileIdentity[] {data, nullBucket}) {
+      var name = PageFileNames.layout28(identity);
+      var id = AbstractWriteCache.composeFileId(17, identity.internalId());
+      when(atomicOperation.addFile(name, id, false, false)).thenReturn(id);
+      when(atomicOperation.loadFile(name, id)).thenReturn(id);
+    }
+    var factory =
+        BinarySerializerFactory.create(BinarySerializerFactory.CURRENT_BINARY_FORMAT_VERSION);
+    var propertyTree = new BTree<String>("config", ".bd", ".nd", mockStorage, factory,
+        data, nullBucket);
+    propertyTree.create(atomicOperation, UTF8Serializer.INSTANCE, null, 1);
+    propertyTree.load("config", 1, null, UTF8Serializer.INSTANCE, atomicOperation);
+    for (var identity : new PageFileIdentity[] {data, nullBucket}) {
+      var name = PageFileNames.layout28(identity);
+      var id = AbstractWriteCache.composeFileId(17, identity.internalId());
+      verify(atomicOperation).addFile(name, id, false, false);
+      verify(atomicOperation).loadFile(name, id);
+    }
   }
 
   // ---------------------------------------------------------------------------

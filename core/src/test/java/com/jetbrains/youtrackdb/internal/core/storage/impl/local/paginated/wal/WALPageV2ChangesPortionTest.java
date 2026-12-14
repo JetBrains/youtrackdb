@@ -95,6 +95,93 @@ public class WALPageV2ChangesPortionTest {
   }
 
   @Test
+  public void byteAndIntReadsMatchCopiesWithAndWithoutAPageOrChanges() {
+    var portionSize = WALPageChangesPortion.PORTION_BYTES;
+    var pageSize = 3 * portionSize;
+    var bytes = new byte[pageSize];
+    new Random(1824).nextBytes(bytes);
+
+    var nativeOrder = ByteOrder.nativeOrder();
+    var oppositeOrder = nativeOrder == ByteOrder.BIG_ENDIAN
+        ? ByteOrder.LITTLE_ENDIAN : ByteOrder.BIG_ENDIAN;
+    var page = ByteBuffer.allocateDirect(pageSize).put(0, bytes).order(oppositeOrder);
+    page.position(19);
+
+    var clean = new WALPageChangesPortion(pageSize);
+    assertReadsMatchCopies(clean, page, pageSize);
+    assertReadsMatchCopies(clean, null, pageSize);
+
+    var nativePage = page.duplicate().order(nativeOrder);
+    Assert.assertEquals(nativePage.getInt(28), clean.getIntValue(nativePage, 28));
+
+    for (var base : new ByteBuffer[] {page, null}) {
+      var changes = new WALPageChangesPortion(pageSize);
+      // Change the end of a chunk and the end of the next portion. The following
+      // chunks are untouched, including one in a portion with no changes at all.
+      changes.setIntValue(base, 0x89abcdef, 28);
+      changes.setIntValue(base, 0x12345678, 2 * portionSize - Integer.BYTES);
+      Assert.assertEquals(0x89abcdef, changes.getIntValue(base, 28));
+      assertReadsMatchCopies(changes, base, pageSize);
+    }
+
+    Assert.assertEquals(19, page.position());
+    Assert.assertSame(oppositeOrder, page.order());
+    Assert.assertEquals(ByteBuffer.wrap(bytes).order(oppositeOrder).getInt(28), page.getInt(28));
+  }
+
+  @Test
+  public void invalidSpansMatchCopyPathWithAndWithoutChanges() {
+    var pageSize = WALPageChangesPortion.PORTION_BYTES;
+    var page = ByteBuffer.allocate(pageSize + Integer.BYTES);
+    page.putInt(pageSize, 0x12345678);
+    var clean = new WALPageChangesPortion(pageSize);
+    var dirty = new WALPageChangesPortion(pageSize);
+    dirty.setByteValue(page, (byte) 1, 0);
+    for (var changes : new WALPageChangesPortion[] {clean, dirty}) {
+      for (var offset : new int[] {-4, -1, pageSize, Integer.MAX_VALUE}) {
+        assertReadMatchesCopy(changes, page, offset, 1);
+        assertReadMatchesCopy(changes, page, offset, Integer.BYTES);
+      }
+      assertReadMatchesCopy(changes, page, pageSize - 1, Integer.BYTES);
+    }
+  }
+
+  private static void assertReadsMatchCopies(
+      WALPageChangesPortion changes, ByteBuffer page, int pageSize) {
+    for (var offset = 0; offset < pageSize; offset++) {
+      var copiedByte = changes.getBinaryValue(page, offset, 1)[0];
+      Assert.assertEquals("byte at " + offset, copiedByte, changes.getByteValue(page, offset));
+      if (offset <= pageSize - Integer.BYTES) {
+        var copiedInt = readCopiedValue(changes, page, offset, Integer.BYTES);
+        Assert.assertEquals("int at " + offset, copiedInt, changes.getIntValue(page, offset));
+      }
+    }
+  }
+
+  private static void assertReadMatchesCopy(
+      WALPageChangesPortion changes, ByteBuffer page, int offset, int size) {
+    int expected;
+    try {
+      expected = readCopiedValue(changes, page, offset, size);
+    } catch (IndexOutOfBoundsException e) {
+      Assert.assertThrows(e.getClass(), () -> readValue(changes, page, offset, size));
+      return;
+    }
+    Assert.assertEquals(expected, readValue(changes, page, offset, size));
+  }
+
+  private static int readValue(WALPageChangesPortion changes, ByteBuffer page, int offset,
+      int size) {
+    return size == 1 ? changes.getByteValue(page, offset) : changes.getIntValue(page, offset);
+  }
+
+  private static int readCopiedValue(
+      WALPageChangesPortion changes, ByteBuffer page, int offset, int size) {
+    var bytes = changes.getBinaryValue(page, offset, size);
+    return size == 1 ? bytes[0] : ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).getInt();
+  }
+
+  @Test
   public void testMoveData() {
     var data = new byte[1024];
     var pointer = ByteBuffer.wrap(data).order(ByteOrder.nativeOrder());

@@ -50,6 +50,10 @@ public class GetValueFromIndexEntryStep extends AbstractExecutionStep {
     this.filterCollectionIds = filterCollectionIds;
   }
 
+  boolean hasPlainCollectionIds() {
+    return filterCollectionIds == null || filterCollectionIds.getClass() == IntArrayList.class;
+  }
+
   /** Snapshot of the source collection restriction for typed access comparison. */
   public int[] getFilterCollectionIds() {
     return filterCollectionIds == null ? null : filterCollectionIds.toIntArray();

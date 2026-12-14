@@ -26,6 +26,70 @@ registered. Reset also refuses when a registered database is not ready, when ope
 is still in progress, or when it cannot read the needed live settings without waiting.
 The check uses the pool's exact name. It does not look for the same files under another
 name. Build a fresh traversal to retry.
+### Storage record cache
+
+YouTrackDB maintains an in-memory record cache for each storage.
+The cache is on by default and uses an approximate limit of 256 mebibytes per storage.
+Items expire about 10 minutes after their last store.
+Database sessions do not read from the cache.
+See how to [configure the cache](storage-record-cache.md).
+
+### Concurrent edge additions merge by default
+
+A transaction can fail if it tries to write a record based on an older version than
+the current one. This failure is a version conflict. Concurrent edge additions to the
+same existing vertex can now merge instead. See the
+[merge conditions](getting-started.md#9-transactions).
+
+The `youtrackdb.storage.mergeConcurrentEdgeAdditions` setting defaults to `true`.
+YouTrackDB reads it when it opens or creates the database storage. Opening another session on
+already open storage does not change the value. YouTrackDB does not save the value.
+`ALTER DATABASE` cannot change it.
+
+Set the option to `false` to keep version conflicts for concurrent edge additions:
+
+- For embedded use, create a `BaseConfiguration` from Apache Commons Configuration.
+  Call `configuration.setProperty("youtrackdb.storage.mergeConcurrentEdgeAdditions", false)`.
+  Pass it to `YourTracks.instance(path, configuration)` when you create the manager,
+  before it opens or creates the database. If a manager is already open for that path,
+  `YourTracks.instance` reuses it and ignores the new configuration.
+  Set the value before the manager creates any in-memory database. Closing the manager
+  deletes its in-memory databases.
+- For a server, set the key to `false` in the `properties` map in `youtrackdb-server.yaml`.
+- To set the default for the Java process, use
+  `-Dyoutrackdb.storage.mergeConcurrentEdgeAdditions=false` on the Java command line.
+  An explicit value in the embedded or server configuration takes precedence.
+
+With merging enabled, two transactions can read the same edge count and both add an edge.
+Code might rely on a version conflict to enforce a count limit or to assign the next position
+from the count. Set the option to `false` if the code relies on that conflict.
+A merge still respects schema size limits on each link bag. Each limit covers edges of one
+class in one direction.
+
+### Storage defaults to 4 KB pages
+
+A process with no page-size setting uses 4-kilobyte (KB) pages.
+The default maximum index key size is 1,228 bytes at 4 KB and 2,457 bytes at 8 KB.
+
+A 4 KB process refuses to open an 8 KB database or restore an 8 KB backup.
+To keep using those files, set `-Dyoutrackdb.storage.diskCache.pageSize=8` on the Java
+command line and restart. Use 8 KB only if you know the source used 8 KB.
+To change the page size, [export and import](operator-migration-procedure.md#convert-to-a-different-page-size).
+For backups without a recorded size, see [Choose the restore page size](backup-restore.md#choose-the-restore-page-size).
+
+A server or container exits with status 1 before it listens if it tries to open an 8 KB
+database at startup while using 4 KB pages. This includes the system database, `OSystem`.
+Set the Java property through `JAVA_OPTS` for the server script. In the Docker launch
+command, add `-e JAVA_OPTS=-Dyoutrackdb.storage.diskCache.pageSize=8` before the image name.
+The `properties` map in `youtrackdb-server.yaml` cannot set the process page size. Remove
+any page-size entry from that map or make it match the process size.
+
+An explicit `youtrackdb.btree.maxKeySize` must not exceed 30% of the page size, rounded
+down to a whole byte. For example, a value of 2,000 prevents database creation and open
+at 4 KB. To keep that limit, set the process page size to 8 KB. To create a database
+at 4 KB, set a limit of at most 1,228 bytes instead. To open an existing database, match
+both its page size and its recorded key limit. If you created it with a custom limit,
+set the same `youtrackdb.btree.maxKeySize` on every open.
 
 ### Non-index ORDER BY evaluates keys on first demand
 

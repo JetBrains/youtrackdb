@@ -10,10 +10,14 @@ import com.jetbrains.youtrackdb.internal.common.profiler.WallClockStep;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMetricsListener;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMetricsListener;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphEmbedded;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import org.apache.tinkerpop.gremlin.LoadGraphWith;
 import org.apache.tinkerpop.gremlin.process.GremlinProcessRunner;
 import org.junit.BeforeClass;
@@ -99,16 +103,30 @@ public class YTDBTransactionMetricsListenerTest extends YTDBAbstractGremlinTest 
   @Test
   @LoadGraphWith(MODERN)
   public void commitFailureCallsFailedListener() {
-    var listener = new RememberingTxListener();
+    var tx = ytdbTx();
+    var order = new ArrayList<String>();
+    var queryListener = new RememberingQueryListener();
+    var threshold = Duration.ofMillis(7);
+    var listener = recordingFailure("first", order);
+    var second = recordingFailure("second", order);
 
     // Start a monitored transaction and modify an existing vertex.
-    var tx = ytdbTx()
-        .withTrackingId("failed-commit")
+    tx.withTrackingId("failed-commit")
         .withQueryMonitoringMode(QueryMonitoringMode.EXACT)
-        .withQueryListener(new RememberingQueryListener())
-        .withTransactionListener(listener);
+        .withQueryListener(queryListener).withSlowQueryThresholdOverride(threshold)
+        .withTransactionListener(listener).withTransactionListener(second);
     tx.open();
     var attemptedSession = tx.getDatabaseSession();
+    var frontend = attemptedSession.getActiveTransaction();
+    var openSettings = frontend.monitoringSettings();
+    var observed = new ArrayList<FailureSettings>();
+    listener.onFailure = () -> {
+      var settings = tx.monitoringSettings();
+      observed.add(new FailureSettings(settings, frontend.monitoringSettings(),
+          settings.transactionListeners(), settings.queryListeners(),
+          settings.getExplicitTrackingId(),
+          settings.slowQueryThresholdOverride(), settings.mode()));
+    };
     var marko = g().V().has("name", "marko").next();
     g().V(marko.id()).property("age", 99).iterate();
 
@@ -124,6 +142,10 @@ public class YTDBTransactionMetricsListenerTest extends YTDBAbstractGremlinTest 
     assertThatThrownBy(tx::commit)
         .isInstanceOf(ConcurrentModificationException.class);
 
+    assertThat(observed).isEqualTo(List.of(new FailureSettings(openSettings,
+        TransactionMonitoringSettings.EMPTY, List.of(listener, second), List.of(queryListener),
+        "failed-commit", threshold, QueryMonitoringMode.EXACT)));
+
     // writeTransactionCommitted must NOT have been called.
     assertThat(listener.callCount).isEqualTo(0);
     // writeTransactionFailed must have been called with timing data and cause.
@@ -131,6 +153,10 @@ public class YTDBTransactionMetricsListenerTest extends YTDBAbstractGremlinTest 
     assertThat(listener.failCause).isInstanceOf(ConcurrentModificationException.class);
     assertThat(listener.failCommitAtMillis).isGreaterThan(0);
     assertThat(listener.failCommitTimeNanos).isGreaterThanOrEqualTo(0);
+    assertThat(second.callCount).isEqualTo(0);
+    assertThat(second.failCount).isEqualTo(1);
+    assertThat(second.failCause).isSameAs(listener.failCause);
+    assertThat(order).isEqualTo(List.of("first", "second"));
 
     // Conflict cleanup returns the completed session and clears only this activation's metrics.
     assertThat(attemptedSession.isClosed()).isTrue();
@@ -340,7 +366,25 @@ public class YTDBTransactionMetricsListenerTest extends YTDBAbstractGremlinTest 
     return (YTDBTransaction) g.tx();
   }
 
+  private record FailureSettings(TransactionMonitoringSettings settings,
+      TransactionMonitoringSettings frontendSettings,
+      List<TransactionMetricsListener> transactionListeners,
+      List<QueryMetricsListener> queryListeners,
+      String trackingId, Duration threshold, QueryMonitoringMode mode) {
+  }
+
   // Single-threaded test helper — no synchronization needed.
+  private static RememberingTxListener recordingFailure(String label, List<String> calls) {
+    return new RememberingTxListener() {
+      @Override
+      public void writeTransactionFailed(
+          TransactionDetails details, long start, long duration, Exception cause) {
+        calls.add(label);
+        super.writeTransactionFailed(details, start, duration, cause);
+      }
+    };
+  }
+
   static class RememberingTxListener implements TransactionMetricsListener {
 
     int callCount;
@@ -352,6 +396,7 @@ public class YTDBTransactionMetricsListenerTest extends YTDBAbstractGremlinTest 
     long failCommitAtMillis;
     long failCommitTimeNanos;
     Exception failCause;
+    Runnable onFailure;
 
     @Override
     public void writeTransactionCommitted(
@@ -370,6 +415,9 @@ public class YTDBTransactionMetricsListenerTest extends YTDBAbstractGremlinTest 
       this.failCommitAtMillis = commitAtMillis;
       this.failCommitTimeNanos = commitTimeNanos;
       this.failCause = cause;
+      if (onFailure != null) {
+        onFailure.run();
+      }
     }
   }
 

@@ -119,6 +119,10 @@ public class ClassIndexManager {
     // require reconstructing the old collection or its Cartesian product.
     var definitions = indexDefinition.getIndexDefinitions();
     var dirtyComponents = indexProperties.stream().filter(dirtyFields::contains).toList();
+    if (dirtyComponents.isEmpty()) {
+      return;
+    }
+    index.refreshForFreshWork(transaction);
     if (dirtyComponents.size() == 1
         && definitions.stream().filter(IndexDefinitionMultiValue.class::isInstance).count() == 1) {
       String field = dirtyComponents.getFirst();
@@ -219,6 +223,7 @@ public class ClassIndexManager {
     if (!dirtyFields.contains(indexField)) {
       return;
     }
+    index.refreshForFreshWork(transaction);
 
     final MultiValueChangeTimeLine<?, ?> multiValueChangeTimeLine =
         iRecord.getCollectionTimeLine(indexField);
@@ -632,6 +637,7 @@ public class ClassIndexManager {
     final Identifiable rid = entity.getIdentity();
 
     for (final var index : indexes) {
+      index.refreshForFreshWork(transaction);
       addIndexEntry(transaction, entity, rid, index);
     }
   }
@@ -662,6 +668,9 @@ public class ClassIndexManager {
     }
 
     final Collection<Index> indexes = new ArrayList<>(cls.getRawIndexes());
+    for (final var index : indexes) {
+      index.refreshForFreshWork(transaction);
+    }
 
     if (!indexes.isEmpty()) {
       var dirtyProperties = entity.getDirtyPropertiesBetweenCallbacksInternal(false, false);
@@ -697,11 +706,11 @@ public class ClassIndexManager {
 
   private static void addPut(FrontendTransaction transaction, Index index, Object key,
       Identifiable value) {
-    index.put(transaction, key, value);
+    index.stagePut(transaction, key, value);
   }
 
   private static void addRemove(FrontendTransaction transaction, Index index, Object key,
       Identifiable value) {
-    index.remove(transaction, key, value);
+    index.stageRemove(transaction, key, value);
   }
 }

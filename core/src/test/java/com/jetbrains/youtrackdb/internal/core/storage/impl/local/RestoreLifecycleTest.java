@@ -12,6 +12,7 @@ import static org.junit.Assert.assertTrue;
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YouTrackDB;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseLifecycleListener;
@@ -19,9 +20,13 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.SharedContext;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.BootstrapMetadataTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.FeatureFormatIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageAdmissionException;
@@ -29,6 +34,15 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileDeletedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.TestPageOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -1214,12 +1228,12 @@ public class RestoreLifecycleTest {
   }
 
   /**
-   * The source layout survives restore with a birth scope, including persisted
+   * Both source layouts survive restore with an opposing birth scope, including persisted
    * authority and configuration, data, and a cold reopen.
    */
   @Test
-  public void restorePreservesLayout27AcrossColdReopen() throws Exception {
-    for (var format : StorageFormat.values()) {
+  public void restoreUsesSourceLayoutDespiteOpposingBirthSelection() throws Exception {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       var target = this.target + format.layoutVersion();
       var backup = Files.createDirectory(root.resolve("source" + format.layoutVersion()));
       try (var manager = openManager()) {
@@ -1227,13 +1241,13 @@ public class RestoreLifecycleTest {
           createSourceDatabase(manager);
         }
         storageOf(manager, SOURCE).fullBackup(backup);
-        var opposite = format;
+        var opposite = opposite(format);
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, target, opposite)) {
           internalOf(manager).restore(target, backup.toString(), null, null);
           assertRestoredLayoutAndData(manager, target, format);
           manager.drop(target);
           manager.create(target, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
-          assertEquals("later creation must use layout 27", opposite,
+          assertEquals("restore must leave the opposing birth scope unconsumed", opposite,
               storageOf(manager, target).getStorageFormat());
         }
         manager.drop(target);
@@ -1247,15 +1261,92 @@ public class RestoreLifecycleTest {
         assertRestoredLayoutAndData(manager, target, format);
       }
     }
+    assertNotEquals(StorageFormat.LAYOUT_29.layoutVersion(),
+        StorageFormat.LAYOUT_30.layoutVersion());
+  }
+
+  // The actual disk restore must rebuild the identity-keyed loaded map and resolve stored bags.
+  @Test
+  public void identityTreeAndPopulatedBagSurviveActualRestoreAndColdOpen() throws Exception {
+    com.jetbrains.youtrackdb.internal.core.db.record.record.RID rid;
+    com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkBagPointer pointer;
+    int collectionId;
+    try (var manager = openManager()) {
+      try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+          StorageFormat.LAYOUT_30)) {
+        createSourceDatabase(manager);
+      }
+      try (var session = (DatabaseSessionEmbedded) manager.open(SOURCE, ADMIN, PASSWORD)) {
+        var cls = session.getMetadata().getSchema().createClass("RestoreBag", 1);
+        collectionId = cls.getCollectionIds()[0];
+        rid = session.computeInTx(tx -> tx.newEntity("RestoreBag").getIdentity());
+        var linked = rid;
+        var storage = session.getStorage();
+        pointer = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
+          var p = session.getBTreeCollectionManager().createBTree(collectionId, op, session);
+          session.getBTreeCollectionManager().loadIsolatedBTree(p).put(op, linked,
+              new com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.LinkBagValue(
+                  1, linked.getCollectionId(), linked.getCollectionPosition(), false));
+          return p;
+        });
+        var kept = pointer;
+        session.getConfiguration().setValue(
+            com.jetbrains.youtrackdb.api.config.GlobalConfiguration.LINK_COLLECTION_BTREE_TO_EMBEDDED_THRESHOLD,
+            -1);
+        session.executeInTx(tx -> tx.loadEntity(linked).setProperty("bag",
+            new com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag(session,
+                new com.jetbrains.youtrackdb.internal.core.storage.ridbag.BTreeBasedLinkBag(
+                    session, kept, 1, Integer.MAX_VALUE)),
+            com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType.LINKBAG));
+      }
+      storageOf(manager, SOURCE).fullBackup(backupPath);
+      internalOf(manager).restore(target, backupPath.toString(), null, null);
+      assertRestoredBag(manager, collectionId, rid, pointer);
+    }
+    try (var manager = openManager()) {
+      assertRestoredBag(manager, collectionId, rid, pointer);
+    }
+  }
+
+  private void assertRestoredBag(YouTrackDBImpl manager, int id,
+      com.jetbrains.youtrackdb.internal.core.db.record.record.RID rid,
+      com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkBagPointer pointer)
+      throws Exception {
+    try (var session = (DatabaseSessionEmbedded) manager.open(target, ADMIN, PASSWORD)) {
+      var storage = session.getStorage();
+      var trees =
+          (com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkCollectionsBTreeManagerShared) storage
+              .getLinkCollectionsBtreeCollectionManager();
+      storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
+        var owner = storage.captureCollectionOwner(id, op);
+        var identity =
+            new com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity(
+                com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole.LINK_BAG_TREE,
+                owner.componentId());
+        var name = com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames
+            .layout28(identity);
+        assertEquals(identity.internalId(),
+            com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache.extractFileId(
+                op.fileIdByName(name)));
+        assertNotNull(trees.requireComponent(owner, op));
+        assertEquals(1, trees.loadIsolatedBTree(pointer).get(rid, op).counter());
+      });
+      session.executeInTx(tx -> {
+        com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag bag =
+            tx.loadEntity(rid).getProperty("bag");
+        assertEquals(pointer, bag.getPointer());
+        assertEquals(rid, bag.iterator().next().primaryRid());
+      });
+    }
   }
 
   /**
-   * A crash at activation leaves an interrupted layout-27 image. Retry admits a fresh source
+   * A crash at activation leaves an interrupted image. Retry admits the opposite source layout
    * and replaces the interrupted target. Its data and layout survive a cold reopen.
    */
   @Test
   public void activationCrashAndRetryUseTheirOwnAdmittedSourceData() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       var target = this.target + format.layoutVersion();
       var backup = Files.createDirectory(root.resolve("crash" + format.layoutVersion()));
       var retryBackup = Files.createDirectory(root.resolve("retry" + format.layoutVersion()));
@@ -1266,7 +1357,7 @@ public class RestoreLifecycleTest {
         storageOf(manager, SOURCE).fullBackup(backup);
         manager.drop(SOURCE);
         try (var scope =
-            StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
+            StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, opposite(format))) {
           createSourceDatabase(manager, "retry source");
         }
         storageOf(manager, SOURCE).fullBackup(retryBackup);
@@ -1295,21 +1386,21 @@ public class RestoreLifecycleTest {
         assertRawLayout(target, format);
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, target, format)) {
           internalOf(manager).restartInterruptedRestore(target, retryBackup.toString(), null, null);
-          assertRestoredLayoutAndData(manager, target, format, "retry source");
+          assertRestoredLayoutAndData(manager, target, opposite(format), "retry source");
         }
         manager.drop(SOURCE);
       }
       try (var manager = openManager()) {
-        assertRestoredLayoutAndData(manager, target, format, "retry source");
+        assertRestoredLayoutAndData(manager, target, opposite(format), "retry source");
       }
     }
   }
 
-  /** Old configuration values must never activate a restored source with a layout-27 header. */
+  /** Old configuration values must never activate a restored source with either supported layout. */
   @Test
   public void oldRestoredConfigurationPreventsActivation()
       throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       var target = this.target + format.layoutVersion();
       var backup = Files.createDirectory(root.resolve("conflict" + format.layoutVersion()));
       try (var manager = openManager()) {
@@ -1342,7 +1433,7 @@ public class RestoreLifecycleTest {
    */
   @Test
   public void inPlaceOldLayoutRefusalLeavesTheActiveTargetUnchanged() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
       var backup = Files.createDirectory(root.resolve("inplace" + format.layoutVersion()));
       try (var manager = openManager()) {
         try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
@@ -1369,10 +1460,10 @@ public class RestoreLifecycleTest {
         try (var units = Files.list(backup)) {
           for (var unit : units.toList()) {
             var bytes = Files.readAllBytes(unit);
-            var tail = bytes.length - 122;
+            var tail = bytes.length - 126;
             java.nio.ByteBuffer.wrap(bytes).putInt(bytes.length - 16, 25);
             java.nio.ByteBuffer.wrap(bytes).putLong(tail,
-                DiskStorage.XX_HASH_64.hash(bytes, tail + 8, 106, 0x4D45544144415441L));
+                DiskStorage.XX_HASH_64.hash(bytes, tail + 8, 110, 0x4D45544144415441L));
             java.nio.ByteBuffer.wrap(bytes).putLong(bytes.length - 8,
                 DiskStorage.XX_HASH_64.hash(bytes, 0, bytes.length - 8, DiskStorage.XX_HASH_SEED));
             Files.write(unit, bytes);
@@ -1402,6 +1493,96 @@ public class RestoreLifecycleTest {
         manager.drop(SOURCE);
       }
     }
+  }
+
+  /** Supported but conflicting configuration values must never activate an admitted source. */
+  @Test
+  public void conflictingRestoredConfigurationPreventsActivationInBothDirections()
+      throws Exception {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
+      var target = this.target + format.layoutVersion();
+      var backup = Files.createDirectory(root.resolve("conflict" + format.layoutVersion()));
+      try (var manager = openManager()) {
+        try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
+          createSourceDatabase(manager);
+        }
+        var storage = storageOf(manager, SOURCE);
+        var configuration = (CollectionBasedStorageConfiguration) storage.configuration;
+        storage.getAtomicOperationsManager().executeInsideAtomicOperation(
+            operation -> configuration.updateVersionForTesting(operation,
+                opposite(format).layoutVersion()));
+        storage.fullBackup(backup);
+        var failure = assertThrows(RuntimeException.class,
+            () -> internalOf(manager).restore(target, backup.toString(), null, null));
+        assertTrue(rootMessage(failure).contains("storage layout version"));
+        assertEquals(StorageAdmissionException.Reason.INTERRUPTED_RESTORE,
+            admissionReasonOf(target));
+        assertRawLayout(target, format);
+        // Restore the source configuration before closing it.
+        storage.getAtomicOperationsManager().executeInsideAtomicOperation(
+            operation -> configuration.updateVersionForTesting(operation, format.layoutVersion()));
+        manager.drop(SOURCE);
+      }
+    }
+  }
+
+  /**
+   * In-place cross-layout restore refuses after admission without changing authority bytes,
+   * lineage, or content. The original target stays usable and accepts another transaction.
+   */
+  @Test
+  public void inPlaceCrossLayoutRefusalLeavesTheActiveTargetUnchanged() throws Exception {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
+      var backup = Files.createDirectory(root.resolve("inplace" + format.layoutVersion()));
+      try (var manager = openManager()) {
+        try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
+          createSourceDatabase(manager);
+        }
+        storageOf(manager, SOURCE).fullBackup(backup);
+        try (var scope =
+            StorageBirthTestSupport.selectBirthFormat(manager, target, opposite(format))) {
+          manager.create(target, DatabaseType.DISK, ADMIN, PASSWORD, ADMIN);
+        }
+        try (var session = manager.open(target, ADMIN, PASSWORD)) {
+          session.getMetadata().getSchema().createClass("TargetOnly");
+          session.begin();
+          session.newEntity("TargetOnly").setProperty("value", "kept");
+          session.commit();
+        }
+        var storage = storageOf(manager, target);
+        var lineage = storage.getStorageLineageIdentity();
+        var first =
+            Files.readAllBytes(databasesPath.resolve(target).resolve("storage-bootstrap-0.bsm"));
+        var second =
+            Files.readAllBytes(databasesPath.resolve(target).resolve("storage-bootstrap-1.bsm"));
+        var failure = assertThrows(UnsupportedBackupException.class,
+            () -> storage.restoreFromBackup(backup, null));
+        assertTrue(failure.getMessage().contains("in place"));
+        assertTrue(Arrays.equals(first,
+            Files.readAllBytes(databasesPath.resolve(target).resolve("storage-bootstrap-0.bsm"))));
+        assertTrue(Arrays.equals(second,
+            Files.readAllBytes(databasesPath.resolve(target).resolve("storage-bootstrap-1.bsm"))));
+        assertEquals(lineage, storage.getStorageLineageIdentity());
+        try (var session = manager.open(target, ADMIN, PASSWORD)) {
+          try (var rows = session.query("select from TargetOnly")) {
+            assertEquals("kept", rows.next().getProperty("value"));
+            assertFalse(rows.hasNext());
+          }
+          assertFalse(session.getMetadata().getSchema().existsClass(RECORD_CLASS));
+        }
+        try (var session = manager.open(target, ADMIN, PASSWORD)) {
+          session.begin();
+          session.newEntity("TargetOnly").setProperty("value", "still usable");
+          session.commit();
+        }
+        manager.drop(target);
+        manager.drop(SOURCE);
+      }
+    }
+  }
+
+  private static StorageFormat opposite(StorageFormat format) {
+    return format == StorageFormat.LAYOUT_29 ? StorageFormat.LAYOUT_30 : StorageFormat.LAYOUT_29;
   }
 
   /** Reads configuration through storage independently of both bootstrap records and the descriptor. */
@@ -1436,6 +1617,127 @@ public class RestoreLifecycleTest {
   }
 
   /** Creates the source database with one class and one record, and then takes one full backup. */
+  /** An archive name that conflicts with an existing file ID cannot replace the live file. */
+  @Test
+  public void ordinaryArchiveRejectsWrongNameForLiveFileId() throws Exception {
+    assertOrdinaryArchiveRejectsMismatchedRegistration(true);
+  }
+
+  /** A known archive name must carry the ID of its existing registration. */
+  @Test
+  public void ordinaryArchiveRejectsWrongIdForLiveFileName() throws Exception {
+    assertOrdinaryArchiveRejectsMismatchedRegistration(false);
+  }
+
+  private void assertOrdinaryArchiveRejectsMismatchedRegistration(boolean wrongName)
+      throws Exception {
+    for (var format : List.of(StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30)) {
+      try (var manager = openManager();
+          var selection = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE, format)) {
+        createSourceDatabase(manager);
+        var storage = (DiskStorage) storageOf(manager, SOURCE);
+        assertEquals(format, storage.getStorageFormat());
+        var cache = storage.getWriteCache();
+        var entry = cache.files().entrySet().iterator().next();
+        long id = entry.getValue();
+        var path = storage.getStoragePath().resolve(cache.nativeFileNameById(id));
+        storage.synch();
+        var before = Files.readAllBytes(path);
+        var wrong = "wrong-registration.pcl";
+        var archive = new java.io.ByteArrayOutputStream();
+        try (var zip = new java.util.zip.ZipOutputStream(archive)) {
+          zip.putNextEntry(new java.util.zip.ZipEntry(wrongName ? wrong : entry.getKey()));
+          var rawId = new byte[Long.BYTES];
+          com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer
+              .serializeLiteral(wrongName ? id : id + 1, rawId, 0);
+          zip.write(rawId);
+          zip.closeEntry();
+        }
+        var restore = DiskStorage.class.getDeclaredMethod("restoreFromIncrementalBackup",
+            String.class, java.util.Locale.class,
+            com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration.class,
+            byte[].class, InputStream.class, boolean.class);
+        restore.setAccessible(true);
+
+        var failure = assertThrows(java.lang.reflect.InvocationTargetException.class,
+            () -> restore.invoke(storage, "UTF-8", java.util.Locale.US,
+                storage.getContextConfiguration(), null,
+                new ByteArrayInputStream(archive.toByteArray()), false));
+
+        assertTrue(failure.getCause().toString(), failure.getCause() instanceof StorageException);
+        assertEquals(id, cache.fileIdByName(entry.getKey()));
+        assertFalse(cache.exists(wrong));
+        org.junit.Assert.assertArrayEquals(before, Files.readAllBytes(path));
+      } finally {
+        org.apache.commons.io.FileUtils.deleteDirectory(databasesPath.resolve(SOURCE).toFile());
+      }
+    }
+  }
+
+  /** A refused physical delete stops ordinary replay before a subsequent unit creates a page. */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void ordinaryReplayRefusedDeleteStopsBeforeLaterPageRedo() throws Exception {
+    try (var manager = openManager()) {
+      createSourceDatabase(manager);
+      var storage = storageOf(manager, SOURCE);
+      var cache = (WOWCache) storage.getWriteCache();
+      cache.pauseBackgroundFlush();
+      var name = "replay-drop.bin";
+      long id = cache.addFile(name);
+      var path = databasesPath.resolve(SOURCE).resolve(cache.nativeFileNameById(id));
+      var marker = new byte[] {2, 7, 1, 8};
+      Files.write(path, marker);
+      var field = WOWCache.class.getDeclaredField("files");
+      field.setAccessible(true);
+      var handles = (ClosableLinkedContainer<Long, File>) field.get(cache);
+      var original = (AsyncFile) handles.remove(id);
+      var observed = org.mockito.Mockito.spy(original);
+      var refusal = new java.nio.file.AccessDeniedException(path.toString());
+      org.mockito.Mockito.doAnswer(call -> {
+        observed.close();
+        throw refusal;
+      }).when(observed).delete();
+      handles.add(id, observed);
+      long laterId = cache.externalFileId(12021);
+      var laterName = "replay-later.bin";
+      assertFalse(cache.exists(laterId));
+      List<WriteableWALRecord> records = List.of(
+          new AtomicUnitStartRecord(false, 1),
+          new FileDeletedWALRecord(1, id),
+          new AtomicUnitEndRecord(1, false, null),
+          new AtomicUnitStartRecord(false, 2),
+          new TestPageOperation(0, laterId, 2, new LogSequenceNumber(-1, -1), 0),
+          new FileCreatedWALRecord(2, laterName, laterId),
+          new PageAllocatedWALRecord(0, laterId, 2),
+          new AtomicUnitEndRecord(2, false, null));
+      for (int i = 0; i < records.size(); i++) {
+        records.get(i).setLsn(new LogSequenceNumber(1, i + 1));
+      }
+      var wal = org.mockito.Mockito.mock(WriteAheadLog.class);
+      org.mockito.Mockito.when(wal.read(records.getFirst().getLsn(), 1000)).thenReturn(records);
+      var replay = org.mockito.Mockito.spy(storage);
+      try {
+        assertNull(replay.restoreFrom(wal, records.getFirst().getLsn()));
+        org.mockito.Mockito.verify(observed).delete();
+        org.mockito.Mockito.verify(replay).startupReplayFailed();
+        org.junit.Assert.assertArrayEquals(marker, Files.readAllBytes(path));
+        assertEquals(cache.internalFileId(id), cache.registeredFileId(name).intValue());
+        assertNull(handles.get(id));
+        assertFalse(cache.exists(laterId));
+        assertFalse(cache.exists(laterName));
+      } finally {
+        // The delete task closes and detaches the handle before attempting the physical delete.
+        if (handles.get(id) == null) {
+          Files.newByteChannel(path, java.nio.file.StandardOpenOption.WRITE,
+              java.nio.file.StandardOpenOption.TRUNCATE_EXISTING).close();
+          observed.open();
+          handles.add(id, observed);
+        }
+      }
+    }
+  }
+
   private void createSourceDatabaseAndBackup() {
     try (var youTrackDB = openManager()) {
       createSourceDatabase(youTrackDB);

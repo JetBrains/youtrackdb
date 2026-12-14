@@ -5,12 +5,16 @@ import com.jetbrains.youtrackdb.api.gremlin.YTDBGraphTraversalSource;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMetricsListener;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMetricsListener;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.function.Consumer;
 import javax.annotation.Nonnull;
+import javax.annotation.Nullable;
 import org.apache.commons.lang3.function.FailableConsumer;
 import org.apache.commons.lang3.function.FailableFunction;
 import org.apache.tinkerpop.gremlin.structure.Transaction;
@@ -38,8 +42,8 @@ public final class YTDBTransaction extends AbstractTransaction {
   private boolean strategyInspection;
   private int helperScopeDepth;
 
-  // Monitoring generations separate completed settings from callback-created settings.
-  private MonitoringState monitoring = new MonitoringState();
+  private long monitoringGeneration;
+  private TransactionMonitoringSettings monitoring = TransactionMonitoringSettings.EMPTY;
 
   public YTDBTransaction(YTDBGraphImplAbstract graph) {
     super(graph);
@@ -140,14 +144,17 @@ public final class YTDBTransaction extends AbstractTransaction {
 
   /** Opens a transaction without making strategy inspection a caller operation. */
   public void readWriteForTraversalStrategy() {
+    checkCommitOutcomeListenerAccess();
     if (isOpen()) {
       return;
     }
+    // The read-write callback can apply strategies to another traversal before opening.
+    var previousInspection = strategyInspection;
     strategyInspection = true;
     try {
       readWrite();
     } finally {
-      strategyInspection = false;
+      strategyInspection = previousInspection;
     }
   }
 
@@ -157,12 +164,24 @@ public final class YTDBTransaction extends AbstractTransaction {
   }
 
   public void markTransactionControlBegin() {
+    checkCommitOutcomeListenerAccess();
     if (isOpen()) {
       transactionRole = TransactionRole.CALLER_ACTIVE;
     }
   }
 
+  public void checkCommitOutcomeListenerAccess() {
+    var session = activeSession;
+    if (session == null) {
+      session = graph.cachedSession(this);
+    }
+    if (session != null) {
+      session.checkCommitOutcomeListenerAccess();
+    }
+  }
+
   private void enterHelperScope() {
+    checkCommitOutcomeListenerAccess();
     helperScopeDepth++;
     if (isOpen()) {
       transactionRole = TransactionRole.CALLER_ACTIVE;
@@ -215,11 +234,13 @@ public final class YTDBTransaction extends AbstractTransaction {
 
   @Override
   protected void doClose() {
+    checkCommitOutcomeListenerAccess();
     closeConsumerInternal.accept(this);
   }
 
   @Override
   protected void doReadWrite() {
+    checkCommitOutcomeListenerAccess();
     readWriteConsumerInternal.accept(this);
     if (!strategyInspection && isOpen()) {
       transactionRole = TransactionRole.CALLER_ACTIVE;
@@ -227,13 +248,20 @@ public final class YTDBTransaction extends AbstractTransaction {
   }
 
   @Override
+  public void open() {
+    checkCommitOutcomeListenerAccess();
+    super.open();
+  }
+
+  @Override
   protected void doOpen() {
-    monitoringForConfiguration();
+    detachCompletedMonitoring();
     var ok = false;
     try {
       activeSession = graph.getUnderlyingDatabaseSession();
       owningScope = graph.currentScope();
-      activeSession.begin();
+      var frontend = activeSession.begin();
+      frontend.setMonitoringSettings(monitoring);
       activation++;
       transactionRole = strategyInspection && helperScopeDepth == 0
           ? TransactionRole.INSPECTION_ONLY
@@ -260,8 +288,15 @@ public final class YTDBTransaction extends AbstractTransaction {
   private void complete(boolean commit) {
     // Match AbstractTransaction's read-write, database step, and listener order.
     readWrite();
-    var attempted = new Completion(activeSession, owningScope, activation, monitoring);
+    var frontend = followActiveFrontend();
     var previousCompletion = completion;
+    // A sessionless notification can read the enclosing ID without changing settings cleanup.
+    var inheritsId = activeSession == null && previousCompletion != null
+        && previousCompletion.hasFrontendId() && ownsCompletedMonitoring(previousCompletion);
+    var frontendId = frontend != null ? frontend.getId()
+        : inheritsId ? previousCompletion.frontendId() : 0;
+    var attempted = new Completion(activeSession, owningScope, activation, monitoringGeneration,
+        frontend != null || inheritsId, frontendId);
     completion = attempted;
     try {
       if (commit) {
@@ -288,10 +323,9 @@ public final class YTDBTransaction extends AbstractTransaction {
       }
       throw failure;
     } finally {
-      // Keep completed settings visible through notification and teardown. A callback can
-      // replace this generation, even with identical values, without losing its settings.
-      if (monitoring == attempted.monitoring()) {
-        monitoring = new MonitoringState();
+      // Following a session replacement keeps the same settings generation.
+      if (ownsCompletedMonitoring(attempted)) {
+        resetMonitoring();
       }
       // A callback can complete a reopened activation. Restore the enclosing attempt.
       completion = previousCompletion;
@@ -316,21 +350,29 @@ public final class YTDBTransaction extends AbstractTransaction {
   }
 
   private record Completion(DatabaseSessionEmbedded session,
-      YTDBGraphImplAbstract.ThreadLocalState scope, long activation, MonitoringState monitoring) {
+      YTDBGraphImplAbstract.ThreadLocalState scope, long activation,
+      long monitoringGeneration, boolean hasFrontendId, long frontendId) {
   }
 
   @Override
   protected void doCommit() throws TransactionException {
     if (activeSession != null) {
+      var committingSettings = monitoring;
       try {
-        if (isTransactionMetricsEnabled()) {
-          activeSession.monitoredCommit(
-              monitoring.transactionMetricsListener,
-              monitoring.queryMonitoringMode,
-              getTrackingId());
-        } else {
-          activeSession.commit();
+        activeSession.commit();
+      } catch (RuntimeException | Error failure) {
+        var attempted = completion;
+        // Failed storage commit can roll back the frontend opened by the failure callback.
+        // Clear the inherited settings only if that reopen lost its frontend on the same session.
+        if (activation != attempted.activation() && activeSession == attempted.session()
+            && owningScope == attempted.scope()
+            && monitoringGeneration == attempted.monitoringGeneration()
+            && monitoring == committingSettings
+            && (activeSession.isClosed()
+                || (activeSession.isActiveOnCurrentThread() && !activeSession.isTxActive()))) {
+          resetMonitoring();
         }
+        throw failure;
       } finally {
         activeSession = null;
         transactionRole = null;
@@ -366,22 +408,50 @@ public final class YTDBTransaction extends AbstractTransaction {
     this.transactionListeners.forEach(c -> c.accept(Status.ROLLBACK));
   }
 
-  private MonitoringState monitoringForConfiguration() {
-    // Opening or configuring after the database step starts a fresh generation. Detach before
-    // applying setters so configuration before open is retained without inheriting old fields.
-    if (completion != null && activeSession == null && monitoring == completion.monitoring()) {
-      monitoring = new MonitoringState();
-    }
-    return monitoring;
+  private boolean ownsCompletedMonitoring(Completion attempt) {
+    return activation == attempt.activation()
+        && monitoringGeneration == attempt.monitoringGeneration();
   }
 
-  private static final class MonitoringState {
+  private void detachCompletedMonitoring() {
+    // A callback can prepare new settings before it opens a new wrapper transaction.
+    if (completion != null && activeSession == null && ownsCompletedMonitoring(completion)) {
+      resetMonitoring();
+      monitoringGeneration++;
+    }
+  }
 
-    private QueryMonitoringMode queryMonitoringMode = QueryMonitoringMode.LIGHTWEIGHT;
-    private String trackingId;
-    private QueryMetricsListener queryMetricsListener = QueryMetricsListener.NO_OP;
-    private TransactionMetricsListener transactionMetricsListener =
-        TransactionMetricsListener.NO_OP;
+  private void resetMonitoring() {
+    monitoring = TransactionMonitoringSettings.EMPTY;
+  }
+
+  private FrontendTransactionImpl followActiveFrontend() {
+    if (activeSession == null) {
+      return null;
+    }
+    var current = activeSession.getActiveTransactionOrNull();
+    // A session can replace its transaction without closing the Gremlin wrapper.
+    if (current != null && current.monitoringSettings() != monitoring) {
+      current.setMonitoringSettings(monitoring);
+    }
+    return current;
+  }
+
+  /// Returns the active session transaction without opening a transaction.
+  @Nullable public FrontendTransactionImpl activeFrontendForQuery() {
+    return activeSession == null ? null : activeSession.getActiveTransactionOrNull();
+  }
+
+  private TransactionMonitoringSettings monitoringForConfiguration() {
+    detachCompletedMonitoring();
+    var frontend = followActiveFrontend();
+    if (monitoring == TransactionMonitoringSettings.EMPTY) {
+      monitoring = new TransactionMonitoringSettings();
+      if (frontend != null) {
+        frontend.setMonitoringSettings(monitoring);
+      }
+    }
+    return monitoring;
   }
 
   public DatabaseSessionEmbedded getDatabaseSession() {
@@ -392,60 +462,113 @@ public final class YTDBTransaction extends AbstractTransaction {
     return activeSession;
   }
 
-  /// Set the tracking ID for this transaction that can be obtained from the QueryDetails inside the
-  /// listener. If not set, YTDB will generate its own tracking ID.
+  /// Sets an explicit tracking identifier for this transaction.
+  /// Without it, completion uses the frontend transaction's numeric identifier.
+  /// The explicit identifier is absent in the settings unless the caller supplies it.
+  /// Configure before open to apply the setting to the next transaction.
   public YTDBTransaction withTrackingId(@Nonnull String trackingId) {
     Objects.requireNonNull(trackingId);
-    monitoringForConfiguration().trackingId = trackingId;
+    monitoringForConfiguration().setExplicitTrackingId(trackingId);
     return this;
   }
 
-  /// Set the mode under which the listener will operate. Lightweight mode uses approximate
-  /// timestamps and lower precision of durations. Exact mode uses precise timestamp values but is
-  /// heavier performance-wise.
+  /// Sets the timing mode for the current transaction or the next transaction to open.
+  /// Lightweight mode uses approximate clocks. Exact mode uses precise clocks at higher cost.
   public YTDBTransaction withQueryMonitoringMode(@Nonnull QueryMonitoringMode mode) {
     Objects.requireNonNull(mode);
-    monitoringForConfiguration().queryMonitoringMode = mode;
+    monitoringForConfiguration().setMode(mode);
     return this;
   }
 
-  /// Register a query metrics listener for this transaction. Supported only when YouTrackDB is run
-  /// in embedded mode.
+  /// Adds a query metrics listener in embedded mode.
+  /// Query completion calls process-wide listeners first, then these listeners in insertion order.
+  /// This method has the same support level as [QueryMetricsListener].
+  /// Adding the same object again leaves its position unchanged.
+  /// Distinct objects stay registered even if they compare equal.
+  /// This setting applies to the active transaction or the next transaction to open.
+  /// It does not carry over after completion.
+  /// Query completion fixes its selection and transaction values at the first advance.
+  /// See [com.jetbrains.youtrackdb.api.YourTracks#registerGlobalQueryListener] for delivery rules.
   public YTDBTransaction withQueryListener(@Nonnull QueryMetricsListener listener) {
     Objects.requireNonNull(listener);
-    monitoringForConfiguration().queryMetricsListener = listener;
+    monitoringForConfiguration().addQueryListener(listener);
     return this;
   }
 
+  /// Returns whether configured query listeners enable monitoring on their own.
   public boolean isQueryMetricsEnabled() {
-    return monitoring.queryMetricsListener != null
-        && monitoring.queryMetricsListener != QueryMetricsListener.NO_OP;
+    var listeners = monitoring.queryListeners();
+    return !listeners.isEmpty()
+        && (listeners.size() != 1 || listeners.getFirst() != QueryMetricsListener.NO_OP);
   }
 
   public @Nonnull QueryMonitoringMode getQueryMonitoringMode() {
-    return monitoring.queryMonitoringMode;
+    return monitoring.mode();
   }
 
+  /// Returns the explicit tracking identifier or the active frontend's numeric identifier.
+  /// During completion, the numeric identifier remains available with the completed settings.
+  /// Throws if no identifier is available.
   public @Nonnull String getTrackingId() {
-    return monitoring.trackingId != null ? monitoring.trackingId
-        : String.valueOf(getDatabaseSession().getActiveTransaction().getId());
+    var frontend = followActiveFrontend();
+    var explicit = monitoring.getExplicitTrackingId();
+    if (explicit != null) {
+      return explicit;
+    }
+    if (frontend != null) {
+      return frontend.getFallbackTrackingId();
+    }
+    var attempted = completion;
+    if (attempted != null && attempted.hasFrontendId() && ownsCompletedMonitoring(attempted)) {
+      return Long.toString(attempted.frontendId());
+    }
+    throw new IllegalStateException("Transaction is not active");
   }
 
+  /// Returns the settings for the active frontend transaction or the settings prepared before open.
+  /// A Gremlin status callback can read the completed settings here even after the frontend closes.
+  /// The wrapper keeps these settings through teardown unless a callback prepares a new transaction.
+  public TransactionMonitoringSettings monitoringSettings() {
+    followActiveFrontend();
+    return monitoring;
+  }
+
+  /// Returns the listener that delivers to the configured query listeners in insertion order.
   public QueryMetricsListener getQueryMetricsListener() {
-    return monitoring.queryMetricsListener;
+    return monitoring.queryDispatch();
   }
 
-  /// Register a metrics listener for this transaction. Supported only when YouTrackDB is run in
-  /// embedded mode.
+  /// Adds an embedded write-commit listener after any process-wide listeners.
+  /// Commit start fixes the selection. Configured listeners run in insertion order.
+  /// See [TransactionMetricsListener] for the delivery and failure rules.
+  /// This method has the same support level as [TransactionMetricsListener].
+  /// Adding the same object again leaves its position unchanged.
+  /// Distinct objects stay registered even if they compare equal.
+  /// This setting applies to the active transaction or the next transaction to open.
+  /// It does not carry over after completion.
   public YTDBTransaction withTransactionListener(@Nonnull TransactionMetricsListener listener) {
     Objects.requireNonNull(listener);
-    monitoringForConfiguration().transactionMetricsListener = listener;
+    monitoringForConfiguration().addTransactionListener(listener);
     return this;
   }
 
   public boolean isTransactionMetricsEnabled() {
-    return monitoring.transactionMetricsListener != null
-        && monitoring.transactionMetricsListener != TransactionMetricsListener.NO_OP;
+    return monitoring.hasTransactionListeners();
+  }
+
+  /// Stores a slow-query threshold for the active transaction or the next transaction to open.
+  /// Query completion captures the threshold at first advance and reports it in nanoseconds.
+  /// A value above the range of a long reports [Long#MAX_VALUE].
+  /// An unset threshold is absent. Zero is a valid threshold. This method does not compare times.
+  /// @throws NullPointerException if the threshold is null
+  /// @throws IllegalArgumentException if the threshold is negative
+  public YTDBTransaction withSlowQueryThresholdOverride(@Nonnull Duration threshold) {
+    Objects.requireNonNull(threshold, "Slow-query threshold must not be null");
+    if (threshold.isNegative()) {
+      throw new IllegalArgumentException("Slow-query threshold must not be negative");
+    }
+    monitoringForConfiguration().setSlowQueryThresholdOverride(threshold);
+    return this;
   }
 
   private enum TransactionRole {

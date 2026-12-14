@@ -12,6 +12,7 @@ import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.exception.GenesisIncompleteException;
+import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
@@ -24,16 +25,20 @@ import com.jetbrains.youtrackdb.internal.core.tx.Transaction;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
+import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import org.junit.After;
@@ -55,6 +60,7 @@ public class StorageBirthActivationTest {
   private static final String PASSWORD = "adminpwd";
   private static final String LOCK_FILE_NAME = "storage-bootstrap.bsml";
   private static final String NORMAL_DATABASE_LOCK_FILE_NAME = "dirty.fl";
+  private static final String STARTUP_METADATA_BACKUP_FILE_NAME = "dirty.flb";
 
   private Path directory;
 
@@ -334,9 +340,8 @@ public class StorageBirthActivationTest {
    * <p>An index histogram is index statistics data that the index engine keeps in a separate file.
    * The plain flush helper of the storage skips that data by contract, so only the wider barrier
    * writes that data out. The scenario inspects a freshly created image without any close and
-   * copies that image. The expected outcome has three parts. Genesis produced at least one index
-   * histogram file. Every such file carries content of a positive size. The copy holds the same
-   * files with the same sizes.
+   * copies that image. The populated ORole.name index starts with a file without pages and
+   * receives a statistics image at the barrier. The copy holds the same files with the same sizes.
    *
    * <p>This test proves no durability under power loss. The copy reads the files through the page
    * cache of the operating system, so the copy sees written bytes that no file synchronization
@@ -349,23 +354,29 @@ public class StorageBirthActivationTest {
     var databaseName = "barrierSource";
     var copyName = "barrierCopy";
 
-    try (var youTrackDB = openManager()) {
-      // The creation without an extra user keeps the barrier as the last write act of the image.
-      // The copy is taken while the manager stays open, so no close and no shutdown flush can
-      // contribute. Every byte of the copy therefore comes from the barrier or from genesis.
+    var roleFile = new AtomicReference<Path>();
+    try (var youTrackDB = openManager();
+        var ignored = StorageBirthTestSupport.observeBirthCompletion(
+            storage -> {
+              roleFile.set(roleStatisticsFile(storage));
+              try {
+                assertEquals("genesis starts with no role statistics page", 0,
+                    Files.size(roleFile.get()));
+              } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+              }
+            },
+            storage -> {
+            })) {
+      // No extra user writes after the barrier. Inspect the copy before any shutdown flush.
       youTrackDB.create(databaseName, DatabaseType.DISK);
       copyDirectory(directory.resolve(databaseName), directory.resolve(copyName));
+      assertTrue("the barrier must store the role statistics",
+          Files.size(directory.resolve(copyName).resolve(roleFile.get().getFileName())) > 0);
     }
 
     var originalHistograms = histogramFileSizes(directory.resolve(databaseName));
     var copiedHistograms = histogramFileSizes(directory.resolve(copyName));
-    assertFalse(
-        "genesis must create at least one index histogram file", originalHistograms.isEmpty());
-    for (var entry : originalHistograms.entrySet()) {
-      assertTrue(
-          "the barrier must leave written content in index histogram file " + entry.getKey(),
-          entry.getValue() > 0);
-    }
     assertEquals(
         "the copy must carry every index histogram file of the original",
         originalHistograms,
@@ -373,20 +384,21 @@ public class StorageBirthActivationTest {
   }
 
   /**
-   * A live-source copy omits only the locked root startup metadata file.
+   * A live-source copy omits both root startup metadata files.
    *
-   * <p>The scenario holds the normal database lock during a test-only directory copy. The
-   * expected outcome is that the locked file is absent from the copy while authority evidence,
-   * startup backup data, histogram content, and a nested file with the same name are preserved.
+   * <p>The test holds the normal database lock during the copy. The copy omits the locked file
+   * and its backup. It retains the authority record, histogram, similarly named root file,
+   * and nested metadata namesake.
    */
   @Test
-  public void copyDirectoryOmitsOnlyLockedRootNormalMetadata() throws IOException {
+  public void copyDirectoryOmitsOnlyRootStartupMetadata() throws IOException {
     var source = directory.resolve("copySource");
     var target = directory.resolve("copyTarget");
     Files.createDirectories(source.resolve("nested"));
     var normalLockFile = Files.writeString(source.resolve(NORMAL_DATABASE_LOCK_FILE_NAME), "dirty");
     Files.writeString(source.resolve("storage-bootstrap-0.bsm"), "birth-record");
-    Files.writeString(source.resolve("dirty.flb"), "startup-backup");
+    Files.writeString(source.resolve(STARTUP_METADATA_BACKUP_FILE_NAME), "startup-backup");
+    Files.writeString(source.resolve("dirty.flc"), "similar-name");
     Files.writeString(source.resolve("index.ixs"), "histogram");
     Files.writeString(source.resolve("nested").resolve(NORMAL_DATABASE_LOCK_FILE_NAME), "nested");
 
@@ -397,8 +409,9 @@ public class StorageBirthActivationTest {
     }
 
     assertFalse(Files.exists(target.resolve(NORMAL_DATABASE_LOCK_FILE_NAME)));
+    assertFalse(Files.exists(target.resolve(STARTUP_METADATA_BACKUP_FILE_NAME)));
     assertEquals("birth-record", Files.readString(target.resolve("storage-bootstrap-0.bsm")));
-    assertEquals("startup-backup", Files.readString(target.resolve("dirty.flb")));
+    assertEquals("similar-name", Files.readString(target.resolve("dirty.flc")));
     assertEquals("histogram", Files.readString(target.resolve("index.ixs")));
     assertEquals("nested",
         Files.readString(target.resolve("nested").resolve(NORMAL_DATABASE_LOCK_FILE_NAME)));
@@ -490,13 +503,6 @@ public class StorageBirthActivationTest {
     var crashName = "crashBeforeActivation";
     createBirthBoundaryCopy("beforeActivationSource", crashName, false);
 
-    var histograms = histogramFileSizes(directory.resolve(crashName));
-    assertFalse("the barrier must leave at least one index histogram file", histograms.isEmpty());
-    for (var entry : histograms.entrySet()) {
-      assertTrue(
-          "the barrier must leave written content in index histogram file " + entry.getKey(),
-          entry.getValue() > 0);
-    }
     assertInadmissibleAndDroppable(crashName);
   }
 
@@ -642,6 +648,11 @@ public class StorageBirthActivationTest {
         storage -> {
           try {
             copyDirectory(sourceDirectory, copyDirectory);
+            if (!beforeBarrier) {
+              var roleFile = copyDirectory.resolve(roleStatisticsFile(storage).getFileName());
+              assertTrue("the boundary copy must contain the role statistics",
+                  Files.size(roleFile) > 0);
+            }
           } catch (IOException failure) {
             throw new UncheckedIOException(failure);
           }
@@ -793,6 +804,18 @@ public class StorageBirthActivationTest {
     }
   }
 
+  private static Path roleStatisticsFile(AbstractStorage storage) {
+    try {
+      var engine = (BTreeIndexEngine) storage.getIndexEngine(storage.loadIndexEngine("ORole.name"));
+      assertEquals(3, engine.getHistogramManager().getStatistics().totalCount());
+      var writes = storage.getWriteCache();
+      long id = writes.fileIdByName(engine.getHistogramManager().getFullName());
+      return ((DiskStorage) storage).getStoragePath().resolve(writes.nativeFileNameById(id));
+    } catch (Exception failure) {
+      throw new AssertionError("could not resolve the role statistics file", failure);
+    }
+  }
+
   private static Map<String, Long> histogramFileSizes(Path storageDirectory) throws IOException {
     var sizes = new TreeMap<String, Long>();
     try (var paths = Files.list(storageDirectory)) {
@@ -806,26 +829,55 @@ public class StorageBirthActivationTest {
     return sizes;
   }
 
-  /** Copies live storage content without reading the locked root startup metadata file. */
+  /** Copies live storage content for bootstrap admission and histogram checks. */
   private static void copyDirectory(Path source, Path target) throws IOException {
-    try (var paths = Files.walk(source)) {
-      for (var path : paths.toList()) {
+    Files.walkFileTree(source, new SimpleFileVisitor<Path>() {
+      private boolean isRootStartupMetadata(Path path) {
+        return path.equals(source.resolve(NORMAL_DATABASE_LOCK_FILE_NAME))
+            || path.equals(source.resolve(STARTUP_METADATA_BACKUP_FILE_NAME));
+      }
+
+      @Override
+      public FileVisitResult preVisitDirectory(Path path, BasicFileAttributes attrs)
+          throws IOException {
+        Files.createDirectories(target.resolve(source.relativize(path).toString()));
+        return FileVisitResult.CONTINUE;
+      }
+
+      @Override
+      public FileVisitResult visitFile(Path path, BasicFileAttributes attrs) throws IOException {
+        // Windows blocks reads of locked dirty.fl. The live backup can disappear.
+        if (isRootStartupMetadata(path)) {
+          return FileVisitResult.CONTINUE;
+        }
+
         var destination = target.resolve(source.relativize(path).toString());
-        if (Files.isDirectory(path)) {
+        // Represent a directory symlink as an empty directory without walking its target.
+        if (attrs.isSymbolicLink() && Files.isDirectory(path)) {
           Files.createDirectories(destination);
-        } else if (!path.equals(source.resolve(NORMAL_DATABASE_LOCK_FILE_NAME))) {
-          // Windows forbids reading dirty.fl under the live storage lock. These copies test
-          // bootstrap admission and histogram content, never startup recovery of the copy.
-          Files.createDirectories(destination.getParent());
+        } else {
           Files.copy(path, destination, StandardCopyOption.REPLACE_EXISTING);
         }
+        return FileVisitResult.CONTINUE;
       }
-    }
+
+      @Override
+      public FileVisitResult visitFileFailed(Path path, IOException exc) throws IOException {
+        // The live backup can disappear before the walker reads its attributes.
+        if (isRootStartupMetadata(path)) {
+          return FileVisitResult.CONTINUE;
+        }
+        throw exc;
+      }
+    });
     assertTrue(
         "the copied birth must retain its durable authority record",
         Files.isRegularFile(target.resolve("storage-bootstrap-0.bsm")));
     assertFalse(
-        "the copy must omit the locked startup metadata, not attempt startup recovery",
+        "the copy must omit the locked startup metadata",
         Files.exists(target.resolve(NORMAL_DATABASE_LOCK_FILE_NAME)));
+    assertFalse(
+        "the copy must omit the startup metadata backup",
+        Files.exists(target.resolve(STARTUP_METADATA_BACKUP_FILE_NAME)));
   }
 }

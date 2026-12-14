@@ -11,7 +11,12 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.lambda.RecordIdS
 import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.ContextualRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.ImmutableSchema;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaImmutableClass;
+import java.lang.reflect.Modifier;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.tinkerpop.gremlin.process.traversal.Order;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
@@ -41,6 +46,74 @@ public class RuntimeRidStartEligibilityTest {
 
   private static final RecordId A = new RecordId(25, 7);
   private static final RecordId B = new RecordId(26, 8);
+
+  @Test
+  public void orderedPageAdmissionChecksExactBoundsAndDeclinesUnprovedOperands() {
+    var schema = mock(ImmutableSchema.class);
+    var vertex = mock(SchemaImmutableClass.class);
+    when(schema.getClassInternal("V")).thenReturn(vertex);
+    when(schema.getClassInternal("Page")).thenReturn(vertex);
+    when(vertex.isVertexType()).thenReturn(true);
+    when(vertex.hasPolymorphicCollectionId(25)).thenReturn(true);
+    when(vertex.hasPolymorphicCollectionId(26)).thenReturn(true);
+    var ids = new Object[129];
+    for (int i = 0; i < ids.length; i++) {
+      ids[i] = new RecordId(25, i);
+    }
+    for (int length : List.of(1, 2, 128, 129)) {
+      var traversal = postStrategy(__.V(java.util.Arrays.copyOf(ids, length))
+          .order().by("name", Order.asc).limit(2));
+      var result = RuntimeRidStartEligibility.evaluateList(traversal, () -> schema);
+      if (length == 2 || length == 128) {
+        assertThat(result).as("eligible length %s", length).isNotNull();
+        assertThat(result.startStep()).isSameAs(traversal.getStartStep());
+        assertThat(result.list().size()).isEqualTo(length);
+      } else {
+        assertThat(result).as("ineligible length %s", length).isNull();
+      }
+    }
+    for (var traversal : List.of(__.V(A, B).order().by("name").range(1, 2),
+        __.V(A, B).order().by("name").limit(Long.MAX_VALUE),
+        __.V(A, B).has("name", "a").order().by("name").limit(2),
+        __.V(A, B).hasLabel("Unknown").order().by("name").limit(2),
+        __.V(A, B).order().by("name", Order.shuffle).limit(2),
+        __.V(A, B).order().by("name").by("surname").limit(2),
+        __.V(A, "not a RID").order().by("name").limit(2),
+        __.V(A, new RecordId(25, -1)).order().by("name").limit(2),
+        __.V(A, new RecordId(27, 1)).order().by("name").limit(2),
+        __.V(A, A.toString()).order().by("name").limit(2))) {
+      assertThat(RuntimeRidStartEligibility.evaluateList(postStrategy(traversal), () -> schema))
+          .as("unproved page %s", traversal).isNull();
+    }
+  }
+
+  @Test
+  public void nonCandidateListShapesNeverRequestASchemaSnapshot() {
+    var builds = new AtomicInteger();
+    for (var traversal : List.of(__.V(A, B), __.V(A, B).out(),
+        __.V(A, B).order().by("name").range(1, 2),
+        __.V(A, B).has("name", "a").order().by("name").limit(2),
+        __.V(A, B).order().by("name").by("other").limit(2))) {
+      assertThat(RuntimeRidStartEligibility.evaluateList(postStrategy(traversal), () -> {
+        builds.incrementAndGet();
+        return null;
+      })).isNull();
+    }
+    assertThat(builds.get()).as("non-candidate snapshot requests").isZero();
+  }
+
+  @Test
+  public void onlyAdmissionCanConstructAProvenListBinding() {
+    var type = RuntimeRidListBinding.class;
+    assertThat(type.getDeclaredConstructors()).hasSize(1)
+        .allMatch(constructor -> Modifier.isPrivate(constructor.getModifiers()));
+    assertThat(Arrays.stream(type.getDeclaredMethods())
+        .filter(method -> method.getReturnType() == type).toList())
+        .singleElement().satisfies(factory -> {
+          assertThat(factory.getName()).isEqualTo("admit");
+          assertThat(factory.getModifiers()).isEqualTo(Modifier.STATIC);
+        });
+  }
 
   // All three spellings allow out/in/both with zero or one structural hop label.
   @Test
@@ -352,11 +425,42 @@ public class RuntimeRidStartEligibilityTest {
         __.V(A).out("a").values("name").order().range(1, 3),
         __.V(A).out("a").and(__.out("b"), __.has("name", "x")),
         __.V(A).out("a").limit(1).count(),
-        __.V(A).out("a").order().by("name").limit(1),
+        __.V(A).out("a").order().by("name").range(1, 3),
         __.V(A).out("a").order().by("name").range(1, -1),
         __.V(A).out("a").order().by("name").skip(1),
         __.V(A).out("a").order().by("name").values("name"),
         __.V(A).outE("a").has("weight", 1).count());
+  }
+
+  // The new suffix uses the existing order validator and only admits a finite zero-offset limit.
+  @Test
+  public void orderedLimitReusesOrderValidationAndRejectsOtherSuffixes() {
+    for (var direction : List.of(Order.asc, Order.desc)) {
+      for (long limit : List.of(0L, 1L, 5L)) {
+        var query = __.V(A).in("a").order().by(new ValueTraversal<>("name"), direction)
+            .by(new RecordIdSortKeyTraversal(), direction).limit(limit).asAdmin();
+        assertThat(RuntimeRidStartEligibility.evaluate(query, true)).isNotNull();
+      }
+    }
+    reject(__.V(A).out().order().by("name").limit(1),
+        __.V(A).outE("a").order().by("name").limit(1),
+        __.V(A).out("a").order().by("name").limit(1).values("name"),
+        __.V(A).out("a").order().by("name").limit(1).out("b"));
+    for (Long[] bounds : new Long[][] {{null, 1L}, {0L, null}, {-1L, 1L}, {1L, 2L},
+        {0L, -1L}, {0L, Long.MAX_VALUE}}) {
+      var query = __.V(A).out("a").order().by(new ValueTraversal<>("name")).asAdmin();
+      var range = mock(RangeGlobalStep.class);
+      when(range.getLowRange()).thenReturn(bounds[0]);
+      when(range.getHighRange()).thenReturn(bounds[1]);
+      query.addStep(range);
+      assertThat(RuntimeRidStartEligibility.evaluate(query, true)).isNull();
+    }
+    for (var query : List.of(__.V(A).out("a").order().limit(1),
+        __.V(A).out("a").order().by(new ValueTraversal<>("name"), Order.shuffle).limit(1),
+        __.V(A).out("a").order().by(new ValueTraversal<>("name"))
+            .by(new ValueTraversal<>("age")).limit(1))) {
+      assertThat(RuntimeRidStartEligibility.evaluate(query.asAdmin(), true)).isNull();
+    }
   }
 
   // Boxed null bounds and malformed finite bounds decline without unboxing or normalization.

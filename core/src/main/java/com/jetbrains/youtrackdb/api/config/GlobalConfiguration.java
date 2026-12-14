@@ -39,6 +39,13 @@ public enum GlobalConfiguration {
       Boolean.class,
       false),
 
+  ENVIRONMENT_HOST_CONTROLS_PROCESS_EXIT(
+      "youtrackdb.environment.hostControlsProcessExit",
+      "Leaves signal handling and process exit to the host program."
+          + " The engine installs no signal handlers or shutdown hook.",
+      Boolean.class,
+      false),
+
   ENVIRONMENT_LOCK_MANAGER_CONCURRENCY_LEVEL(
       "youtrackdb.environment.lock.concurrency.level",
       "Concurrency level of lock manager",
@@ -214,16 +221,15 @@ public enum GlobalConfiguration {
 
   STORAGE_CHECKSUM_MODE(
       "youtrackdb.storage.diskCache.checksumMode",
-      "Controls the per-page checksum storage and verification done by the file cache. Possible"
-          + " modes: 'off' – checksums are completely off; 'store' – checksums are calculated and"
-          + " stored on page flushes, no verification is done on page loads, stored checksums are"
-          + " verified only during user-initiated health checks; 'StoreAndVerify' – checksums are"
-          + " calculated and stored on page flushes, verification is performed on each page load,"
-          + " errors are reported in the log; 'StoreAndThrow' – same as `storeAndVerify` with"
-          + " addition of exceptions thrown on errors, this mode is useful for debugging and"
-          + " testing, but should be avoided in a production environment;"
-          + " 'StoreAndSwitchReadOnlyMode' (default) - Same as 'StoreAndVerify' with addition that"
-          + " storage will be switched in read only mode till it will not be repaired.",
+      "This option controls how the disk cache stores and verifies page checksums, which"
+          + " detect damage to stored pages. Production uses only the default mode"
+          + " StoreAndSwitchReadOnlyMode. The modes Off, Store, StoreAndVerify, and StoreAndThrow"
+          + " are deprecated and must not be used. In the default mode during normal operation, if"
+          + " a disk page fails verification on load, the cache logs the failure and returns the"
+          + " damaged page. Open storage enters an error state where some operations, such as"
+          + " saving records, can fail while some reads still succeed. Close the owning YouTrackDB"
+          + " instance and reopen the embedded database, or restart the server, but neither action"
+          + " guarantees repair.",
       String.class,
       "StoreAndSwitchReadOnlyMode",
       false),
@@ -254,6 +260,31 @@ public enum GlobalConfiguration {
       "Limit of size of atomic operations table after which compaction will be triggered on",
       Integer.class,
       10_000),
+
+  STORAGE_RECORD_CACHE_ENABLED(
+      "youtrackdb.storage.recordCache.enabled",
+      "Enables the shared record cache at storage open",
+      Boolean.class,
+      true),
+
+  STORAGE_RECORD_CACHE_MAX_WEIGHT(
+      "youtrackdb.storage.recordCache.maxWeight",
+      "Approximate maximum shared record cache weight per storage, in bytes",
+      Long.class,
+      256L * 1024 * 1024),
+
+  STORAGE_RECORD_CACHE_EXPIRY_SECONDS(
+      "youtrackdb.storage.recordCache.expirySeconds",
+      "Seconds that a shared record cache item may live after its last store",
+      Long.class,
+      600L),
+
+  STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS(
+      "youtrackdb.storage.mergeConcurrentEdgeAdditions",
+      "Allows concurrent transactions to add edges to the same vertex at commit. "
+          + "Each storage reads this setting when it opens. The database does not store it.",
+      Boolean.class,
+      true),
 
   STORAGE_CALL_FSYNC(
       "youtrackdb.storage.callFsync",
@@ -499,9 +530,10 @@ public enum GlobalConfiguration {
 
   DISK_CACHE_PAGE_SIZE(
       "youtrackdb.storage.diskCache.pageSize",
-      "Size of page of disk buffer (in kilobytes). !!! NEVER CHANGE THIS VALUE !!!",
+      "Process-wide storage page size in kilobytes. The process fixes this size at startup."
+          + " Restart the process after changing it. The size must match the database.",
       Integer.class,
-      8),
+      4),
 
   DISK_CACHE_FREE_SPACE_LIMIT(
       "youtrackdb.storage.diskCache.diskFreeSpaceLimit",
@@ -608,9 +640,10 @@ public enum GlobalConfiguration {
 
   BTREE_MAX_KEY_SIZE(
       "youtrackdb.btree.maxKeySize",
-      "Maximum index key size in bytes (-1 uses 30% of the page size). Recorded at database"
-          + " creation. Oversized string and binary keys in single-field indexes are shortened"
-          + " to a fixed prefix when the recorded limit is positive.",
+      "Maximum index key size in bytes. The value -1 uses 30% of the page size, rounded down."
+          + " This gives 1,228 bytes at the default page size. The database records the limit"
+          + " at creation. Single-field indexes shorten oversized string and binary keys to"
+          + " a fixed prefix when the recorded limit is positive.",
       Integer.class,
       -1),
 
@@ -1546,6 +1579,15 @@ public enum GlobalConfiguration {
           + "An explicit NULLS FIRST/LAST clause overrides this setting.",
       OrderByNullsPlacement.class,
       OrderByNullsPlacement.LAST,
+      true),
+
+  QUERY_INDEX_ORDERED_MAX_EQUALITY_CANDIDATES(
+      "youtrackdb.query.indexOrdered.maxEqualityCandidates",
+      "Maximum candidate RIDs retained by an index-ordered MATCH equality fetch."
+          + " Auto-scaled to 0.5% of max heap, clamped to [100K, 10M]",
+      Integer.class,
+      (int) Math.min(10_000_000L,
+          Math.max(100_000L, Runtime.getRuntime().maxMemory() / 200)),
       true),
 
   QUERY_INDEX_ORDERED_MIN_LINKBAG(

@@ -31,7 +31,7 @@ public class IndexHistogramManagerTest {
         .mapToObj(i -> (Object) (i / 10))
         .sorted();
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals(4, result.actualBucketCount);
@@ -51,7 +51,7 @@ public class IndexHistogramManagerTest {
   @Test
   public void scanAndBuildReturnsNullForEmptyStream() {
     var result = IndexHistogramManager.scanAndBuild(
-        Stream.empty(), 0, 4);
+        Stream.empty(), 4);
     assertNull(result);
   }
 
@@ -61,7 +61,7 @@ public class IndexHistogramManagerTest {
     var keys = IntStream.range(0, 100)
         .mapToObj(i -> (Object) 42);
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 10);
+    var result = IndexHistogramManager.scanAndBuild(keys, 10);
 
     assertNotNull(result);
     assertEquals(1, result.actualBucketCount);
@@ -83,7 +83,7 @@ public class IndexHistogramManagerTest {
     Arrays.fill(data, 90, 100, 2);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 100, 4);
+        Arrays.stream(data), 4);
 
     assertNotNull(result);
     assertEquals(1, result.mcvValue);
@@ -97,7 +97,7 @@ public class IndexHistogramManagerTest {
         .mapToObj(i -> (Object) (i / 20))
         .sorted();
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 100, 4);
+    var result = IndexHistogramManager.scanAndBuild(keys, 4);
 
     assertNotNull(result);
     assertEquals(5, result.totalDistinct);
@@ -114,7 +114,7 @@ public class IndexHistogramManagerTest {
     Arrays.fill(data, 90, 100, 3);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 100, 4);
+        Arrays.stream(data), 4);
 
     assertNotNull(result);
     // All entries of a key should be in the same bucket (no splitting
@@ -128,7 +128,7 @@ public class IndexHistogramManagerTest {
   @Test
   public void scanAndBuildHandlesSingleEntry() {
     var result = IndexHistogramManager.scanAndBuild(
-        Stream.of((Object) 42), 1, 4);
+        Stream.of((Object) 42), 4);
 
     assertNotNull(result);
     assertEquals(1, result.actualBucketCount);
@@ -145,7 +145,7 @@ public class IndexHistogramManagerTest {
         .mapToObj(i -> (Object) (i / 10))
         .sorted();
 
-    var result = IndexHistogramManager.scanAndBuild(keys, 1000, 10);
+    var result = IndexHistogramManager.scanAndBuild(keys, 10);
 
     assertNotNull(result);
     // Verify reasonable balance — no bucket should have more than 2x
@@ -165,7 +165,7 @@ public class IndexHistogramManagerTest {
     Arrays.fill(data, 600, 1000, 1);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 1000, 128);
+        Arrays.stream(data), 128);
 
     assertNotNull(result);
     // Low-NDV: should produce at most 2 buckets (one per distinct value)
@@ -460,7 +460,7 @@ public class IndexHistogramManagerTest {
     // allocates only 4-element arrays. Both produce 2 actual buckets.
     int ndvCappedTarget = IndexHistogramManager.MINIMUM_BUCKET_COUNT;
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 1000, ndvCappedTarget);
+        Arrays.stream(data), ndvCappedTarget);
 
     assertNotNull(result);
     assertEquals(2, result.actualBucketCount);
@@ -483,7 +483,7 @@ public class IndexHistogramManagerTest {
     Arrays.sort(data);
 
     var result = IndexHistogramManager.scanAndBuild(
-        Arrays.stream(data), 10000, 5);
+        Arrays.stream(data), 5);
 
     assertNotNull(result);
     assertEquals(5, result.actualBucketCount);
@@ -510,7 +510,7 @@ public class IndexHistogramManagerTest {
     // Target buckets = min(128, sqrt(10000)=100) = 100, but NDV=5 caps it.
     // The effective target after NDV cap should be max(5, MINIMUM_BUCKET_COUNT)=5.
     var result = IndexHistogramManager.scanAndBuild(
-        keys.stream().map(k -> (Object) k), 10000, 5);
+        keys.stream().map(k -> (Object) k), 5);
     assertNotNull(result);
     // scanAndBuild trims to actual distinct boundaries → at most 5 buckets
     assertTrue("Bucket count should be <= 5 (NDV), was: "
@@ -527,7 +527,7 @@ public class IndexHistogramManagerTest {
         .sorted();
 
     var result = IndexHistogramManager.scanAndBuild(
-        keys, 1000, IndexHistogramManager.MINIMUM_BUCKET_COUNT);
+        keys, IndexHistogramManager.MINIMUM_BUCKET_COUNT);
 
     assertNotNull(result);
     assertTrue("Expected <= " + IndexHistogramManager.MINIMUM_BUCKET_COUNT

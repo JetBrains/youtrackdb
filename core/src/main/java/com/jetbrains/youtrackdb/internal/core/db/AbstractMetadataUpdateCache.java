@@ -2,6 +2,7 @@ package com.jetbrains.youtrackdb.internal.core.db;
 
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+import com.google.common.cache.RemovalListener;
 import com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.index.IndexManagerAbstract;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
@@ -26,8 +27,14 @@ public abstract class AbstractMetadataUpdateCache<K, V> implements MetadataUpdat
   private final LongAdder misses = new LongAdder();
 
   protected AbstractMetadataUpdateCache(int size) {
+    this(size, null);
+  }
+
+  protected AbstractMetadataUpdateCache(int size, @Nullable RemovalListener<K, V> listener) {
     this.capacity = size;
-    this.cache = size > 0 ? CacheBuilder.newBuilder().maximumSize(size).build() : null;
+    this.cache = size <= 0 ? null : listener == null
+        ? CacheBuilder.newBuilder().maximumSize(size).build()
+        : CacheBuilder.newBuilder().maximumSize(size).removalListener(listener).build();
   }
 
   public long getLastInvalidation() {

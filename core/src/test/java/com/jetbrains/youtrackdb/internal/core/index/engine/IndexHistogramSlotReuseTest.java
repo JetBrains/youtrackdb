@@ -1,17 +1,20 @@
 package com.jetbrains.youtrackdb.internal.core.index.engine;
 
-import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
+import com.jetbrains.youtrackdb.internal.common.function.TxFunction;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
 import com.jetbrains.youtrackdb.internal.core.db.record.CurrentStorageComponentsFactory;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
@@ -81,9 +84,26 @@ public class IndexHistogramSlotReuseTest {
     verifyNoInteractions(fixture.operation);
   }
 
+  @Test
+  public void standaloneBuildDetachedAtScanCloseDoesNotRequestWriteAdmission() throws Exception {
+    var fixture = new Fixture();
+    fixture.manager.setFileIdForTest(42);
+    fixture.cache.put(fixture.engineId, snapshot(8));
+    fixture.manager.setKeyStreamSupplier(operation -> Stream.<Object>of(1, 2)
+        .onClose(fixture.manager::detach));
+    // Let a mistaken write admission return without dereferencing an absent cache entry.
+    when(fixture.atomicOperationsManager.calculateInsideAtomicOperation(any())).thenReturn(false);
+
+    assertDetachedAnalysisFails(fixture.manager);
+
+    assertTrue(fixture.manager.isDetached());
+    verify(fixture.operation).deactivate();
+    verify(fixture.atomicOperationsManager, never()).calculateInsideAtomicOperation(any());
+  }
+
   /** U5 detaches at the publication seam after synchronous analysis has scanned its stale keys. */
   @Test
-  public void detachAtPublicationPreventsRebalanceMerge() {
+  public void detachAtPublicationPreventsRebalanceMerge() throws Exception {
     var fixture = new Fixture();
     fixture.manager.setFileIdForTest(42);
     fixture.cache.put(fixture.engineId, snapshot(8));
@@ -91,9 +111,15 @@ public class IndexHistogramSlotReuseTest {
         operation -> IntStream.range(0, 8).boxed().map(value -> (Object) value));
     var replacement = snapshot(77);
     fixture.installDetachAndSeedHook(replacement);
+    // The publication seam now runs inside both write callbacks.
+    doAnswer(inv -> inv.<TxFunction<Boolean>>getArgument(0).accept(fixture.operation))
+        .when(fixture.atomicOperationsManager).calculateInsideAtomicOperation(any());
+    doAnswer(inv -> inv.<TxFunction<Boolean>>getArgument(2).accept(fixture.operation))
+        .when(fixture.atomicOperationsManager)
+        .calculateInsideComponentOperation(any(), any(), any());
 
     try {
-      assertSame(replacement, fixture.manager.analyzeIndex());
+      assertDetachedAnalysisFails(fixture.manager);
     } finally {
       fixture.manager.setPrePublicationTestHook(null);
     }
@@ -150,7 +176,7 @@ public class IndexHistogramSlotReuseTest {
     verify(executor, never()).submit(any(Runnable.class));
   }
 
-  /** U9 proves detached analysis returns before consulting the stale key supplier. */
+  /** U9 proves detached analysis fails without consulting the stale key supplier. */
   @Test
   public void detachedManagerCannotAnalyzeStaleKeys() {
     var fixture = new Fixture();
@@ -161,8 +187,13 @@ public class IndexHistogramSlotReuseTest {
       return Stream.of(1);
     });
 
-    assertNull(fixture.manager.analyzeIndex());
+    assertDetachedAnalysisFails(fixture.manager);
     assertTrue("detached analysis must not scan keys", scans.get() == 0);
+  }
+
+  private static void assertDetachedAnalysisFails(IndexHistogramManager manager) {
+    var error = assertThrows(StorageException.class, manager::analyzeIndex);
+    assertTrue(error.getMessage().contains("index was detached"));
   }
 
   private static HistogramSnapshot snapshot(long totalCount) {
