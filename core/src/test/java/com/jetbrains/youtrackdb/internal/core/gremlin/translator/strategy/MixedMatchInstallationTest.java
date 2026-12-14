@@ -568,6 +568,77 @@ public class MixedMatchInstallationTest {
     }
   }
 
+  /**
+   * A splice fault after the prefix is removed restores the same root inside the ordered
+   * provider. The first pull then runs those restored native steps, without reset, clone or a
+   * second preparation. Both switches still refuse reset before any step effect. Turning the
+   * global switch off samples only that switch and allows reset. The restored steps stay the
+   * original native steps, and the unstarted plan stays closed.
+   */
+  @Test
+  public void restoredSpliceContinuesNativeOnTheSameRootWithoutAnotherPreparation() {
+    var root = root(false);
+    var original = List.copyOf(root.getSteps());
+    var plan = mock(InternalExecutionPlan.class);
+    root.fault = Fault.AFTER_REMOVE;
+    var samples = new ArrayList<String>();
+    boolean[] globalOn = {true};
+    boolean[] partialOn = {true};
+    int[] preparations = {0};
+    var provider = GremlinToMatchStrategy.instance();
+    root.setStrategies(new DefaultTraversalStrategies().addStrategies(provider));
+    PartialAccess.bindGeneratedRoot(root, provider, admin -> {
+      preparations[0]++;
+      assertThat(admin).isSameAs(root);
+      if (!globalOn[0] || !partialOn[0]) {
+        return;
+      }
+      try (var prepared = selected(root, plan)) {
+        assertThat(MixedMatchInstallation.install(admin, prepared)).isEqualTo(RESTORED);
+      }
+    }, () -> {
+      samples.add("full");
+      if (!globalOn[0]) {
+        return;
+      }
+      samples.add("partial");
+      if (partialOn[0]) {
+        throw new IllegalStateException(
+            "Cannot reset traversal while both translation switches are on. Use a fresh traversal.");
+      }
+    });
+
+    assertThat(root.toList()).containsExactly("value");
+    assertThat(preparations[0]).isOne();
+    assertThat(root.isLocked()).isTrue();
+    assertTopology(root, original);
+    assertDisposedWithoutOpening(plan);
+    verify(root.source, never()).reset();
+
+    samples.clear();
+    assertThat(assertThrows(IllegalStateException.class, root::reset))
+        .hasMessageContaining("both translation switches");
+    assertThat(samples).containsExactly("full", "partial");
+    verify(root.source, never()).reset();
+    assertThat(preparations[0]).isOne();
+
+    globalOn[0] = false;
+    samples.clear();
+    root.reset();
+    assertThat(samples).containsExactly("full");
+    verify(root.source).reset();
+    assertTopology(root, original);
+
+    globalOn[0] = true;
+    partialOn[0] = false;
+    samples.clear();
+    root.reset();
+    assertThat(samples).containsExactly("full", "partial");
+    assertThat(root.getSteps()).containsExactlyElementsOf(original);
+    assertThat(preparations[0]).isOne();
+    verify(plan, never()).start();
+  }
+
   @Test
   public void removalAndInsertionFaultsRestoreBeforeReturningToNativeExecution() {
     for (var fault : Fault.values()) {

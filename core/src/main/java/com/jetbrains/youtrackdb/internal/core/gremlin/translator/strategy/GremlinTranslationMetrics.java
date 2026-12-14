@@ -31,6 +31,13 @@ public final class GremlinTranslationMetrics {
   /** Cap on distinct step-shape keys retained for frequency reporting. */
   static final int MAX_TRACKED_SHAPES = 256;
 
+  /**
+   * Fixed structural reason for a partial prefix whose plan could not be built. No step list,
+   * record content or predicate value belongs in this text. It is not a second decline attempt:
+   * the full-translation decline was already counted.
+   */
+  static final String PARTIAL_PREFIX_PLAN_BUILD_REASON = "partial-prefix-plan-build";
+
   // Scoped test observation of structural work. No production counter, traversal or value is kept.
   enum Work {
     EXTRACT, LOOKUP, ADMIT, RECOGNISE, DISPATCH, RESCAN, HARVEST, COPY, BIND, BUILD, INSTALL
@@ -66,6 +73,7 @@ public final class GremlinTranslationMetrics {
   private final LongAdder errors = new LongAdder();
   private final LongAdder ruleNative = new LongAdder();
   private final LongAdder nativeProofErrors = new LongAdder();
+  private final LongAdder partialPrefixPlanBuildRefusals = new LongAdder();
 
   private final ConcurrentHashMap<DeclineSignature, LongAdder> declineShapes =
       new ConcurrentHashMap<>();
@@ -146,6 +154,19 @@ public final class GremlinTranslationMetrics {
     declineRatio.record(0, 1);
     errorRatio.record(0, 1);
     ruleNativeRatio.record(1, 1);
+  }
+
+  /**
+   * Counts a partial prefix that declined because its MATCH plan could not be built. Does not
+   * increment declines or attempts, and does not retain the failure text.
+   */
+  void recordPartialPrefixPlanBuildRefusal() {
+    partialPrefixPlanBuildRefusals.increment();
+  }
+
+  /** Lifetime partial prefix plan-build refusals. A repeated execution counts again. */
+  public long getPartialPrefixPlanBuildRefusals() {
+    return partialPrefixPlanBuildRefusals.sum();
   }
 
   /** Counts failed optional proofs separately from final routing outcomes and safety-net errors. */

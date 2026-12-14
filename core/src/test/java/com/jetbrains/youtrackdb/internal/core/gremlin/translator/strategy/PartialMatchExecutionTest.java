@@ -239,6 +239,69 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
     };
   }
 
+  /**
+   * A partial prefix whose MATCH plan cannot be built stays on the native route of the same
+   * generated root: the rows match partial-off, no MATCH plan starts, and the refusal is a fixed
+   * reason with no failure text. The full-translation decline is not counted a second time.
+   * A repeat still reaches the planner, so the refusal was not published as a reusable decline.
+   */
+  @Test
+  public void partialPrefixPlanBuildFailureReportsAFixedReasonAndStaysNative() throws Exception {
+    var session = YTDBStrategyUtil.resolveYtdbSession(graph.traversal().V().asAdmin());
+    var settings = session.getConfiguration();
+    var partial = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var metrics = GremlinTranslationMetrics.of(session);
+    var cache = GremlinPlanCache.instance(session);
+    var previous = settings.getValue(partial);
+    settings.setValue(partial, false);
+    List<String> nativeRows;
+    long nativeDeclineDelta;
+    long nativeAttemptDelta;
+    try {
+      long declines = metrics.getDeclines();
+      long attempts = metrics.getAttempts();
+      long planBuild = metrics.getPartialPrefixPlanBuildRefusals();
+      nativeRows = generatedVertexQuery(1).toList();
+      nativeDeclineDelta = metrics.getDeclines() - declines;
+      nativeAttemptDelta = metrics.getAttempts() - attempts;
+      assertThat(metrics.getPartialPrefixPlanBuildRefusals()).isEqualTo(planBuild);
+    } finally {
+      settings.setValue(partial, true);
+    }
+    assertThat(nativeRows).containsExactly("visited", "visited");
+
+    long declines = metrics.getDeclines();
+    long attempts = metrics.getAttempts();
+    long planBuild = metrics.getPartialPrefixPlanBuildRefusals();
+    var failureText = "plan build saw rank=1 name=visited";
+    cache.beforeUncachedPlanning = (inputs, context) -> {
+      for (var frame : Thread.currentThread().getStackTrace()) {
+        if (frame.getClassName().endsWith("PrivatePrefixDiscovery")) {
+          throw new IllegalStateException(failureText);
+        }
+      }
+    };
+    try {
+      var query = generatedVertexQuery(1);
+      var rows = tracePlanStarts("partial-plan-build-refusal", 0, true, query::toList);
+      assertThat(rows).containsExactlyElementsOf(nativeRows);
+      assertThat(query.asAdmin().getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
+      var again = tracePlanStarts("partial-plan-build-refusal-again", 0, true,
+          () -> generatedVertexQuery(1).toList());
+      assertThat(again).containsExactlyElementsOf(nativeRows);
+    } finally {
+      cache.beforeUncachedPlanning = null;
+      settings.setValue(partial, previous);
+    }
+    assertThat(metrics.getPartialPrefixPlanBuildRefusals()).isEqualTo(planBuild + 2);
+    assertThat(metrics.getDeclines() - declines).isEqualTo(nativeDeclineDelta * 2);
+    assertThat(metrics.getAttempts() - attempts).isEqualTo(nativeAttemptDelta * 2);
+    assertThat(metrics.topDeclinedShapes(256)).noneMatch(
+        shape -> shape.shape().contains(failureText) || shape.shape().contains("rank=1"));
+    assertThat(GremlinTranslationMetrics.PARTIAL_PREFIX_PLAN_BUILD_REASON)
+        .isEqualTo("partial-prefix-plan-build");
+  }
+
   @Test
   public void generatedLocalRootRunsActualMixedMatchOnColdWarmAndReenabledRoutes()
       throws Exception {

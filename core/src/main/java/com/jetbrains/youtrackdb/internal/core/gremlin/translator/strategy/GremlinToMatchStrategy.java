@@ -478,6 +478,15 @@ public final class GremlinToMatchStrategy
       try (var owned = candidate) {
         if (owned.reason() == PrivatePrefixDiscovery.Reason.SELECTED) {
           MixedMatchInstallation.install(traversal, owned);
+        } else if (owned.reason() == PrivatePrefixDiscovery.Reason.PLAN_BUILD_FAILURE) {
+          // The full decline is already counted. This records only the distinct plan-build
+          // refusal, with a fixed reason and no failure text or second attempt.
+          var session = YTDBStrategyUtil.resolveYtdbSession(traversal);
+          if (session != null) {
+            LOGGER.debug("Gremlin partial prefix declined: {}",
+                GremlinTranslationMetrics.PARTIAL_PREFIX_PLAN_BUILD_REASON);
+            GremlinTranslationMetrics.of(session).recordPartialPrefixPlanBuildRefusal();
+          }
         }
       } catch (java.util.NoSuchElementException failure) {
         // The public iterator treats this exception as normal exhaustion.
