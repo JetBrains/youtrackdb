@@ -10,7 +10,9 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.structure.Column;
 
 /**
- * G7 query bodies with coalesce, optional, local formatting or count continuations.
+ * Query bodies whose untranslatable tail is coalesce, optional, local formatting or count.
+ * {@link #filteredPostPage}, {@link #ridKnowsThenOptional} and {@link #commonNamePage} are the
+ * pages and the single record-id hop, where a MATCH prefix has a chance to beat native.
  * These definitions do not certify a supported prefix or an admitted cut.
  * The existing controls are {@link GremlinTraversalShapes#coalesceMessageContent},
  * {@link GremlinTraversalShapes#optionalFriendOfCreator} and
@@ -88,6 +90,39 @@ public final class PartialTraversalShapes {
             .by(__.select(Column.keys).select("forumId"))
             .by(__.select(Column.keys).select("forumTitle"))
             .by(Column.values));
+  }
+
+  /**
+   * Posts older than the cutoff, smallest id first, at most twenty.
+   * The date test is a range, so the start is not a unique id lookup.
+   * Order and limit belong to the prefix. Coalesce stays in the native suffix.
+   */
+  public static Traversal<?, ?> filteredPostPage(YTDBGraphTraversalSource g, Date maxDate) {
+    return g.V().hasLabel("Post")
+        .has("creationDate", P.lt(maxDate))
+        .order().by("id", Order.asc).limit(20)
+        .coalesce(__.values("imageFile"), __.values("content"));
+  }
+
+  /**
+   * One friendship hop from a vertex the caller already holds, then an optional workplace.
+   * A single hop from a record id is a plan full translation keeps. Optional is the tail
+   * that full translation declines, so only partial can run that hop as MATCH.
+   */
+  public static Traversal<?, ?> ridKnowsThenOptional(
+      YTDBGraphTraversalSource g, Object personRid) {
+    return g.V(personRid).out("KNOWS").optional(__.out("WORK_AT")).values("id");
+  }
+
+  /**
+   * People who share a first name, smallest id first, at most twenty.
+   * {@code firstName} is a non-unique index. The ordered page is the work MATCH can stop
+   * early. Coalesce stays in the native suffix.
+   */
+  public static Traversal<?, ?> commonNamePage(YTDBGraphTraversalSource g, String firstName) {
+    return g.V().hasLabel("Person").has("firstName", firstName)
+        .order().by("id", Order.asc).limit(20)
+        .coalesce(__.values("firstName"), __.values("lastName"));
   }
 
   private static YTDBGraphTraversal<?, ?> forums(

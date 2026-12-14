@@ -302,6 +302,96 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
         .isEqualTo("partial-prefix-plan-build");
   }
 
+  /**
+   * Partial-on rows for eligible generated shapes equal the partial-off rows. Partial-off is the
+   * native route those shapes take when full translation declines, which is the route without
+   * this feature. Each partial run must install a mixed boundary on the same session as the
+   * suffix. Two overlapping bindings must keep their own rows.
+   */
+  @Test
+  public void partialShapesMatchNativeRowsOnTheSameSession() throws Exception {
+    var force = GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.get();
+    GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.remove();
+    var partial = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var session = YTDBStrategyUtil.resolveYtdbSession(graph.traversal().V().asAdmin());
+    var settings = session.getConfiguration();
+    var previous = settings.getValue(partial);
+    try {
+      settings.setValue(partial, false);
+      var nativeValues = generatedVertexQuery(1).toList();
+      var nativeDecoy = generatedVertexQuery(2).toList();
+      var nativeEmpty = generatedVertexQuery(99).toList();
+      var nativeFiltered = generatedFilteredName(2).toList();
+      var nativeCount = generatedOptionalCount(1).toList();
+      assertThat(nativeValues).containsExactly("visited", "visited");
+      assertThat(nativeDecoy).containsExactly("decoy");
+      assertThat(nativeEmpty).isEmpty();
+      assertThat(nativeFiltered).isEmpty();
+
+      settings.setValue(partial, true);
+      assertPartialMatchesNative("optional-values", generatedVertexQuery(1), nativeValues);
+      assertPartialMatchesNative("optional-other-binding", generatedVertexQuery(2), nativeDecoy);
+      assertPartialMatchesNative("optional-empty", generatedVertexQuery(99), nativeEmpty);
+      assertPartialMatchesNative("optional-suffix-filter", generatedFilteredName(2),
+          nativeFiltered);
+      assertPartialMatchesNative("optional-count", generatedOptionalCount(1), nativeCount);
+      // Warm cache, opposite binding again: a reused plan must not keep the other rank's rows.
+      assertPartialMatchesNative("optional-values-warm", generatedVertexQuery(1), nativeValues);
+
+      var ready = new CountDownLatch(2);
+      var start = new CountDownLatch(1);
+      var rank1 = new AtomicReference<List<String>>();
+      var rank2 = new AtomicReference<List<String>>();
+      var failure = new AtomicReference<Throwable>();
+      var first = Thread.ofPlatform().name("partial-rank-1").start(() -> {
+        ready.countDown();
+        runBinding(start, failure, () -> rank1.set(generatedVertexQuery(1).toList()));
+      });
+      var second = Thread.ofPlatform().name("partial-rank-2").start(() -> {
+        ready.countDown();
+        runBinding(start, failure, () -> rank2.set(generatedVertexQuery(2).toList()));
+      });
+      assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
+      start.countDown();
+      first.join(30_000);
+      second.join(30_000);
+      if (failure.get() != null) {
+        throw new AssertionError("overlapping bindings", failure.get());
+      }
+      assertThat(rank1.get()).containsExactlyInAnyOrderElementsOf(nativeValues);
+      assertThat(rank2.get()).containsExactlyInAnyOrderElementsOf(nativeDecoy);
+    } finally {
+      settings.setValue(partial, previous);
+      if (force != null) {
+        GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.set(force);
+      }
+    }
+  }
+
+  private static void runBinding(CountDownLatch start, AtomicReference<Throwable> failure,
+      Runnable query) {
+    try {
+      if (!start.await(10, TimeUnit.SECONDS)) {
+        throw new IllegalStateException("binding did not start");
+      }
+      query.run();
+    } catch (Throwable thrown) {
+      failure.compareAndSet(null, thrown);
+    }
+  }
+
+  private <T> void assertPartialMatchesNative(String shape, GraphTraversal<?, T> query,
+      List<T> nativeRows) {
+    var root = query.asAdmin();
+    root.applyStrategies();
+    assertThat(root.getStartStep()).as(shape).isInstanceOf(YTDBMatchPlanStep.class);
+    var boundary = (YTDBMatchPlanStep<?, ?>) root.getStartStep();
+    assertThat(boundary.isMixedBoundary()).as(shape).isTrue();
+    assertThat(boundary.getPlan().getContext().getDatabaseSession()).as(shape)
+        .isSameAs(YTDBStrategyUtil.resolveYtdbSession(root));
+    assertThat(query.toList()).as(shape).containsExactlyInAnyOrderElementsOf(nativeRows);
+  }
+
   @Test
   public void generatedLocalRootRunsActualMixedMatchOnColdWarmAndReenabledRoutes()
       throws Exception {
@@ -3186,6 +3276,17 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
   private GraphTraversal<Vertex, String> generatedVertexQuery(int rank) {
     return graph.traversal().V().hasLabel("MixedStart").has("rank", rank).out("mixedLink")
         .optional(__.out("mixedVisit").hasLabel("MixedTarget")).values("name");
+  }
+
+  private GraphTraversal<Vertex, String> generatedFilteredName(int rank) {
+    return graph.traversal().V().hasLabel("MixedStart").has("rank", rank).out("mixedLink")
+        .optional(__.out("mixedVisit").hasLabel("MixedTarget")).has("name", "visited")
+        .values("name");
+  }
+
+  private GraphTraversal<Vertex, Long> generatedOptionalCount(int rank) {
+    return graph.traversal().V().hasLabel("MixedStart").has("rank", rank).out("mixedLink")
+        .optional(__.out("mixedVisit").hasLabel("MixedTarget")).count();
   }
 
   private GraphTraversal<Vertex, String> vertexQuery(int rank) {

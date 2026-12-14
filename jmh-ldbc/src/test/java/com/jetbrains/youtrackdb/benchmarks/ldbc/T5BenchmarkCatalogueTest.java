@@ -164,7 +164,10 @@ public class T5BenchmarkCatalogueTest {
     var developRid = Set.of("gremlin_ridCount", "gremlin_ridValues", "gremlin_ridOrder",
         "gremlin_ridFirstNameCount", "gremlin_ridWorkFromCount");
     assertTrue(benchmarks.containsAll(developRid));
-    assertEquals(catalogueIds, benchmarks.stream().filter(n -> !developRid.contains(n))
+    // Partial page and hop measurements sit outside the gate catalogue, same as the RID methods.
+    assertEquals(3, benchmarks.stream().filter(n -> n.startsWith("gremlin_partial_")).count());
+    assertEquals(catalogueIds, benchmarks.stream()
+        .filter(n -> !developRid.contains(n) && !n.startsWith("gremlin_partial_"))
         .collect(Collectors.toSet()));
     assertEquals(7, forms.stream().filter(f -> f.builder().startsWith("BulkingForm.")).count());
     var mappings = forms.stream().collect(Collectors.toMap(T5BenchmarkCatalogue.LdbcForm::identity,

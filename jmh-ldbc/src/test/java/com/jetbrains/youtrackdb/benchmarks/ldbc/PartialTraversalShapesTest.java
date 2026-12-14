@@ -8,7 +8,10 @@ import com.jetbrains.youtrackdb.api.YouTrackDB;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.api.gremlin.YTDBGraphTraversalSource;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.AbstractMatchPlanStep;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
@@ -43,7 +46,8 @@ public class PartialTraversalShapesTest {
     });
     g.executeInTx(t -> {
       for (long id = 90; id <= 96; id++) {
-        t.yql("INSERT INTO Person SET id = :id", "id", id).iterate();
+        t.yql("INSERT INTO Person SET id = :id, firstName = :name",
+            "id", id, "name", id <= 92 ? "Ada" : "Bea").iterate();
       }
       for (long id = 200; id <= 202; id++) {
         t.yql("INSERT INTO Forum SET id = :id, title = :title",
@@ -208,6 +212,97 @@ public class PartialTraversalShapesTest {
         .mapToObj(id -> Map.of("forumId", id, "forumTitle", "tied-" + id, "postCount", 1L))
         .toList();
     check(t -> PartialTraversalShapes.fullIc5(t, 96, new Date(100)), expected, true);
+  }
+
+  /**
+   * A date range over posts, then an ordered page of twenty. Image content is absent here, so
+   * coalesce reads {@code content}. Id 101 sorts before the tied posts at date 100.
+   */
+  @Test
+  public void filteredPostPageKeepsDateOrderAndLimit() {
+    var expected = new ArrayList<String>();
+    expected.add("text-101");
+    for (long id = 1000; id <= 1018; id++) {
+      expected.add("tie-" + id);
+    }
+    check(t -> PartialTraversalShapes.filteredPostPage(t, new Date(102)), expected, true);
+  }
+
+  /**
+   * Person 90 knows 91 and 92. Only 91 works somewhere, so optional emits that organisation
+   * and leaves 92 in place. The two ids are a multiset.
+   */
+  @Test
+  public void ridHopKeepsTheOptionalWorkplace() {
+    var rid = g.computeInTx(t -> t.V().hasLabel("Person").has("id", 90L).next().id());
+    check(t -> PartialTraversalShapes.ridKnowsThenOptional(t, rid), List.of(92L, 500L), false);
+  }
+
+  /** Three people share the name. The page is their name, in id order, not a point lookup. */
+  @Test
+  public void commonNamePageReturnsTheSharedNameInIdOrder() {
+    check(t -> PartialTraversalShapes.commonNamePage(t, "Ada"),
+        List.of("Ada", "Ada", "Ada"), true);
+  }
+
+  /**
+   * A walk that partial can cut installs one mixed boundary. An ordered page stays native:
+   * timing it would compare native with native. A start that already holds a record id never
+   * enters the partial route, which only admits an id-free vertex start.
+   */
+  @Test
+  public void partialRouteMatchesTheWalksItCanCut() {
+    var translator = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED;
+    var partial = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    boolean translatorBefore = translator.getValueAsBoolean();
+    boolean partialBefore = partial.getValueAsBoolean();
+    try {
+      translator.setValue(true);
+      partial.setValue(true);
+      var routes = g.computeInTx(t -> {
+        var rid = t.V().hasLabel("Person").has("id", 90L).next().id();
+        var shapes = new LinkedHashMap<String, Traversal<?, ?>>();
+        shapes.put("recentFriendMessages",
+            PartialTraversalShapes.recentFriendMessages(t, 90, new Date(106)));
+        shapes.put("filteredPostPage",
+            PartialTraversalShapes.filteredPostPage(t, new Date(102)));
+        shapes.put("commonNamePage", PartialTraversalShapes.commonNamePage(t, "Ada"));
+        shapes.put("ridKnowsThenOptional",
+            PartialTraversalShapes.ridKnowsThenOptional(t, rid));
+        shapes.put("distinctForumCount", PartialTraversalShapes.distinctForumCount(t, 90));
+        shapes.put("mutualFriendCycle", PartialTraversalShapes.mutualFriendCycle(t, 90));
+        shapes.put("knownEndVertex", PartialTraversalShapes.knownEndVertex(t, 90, 91));
+        shapes.put("distinctForumsWithModerator",
+            PartialTraversalShapes.distinctForumsWithModerator(t, 90));
+        shapes.put("tagCounts", PartialTraversalShapes.tagCounts(t, 90));
+        shapes.put("fullIc5", PartialTraversalShapes.fullIc5(t, 90, new Date(100)));
+        var actual = new LinkedHashMap<String, String>();
+        for (var entry : shapes.entrySet()) {
+          var admin = entry.getValue().asAdmin();
+          admin.applyStrategies();
+          var start = admin.getStartStep();
+          boolean mixed = start instanceof AbstractMatchPlanStep<?, ?> step
+              && step.isMixedBoundary();
+          actual.put(entry.getKey(), mixed ? "mixed" : "native");
+        }
+        return actual;
+      });
+      var expected = new LinkedHashMap<String, String>();
+      expected.put("recentFriendMessages", "native");
+      expected.put("filteredPostPage", "native");
+      expected.put("commonNamePage", "native");
+      expected.put("ridKnowsThenOptional", "native");
+      expected.put("distinctForumCount", "mixed");
+      expected.put("mutualFriendCycle", "native");
+      expected.put("knownEndVertex", "mixed");
+      expected.put("distinctForumsWithModerator", "mixed");
+      expected.put("tagCounts", "native");
+      expected.put("fullIc5", "native");
+      assertEquals(expected, routes);
+    } finally {
+      translator.setValue(translatorBefore);
+      partial.setValue(partialBefore);
+    }
   }
 
   /** A deliberately wrong expectation must fail, so native fallback cannot make equality vacuous. */

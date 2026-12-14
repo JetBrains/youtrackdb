@@ -1086,4 +1086,35 @@ public class LdbcGremlinTranslatorBenchmark {
         t -> GremlinTraversalShapes.repeatKnowsToThreeHops(t, arm.personId(i)).toList());
   }
 
+  // ---------------------------------------------------------------------------------------------
+  // Partial walks. translatorEnabled true runs the MATCH prefix. False leaves the traversal
+  // native. Ordered pages and a record-id start stay native, so they are not timed here.
+  // ---------------------------------------------------------------------------------------------
+
+  /** Friend posts' forums, distinct, then count. The walk is the MATCH prefix. */
+  @Benchmark
+  public List<?> gremlin_partial_distinctForumCount(
+      LdbcBenchmarkState state, TranslatorArm arm) {
+    var i = state.nextIndex();
+    return state.traversal.computeInTx(t -> PartialTraversalShapes
+        .distinctForumCount(t, state.ic5PersonId(i)).toList());
+  }
+
+  /** A knows-hop to one person, then an optional workplace. */
+  @Benchmark
+  public List<?> gremlin_partial_knownEndVertex(LdbcBenchmarkState state, TranslatorArm arm) {
+    var i = state.nextIndex();
+    return state.traversal.computeInTx(t -> PartialTraversalShapes
+        .knownEndVertex(t, state.ic13Person1Id(i), state.ic13Person2Id(i)).toList());
+  }
+
+  /** Friend posts' forums, distinct, then an optional moderator. */
+  @Benchmark
+  public List<?> gremlin_partial_distinctForumsWithModerator(
+      LdbcBenchmarkState state, TranslatorArm arm) {
+    var i = state.nextIndex();
+    return state.traversal.computeInTx(t -> PartialTraversalShapes
+        .distinctForumsWithModerator(t, state.ic5PersonId(i)).toList());
+  }
+
 }
