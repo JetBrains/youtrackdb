@@ -1623,7 +1623,9 @@ public class GremlinPlanCacheTest extends GraphBaseTest {
         awaitLatch(writerDone);
       }
       return invocation.callRealMethod();
-    }).when(cache).getTranslationInternal(org.mockito.ArgumentMatchers.any(),
+      // apply() looks up through getTranslationEntry. getTranslationInternal calls that
+      // method, so a spy on the wrapper never sees the reader.
+    }).when(cache).getTranslationEntry(org.mockito.ArgumentMatchers.any(),
         org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(CacheScope.class));
     // Ordinary predicates pass QuerySafetyAdmission; values stay out of the structural key.
     var reader = graph.traversal().V().has("age", 30).has("age", 30).asAdmin();

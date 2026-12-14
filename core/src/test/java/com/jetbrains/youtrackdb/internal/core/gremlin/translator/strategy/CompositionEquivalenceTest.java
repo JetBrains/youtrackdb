@@ -20,6 +20,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.TextP;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.HasStep;
 import org.apache.tinkerpop.gremlin.structure.Column;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
@@ -45,8 +46,9 @@ import org.junit.Test;
  *   <li><b>Order then hop then slice</b> — {@code order().by(...).out(...).limit(n)} translates via
  *       ordered-expand list-shaping (VertexStep neighbour order + positional cut). Terminal
  *       {@code order().by(...).limit(n)} translates on the statement-{@code LIMIT} path.
- *   <li><b>Pre-aggregate cardinality</b> — {@code limit}/{@code skip}/{@code dedup} then
- *       {@code count}/{@code sum}/… declines.
+ *   <li><b>Pre-aggregate cardinality</b> — {@code limit}/{@code skip} then {@code count}/{@code
+ *       sum}/… declines. {@code dedup().count()} keeps dedup in a MATCH prefix and {@code count()}
+ *       native.
  *   <li><b>{@code bothE(L).has(...).otherV()}</b> — declines (self-loop RID rewrite is wrong); directed
  *       {@code outE.has.inV} / {@code inE.has.outV} translate. Edge {@code as(k)} + {@code select(k)}
  *       or bare multi-label {@code select(e, v)} emit an {@code Edge} for the edge alias
@@ -608,13 +610,16 @@ public class CompositionEquivalenceTest extends GraphBaseTest {
         () -> graph.traversal().V().out("created").limit(2).count());
   }
 
-  /** Dedup then count declines. */
+  /**
+   * Full translation declines {@code dedup().count()}. Partial keeps the hop and dedup in
+   * MATCH and leaves {@code count()} native, so the count still matches the native pipeline.
+   */
   @Test
   public void dedup_then_count_declines() {
     ModernGraphFixture.seed(graph, session);
     assertEquivalent(
         "g.V().out(created).dedup().count()",
-        Recognition.DECLINED,
+        Recognition.RECOGNIZED,
         () -> graph.traversal().V().out("created").dedup().count());
   }
 
@@ -1094,15 +1099,22 @@ public class CompositionEquivalenceTest extends GraphBaseTest {
 
   /**
    * After a hop the boundary is still generic {@code V}, so schema-unknown singleton {@code eq}
-   * declines (native Compare does not unbox; a schemaless list cell could still match). Both arms
-   * stay on native and agree on empty.
+   * must not enter MATCH (native Compare does not unbox; a schemaless list cell could still
+   * match). Partial may translate the hop. The {@code has} stays a native step, and both arms
+   * agree on empty.
    */
   @Test
   public void has_eqSingletonCollection_afterHop_declinesToNativeEmpty() {
     ModernGraphFixture.seed(graph, session);
+    var on = graph.traversal().V().out("knows").has("name", P.eq(List.of("josh"))).asAdmin();
+    support.withTranslator(true, () -> {
+      on.applyStrategies();
+      assertThat(on.getSteps()).as("singleton eq after a hop stays a native has")
+          .anyMatch(HasStep.class::isInstance);
+    });
     assertEquivalent(
         "g.V().out(knows).has(name,eq([josh]))",
-        Recognition.DECLINED,
+        Recognition.RECOGNIZED,
         Cardinality.MAY_BE_EMPTY,
         () -> graph.traversal().V().out("knows").has("name", P.eq(List.of("josh"))));
   }
@@ -1123,8 +1135,9 @@ public class CompositionEquivalenceTest extends GraphBaseTest {
   }
 
   /**
-   * Schemaless list cell after a hop: native {@code eq([x])} matches the list; translator must
-   * decline (not emit always-false) so ON matches native.
+   * Schemaless list cell after a hop: native {@code eq([x])} matches the list. The predicate must
+   * stay native, not become always-false inside MATCH. Partial may translate the hop; the
+   * {@code has} result still has to equal the native rows.
    */
   @Test
   public void has_eqSingletonCollection_afterHop_schemalessList_matchesNative() {
@@ -1136,11 +1149,11 @@ public class CompositionEquivalenceTest extends GraphBaseTest {
     graph.tx().commit();
     assertEquivalent(
         "out(knows).has(tags, eq([x])) schemaless list",
-        Recognition.DECLINED,
+        Recognition.RECOGNIZED,
         () -> graph.traversal().V().out("knows").has("tags", P.eq(List.of("x"))));
     assertEquivalent(
         "out(knows).has(tags, neq([x])) schemaless list",
-        Recognition.DECLINED,
+        Recognition.RECOGNIZED,
         () -> graph.traversal().V().out("knows").has("tags", P.neq(List.of("x"))));
   }
 

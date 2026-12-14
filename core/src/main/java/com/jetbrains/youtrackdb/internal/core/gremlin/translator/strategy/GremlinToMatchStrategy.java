@@ -576,9 +576,12 @@ public final class GremlinToMatchStrategy
       return null;
     }
     // Normalize a timeout flip only after settings validation, so a refused call never
-    // invalidates. When this call's own flip is the only bump since the capture, re-capture
+    // invalidates. A children-exclusion candidate waits until recognition succeeds:
+    // preparing here would bump the generation for a motif that then declines.
+    // When this call's own flip is the only bump since the capture, re-capture
     // both so it can still publish; any other invalidation keeps the capture stale.
-    if (cache.prepare(session) && cache.getGeneration() == generation + 1) {
+    if (!ChildrenExclusion.couldMatch(traversal)
+        && cache.prepare(session) && cache.getGeneration() == generation + 1) {
       generation = cache.getGeneration();
       commandTimeout =
           session.getConfiguration().getValueAsLong(GlobalConfiguration.COMMAND_TIMEOUT);
@@ -617,6 +620,11 @@ public final class GremlinToMatchStrategy
         if (exclusion == null) {
           GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
           return null;
+        }
+        if (cache.prepare(session) && cache.getGeneration() == generation + 1) {
+          generation = cache.getGeneration();
+          commandTimeout =
+              session.getConfiguration().getValueAsLong(GlobalConfiguration.COMMAND_TIMEOUT);
         }
       } else if (!orderedRoute) {
         return null;
@@ -852,7 +860,11 @@ public final class GremlinToMatchStrategy
     for (Step<?, ?> step : traversal.getSteps()) {
       if (!RootStepAdmission.admits(step)) {
         GremlinStepWalker.rejectReservedPrefixLabels(traversal.getSteps());
-        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+        // Recognition still accepts this motif. A decline here would count a plan
+        // that becomes a fixed-end match, and a second decline when recognition fails.
+        if (!ChildrenExclusion.couldMatch(traversal)) {
+          GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+        }
         return EarlyGate.UNSUPPORTED;
       }
     }

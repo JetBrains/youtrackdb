@@ -443,9 +443,15 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
                 .as("traversal not closed before the view change").isFalse();
             assertThat(query.getParent()).as("parent before the view change")
                 .isSameAs(originalParent);
-            assertThat(query.getStrategies()).as("strategies before the view change")
+            // Admission wraps the strategy list so the safety result stays on this
+            // traversal. The wrap is not a new strategy set: the delegate and every
+            // instance must still be the ones captured before apply.
+            var strategiesNow = query.getStrategies();
+            var admitted = strategiesNow instanceof QuerySafetyAdmission.Evidence evidence
+                ? evidence.delegate : strategiesNow;
+            assertThat(admitted).as("strategies before the view change")
                 .isSameAs(originalStrategies);
-            var strategiesBeforeRefresh = query.getStrategies().toList();
+            var strategiesBeforeRefresh = strategiesNow.toList();
             assertThat(strategiesBeforeRefresh).as("strategy count before the view change")
                 .hasSize(originalStrategyOrder.size());
             for (int i = 0; i < originalStrategyOrder.size(); i++) {
@@ -3373,10 +3379,12 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     assertThat(invalid.getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
     assertThat(cache.getTranslationHits()).isEqualTo(hits);
     assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
-    // Draining applies provider strategies again and may hit the new cached decline, not the
-    // warmed Employee translation. The native exception must still reach the caller.
+    // A non-scalar label is not a retained translation. The drain looks the shape up again,
+    // misses, and still must not use the warmed Employee entry. The native exception reaches
+    // the caller.
     assertThatThrownBy(invalid::toList).isInstanceOf(ClassCastException.class);
-    assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+    assertThat(cache.getTranslationHits()).isEqualTo(hits);
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses + 2);
     assertThat(shapeKey(() -> graph.traversal().V().hasLabel("Employee")))
         .isNotEqualTo(shapeKey(() -> graph.traversal().V().has(T.label, P.eq(fakeLabel))));
   }

@@ -407,14 +407,15 @@ public final class GremlinPlanCache
   }
 
   /**
-   * Production shapes, private candidates, root-union keys and test strings may be retained.
-   * A leased buffer is lookup-only and must never become a retained key.
+   * Production shapes, private candidates, root-union keys, test strings and probe keys may be
+   * retained. A leased buffer is lookup-only and must never become a retained key.
    */
   private static boolean retainableKey(Object shapeKey) {
     return shapeKey instanceof GremlinShapeKey
         || shapeKey instanceof PrivateCandidatePreparation.CandidateKey
         || shapeKey instanceof RootRidUnionRecogniser.Key
-        || shapeKey instanceof String;
+        || shapeKey instanceof String
+        || shapeKey instanceof RetainedProbeKey;
   }
 
   /** Discard only the stale pair that this run observed, not a concurrent replacement. */

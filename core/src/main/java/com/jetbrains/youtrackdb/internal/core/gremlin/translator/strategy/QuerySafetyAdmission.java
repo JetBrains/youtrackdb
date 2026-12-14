@@ -138,7 +138,15 @@ final class QuerySafetyAdmission {
     try {
       var scan = new Scan(traversal.getSideEffects().keys());
       scan.visit(traversal);
-      result = new Result(scan.reason, scan.oneBulk, scan.visited);
+      var reason = scan.reason;
+      // The motif's aggregate is a side effect its own recogniser proves. Leaving
+      // SIDE_EFFECT on the root also refuses the candidate arm, which is an ordinary
+      // shape with its own cache lookup. Nested steps still see this root as safe and
+      // take the normal gate, so an unadmitted write stays native.
+      if (reason == Reason.SIDE_EFFECT && ChildrenExclusion.couldMatch(traversal)) {
+        reason = Reason.SAFE;
+      }
+      result = new Result(reason, scan.oneBulk, scan.visited);
       return result;
     } finally {
       traversal.setStrategies(new Evidence(traversal.getStrategies(), result));
