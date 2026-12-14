@@ -76,6 +76,28 @@ public class CacheLocalTaskWrappersTest {
     }
   }
 
+  /** Verifies {@link EnsurePageIsValidInFileTask#run()} forwards the captured (internalFileId,
+   * pageIndex, lifetime token) tuple to {@code writeValidPageInFile} exactly once. */
+  @Test
+  public void testEnsurePageIsValidInFileTaskDelegatesToWriteValidPageInFileLayout31()
+      throws Exception {
+    var cache = mock(WOWCache.class);
+    when(cache.usesLogicalPageFiles()).thenReturn(true);
+    var token = new LogicalPageFileTable.Extents(0, 0);
+    when(cache.lifetimeToken(7)).thenReturn(token);
+    var task = new EnsurePageIsValidInFileTask(7, 42, cache);
+    when(cache.lifetimeToken(7)).thenReturn(null);
+
+    task.run();
+
+    verify(cache, times(1)).lifetimeToken(7);
+    verify(cache, times(1)).writeValidPageInFile(7, 42, token);
+    // The wrapper must not delete a file. executeDeleteFile is
+    // declared with checked exceptions; verify(...) on it requires a throws Exception in the
+    // test signature even though Mockito's verify never actually invokes the real method.
+    verify(cache, never()).executeDeleteFile(any(Long.class));
+  }
+
   /** The task forwards the captured internal file ID and page index exactly once. */
   @Test
   public void testEnsurePageIsValidInFileTaskDelegatesToWriteValidPageInFile() throws Exception {

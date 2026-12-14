@@ -16,6 +16,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.CompletionHandler;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -26,6 +27,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -48,6 +50,7 @@ public final class AsyncFile implements File {
   private final String dbName;
   private final boolean callFsync;
   private final Runnable creationNotification;
+  private final boolean drainInterruptedReads;
 
   private final Counter dataFileFsyncCount;
   private final TimeRate diskReadMeter;
@@ -79,6 +82,15 @@ public final class AsyncFile implements File {
   public AsyncFile(
       Path osFile, int pageSize, boolean logFileDeletion, ExecutorService executor,
       String dbName, boolean callFsync, Runnable creationNotification) {
+    this(osFile, pageSize, logFileDeletion, executor, dbName, callFsync, creationNotification,
+        false);
+  }
+
+  public AsyncFile(
+      Path osFile, int pageSize, boolean logFileDeletion, ExecutorService executor,
+      String dbName, boolean callFsync, Runnable creationNotification,
+      boolean drainInterruptedReads) {
+    this.drainInterruptedReads = drainInterruptedReads;
     this.creationNotification = creationNotification;
     this.osFile = osFile;
     this.pageSize = pageSize;
@@ -294,22 +306,16 @@ public final class AsyncFile implements File {
         buffer.position(read);
         final var readFuture = fileChannel.read(buffer, offset + read);
         final int bytesRead;
-        try {
-          bytesRead = readFuture.get();
-        } catch (java.lang.InterruptedException e) {
-          throw BaseException.wrapException(
-              new ThreadInterruptedException("File write was interrupted"), e, dbName);
-        } catch (ExecutionException e) {
-          throw BaseException.wrapException(
-              new StorageException(dbName, "Error during read operation from the file " + osFile),
-              e, dbName);
+        if (drainInterruptedReads) {
+          bytesRead = awaitRead(readFuture, throwOnEof);
+        } else {
+          bytesRead = awaitOrdinaryRead(readFuture);
         }
 
         if (bytesRead == -1) {
           if (throwOnEof) {
             throw new EOFException("End of file " + osFile + " is reached.");
           }
-
           break;
         }
 
@@ -319,6 +325,72 @@ public final class AsyncFile implements File {
       lock.sharedUnlock();
       diskReadMeter.record(read);
     }
+  }
+
+  private int awaitOrdinaryRead(Future<Integer> readFuture) {
+    try {
+      return readFuture.get();
+    } catch (InterruptedException e) {
+      throw BaseException.wrapException(
+          new ThreadInterruptedException("File write was interrupted"), e, dbName);
+    } catch (ExecutionException e) {
+      throw BaseException.wrapException(
+          new StorageException(dbName, "Error during read operation from the file " + osFile),
+          e, dbName);
+    }
+  }
+
+  private int awaitRead(Future<Integer> readFuture, boolean throwOnEof) throws EOFException {
+    InterruptedException interrupted = null;
+    ExecutionException readFailure = null;
+    int bytesRead = 0;
+    try {
+      while (true) {
+        try {
+          bytesRead = readFuture.get();
+          break;
+        } catch (InterruptedException e) {
+          // The caller can release the buffer when we return. Keep waiting for this read.
+          if (interrupted == null) {
+            interrupted = e;
+          }
+        }
+      }
+    } catch (ExecutionException e) {
+      readFailure = e;
+    }
+
+    // A future that completes as the interrupt arrives can return without clearing the flag.
+    if (interrupted == null && Thread.currentThread().isInterrupted()) {
+      interrupted = new InterruptedException();
+    }
+    final var eof = bytesRead == -1 && throwOnEof
+        ? new EOFException("End of file " + osFile + " is reached.") : null;
+    if (interrupted != null) {
+      Thread.currentThread().interrupt();
+      final var failure = BaseException.wrapException(
+          new ThreadInterruptedException("File read was interrupted"), interrupted, dbName);
+      if (readFailure != null) {
+        failure.addSuppressed(readFailure.getCause());
+      } else if (eof != null) {
+        failure.addSuppressed(eof);
+      }
+      throw failure;
+    }
+    if (readFailure != null) {
+      throw BaseException.wrapException(
+          new StorageException(dbName, "Error during read operation from the file " + osFile),
+          readFailure, dbName);
+    }
+    if (eof != null) {
+      throw eof;
+    }
+    return bytesRead;
+  }
+
+  @Override
+  public void reserveSpaceThrough(long size) {
+    this.size.accumulateAndGet(size, Math::max);
   }
 
   @Override
@@ -503,15 +575,43 @@ public final class AsyncFile implements File {
   public void delete() throws IOException {
     lock.exclusiveLock();
     try {
-      doClose();
-
-      if (logFileDeletion) {
-        LogManager.instance().info(this, "File " + osFile + " has been deleted.");
-      }
-      Files.delete(osFile);
+      closeForDeletion();
+      unlink();
     } finally {
       lock.exclusiveUnlock();
     }
+  }
+
+  /**
+   * Returns null if unlink succeeds or reports a missing path. Returns the exception for any
+   * other unlink refusal. Close failures and errors propagate.
+   */
+  public Exception deleteForReplay() throws IOException {
+    lock.exclusiveLock();
+    try {
+      closeForDeletion();
+      try {
+        unlink();
+      } catch (NoSuchFileException missing) {
+        return null;
+      } catch (Exception refusal) {
+        return refusal;
+      }
+      return null;
+    } finally {
+      lock.exclusiveUnlock();
+    }
+  }
+
+  private void closeForDeletion() throws IOException {
+    doClose();
+    if (logFileDeletion) {
+      LogManager.instance().info(this, "File " + osFile + " has been deleted.");
+    }
+  }
+
+  protected void unlink() throws IOException {
+    Files.delete(osFile);
   }
 
   @Override

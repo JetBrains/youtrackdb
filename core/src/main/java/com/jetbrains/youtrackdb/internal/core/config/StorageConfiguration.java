@@ -14,7 +14,18 @@ public interface StorageConfiguration {
   String DEFAULT_DATE_FORMAT = "yyyy-MM-dd";
   String DEFAULT_DATETIME_FORMAT = "yyyy-MM-dd HH:mm:ss";
   // Layouts 29, 30 and 31 use the three-level free-space map.
-  // Layouts 30 and 31 are test-only. In this version, layout 31 behaves like layout 30.
+  // By default, this build creates layout 29. It opens layouts 29, 30 and 31.
+  // Layouts 30 and 31 are for tests only.
+  // This build accepts backups of layouts 29, 30 and 31.
+  // A restore creates a database with the layout of the backup.
+  // A name-id map file is a list of file names with their numeric identifiers.
+  // Unlike layout 30, a database with layout 31 keeps no name-id map file.
+  // A page file holds pages for a collection, an index, or the database configuration.
+  // When layout 31 creates an empty collection or index, it waits until the first write to create
+  // each page file.
+  // A full restore starts each page file at zero length.
+  // An incremental restore reuses a file if it exists.
+  // If the file does not exist, the restore creates it, even if the entry has no pages.
   // Older layouts require export and import. Admission never converts an image.
   int CURRENT_VERSION = 29;
   int CURRENT_BINARY_FORMAT_VERSION = 14;

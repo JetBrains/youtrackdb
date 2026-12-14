@@ -43,6 +43,7 @@ import com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock;
 import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
+import com.jetbrains.youtrackdb.internal.core.config.StoragePaginatedCollectionConfiguration;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.engine.Engine;
@@ -50,6 +51,8 @@ import com.jetbrains.youtrackdb.internal.core.exception.WriteCacheException;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker.CheckpointResult;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
@@ -57,11 +60,13 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTra
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.StartupPerformanceFixture;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.TrackerPerformanceProbe;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
+import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileKind;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
@@ -238,6 +243,187 @@ public class DiskStorageChangedPageCheckpointTest {
   @Test
   public void cleanOpenLoadsTrustedHistoryAndFinishesBeforeMigration() throws Exception {
     assertTrustedReopen(false);
+  }
+
+  @Test
+  public void logicalStartupNamesRequireCanonicalPhysicalPathsBeforeAdmission() throws Exception {
+    var ownerType = Class.forName(DiskStorage.class.getName() + "$StartupOwner");
+    var constructor = ownerType.getDeclaredConstructor();
+    constructor.setAccessible(true);
+    var owner = constructor.newInstance();
+    var cache = mock(WOWCache.class);
+    when(cache.usesLogicalPageFiles()).thenReturn(true);
+    var cacheField = ownerType.getDeclaredField("cache");
+    cacheField.setAccessible(true);
+    cacheField.set(owner, cache);
+    var ownerField = DiskStorage.class.getDeclaredField("startupOwner");
+    ownerField.setAccessible(true);
+    ownerField.set(storage, owner);
+    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 8765);
+    var path = sideFile.resolveSibling(PageFileNames.layout28DiskName(identity));
+    var checked = new AtomicInteger();
+    try (var ignored = mockStatic(ChangedPageTrackerStartup.class, call -> {
+      if (!call.getMethod().getName().equals("verify")) {
+        return call.callRealMethod();
+      }
+      ChangedPageTrackerStartup.FileIds fileIds = call.getArgument(3);
+      assertEquals(PageFileNames.layout28(identity), fileIds.currentName(identity.internalId()));
+      assertNull(fileIds.currentName(0));
+      Files.delete(path);
+      assertNull(fileIds.currentName(identity.internalId()));
+      checked.incrementAndGet();
+      return null;
+    })) {
+      Files.createFile(path);
+      storage.verifyStartupHistory();
+      assertEquals(1, checked.get());
+      verify(cache, never()).fileNameById(anyLong());
+    } finally {
+      ownerField.set(storage, null);
+      Files.deleteIfExists(path);
+    }
+  }
+
+  @Test
+  public void logicalOpenAdmitsConfiguredRolesInLoadOrderWithoutCreatingAbsentFiles()
+      throws Exception {
+    assertConfiguredEmptyOpen(StorageFormat.LAYOUT_30, true, null);
+  }
+
+  @Test
+  public void logicalOpenPropagatesConfiguredEmptyProbeFailure() throws Exception {
+    assertConfiguredEmptyOpen(StorageFormat.LAYOUT_30, true,
+        new IOException("cannot inspect configured file"));
+  }
+
+  @Test
+  public void ordinaryOpenDoesNotInvokeConfiguredEmptyAdmission() throws Exception {
+    assertConfiguredEmptyOpen(StorageFormat.LAYOUT_29, false, null);
+    assertConfiguredEmptyOpen(StorageFormat.LAYOUT_30, false, null);
+  }
+
+  private void assertConfiguredEmptyOpen(StorageFormat format, boolean logical,
+      IOException failure) throws Exception {
+    var created = createSelectedStorage("hydration-order-" + format.layoutVersion(), format);
+    try (var opened = manager.open(created.getName(), "admin", "admin")) {
+      var schema = opened.getMetadata().getSchema().createClass("Hydrated");
+      schema.createProperty("single", PropertyType.STRING);
+      schema.createProperty("multi", PropertyType.STRING);
+      schema.createIndex("Hydrated.single", SchemaClass.INDEX_TYPE.UNIQUE, "single");
+      schema.createIndex("Hydrated.multi", SchemaClass.INDEX_TYPE.NOTUNIQUE, "multi");
+    }
+    created.close(null, true);
+    var admissions = new ArrayList<PageFileIdentity>();
+    var empty = new ArrayList<PageFileIdentity>();
+    var loadedAt = new AtomicInteger(-1);
+    var checkedShutdown = new AtomicInteger();
+    var actual = new WriteCache[1];
+    doAnswer(call -> {
+      var dirty = call.callRealMethod();
+      checkedShutdown.incrementAndGet();
+      return dirty;
+    }).when(created).isDirty();
+    doAnswer(call -> {
+      call.callRealMethod();
+      actual[0] = created.getWriteCache();
+      var cache = mock(WriteCache.class, delegatesTo(actual[0]));
+      doReturn(logical).when(cache).usesLogicalPageFiles();
+      doAnswer(admission -> {
+        assertTrue("Recovery decision must precede admission", checkedShutdown.get() > 0);
+        admissions.add(admission.getArgument(0));
+        return false;
+      }).when(cache).admitExpectedFile(any());
+      doAnswer(admission -> {
+        assertTrue("Configuration must load before empty admission", loadedAt.get() > 0);
+        PageFileIdentity identity = admission.getArgument(0);
+        admissions.add(identity);
+        empty.add(identity);
+        if (failure != null) {
+          throw failure;
+        }
+        return true;
+      }).when(cache).admitExpectedFileOrRegisterEmpty(any());
+      setField(created, "writeCache", cache);
+      return null;
+    }).when(created).verifyStartupHistory();
+    doAnswer(call -> {
+      call.callRealMethod();
+      loadedAt.set(admissions.size());
+      return null;
+    }).when(created).initConfiguration(any(), any());
+
+    try {
+      if (failure != null) {
+        var thrown = assertThrows(
+            com.jetbrains.youtrackdb.internal.core.exception.StorageException.class,
+            () -> created.open(new ContextConfiguration()));
+        assertSame(failure, thrown.getCause());
+        return;
+      }
+      created.open(new ContextConfiguration());
+      if (!logical) {
+        assertTrue(admissions.isEmpty());
+        return;
+      }
+      var admittedConfig = Arrays.stream(PageFileRole.values())
+          .filter(role -> role.kind() == PageFileKind.CONFIGURATION)
+          .map(role -> new PageFileIdentity(role, PageFileIdentity.CONFIGURATION_COMPONENT_ID))
+          .toList();
+      assertEquals(admittedConfig.size(), loadedAt.get());
+      assertEquals(admittedConfig, admissions.subList(0, loadedAt.get()));
+      var config = (CollectionBasedStorageConfiguration) field(AbstractStorage.class, created,
+          "configuration");
+      var expectedEmpty = new ArrayList<PageFileIdentity>();
+      for (var entry : config.getCollections()) {
+        if (entry instanceof StoragePaginatedCollectionConfiguration collection) {
+          assertTrue(admissions.contains(new PageFileIdentity(
+              PageFileRole.RECORD_DATA, collection.getComponentId())));
+          for (var role : List.of(PageFileRole.RECORD_DATA, PageFileRole.POSITION_MAP,
+              PageFileRole.LINK_BAG_TREE)) {
+            expectedEmpty.add(new PageFileIdentity(role, collection.getComponentId()));
+          }
+        }
+      }
+      created.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
+        var single = config.getIndexEngine("Hydrated.single", -1, op).getFileBaseId();
+        var multi = config.getIndexEngine("Hydrated.multi", -1, op).getFileBaseId();
+        assertTrue(admissions.contains(new PageFileIdentity(PageFileRole.INDEX_DATA, single)));
+        assertTrue(admissions.contains(new PageFileIdentity(PageFileRole.INDEX_DATA, multi)));
+        for (var name : config.indexEngines(op)) {
+          var engine = config.getIndexEngine(name, -1, op);
+          assertEquals(5, engine.getVersion());
+          for (var role : List.of(PageFileRole.INDEX_DATA, PageFileRole.INDEX_NULL_BUCKET)) {
+            expectedEmpty.add(new PageFileIdentity(role, engine.getFileBaseId()));
+          }
+          if (engine.isMultivalue()) {
+            for (var role : List.of(PageFileRole.NULL_KEY_DATA,
+                PageFileRole.NULL_KEY_NULL_BUCKET)) {
+              expectedEmpty.add(new PageFileIdentity(role, engine.getFileBaseId()));
+            }
+          }
+        }
+        for (var role : List.of(PageFileRole.NULL_KEY_DATA, PageFileRole.NULL_KEY_NULL_BUCKET)) {
+          assertFalse(admissions.contains(new PageFileIdentity(role, single)));
+          assertTrue(admissions.contains(new PageFileIdentity(role, multi)));
+        }
+      });
+      assertEquals(expectedEmpty, empty);
+    } finally {
+      if (actual[0] != null && created.getWriteCache() != null) {
+        setField(created, "writeCache", actual[0]);
+      }
+    }
+  }
+
+  @Test
+  public void logicalRestoreConfigurationProbeUsesTheFixedDataName() {
+    var cache = mock(WriteCache.class);
+    when(cache.usesLogicalPageFiles()).thenReturn(true);
+    var fixedName = PageFileNames.layout28(new PageFileIdentity(PageFileRole.CONFIG_DATA,
+        PageFileIdentity.CONFIGURATION_COMPONENT_ID));
+    assertFalse(CollectionBasedStorageConfiguration.exists(cache));
+    when(cache.exists(fixedName)).thenReturn(true);
+    assertTrue(CollectionBasedStorageConfiguration.exists(cache));
   }
 
   /** Dirty reopen uses the pre-recovery shutdown snapshot and ends preservation before components. */
@@ -2411,7 +2597,7 @@ public class DiskStorageChangedPageCheckpointTest {
   /** A registry-load failure must close the constructed cache before releasing metadata. */
   @Test
   public void registryLoadFailureClosesUnpublishedCacheBeforeMetadata() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30}) {
       assertRegistryLoadFailure(format, false);
     }
   }
@@ -2419,89 +2605,180 @@ public class DiskStorageChangedPageCheckpointTest {
   /** Failed partial-cache close must retain metadata while the WAL still closes. */
   @Test
   public void registryLoadFailureRetainsMetadataWhenPartialCacheCloseFails() throws Exception {
-    for (var format : StorageFormat.values()) {
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30}) {
       assertRegistryLoadFailure(format, true);
     }
+  }
+
+  @Test
+  public void layout31RegistryLoadFailureClosesUnpublishedCacheBeforeMetadata() throws Exception {
+    assertRegistryLoadFailure(StorageFormat.LAYOUT_31, false);
+  }
+
+  @Test
+  public void layout31RegistryLoadFailureRetainsMetadataWhenPartialCacheCloseFails()
+      throws Exception {
+    assertRegistryLoadFailure(StorageFormat.LAYOUT_31, true);
   }
 
   /** Immediate drop removes the physical file without closing another storage's handle. */
   @Test
   public void ordinaryDropUnlinksFileAndKeepsOtherStorageHandle() throws Exception {
-    for (var format : StorageFormat.values()) {
-      var target = createSelectedStorage("drop-target-" + format.layoutVersion(), format);
-      var other = createSelectedStorage("drop-control-" + format.layoutVersion(), format);
-      var targetCache = (WOWCache) target.getWriteCache();
-      var otherCache = (WOWCache) other.getWriteCache();
-      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 10_000);
-      String name = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(identity)
-          : "drop.bin";
-      long targetId = targetCache.addFile(name, targetCache.externalFileId(identity.internalId()));
-      long otherId = otherCache.addFile(name, otherCache.externalFileId(identity.internalId()));
-      var targetPath =
-          targetCache.getRootDirectory().resolve(targetCache.nativeFileNameById(targetId));
-      var otherPath = otherCache.getRootDirectory().resolve(otherCache.nativeFileNameById(otherId));
-      @SuppressWarnings("unchecked")
-      var handles = (ClosableLinkedContainer<Long, File>) field(DiskStorage.class, target, "files");
-      var otherHandle = handles.get(otherId);
-      assertNotNull(otherHandle);
-      assertTrue(Files.exists(targetPath));
-
-      target.getReadCache().deleteFile(targetId, targetCache);
-
-      assertFalse(Files.exists(targetPath));
-      assertFalse(targetCache.exists(targetId));
-      assertNull(handles.get(targetId));
-      manager.drop(target.getName());
-      assertTrue(Files.exists(otherPath));
-      assertSame(otherHandle, handles.get(otherId));
-      assertTrue(otherHandle.isOpen());
-      otherHandle.getFileSize();
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30}) {
+      assertDirectDrop(format);
     }
+  }
+
+  @Test
+  public void layout31DirectDropUnlinksFileAndKeepsOtherStorageHandle() throws Exception {
+    assertDirectDrop(StorageFormat.LAYOUT_31);
+  }
+
+  private void assertDirectDrop(StorageFormat format) throws Exception {
+    var target = createSelectedStorage("drop-target-" + format.layoutVersion(), format);
+    var other = createSelectedStorage("drop-control-" + format.layoutVersion(), format);
+    var targetCache = (WOWCache) target.getWriteCache();
+    var otherCache = (WOWCache) other.getWriteCache();
+    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 10_000);
+    String name = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(identity)
+        : "drop.bin";
+    long targetId = targetCache.addFile(name, targetCache.externalFileId(identity.internalId()));
+    long otherId = otherCache.addFile(name, otherCache.externalFileId(identity.internalId()));
+    if (format.usesLogicalPageFiles()) {
+      assertTrue(targetCache.usesLogicalPageFiles());
+      assertTrue(otherCache.usesLogicalPageFiles());
+      assertTrue(targetCache.resolveRecoveryFile(name, targetId, RecoveryFilePermission.RESTORE));
+      assertTrue(otherCache.resolveRecoveryFile(name, otherId, RecoveryFilePermission.RESTORE));
+    }
+    var targetPath =
+        targetCache.getRootDirectory().resolve(targetCache.nativeFileNameById(targetId));
+    var otherPath = otherCache.getRootDirectory().resolve(otherCache.nativeFileNameById(otherId));
+    @SuppressWarnings("unchecked")
+    var handles = (ClosableLinkedContainer<Long, File>) field(DiskStorage.class, target, "files");
+    var otherHandle = handles.get(otherId);
+    assertNotNull(otherHandle);
+    assertTrue(Files.exists(targetPath));
+
+    target.getReadCache().deleteFile(targetId, targetCache);
+
+    assertFalse(Files.exists(targetPath));
+    assertFalse(targetCache.exists(targetId));
+    assertNull(handles.get(targetId));
+    manager.drop(target.getName());
+    assertTrue(Files.exists(otherPath));
+    assertSame(otherHandle, handles.get(otherId));
+    assertTrue(otherHandle.isOpen());
+    otherHandle.getFileSize();
   }
 
   /** A refused direct drop detaches the closed handle but publishes no deletion. */
   @Test(timeout = 60_000)
   public void ordinaryDirectDropRefusalLeavesFileAndLiveRegistration() throws Exception {
-    for (var format : StorageFormat.values()) {
-      var storage = createSelectedStorage("refused-drop-" + format.layoutVersion(), format);
-      var cache = (WOWCache) storage.getWriteCache();
-      var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 10_000);
-      var name = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(identity)
-          : "drop.bin";
-      long id = cache.addFile(name, cache.externalFileId(identity.internalId()), true);
-      var path = cache.getRootDirectory().resolve(cache.nativeFileNameById(id));
-      @SuppressWarnings("unchecked")
-      var handles = (ClosableLinkedContainer<Long, File>) field(DiskStorage.class, storage,
-          "files");
-      var handle = spy((AsyncFile) handles.remove(id));
-      var refusal = new AccessDeniedException(path.toString());
-      doAnswer(call -> {
-        handle.close();
-        throw refusal;
-      }).doCallRealMethod().when(handle).delete();
-      handles.add(id, handle);
-      try {
-        var failure = assertThrows(WriteCacheException.class,
-            () -> storage.getReadCache().deleteFile(id, cache));
-        verify(handle).delete();
-        assertTrue(failure.getCause() instanceof ExecutionException);
-        assertSame(refusal, failure.getCause().getCause());
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30}) {
+      assertDirectDropRefusal(format);
+    }
+  }
+
+  @Test(timeout = 60_000)
+  public void layout31DirectDropRefusalRepairsHandleAndKeepsRegistration() throws Exception {
+    assertDirectDropRefusal(StorageFormat.LAYOUT_31);
+  }
+
+  private void assertDirectDropRefusal(StorageFormat format) throws Exception {
+    var storage = createSelectedStorage("refused-drop-" + format.layoutVersion(), format);
+    var cache = (WOWCache) storage.getWriteCache();
+    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 10_000);
+    var name = format != StorageFormat.LAYOUT_29 ? PageFileNames.layout28(identity)
+        : "drop.bin";
+    long id = cache.addFile(name, cache.externalFileId(identity.internalId()), true);
+    if (format.usesLogicalPageFiles()) {
+      assertTrue(cache.usesLogicalPageFiles());
+      assertTrue(cache.resolveRecoveryFile(name, id, RecoveryFilePermission.RESTORE));
+    }
+    var path = cache.getRootDirectory().resolve(cache.nativeFileNameById(id));
+    @SuppressWarnings("unchecked")
+    var handles = (ClosableLinkedContainer<Long, File>) field(DiskStorage.class, storage,
+        "files");
+    var handle = spy((AsyncFile) handles.remove(id));
+    var refusal = new AccessDeniedException(path.toString());
+    doAnswer(call -> {
+      handle.close();
+      throw refusal;
+    }).doCallRealMethod().when(handle).delete();
+    handles.add(id, handle);
+    try {
+      var failure = assertThrows(WriteCacheException.class,
+          () -> storage.getReadCache().deleteFile(id, cache));
+      verify(handle).delete();
+      assertTrue(failure.getCause() instanceof ExecutionException);
+      assertSame(refusal, failure.getCause().getCause());
+      if (format.usesLogicalPageFiles()) {
+        assertTrue(handle.isOpen());
+        assertSame(handle, handles.get(id));
+        assertTrue(cache.physicalFileExists(id));
+      } else {
         assertFalse(handle.isOpen());
         assertNull(handles.get(id));
-        assertTrue(Files.isRegularFile(path));
-        assertEquals(Integer.valueOf(identity.internalId()), cache.registeredFileId(name));
-        assertTrue(cache.isNonDurable(id));
-      } finally {
-        // Restore the detached handle so the test owns cleanup even if a witness fails.
-        if (handles.get(id) == null && Files.exists(path)) {
-          handle.open();
-          handles.add(id, handle);
+      }
+      assertTrue(Files.isRegularFile(path));
+      assertEquals(Integer.valueOf(identity.internalId()), cache.registeredFileId(name));
+      assertTrue(cache.isNonDurable(id));
+    } finally {
+      // Restore the detached handle so the test owns cleanup even if a witness fails.
+      if (handles.get(id) == null && Files.exists(path)) {
+        handle.open();
+        handles.add(id, handle);
+      }
+    }
+    storage.getReadCache().deleteFile(id, cache);
+    assertFalse(Files.exists(path));
+    assertFalse(cache.exists(id));
+    assertFalse(cache.isNonDurable(id));
+  }
+
+  @Test
+  public void configuredEmptyCollectionSurvivesCheckpointAndCleanReopenThenAcceptsFirstWrite()
+      throws Exception {
+    var root = folder.newFolder().toPath();
+    var name = "configured-empty";
+    var className = "EmptyCollection";
+    var directory = root.resolve(name);
+    try (var tracks = (YouTrackDBImpl) YourTracks.instance(root)) {
+      try (var birth = StorageBirthTestSupport.selectBirthFormat(
+          tracks, name, StorageFormat.LAYOUT_31)) {
+        tracks.create(name, DatabaseType.DISK, "admin", "admin", "admin");
+      }
+      try (var db = (DatabaseSessionEmbedded) tracks.open(name, "admin", "admin")) {
+        var storage = db.getStorage();
+        int collection = db.createClass(className).getCollectionIds()[0];
+        int component = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
+            op -> storage.captureCollectionOwner(collection, op).componentId());
+        storage.synch();
+        assertTrue(storage.getWriteCache().usesLogicalPageFiles());
+        assertTrue(Files.notExists(directory.resolve("name_id_map_v3.cm"),
+            java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        for (var role : List.of(PageFileRole.RECORD_DATA, PageFileRole.POSITION_MAP,
+            PageFileRole.LINK_BAG_TREE)) {
+          var diskName = PageFileNames.layout28DiskName(new PageFileIdentity(role, component));
+          assertTrue(diskName, Files.notExists(directory.resolve(diskName),
+              java.nio.file.LinkOption.NOFOLLOW_LINKS));
         }
       }
-      storage.getReadCache().deleteFile(id, cache);
-      assertFalse(Files.exists(path));
-      assertFalse(cache.exists(id));
-      assertFalse(cache.isNonDurable(id));
+    }
+    try (var tracks = (YouTrackDBImpl) YourTracks.instance(root);
+        var db = (DatabaseSessionEmbedded) tracks.open(name, "admin", "admin")) {
+      assertTrue(db.getStorage().getWriteCache().usesLogicalPageFiles());
+      assertNotNull(db.getMetadata().getSchema().getClass(className));
+      db.executeInTx(tx -> assertEquals(0, db.countClass(className)));
+      db.executeInTx(tx -> tx.newEntity(className).setProperty("value", "first"));
+      db.getStorage().synch();
+    }
+    try (var tracks = (YouTrackDBImpl) YourTracks.instance(root);
+        var db = tracks.open(name, "admin", "admin");
+        var rows = db.query("select value from " + className)) {
+      assertTrue(rows.hasNext());
+      assertEquals("first", rows.next().getProperty("value"));
+      assertFalse(rows.hasNext());
     }
   }
 
@@ -2513,17 +2790,143 @@ public class DiskStorageChangedPageCheckpointTest {
     }
   }
 
+  @Test
+  public void layout31OpenIgnoresBlockedMapPath() throws Exception {
+    assertLayout31BlockedMapOpen(false);
+  }
+
+  @Test
+  public void deletingLayout31StorageSweepsHiddenFileWithoutClosingOtherStorageHandle()
+      throws Exception {
+    final var target = createLayout31Storage("hide-target");
+    final var other = createLayout31Storage("hide-control");
+    final var targetCache = (WOWCache) target.getWriteCache();
+    final var otherCache = (WOWCache) other.getWriteCache();
+    final var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 10_000);
+    final long targetId = materializePageFile(targetCache, identity);
+    final long otherId = materializePageFile(otherCache, identity);
+    final var targetPath = folder.getRoot().toPath().resolve(target.getName())
+        .resolve(PageFileNames.layout28DiskName(identity));
+    final var otherPath = folder.getRoot().toPath().resolve(other.getName())
+        .resolve(PageFileNames.layout28DiskName(identity));
+    @SuppressWarnings("unchecked")
+    final var handles = (ClosableLinkedContainer<Long, File>) field(DiskStorage.class, target,
+        "files");
+    final var otherHandle = handles.get(otherId);
+    assertNotNull(otherHandle);
+    targetCache.deleteFile(targetId, new LogSequenceNumber(9, 10));
+    assertTrue(Files.exists(targetPath));
+    assertNotNull(handles.get(targetId));
+
+    manager.drop(target.getName());
+
+    assertFalse(Files.exists(targetPath));
+    assertNull(handles.get(targetId));
+    assertTrue(Files.exists(otherPath));
+    assertSame(otherHandle, handles.get(otherId));
+    assertTrue(otherHandle.isOpen());
+
+    // The fallback scan does not own canonical files in the parent directory.
+    assertTrue(Files.notExists(targetPath.getParent()));
+    var parentFile = targetPath.getParent().getParent().resolve(targetPath.getFileName());
+    Files.createFile(parentFile);
+    try {
+      DiskStorage.deleteFilesFromDisc(target.getName(), 1, 0, targetPath.getParent().toString());
+      assertTrue(Files.exists(parentFile));
+    } finally {
+      Files.delete(parentFile);
+    }
+  }
+
+  private DiskStorage createLayout31Storage(String name) throws Exception {
+    var storage = createSelectedStorage(name, StorageFormat.LAYOUT_31);
+    assertTrue(storage.getWriteCache().usesLogicalPageFiles());
+    return storage;
+  }
+
+  private static long materializePageFile(WOWCache cache, PageFileIdentity identity)
+      throws IOException {
+    final long id = cache.addFile(PageFileNames.layout28(identity),
+        cache.externalFileId(identity.internalId()));
+    final var page = cache.loadOrAdd(id, 0, false);
+    try {
+      cache.store(id, 0, page);
+    } finally {
+      page.decrementReadersReferrer();
+    }
+    cache.flush(id);
+    return id;
+  }
+
+  /** Ignoring the map does not absorb a required startup failure or skip cache cleanup. */
+  @Test
+  public void layout31OpenReportsRequiredStartupFailureWithBlockedMapPath() throws Exception {
+    assertLayout31BlockedMapOpen(true);
+  }
+
+  private void assertLayout31BlockedMapOpen(boolean failStartup) throws Exception {
+    final String name = "layout31-startup";
+    final var created = createLayout31Storage(name);
+    created.close(null, true);
+    final var directory = (Path) field(DiskStorage.class, created, "storagePath");
+    final var registry = directory.resolve("name_id_map_v3.cm");
+    Files.deleteIfExists(registry);
+    Files.createDirectory(registry);
+    final var marker = registry.resolve("untouched");
+    Files.write(marker, new byte[] {2, 7, 1, 8});
+    final var primary = new Error("required layout 31 startup step failed");
+    if (failStartup) {
+      doThrow(primary).when(created).verifyStartupHistory();
+    }
+    try {
+      if (failStartup) {
+        assertSame(primary, assertThrows(Error.class,
+            () -> created.open(new ContextConfiguration())));
+        assertTrue(created.isClosed(null));
+        assertNull(field(DiskStorage.class, created, "startupOwner"));
+        verify(created).postCloseSteps(eq(false), eq(true), anyLong());
+      } else {
+        created.open(new ContextConfiguration());
+        assertEquals(AbstractStorage.STATUS.OPEN, created.getStatus());
+        assertEquals(StorageFormat.LAYOUT_31, created.getStorageFormat());
+        assertTrue(created.getWriteCache().usesLogicalPageFiles());
+        assertFalse(created.getWriteCache().files().isEmpty());
+        created.close(null, true);
+      }
+      assertTrue(Files.isDirectory(registry));
+      assertArrayEquals(new byte[] {2, 7, 1, 8}, Files.readAllBytes(marker));
+      assertFalse(Files.exists(directory.resolve("name_id_map_v3_t.cm")));
+      assertFalse(Files.exists(directory.resolve("name_id_map_v2_backup.cm")));
+    } finally {
+      created.preCloseSteps();
+      Files.delete(marker);
+      Files.delete(registry);
+    }
+  }
+
   private void assertRegistryLoadFailure(StorageFormat format, boolean failClose) throws Exception {
     var created = createSelectedStorage("blocked-map-" + format.layoutVersion(), format);
     created.close(null, true);
     clearInvocations(created);
     var directory = (Path) field(DiskStorage.class, created, "storagePath");
     var registry = directory.resolve("name_id_map_v3.cm");
-    var savedRegistry = Files.move(registry, directory.resolve("saved-map"));
-    Files.createDirectory(registry);
+    var logical = format.usesLogicalPageFiles();
+    var savedRegistry = directory.resolve("saved-map");
     var marker = registry.resolve("untouched");
     var markerBytes = new byte[] {2, 7, 1, 8};
-    Files.write(marker, markerBytes);
+    var configuration = new ContextConfiguration();
+    var failurePath = registry.toString();
+    if (logical) {
+      assertTrue(Files.notExists(registry));
+      // The logical registry opens the DWL without opening a name-id map.
+      configuration.setValue(GlobalConfiguration.STORAGE_USE_DOUBLE_WRITE_LOG, true);
+      configuration.setValue(ContextConfiguration.DOUBLE_WRITE_LOG_NAME, "missing-parent/probe");
+      failurePath = directory.resolve("missing-parent/probe_0.dwl").toString();
+    } else {
+      Files.move(registry, savedRegistry);
+      Files.createDirectory(registry);
+      Files.write(marker, markerBytes);
+    }
     var steps = new ArrayList<String>();
     var earlierCache = created.getWriteCache();
     var actualReadCache = created.getReadCache();
@@ -2537,6 +2940,7 @@ public class DiskStorageChangedPageCheckpointTest {
       var cache = (WOWCache) call.getArgument(0);
       assertNotSame(earlierCache, cache);
       partialCache[0] = cache;
+      assertEquals(logical, cache.usesLogicalPageFiles());
       if (failClose) {
         throw closeFailure;
       }
@@ -2551,18 +2955,22 @@ public class DiskStorageChangedPageCheckpointTest {
     }).when(created).postCloseSteps(eq(false), eq(true), anyLong());
     try {
       var failure = assertThrows(RuntimeException.class,
-          () -> created.open(new ContextConfiguration()));
+          () -> created.open(configuration));
       var cause = (Throwable) failure;
       while (cause != null && !(cause instanceof FileSystemException fs
-          && registry.toString().equals(fs.getFile()))) {
+          && failurePath.equals(fs.getFile()))) {
         cause = cause.getCause();
       }
-      assertNotNull(format + " must fail at its name/ID map: " + failure, cause);
+      assertNotNull(format + " must fail at " + failurePath + ": " + failure, cause);
       assertEquals(format, created.getStorageFormat());
       assertEquals(failClose ? List.of("cache") : List.of("cache", "metadata"), steps);
       verify(created, never()).verifyStartupHistory();
-      assertTrue(Files.isDirectory(registry));
-      assertArrayEquals(markerBytes, Files.readAllBytes(marker));
+      if (logical) {
+        assertTrue(Files.notExists(registry));
+      } else {
+        assertTrue(Files.isDirectory(registry));
+        assertArrayEquals(markerBytes, Files.readAllBytes(marker));
+      }
       if (failClose) {
         assertTrue(Arrays.asList(failure.getCause().getSuppressed()).contains(closeFailure));
         try (var channel = FileChannel.open(directory.resolve("dirty.fl"),
@@ -2577,9 +2985,11 @@ public class DiskStorageChangedPageCheckpointTest {
         actualReadCache.closeStorage(partialCache[0]);
       }
       ((StorageStartupMetadata) field(DiskStorage.class, created, "startupMetadata")).close();
-      Files.delete(marker);
-      Files.delete(registry);
-      Files.move(savedRegistry, registry);
+      if (!logical) {
+        Files.delete(marker);
+        Files.delete(registry);
+        Files.move(savedRegistry, registry);
+      }
     }
   }
 

@@ -1,11 +1,14 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -14,6 +17,7 @@ import static org.mockito.Mockito.when;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
@@ -22,9 +26,12 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.L
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.UpdatePageRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.List;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
@@ -214,6 +221,149 @@ public class RestoreAtomicUnitNonDurableSkipTest {
 
     // Durable file processed
     verify(readCache).deleteFile(DURABLE_EXTERNAL_ID, writeCache);
+    verify(readCache, never()).deleteFileForReplay(anyLong(), any());
+  }
+
+  /** A durable drop in logical mode uses replay deletion even without a hydrated handle. */
+  @Test
+  public void dropRedoUsesOnlyReplayDeleteForIdentityRecovery() throws Exception {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    when(writeCache.exists(DURABLE_EXTERNAL_ID)).thenReturn(false);
+    final var unit = List.<WALRecord>of(new AtomicUnitStartRecord(false, 1),
+        new FileDeletedWALRecord(1, DURABLE_EXTERNAL_ID),
+        new FileDeletedWALRecord(1, ND_EXTERNAL_ID), new AtomicUnitEndRecord(1, false, null));
+
+    storage.restoreAtomicUnit(unit, new ModifiableBoolean());
+
+    verify(readCache).deleteFileForReplay(DURABLE_EXTERNAL_ID, writeCache);
+    verify(readCache, never()).deleteFileForReplay(ND_EXTERNAL_ID, writeCache);
+    verify(readCache, never()).deleteFile(anyLong(), any());
+    verify(writeCache, never()).exists(DURABLE_EXTERNAL_ID);
+  }
+
+  /** A declaration can open a retained file without any creation evidence. */
+  @Test
+  public void logicalReplayOpensRetainedFileWithoutCreationEvidence() throws Exception {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    when(writeCache.resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.OPEN_ONLY)).thenReturn(true);
+
+    final var allocation = new PageAllocatedWALRecord(0, DURABLE_EXTERNAL_ID, 1);
+    final var lsn = new LogSequenceNumber(0, 10);
+    allocation.setLsn(lsn);
+    final var pages = storage.scanDeclaredAllocationPages(
+        List.of(allocation, new AtomicUnitEndRecord(1, false, null)));
+
+    assertEquals(lsn, pages.get(DURABLE_INTERNAL_ID).get(0L));
+    verify(writeCache).resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.OPEN_ONLY);
+    verify(writeCache, never()).resolveRecoveryFile(any(), anyLong(),
+        eq(RecoveryFilePermission.REPLAY_CREATE));
+    verify(writeCache, never()).exists(DURABLE_EXTERNAL_ID);
+  }
+
+  /** Page declarations try open before using creation evidence with matching internal bits. */
+  @Test
+  public void logicalReplayUsesMatchingCreationEvidenceOnlyAfterOpenFails() throws Exception {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    final long recordedFileId = (2L << 32) | DURABLE_INTERNAL_ID;
+    when(writeCache.internalFileId(recordedFileId)).thenReturn(DURABLE_INTERNAL_ID);
+    when(writeCache.resolveRecoveryFile("durable.dat", DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.REPLAY_CREATE)).thenReturn(true);
+
+    final var allocation = new PageAllocatedWALRecord(0, DURABLE_EXTERNAL_ID, 1);
+    final var lsn = new LogSequenceNumber(0, 10);
+    allocation.setLsn(lsn);
+    final var pages = storage.scanDeclaredAllocationPages(
+        List.of(new AtomicUnitStartRecord(false, 1), allocation,
+            new FileCreatedWALRecord(1, "nd.dat", ND_EXTERNAL_ID),
+            new FileCreatedWALRecord(1, "durable.dat", recordedFileId),
+            new AtomicUnitEndRecord(1, false, null)));
+
+    assertEquals(lsn, pages.get(DURABLE_INTERNAL_ID).get(0L));
+    final var order = inOrder(writeCache);
+    order.verify(writeCache).resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.OPEN_ONLY);
+    order.verify(writeCache).resolveRecoveryFile("durable.dat", DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.REPLAY_CREATE);
+    verify(writeCache, never()).resolveRecoveryFile(eq("nd.dat"), anyLong(), any());
+    verify(readCache, never()).addFile(any(), anyLong(), any());
+    verify(writeCache, never()).restoreFileById(anyLong());
+  }
+
+  /** An incomplete unit cannot create an absent file or consult a map tombstone. */
+  @Test
+  public void logicalReplayRefusesCreationFromAnIncompleteUnit() throws Exception {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    when(writeCache.exists(DURABLE_EXTERNAL_ID)).thenReturn(false);
+    final var allocation = new PageAllocatedWALRecord(0, DURABLE_EXTERNAL_ID, 1);
+    assertThrows(IOException.class, () -> storage.scanDeclaredAllocationPages(
+        List.of(allocation, new FileCreatedWALRecord(1, "durable.dat", DURABLE_EXTERNAL_ID),
+            new AtomicUnitEndRecord(1, false, null))));
+    assertThrows(IOException.class, () -> storage.restoreAtomicUnit(
+        List.of(new FileCreatedWALRecord(1, "durable.dat", DURABLE_EXTERNAL_ID),
+            new AtomicUnitEndRecord(1, false, null)),
+        new ModifiableBoolean()));
+
+    verify(writeCache).resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.OPEN_ONLY);
+    verify(writeCache).resolveRecoveryFile("durable.dat", DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.OPEN_ONLY);
+    verify(writeCache, never()).resolveRecoveryFile(any(), anyLong(),
+        eq(RecoveryFilePermission.REPLAY_CREATE));
+    verify(writeCache, never()).restoreFileById(anyLong());
+    verify(readCache, never()).addFile(any(), anyLong(), any());
+  }
+
+  /** A later committed drop covers a missing declaration and a cut create record. */
+  @Test
+  public void logicalReplaySkipsMissingFileCoveredByLaterCommittedDrop() throws Exception {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    when(writeCache.exists(DURABLE_EXTERNAL_ID)).thenReturn(false);
+    setField(storage, "idGen", new AtomicOperationIdGen());
+
+    final var allocation = new PageAllocatedWALRecord(0, DURABLE_EXTERNAL_ID, 1);
+    final var create = new FileCreatedWALRecord(1, "durable.dat", DURABLE_EXTERNAL_ID);
+    final var end = new AtomicUnitEndRecord(1, false, null);
+    final var drop = new FileDeletedWALRecord(2, DURABLE_EXTERNAL_ID);
+    final var dropEnd = new AtomicUnitEndRecord(2, false, null);
+    final var records = List.of(allocation, create, end, drop, dropEnd);
+    for (int i = 0; i < records.size(); i++) {
+      records.get(i).setLsn(new LogSequenceNumber(1, i + 1));
+    }
+
+    final var wal = mock(WriteAheadLog.class);
+    when(wal.read(allocation.getLsn(), 1_000))
+        .thenReturn(List.of(allocation, create, end));
+    when(wal.next(end.getLsn(), 1_000)).thenReturn(List.of(drop, dropEnd));
+
+    assertEquals(dropEnd.getLsn(), storage.restoreFrom(wal, allocation.getLsn()));
+
+    verify(writeCache).resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.OPEN_ONLY);
+    verify(writeCache).resolveRecoveryFile("durable.dat", DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.OPEN_ONLY);
+    verify(writeCache, never()).restoreFileById(anyLong());
+    verify(readCache, never()).loadOrAddForWrite(anyLong(), anyLong(), any(), anyBoolean(), any());
+    verify(readCache).deleteFileForReplay(DURABLE_EXTERNAL_ID, writeCache);
+  }
+
+  /** A complete create replays only for a file that survived crash registry cleanup. */
+  @Test
+  public void logicalReplayCreatesOnlyRetainedFileInCompleteUnit() throws Exception {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    when(writeCache.resolveRecoveryFile("durable.dat", DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.REPLAY_CREATE)).thenReturn(true);
+    storage.restoreAtomicUnit(List.of(new AtomicUnitStartRecord(false, 1),
+        new FileCreatedWALRecord(1, "nd.dat", ND_EXTERNAL_ID),
+        new FileCreatedWALRecord(1, "durable.dat", DURABLE_EXTERNAL_ID),
+        new PageAllocatedWALRecord(0, ND_EXTERNAL_ID, 1),
+        new AtomicUnitEndRecord(1, false, null)), new ModifiableBoolean());
+
+    verify(writeCache).resolveRecoveryFile("durable.dat", DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.REPLAY_CREATE);
+    verify(writeCache, never()).resolveRecoveryFile(any(), eq(ND_EXTERNAL_ID), any());
+    verify(readCache, never()).addFile(any(), anyLong(), any());
   }
 
   /**

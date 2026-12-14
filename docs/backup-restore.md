@@ -128,9 +128,20 @@ refers to the server host.
 A backup header of this release also records two semantic values:
 
 - The **database format** identifies the storage features and on-disk storage layout.
-  This build creates storage layout 29 by default. Ordinary backup admission accepts only
-  layouts 29 and 30. Layouts 30 and 31 are test-only. In this version, layout 31 behaves like
-  layout 30 on disk, but ordinary backup admission does not accept layout 31.
+  By default, this build creates layout 29. It opens layouts 29, 30 and 31.
+  Layouts 30 and 31 are for tests only.
+  This build accepts backups of layouts 29, 30 and 31.
+  A restore creates a database with the layout of the backup.
+
+  A name-id map file is a list of file names with their numeric identifiers.
+  Unlike layout 30, a database with layout 31 keeps no name-id map file.
+  A page file holds pages for a collection, an index, or the database configuration.
+  When layout 31 creates an empty collection or index, it waits until the first write to create
+  each page file.
+  A full restore starts each page file at zero length.
+  An incremental restore reuses a file if it exists.
+  If the file does not exist, the restore creates it, even if the entry has no pages.
+
   Export a database with an older layout using the older YouTrackDB version.
   Import the export with the new version. This build cannot restore a physical backup
   with an older layout.

@@ -41,6 +41,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.collection.VisibilityKey;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.PureAdditionRanges;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageRecordCache;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
@@ -104,6 +105,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   private final int storageId;
   @Nullable private AbstractStorage creationStorage;
   private boolean suppliedFileCreated;
+  private final ArrayList<Runnable> bookingReleases = new ArrayList<>();
   // Retain ownership after a pending supplied creation is deleted, so only its exact
   // name and internal id can reuse the booking without weakening cache conflict checks.
   private final Object2LongOpenHashMap<String> suppliedBookings = new Object2LongOpenHashMap<>();
@@ -120,6 +122,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   private final Long2ObjectOpenHashMap<FileChanges> fileChanges = new Long2ObjectOpenHashMap<>();
   private final Object2LongOpenHashMap<String> newFileNamesId = new Object2LongOpenHashMap<>();
   private final LongOpenHashSet deletedFiles = new LongOpenHashSet();
+  @Nullable private LongOpenHashSet cancelledNewFiles;
   @Nullable private LongLinkedOpenHashSet lifecycleFileIds;
   // Positive committed-file IDs deleted by this operation.
   // Commit deletes the committed file from the cache.
@@ -992,10 +995,44 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       deletedFiles.remove(fileId);
       isNew = false;
     } else {
-      fileId = writeCache.bookFileId(fileName);
+      if (writeCache.usesLogicalPageFiles()) {
+        var booking = writeCache.bookFileIdWithOwnership(fileName, null, false);
+        bookingReleases.add(booking.release());
+        fileId = booking.fileId();
+      } else {
+        fileId = writeCache.bookFileId(fileName);
+      }
       isNew = true;
     }
     return bufferNewFile(fileName, fileId, nonDurable, isNew);
+  }
+
+  boolean usesLogicalPageFiles() {
+    return writeCache.usesLogicalPageFiles();
+  }
+
+  // Finalization runs before component locks drain, but need not hold creation exclusion.
+  // Cache releases use filesLock and reservation identity to protect newer or published state.
+  void releaseFileBookings() {
+    Throwable failure = null;
+    for (var release : bookingReleases) {
+      try {
+        release.run();
+      } catch (RuntimeException | Error secondary) {
+        if (failure == null) {
+          failure = secondary;
+        } else if (failure != secondary) {
+          failure.addSuppressed(secondary);
+        }
+      }
+    }
+    bookingReleases.clear();
+    if (failure instanceof RuntimeException runtime) {
+      throw runtime;
+    }
+    if (failure != null) {
+      throw (Error) failure;
+    }
   }
 
   private void validateReuseDurability(long fileId, boolean nonDurable) {
@@ -1086,7 +1123,14 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
             throw identityConflict(fileName, expectedId);
           }
         }
-        fileId = writeCache.bookFileId(fileName, expectedId, reconstructAuxiliary);
+        if (writeCache.usesLogicalPageFiles()) {
+          var booking = writeCache.bookFileIdWithOwnership(fileName, expectedId,
+              reconstructAuxiliary);
+          bookingReleases.add(booking.release());
+          fileId = booking.fileId();
+        } else {
+          fileId = writeCache.bookFileId(fileName, expectedId, reconstructAuxiliary);
+        }
         suppliedBookings.put(fileName, fileId);
         isNew = true;
       }
@@ -1119,6 +1163,13 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       throw identityConflict(name, expectedId);
     }
     long deletedId = deletedFileNameIdMap.getLong(name);
+    if (writeCache.usesLogicalPageFiles()) {
+      var identity = PageFileNames.parseLayout28(name)
+          .orElseThrow(() -> identityConflict(name, expectedId));
+      if (identity.internalId() != internalId) {
+        throw identityConflict(name, expectedId);
+      }
+    }
     Integer registered = writeCache.registeredFileId(name);
     if ((localId != -1 && AbstractWriteCache.extractFileId(localId) != internalId)
         || (deletedId != -1 && AbstractWriteCache.extractFileId(deletedId) != internalId)
@@ -1142,7 +1193,8 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       // This operation deleted the pending file. Its retained booking reserves only the name and ID.
       return false;
     }
-    return writeCache.registeredFileId(name) != null && writeCache.exists(name);
+    return (writeCache.usesLogicalPageFiles() || writeCache.registeredFileId(name) != null)
+        && writeCache.exists(name);
   }
 
   @Override
@@ -1200,6 +1252,11 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
         // Reuse cancelled a committed-file deletion. Deleting the replacement restores it.
         deletedFiles.add(fileId);
         deletedFileNameIdMap.put(fileChanges.fileName, fileId);
+      } else if (writeCache.usesLogicalPageFiles()) {
+        if (cancelledNewFiles == null) {
+          cancelledNewFiles = new LongOpenHashSet();
+        }
+        cancelledNewFiles.add(fileId);
       }
       if (fileChanges.isNew && suppliedBookings.containsKey(fileChanges.fileName)
           && fileChanges.eagerlyInstalledInCache) {
@@ -1283,6 +1340,10 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       assert !hasPendingOperations
           : "hasPendingOperations still true after flushPendingOperations in commitChanges";
 
+      final boolean logicalPageFiles = writeCache.usesLogicalPageFiles();
+      // Only final drops of preexisting files whose deletion this loop logs belong here.
+      // A deletion record for a new file created and cancelled in this operation never qualifies.
+      LongOpenHashSet loggedDrops = null;
       var deletedFilesIterator = deletedFiles.longIterator();
       while (deletedFilesIterator.hasNext()) {
         final var deletedFileId = deletedFilesIterator.nextLong();
@@ -1294,6 +1355,13 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
           walUnitStarted = true;
         }
         writeAheadLog.log(new FileDeletedWALRecord(operationCommitTs, deletedFileId));
+        if (logicalPageFiles
+            && (cancelledNewFiles == null || !cancelledNewFiles.contains(deletedFileId))) {
+          if (loggedDrops == null) {
+            loggedDrops = new LongOpenHashSet();
+          }
+          loggedDrops.add(deletedFileId);
+        }
       }
 
       final var commitPages = new CommitPageSet(fileChanges.size());
@@ -1457,7 +1525,11 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
         deletedFilesIterator = deletedFiles.longIterator();
         while (deletedFilesIterator.hasNext()) {
           var deletedFileId = deletedFilesIterator.nextLong();
-          readCache.deleteFile(deletedFileId, writeCache);
+          if (loggedDrops != null && loggedDrops.contains(deletedFileId)) {
+            readCache.deleteFile(deletedFileId, writeCache, txEndLsn);
+          } else {
+            readCache.deleteFile(deletedFileId, writeCache);
+          }
         }
 
         for (final var fileChangesEntry : fileChanges.long2ObjectEntrySet()) {
@@ -1472,11 +1544,16 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
             // readCache.addFile call would throw "File with id ... already exists" from
             // DirectMemoryOnlyDiskCache.addFile.
             if (!fileChanges.eagerlyInstalledInCache) {
-              readCache.addFile(
-                  fileChanges.fileName,
-                  newFileNamesId.getLong(fileChanges.fileName),
-                  writeCache,
-                  nonDurable);
+              if (logicalPageFiles) {
+                readCache.addFile(fileChanges.fileName,
+                    newFileNamesId.getLong(fileChanges.fileName), writeCache, nonDurable, txEndLsn);
+              } else {
+                readCache.addFile(
+                    fileChanges.fileName,
+                    newFileNamesId.getLong(fileChanges.fileName),
+                    writeCache,
+                    nonDurable);
+              }
             }
           }
 

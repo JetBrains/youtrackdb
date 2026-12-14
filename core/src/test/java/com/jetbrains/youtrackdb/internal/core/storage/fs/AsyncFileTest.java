@@ -1128,6 +1128,43 @@ public class AsyncFileTest {
     Assert.assertFalse(file.isOpen());
   }
 
+  @Test
+  public void replayDeleteReturnsUnlinkRefusalAfterClosingAndCanRetry() throws Exception {
+    final var file = new AsyncFile(buildDirectoryPath, 1, false, executor, STORAGE_NAME);
+    Files.createDirectory(buildDirectoryPath);
+    final var child = Files.createFile(buildDirectoryPath.resolve("retained"));
+    final var channel = mock(AsynchronousFileChannel.class);
+    setChannel(file, channel);
+
+    Assert.assertTrue(file.deleteForReplay() instanceof java.nio.file.DirectoryNotEmptyException);
+    verify(channel).close();
+    Assert.assertFalse(file.isOpen());
+    Assert.assertTrue(Files.exists(child));
+    Files.delete(child);
+    Assert.assertNull(file.deleteForReplay());
+    Assert.assertFalse(Files.exists(buildDirectoryPath));
+    Assert.assertNull(file.deleteForReplay());
+  }
+
+  @Test
+  public void replayDeletePropagatesCloseFailureWithoutUnlinking() throws Exception {
+    final var file = new AsyncFile(buildDirectoryPath, 1, false, executor, STORAGE_NAME);
+    file.create();
+    final var realChannel = getChannel(file);
+    final var channel = installDelegatingChannelSpy(file);
+    final var failure = new java.nio.file.NoSuchFileException(buildDirectoryPath.toString());
+    org.mockito.Mockito.doThrow(failure).when(channel).close();
+    try {
+      Assert.assertSame(failure,
+          Assert.assertThrows(java.io.IOException.class, file::deleteForReplay));
+      Assert.assertTrue(file.isOpen());
+      Assert.assertTrue(Files.exists(buildDirectoryPath));
+    } finally {
+      setChannel(file, realChannel);
+      file.close();
+    }
+  }
+
   /** Both physical close failures leave the entry owned and report the first cause. */
   @Test
   public void evictionReportsTwoChannelCloseFailures() throws Exception {
