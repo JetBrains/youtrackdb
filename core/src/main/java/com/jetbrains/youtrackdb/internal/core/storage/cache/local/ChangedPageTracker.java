@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import javax.annotation.Nullable;
 
@@ -300,7 +301,7 @@ public final class ChangedPageTracker {
       var preflight = preflightForCheckpoint(wal, fixedBoundary);
       return preflight == null
           ? new CheckpointResult(CheckpointOutcome.PREFLIGHT_UNAVAILABLE, false)
-          : finishCheckpoint(sideFile, wal, preflight, files, false, false);
+          : finishCheckpoint(sideFile, wal, preflight, files, null, false);
     } finally {
       saveOrder.unlock();
     }
@@ -322,11 +323,13 @@ public final class ChangedPageTracker {
 
   /** Publishes and cuts at the frozen boundary after WAL and data synchronization. */
   public CheckpointResult checkpointOrdered(Path sideFile, WriteAheadLog wal,
-      WriteAheadLog.CutPreflight preflight, boolean callFsync) throws IOException {
+      WriteAheadLog.CutPreflight preflight, boolean callFsync,
+      Consumer<Throwable> forceFailureRecorder) throws IOException {
+    Objects.requireNonNull(forceFailureRecorder);
     saveOrder.lock();
     try {
       return finishCheckpoint(sideFile, wal, preflight,
-          new ChangedPageTrackerFile.FileOperations(), true, callFsync);
+          new ChangedPageTrackerFile.FileOperations(), forceFailureRecorder, callFsync);
     } finally {
       saveOrder.unlock();
     }
@@ -334,7 +337,7 @@ public final class ChangedPageTracker {
 
   private CheckpointResult finishCheckpoint(Path sideFile, WriteAheadLog wal,
       WriteAheadLog.CutPreflight preflight, ChangedPageTrackerFile.FileOperations files,
-      boolean ordered, boolean callFsync) throws IOException {
+      @Nullable Consumer<Throwable> forceFailureRecorder, boolean callFsync) throws IOException {
     var outcome = CheckpointOutcome.NO_SAVE;
     if (preflight.removesSegments()) {
       var coverage = preflight.coverageLsn();
@@ -342,20 +345,21 @@ public final class ChangedPageTracker {
         throw new IllegalStateException("Removing WAL cut requires retained-record coverage");
       }
       if (hasUnsavedChanges(coverage)) {
-        var saved = ChangedPageTrackerFile.save(sideFile, this, coverage, files);
+        var saved =
+            ChangedPageTrackerFile.save(sideFile, this, coverage, files, forceFailureRecorder);
         if (!saved.allowsWalCut()) {
           throw new IOException("Changed-page tracker side-file invalidation failed: " + sideFile);
         }
-        if (ordered && saved != ChangedPageTrackerFile.SaveResult.SAVED) {
+        if (forceFailureRecorder != null && saved != ChangedPageTrackerFile.SaveResult.SAVED) {
           throw new IOException("Changed-page tracker publication failed: " + sideFile);
         }
         outcome = saved == ChangedPageTrackerFile.SaveResult.SAVED
             ? CheckpointOutcome.SAVED : CheckpointOutcome.INVALIDATED;
       }
     }
-    if (ordered && outcome == CheckpointOutcome.NO_SAVE) {
+    if (forceFailureRecorder != null && outcome == CheckpointOutcome.NO_SAVE) {
       if (callFsync && !files.windows()) {
-        files.forceFolder(sideFile.toAbsolutePath().getParent());
+        files.forceFolder(sideFile.toAbsolutePath().getParent(), forceFailureRecorder);
       }
       if (!preflight.removesSegments()) {
         return new CheckpointResult(outcome, false);

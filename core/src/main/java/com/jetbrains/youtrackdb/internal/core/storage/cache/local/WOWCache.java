@@ -123,6 +123,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.zip.CRC32;
 import javax.annotation.Nullable;
@@ -1959,16 +1960,18 @@ public final class WOWCache extends AbstractWriteCache
    * presence keeps its creating transaction in the WAL. The writer forces a hidden file unless
    * the confirmed position already covers its drop.
    *
-   * <p>Only a failed force throws {@link CheckpointDataForceException}. An interruption, a
-   * closed cache, a published file without a handle and a failed reopen use other exception
-   * types, because no force failed.
+   * <p>A file synchronization can throw {@link CheckpointDataForceException}. A cache or
+   * handle acquisition failure, rejected submission, or interrupted task wait does not use
+   * this wrapper.
    *
    * @param rotateDwl true to bracket a partial checkpoint or WAL cleanup with a double-write
    *     log checkpoint. The full flush passes false.
    * @param confirmedWalPosition forced WAL position confirmed by this checkpoint
+   * @param forceFailureRecorder records a failed required force before any guard unwinds
    */
   public void syncCheckpointDataFiles(final boolean rotateDwl,
-      final LogSequenceNumber confirmedWalPosition) throws IOException {
+      final LogSequenceNumber confirmedWalPosition,
+      Consumer<Throwable> forceFailureRecorder) throws IOException {
     filesLock.acquireReadLock();
     try {
       checkCheckpointCacheOpen();
@@ -1978,11 +1981,11 @@ public final class WOWCache extends AbstractWriteCache
       }
       try {
         if (callFsync) {
-          forceLiveCheckpointDataFiles();
+          forceLiveCheckpointDataFiles(forceFailureRecorder);
           // Hide callers hold the write lock until their task finishes. Under this read lock,
           // the writer can only remove hidden IDs. An empty set stays empty for this pass.
           if (!logicalFiles.hiddenIds().isEmpty()) {
-            forceHiddenCheckpointDataFiles(confirmedWalPosition);
+            forceHiddenCheckpointDataFiles(confirmedWalPosition, forceFailureRecorder);
           }
         }
         checkCheckpointCacheOpen();
@@ -2012,7 +2015,8 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   // The caller holds filesLock. Keep the live file selection equal to syncDataFiles().
-  private void forceLiveCheckpointDataFiles() throws IOException, InterruptedException {
+  private void forceLiveCheckpointDataFiles(Consumer<Throwable> forceFailureRecorder)
+      throws IOException, InterruptedException {
     for (final var intId : liveFileIds()) {
       if (intId < 0 || !logicalFiles.live(intId).diskPresent()
           || nonDurableFileIds.contains(intId)) {
@@ -2025,7 +2029,7 @@ public final class WOWCache extends AbstractWriteCache
             "Published data file " + intId + " has no handle for the checkpoint data pass");
       }
       try {
-        forceCheckpointFile(intId, entry.get());
+        forceCheckpointFile(intId, entry.get(), forceFailureRecorder);
       } finally {
         files.release(entry);
       }
@@ -2033,15 +2037,15 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   // The caller holds filesLock. Keep it until the writer finishes even if the wait is interrupted.
-  private void forceHiddenCheckpointDataFiles(LogSequenceNumber confirmedWalPosition)
-      throws IOException {
+  private void forceHiddenCheckpointDataFiles(LogSequenceNumber confirmedWalPosition,
+      Consumer<Throwable> forceFailureRecorder) throws IOException {
     FileLifecycleStep.requireCaller(commitExecutor());
     ExecutionException writerFailure = null;
     try (var step = new FileLifecycleStep(storageName, "Checkpoint hidden data pass")) {
       try {
         step.awaitCompletion(commitExecutor().submit(() -> {
           checkCheckpointCacheOpen();
-          forceHiddenCheckpointDataFilesOnWriter(confirmedWalPosition);
+          forceHiddenCheckpointDataFilesOnWriter(confirmedWalPosition, forceFailureRecorder);
           return null;
         }));
       } catch (ExecutionException failure) {
@@ -2060,8 +2064,8 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   // The writer owns both the hidden inventory and deferred deletion.
-  private void forceHiddenCheckpointDataFilesOnWriter(LogSequenceNumber confirmedWalPosition)
-      throws IOException, InterruptedException {
+  private void forceHiddenCheckpointDataFilesOnWriter(LogSequenceNumber confirmedWalPosition,
+      Consumer<Throwable> forceFailureRecorder) throws IOException, InterruptedException {
     for (var intId : logicalFiles.hiddenIds()) {
       var hidden = logicalFiles.hidden(intId);
       if (confirmedWalPosition.compareTo(hidden.dropEndLsn()) >= 0
@@ -2071,20 +2075,28 @@ public final class WOWCache extends AbstractWriteCache
       var fileId = externalFileId(intId);
       var entry = files.acquire(fileId);
       if (entry == null) {
-        continue;
+        // A hidden entry no longer carries the live file's publication state. Skip only if
+        // there is no file to force. A pending-creation token can outlive the first page write.
+        var path = storagePath.resolve(PageFileNames.layout28DiskName(hidden.identity()));
+        if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
+          continue;
+        }
+        throw new StorageException(storageName,
+            "Hidden data file " + intId + " has no handle for the checkpoint data pass");
       }
       try {
         pageRetentionState.synchronizeOnFlushExecutor(Set.of(fileId),
-            () -> forceCheckpointFile(intId, entry.get()));
+            () -> forceCheckpointFile(intId, entry.get(), forceFailureRecorder));
       } finally {
         files.release(entry);
       }
     }
   }
 
-  private static void forceCheckpointFile(int intId, File file) throws IOException {
+  private static void forceCheckpointFile(int intId, File file,
+      Consumer<Throwable> forceFailureRecorder) throws IOException {
     try {
-      file.synch();
+      file.synch(forceFailureRecorder);
     } catch (RuntimeException forceFailure) {
       throw new CheckpointDataForceException(intId, forceFailure);
     }
