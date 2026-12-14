@@ -10802,11 +10802,8 @@ public abstract class AbstractStorage
 
   // Call only after an open-only lookup missed under storage lifecycle exclusion.
   private boolean createLogicalFileForReplay(String fileName, long fileId) throws IOException {
-    if (!writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE)) {
-      return false;
-    }
-    forgetOpenPageFailures(fileName);
-    return true;
+    // Resolution can find the existing file. Only replay deletion clears its open failures.
+    return writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE);
   }
 
   private void forgetLogicalOpenPageFailures(int internalId) {

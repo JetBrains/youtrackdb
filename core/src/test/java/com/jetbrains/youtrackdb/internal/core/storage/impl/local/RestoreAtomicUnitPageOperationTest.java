@@ -119,7 +119,7 @@ public class RestoreAtomicUnitPageOperationTest {
   }
 
   @Test
-  public void logicalReplayDeletionClearsVerificationFailureForDeletedFileDuringOpen()
+  public void logicalReplayDeletionClearsVerificationFailureBeforeRecreation()
       throws Exception {
     var identity = new PageFileIdentity(PageFileRole.HISTOGRAM, 7);
     var fileName = PageFileNames.layout28(identity);
@@ -131,10 +131,25 @@ public class RestoreAtomicUnitPageOperationTest {
     verify(readCache).deleteFileForReplay(fileId, writeCache);
     assertFalse(storage.pageFailedVerificationAtOpen(fileName, 0));
     assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
+
+    when(writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.OPEN_ONLY))
+        .thenReturn(false);
+    when(writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE))
+        .thenReturn(true);
+    replayFileTransition(new FileCreatedWALRecord(1, fileName, fileId));
+
+    var order = inOrder(readCache, writeCache);
+    order.verify(readCache).deleteFileForReplay(fileId, writeCache);
+    order.verify(writeCache).resolveRecoveryFile(fileName, fileId,
+        RecoveryFilePermission.OPEN_ONLY);
+    order.verify(writeCache)
+        .resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE);
+    assertFalse(storage.pageFailedVerificationAtOpen(fileName, 0));
+    assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
   }
 
   @Test
-  public void logicalReplayCreationClearsVerificationFailureOnlyForNewFile() throws Exception {
+  public void logicalReplayCreationKeepsVerificationFailureAfterMissedProbe() throws Exception {
     var identity = new PageFileIdentity(PageFileRole.HISTOGRAM, 7);
     var fileName = PageFileNames.layout28(identity);
     var fileId = configureLogicalReplay(identity);
@@ -150,18 +165,24 @@ public class RestoreAtomicUnitPageOperationTest {
         storage.pageFailedVerificationAtOpen(fileName, 0));
 
     replayFileTransition(creation);
-    assertFalse("Creating a replacement must clear the previous file's failure",
+    var order = inOrder(writeCache);
+    order.verify(writeCache, times(2))
+        .resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.OPEN_ONLY);
+    order.verify(writeCache)
+        .resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE);
+    assertTrue("Resolving a file after a missed probe must retain its failure",
         storage.pageFailedVerificationAtOpen(fileName, 0));
     assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
   }
 
   @Test
-  public void logicalReplayAllocationClearsFailureWhenCreatingFileBeforeExplicitRedo()
-      throws Exception {
+  public void logicalReplayAllocationKeepsVerificationFailureAfterMissedProbe() throws Exception {
     var identity = new PageFileIdentity(PageFileRole.HISTOGRAM, 7);
     var fileName = PageFileNames.layout28(identity);
     var fileId = configureLogicalReplay(identity);
     rememberVerificationFailuresDuringOpen(fileName);
+    when(writeCache.resolveRecoveryFile(null, fileId, RecoveryFilePermission.OPEN_ONLY))
+        .thenReturn(false);
     when(writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE))
         .thenReturn(true);
     var allocation = new PageAllocatedWALRecord(0, fileId, 1);
@@ -174,7 +195,12 @@ public class RestoreAtomicUnitPageOperationTest {
         new AtomicUnitEndRecord(1, false, null)));
 
     assertEquals(lsn, declared.get(identity.internalId()).get(0L));
-    assertFalse(storage.pageFailedVerificationAtOpen(fileName, 0));
+    var order = inOrder(writeCache);
+    order.verify(writeCache).resolveRecoveryFile(null, fileId, RecoveryFilePermission.OPEN_ONLY);
+    order.verify(writeCache)
+        .resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE);
+    assertTrue("Resolving a file in the allocation scan must retain its failure",
+        storage.pageFailedVerificationAtOpen(fileName, 0));
     assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
   }
 
