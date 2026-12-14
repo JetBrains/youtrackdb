@@ -579,8 +579,8 @@ public final class WOWCache extends AbstractWriteCache
     if (!usesLogicalPageFiles()) {
       throw new UnsupportedOperationException("Configured empty-file admission requires layout 31");
     }
-    return orderedFileRegistration(() -> commitExecutor().submit(
-        () -> registerResolvedPageFile(identity, RecoveryFilePermission.OPEN_ONLY, true, false)));
+    return orderedFileRegistration(
+        () -> submitRegistrationStep(identity, RecoveryFilePermission.OPEN_ONLY, true, false));
   }
 
   @Override
@@ -598,8 +598,8 @@ public final class WOWCache extends AbstractWriteCache
   @Override
   public void resolveFullRestoreFile(String name, long fileId) throws IOException {
     final var identity = LogicalPageFileTable.resolve(name, extractFileId(fileId));
-    orderedFileRegistration(() -> commitExecutor().submit(
-        () -> registerResolvedPageFile(identity, RecoveryFilePermission.RESTORE, false, true)));
+    orderedFileRegistration(
+        () -> submitRegistrationStep(identity, RecoveryFilePermission.RESTORE, false, true));
   }
 
   private boolean orderedFileRegistration(Supplier<Future<Boolean>> submit) throws IOException {
@@ -619,8 +619,13 @@ public final class WOWCache extends AbstractWriteCache
 
   Future<Boolean> submitRegistrationStep(PageFileIdentity identity,
       RecoveryFilePermission permission) {
+    return submitRegistrationStep(identity, permission, false, false);
+  }
+
+  private Future<Boolean> submitRegistrationStep(PageFileIdentity identity,
+      RecoveryFilePermission permission, boolean registerEmpty, boolean fullRestore) {
     return commitExecutor().submit(
-        () -> registerResolvedPageFile(identity, permission, false, false));
+        () -> registerResolvedPageFile(identity, permission, registerEmpty, fullRestore));
   }
 
   private boolean registerResolvedPageFile(PageFileIdentity identity,
