@@ -91,6 +91,7 @@ import java.util.Objects;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
@@ -650,28 +651,35 @@ public class MatchExecutionPlanner {
   public InternalExecutionPlan createExecutionPlan(
       CommandContext context, boolean enableProfiling, boolean useCache) {
     return createExecutionPlan(context, enableProfiling, useCache && fixedEndRequest == null,
-        fixedEndRequest != null);
+        fixedEndRequest != null, null);
+  }
+
+  /** Reports the class only when its zero record count led to a plain empty Gremlin plan. */
+  public InternalExecutionPlan createGremlinExecutionPlan(
+      CommandContext context, Consumer<String> emptyClass) {
+    return createExecutionPlan(context, false, false, false, emptyClass);
   }
 
   /** Request a fixed-end build. A FORWARD BUILD step in the plan confirms selection. */
   InternalExecutionPlan createExecutionPlanWithForwardBuild(
       CommandContext context, boolean enableProfiling) {
-    return createExecutionPlan(context, enableProfiling, false, true);
+    return createExecutionPlan(context, enableProfiling, false, true, null);
   }
 
   private InternalExecutionPlan createExecutionPlan(
-      CommandContext context, boolean enableProfiling, boolean useCache, boolean requestForward) {
+      CommandContext context, boolean enableProfiling, boolean useCache, boolean requestForward,
+      @Nullable Consumer<String> emptyClass) {
     var scopeSession = context.getDatabaseSession();
     if (scopeSession == null) {
       // A context with no session reads no configuration, so there is no placement to scope.
-      return buildExecutionPlan(context, enableProfiling, useCache, requestForward);
+      return buildExecutionPlan(context, enableProfiling, useCache, requestForward, emptyClass);
     }
     // Bracket the whole build in a null placement scope. The index-ordered traversal freezes a
     // placement into its step, and the plan published below carries that very pair as its stamp.
     var placements = scopeSession.getPlanNullPlacements();
     placements.open();
     try {
-      return buildExecutionPlan(context, enableProfiling, useCache, requestForward);
+      return buildExecutionPlan(context, enableProfiling, useCache, requestForward, emptyClass);
     } finally {
       placements.close();
     }
@@ -679,7 +687,8 @@ public class MatchExecutionPlanner {
 
   /** Runs the MATCH planning phases inside an open null placement scope. */
   private InternalExecutionPlan buildExecutionPlan(
-      CommandContext context, boolean enableProfiling, boolean useCache, boolean requestForward) {
+      CommandContext context, boolean enableProfiling, boolean useCache, boolean requestForward,
+      @Nullable Consumer<String> emptyClass) {
 
     var session = context.getDatabaseSession();
     // Capture before eligibility, alias inference, and any other metadata-derived inputs.
@@ -741,9 +750,13 @@ public class MatchExecutionPlanner {
 
     choosePresenceRoot(context);
     // Phase 3: Estimate how many root records each aliased node will produce.
+    Set<String> zeroCountAliases = emptyClass != null && translatedGremlin && !requestForward
+        && fixedEndRequest == null && pattern.numOfEdges == 0 && pattern.aliasToNode.size() == 1
+        && aliasClasses.size() == 1 && aliasPinnedRids.isEmpty() && runtimeRidStarts.isEmpty()
+            ? new HashSet<>() : null;
     var estimatedRootEntries =
         estimateRootEntries(aliasClasses, aliasPinnedRids, estimateFilters, runtimeRidStarts,
-            context);
+            context, zeroCountAliases);
     // Inflate estimates for inferred-class aliases so they never outcompete
     // explicitly declared roots. A low-cardinality inferred class can cause
     // the scheduler to reverse traversal direction across while steps.
@@ -783,6 +796,14 @@ public class MatchExecutionPlanner {
         }
         if (isBareCountStarWithoutGroupBy()) {
           appendCustomReturnProjection(result, context, enableProfiling);
+        } else if (zeroCountAliases != null && zeroCountAliases.contains(entry.getKey())
+            && !isCountStarReturn()) {
+          var className = aliasClasses.get(entry.getKey());
+          var filter = aliasFilters.get(entry.getKey());
+          if (filter != null
+              && !HardwiredCountOptimizations.isExactClassEqualsOnly(filter, className)) {
+            emptyClass.accept(className);
+          }
         }
         return result;
       }
@@ -7956,6 +7977,16 @@ public class MatchExecutionPlanner {
       Map<String, SQLWhereClause> aliasFilters,
       Map<String, RuntimeRidStart> runtimeStarts,
       CommandContext ctx) {
+    return estimateRootEntries(aliasClasses, aliasPinnedRids, aliasFilters, runtimeStarts, ctx,
+        null);
+  }
+
+  private static Map<String, Long> estimateRootEntries(
+      Map<String, String> aliasClasses,
+      Map<String, List<SQLRid>> aliasPinnedRids,
+      Map<String, SQLWhereClause> aliasFilters,
+      Map<String, RuntimeRidStart> runtimeStarts,
+      CommandContext ctx, @Nullable Set<String> zeroCountAliases) {
     Set<String> allAliases = new LinkedHashSet<>();
     allAliases.addAll(runtimeStarts.keySet());
     allAliases.addAll(aliasClasses.keySet());
@@ -7990,6 +8021,9 @@ public class MatchExecutionPlanner {
       }
       var oClass = schema.getClassInternal(className);
       var classCount = oClass.approximateCount(ctx.getDatabaseSession());
+      if (zeroCountAliases != null && classCount == 0) {
+        zeroCountAliases.add(alias);
+      }
       long upperBound;
       var filter = aliasFilters.get(alias);
       if (filter instanceof PresenceDensityFilter presence) {

@@ -6,6 +6,7 @@ import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraph;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.AbstractMatchPlanStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.FoldListShapingOp;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MultiPlanMatchStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
@@ -1088,8 +1089,11 @@ public final class GremlinToMatchStrategy
       replaceAllStepsWithBoundary(traversal, plans, translation);
       return true;
     }
-    var planned = listPlan == null
-        ? planBuilder.buildPlanEntry(session, translation, cacheScope) : listPlan;
+    var planned = listPlan != null ? listPlan
+        : populateTranslationCache && extraction.complete()
+            && planBuilder == PRODUCTION_PLAN_BUILDER
+                ? buildPlanEntry(session, translation, cacheScope, true)
+                : planBuilder.buildPlanEntry(session, translation, cacheScope);
     InternalExecutionPlan plan = planned.value;
     var copyOnOpen = planned.sharedPlanTemplate;
     boolean transferred = false;
@@ -1105,7 +1109,8 @@ public final class GremlinToMatchStrategy
       boolean retentionEligible = populateTranslationCache
           && cacheScope.eligible
           && planned.generation == cacheScope.generation && planned.view == cacheScope.view
-          && copyOnOpen && extraction.complete() && absenceAgrees;
+          && (copyOnOpen || planned.emptyClassGuard != null)
+          && extraction.complete() && absenceAgrees;
       boolean bindingsAgree = false;
       if (retentionEligible) {
         bindingsAgree = (translation.fixedEndRequest() != null
@@ -1121,7 +1126,7 @@ public final class GremlinToMatchStrategy
       }
       var decision = PlainBoundaryClassifier.classify(plan, translation);
       // The structural pass traverses the whole plan before optional native planning.
-      boolean proofEligible = listPlan == null && retentionEligible && bindingsAgree
+      boolean proofEligible = listPlan == null && copyOnOpen && retentionEligible && bindingsAgree
           && translation.cacheEligible() && polymorphic
           && GremlinPlanCache.instance(session).canUse(session, cacheScope);
       if (proofEligible && !decision.plain()) {
@@ -1152,14 +1157,24 @@ public final class GremlinToMatchStrategy
       var shaping = OrderedFilterBinding.fresh(translation.shaping());
       var bound = shaping == translation.shaping() ? translation : translation.withShaping(shaping);
       boolean retainedDecision = false;
-      if (retentionEligible && bindingsAgree) {
+      var guard = planned.emptyClassGuard;
+      if (retentionEligible && bindingsAgree
+          && (guard == null || GremlinPlanCache.instance(session).canUse(session, cacheScope))) {
         if (beforeTranslationPublication != null) {
           beforeTranslationPublication.run();
         }
-        var resident = GremlinPlanCache.putTranslation(
+        // Only the translation owns this closed copy. The cold run keeps its private plan.
+        var template = plan;
+        if (guard != null) {
+          var ctx = new BasicCommandContext(session);
+          template = plan.copy(ctx);
+          template.close();
+          ctx.detachPlanTemplate();
+        }
+        var resident = GremlinPlanCache.instance(session).putTranslationInternal(
             extraction.key(),
             new GremlinTranslationTemplate.Translate(
-                plan,
+                template,
                 translation.boundaryAlias(),
                 translation.outputType(),
                 translation.returnClass(),
@@ -1170,9 +1185,10 @@ public final class GremlinToMatchStrategy
                 listPlan == null ? null
                     : requireInputs(translation).runtimeRidStarts()
                         .get(StartStepRecogniser.BOUNDARY_ALIAS)),
-            session, cacheScope);
-        // Only the non-list path can use a resident decision to choose native execution.
-        if (listPlan == null && resident instanceof GremlinTranslationTemplate.Translate winner
+            session, cacheScope, guard);
+        // A cold empty build keeps its own routing even if an ordinary translation wins.
+        if (listPlan == null && guard == null
+            && resident instanceof GremlinTranslationTemplate.Translate winner
             && java.util.Objects.equals(winner.fixedEndRequest(), translation.fixedEndRequest())
             && (winner.fixedEndRequest() == null || matchingFixedEndLayout(extraction,
                 winner.runtimeRidSlot(), winner.bindingCount(), winner.hasContributions()))) {
@@ -1258,6 +1274,13 @@ public final class GremlinToMatchStrategy
   static GremlinPlanCache.Entry<InternalExecutionPlan> buildPlanEntry(
       DatabaseSessionEmbedded session,
       GremlinToMatchTranslator.TranslationResult translation, CacheScope cacheScope) {
+    return buildPlanEntry(session, translation, cacheScope, false);
+  }
+
+  private static GremlinPlanCache.Entry<InternalExecutionPlan> buildPlanEntry(
+      DatabaseSessionEmbedded session,
+      GremlinToMatchTranslator.TranslationResult translation, CacheScope cacheScope,
+      boolean reportEmptyClass) {
     assert !translation.isMultiPlan()
         : "single-plan buildPlan helper cannot build a multi-plan translation";
     var generation = cacheScope.generation;
@@ -1274,7 +1297,10 @@ public final class GremlinToMatchStrategy
     if (cached != null) {
       return cached;
     }
-    var plan = buildPlanUncached(session, translation);
+    String[] emptyClass = reportEmptyClass && cache.canUse(session, cacheScope)
+        && canReportEmptyClass(translation, session) ? new String[1] : null;
+    var plan = buildPlanUncached(session, translation,
+        emptyClass == null ? null : name -> emptyClass[0] = name);
     if (cache.getInvalidationCounter() == generation) {
       // Fixed-end requests have no MatchPlanInputs or runtime RID list start.
       var listStart = request == null && requireInputs(translation).runtimeRidStarts().values()
@@ -1287,7 +1313,39 @@ public final class GremlinToMatchStrategy
       plan.close();
       return stored;
     }
+    if (emptyClass != null && emptyClass[0] != null) {
+      return new GremlinPlanCache.Entry<>(plan, generation, cacheScope.view, false, false,
+          new GremlinPlanCache.EmptyClassGuard(emptyClass[0], fingerprint));
+    }
     return new GremlinPlanCache.Entry<>(plan, generation);
+  }
+
+  private static boolean canReportEmptyClass(GremlinToMatchTranslator.TranslationResult translation,
+      DatabaseSessionEmbedded session) {
+    var inputs = translation.inputs();
+    var shaping = translation.shaping();
+    if (inputs == null || inputs.hasChecks() || inputs.pattern().numOfEdges != 0
+        || inputs.pattern().aliasToNode.size() != 1 || inputs.aliasFilters().isEmpty()
+        || OrderedFilterBinding.hasOrderedExpand(shaping)
+        || shaping.propertyGroupCount() != null || shaping.accumulateMap()
+        || shaping.emitGroupEntries() || inputs.groupBy() != null
+        || shaping.listShapingOps().stream().anyMatch(FoldListShapingOp.class::isInstance)
+        || inputs.returnItems().stream().anyMatch(item -> item.isAggregate(session))) {
+      return false;
+    }
+
+    // Several label gates can share one MATCH node, including gates in separate OR arms.
+    String label = null;
+    for (var contribution : translation.hasContributions()) {
+      for (var name : contribution.context().gateClasses()) {
+        if (label != null && !label.equals(name)) {
+          return false;
+        }
+        label = name;
+      }
+    }
+    // Without a label gate, the planner decides from the class it actually counts.
+    return true;
   }
 
   private List<InternalExecutionPlan> buildChildPlans(DatabaseSessionEmbedded session,
@@ -1367,6 +1425,13 @@ public final class GremlinToMatchStrategy
   private static InternalExecutionPlan buildPlanUncached(
       DatabaseSessionEmbedded session,
       GremlinToMatchTranslator.TranslationResult translation) {
+    return buildPlanUncached(session, translation, null);
+  }
+
+  private static InternalExecutionPlan buildPlanUncached(
+      DatabaseSessionEmbedded session,
+      GremlinToMatchTranslator.TranslationResult translation,
+      @Nullable java.util.function.Consumer<String> emptyClass) {
     var ctx = new BasicCommandContext(session);
     var observer = GremlinPlanCache.instance(session).beforeUncachedPlanning;
     var request = translation.fixedEndRequest();
@@ -1390,8 +1455,9 @@ public final class GremlinToMatchStrategy
     if (observer != null) {
       observer.accept(inputs, ctx);
     }
-    return new MatchExecutionPlanner(inputs)
-        .createExecutionPlan(ctx, /* enableProfiling */ false, /* useCache */ false);
+    var planner = new MatchExecutionPlanner(inputs);
+    return emptyClass == null ? planner.createExecutionPlan(ctx, false, false)
+        : planner.createGremlinExecutionPlan(ctx, emptyClass);
   }
 
   private static MatchPlanInputs requireInputs(

@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.BiConsumer;
 import java.util.function.IntConsumer;
+import java.util.function.LongConsumer;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
@@ -46,6 +47,7 @@ public final class GremlinPlanCache
     // Provenance survives removal from the cache. A query never takes ownership of a template.
     final boolean sharedPlanTemplate;
     final boolean list;
+    @Nullable final EmptyClassGuard emptyClassGuard;
 
     Entry(T value, long generation) {
       this(value, generation, null, false);
@@ -62,12 +64,21 @@ public final class GremlinPlanCache
 
     Entry(T value, long generation, @Nullable ViewIdentity view, boolean sharedPlanTemplate,
         boolean list) {
+      this(value, generation, view, sharedPlanTemplate, list, null);
+    }
+
+    Entry(T value, long generation, @Nullable ViewIdentity view, boolean sharedPlanTemplate,
+        boolean list, @Nullable EmptyClassGuard emptyClassGuard) {
       this.value = value;
       this.generation = generation;
       this.view = view;
       this.sharedPlanTemplate = sharedPlanTemplate;
       this.list = list;
+      this.emptyClassGuard = emptyClassGuard;
     }
+  }
+
+  record EmptyClassGuard(String className, String fingerprint) {
   }
 
   private static final class ListShare {
@@ -120,6 +131,10 @@ public final class GremlinPlanCache
   @Nullable volatile Runnable afterPlanPublication;
   @Nullable volatile Runnable afterTranslationPublication;
   @Nullable volatile Runnable afterCounterIncrement;
+  @Nullable volatile Runnable beforeEmptyClassCount;
+  @Nullable volatile LongConsumer afterEmptyClassCount;
+  @Nullable volatile Runnable beforePhysicalPeek;
+  @Nullable volatile Runnable beforeEmptyTranslationStore;
 
   private volatile boolean runtimeRidStartEnabled = true;
 
@@ -321,6 +336,10 @@ public final class GremlinPlanCache
 
   @Nullable Entry<InternalExecutionPlan> peekEntry(
       String fingerprint, DatabaseSessionEmbedded db, CacheScope scope) {
+    var hook = beforePhysicalPeek;
+    if (hook != null) {
+      hook.run();
+    }
     var entry = getCached(fingerprint);
     return valid(entry, db, scope) ? entry : null;
   }
@@ -359,12 +378,35 @@ public final class GremlinPlanCache
       return null;
     }
     var entry = translationCache.getIfPresent(shapeKey);
-    if (valid(entry, db, scope)) {
+    if (valid(entry, db, scope) && acceptsEmptyClass(entry.emptyClassGuard, db, scope)) {
       translationHits.increment();
       return entry.value;
     }
     translationMisses.increment();
     return null;
+  }
+
+  private boolean acceptsEmptyClass(@Nullable EmptyClassGuard guard, DatabaseSessionEmbedded db,
+      CacheScope scope) {
+    if (guard == null) {
+      return true;
+    }
+    var type = db.getMetadata().getImmutableSchemaSnapshot().getClassInternal(guard.className());
+    if (type == null) {
+      return false;
+    }
+    var beforeCount = beforeEmptyClassCount;
+    if (beforeCount != null) {
+      beforeCount.run();
+    }
+    // Match the planner's polymorphic count, including this session's pending changes.
+    var records = type.approximateCount(db);
+    var afterCount = afterEmptyClassCount;
+    if (afterCount != null) {
+      afterCount.accept(records);
+    }
+    // The cold planner also checks for an ordinary plan after counting.
+    return records == 0 && peekEntry(guard.fingerprint(), db, scope) == null;
   }
 
   /** Discard only the stale pair that this run observed, not a concurrent replacement. */
@@ -379,6 +421,18 @@ public final class GremlinPlanCache
   @Nullable GremlinTranslationTemplate putTranslationInternal(
       Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
       CacheScope scope) {
+    return putTranslationInternal(shapeKey, template, db, scope, null);
+  }
+
+  @Nullable GremlinTranslationTemplate putTranslationInternal(
+      Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
+      CacheScope scope, @Nullable EmptyClassGuard guard) {
+    if (guard != null) {
+      var hook = beforeEmptyTranslationStore;
+      if (hook != null) {
+        hook.run();
+      }
+    }
     if (shapeKey == null || translationCache == null || !scope.currentView(db)) {
       return null;
     }
@@ -394,9 +448,14 @@ public final class GremlinPlanCache
       }
     }
     if (!list || translationLists.limit > 0) {
-      var entry = new Entry<>(template, scope.generation, scope.view, false, list);
-      translationCache.asMap().compute(shapeKey,
-          (key, previous) -> replacement(previous, entry, db, scope, translationLists));
+      var entry = new Entry<>(template, scope.generation, scope.view, false, list, guard);
+      translationCache.asMap().compute(shapeKey, (key, previous) -> {
+        if (guard != null && previous != null && previous.emptyClassGuard == null
+            && previous.generation == entry.generation && previous.view == entry.view) {
+          return previous;
+        }
+        return replacement(previous, entry, db, scope, translationLists);
+      });
       var hook = afterTranslationPublication;
       if (hook != null) {
         hook.run();
@@ -406,7 +465,8 @@ public final class GremlinPlanCache
       }
     }
     var resident = translationCache.getIfPresent(shapeKey);
-    return valid(resident, db, scope) ? resident.value : null;
+    // A publisher cannot use a guarded resident without testing it in its own session.
+    return valid(resident, db, scope) && resident.emptyClassGuard == null ? resident.value : null;
   }
 
   @Override
