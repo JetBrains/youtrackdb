@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -387,6 +388,137 @@ public class CommitChangesPageApplyHookTest {
     applied.values().forEach(Collections::sort);
     Assert.assertEquals(expected, applied);
     verify(readCache).deleteFile(deletedId, writeCache);
+    var records = ArgumentCaptor.forClass(WriteableWALRecord.class);
+    verify(wal, atLeastOnce()).log(records.capture());
+    Assert.assertEquals(List.of(FileDeletedWALRecord.class, FileCreatedWALRecord.class),
+        records.getAllValues().stream()
+            .filter(record -> record instanceof FileDeletedWALRecord
+                || record instanceof FileCreatedWALRecord)
+            .map(Object::getClass).toList());
+    Assert.assertEquals(1, epoch.enterSeq());
+    Assert.assertEquals(1, epoch.exitSeq());
+  }
+
+  /** Deleted-file changes never enter the set or apply, while deletion still brackets the epoch. */
+  @Test
+  public void testDeletedFileHasNoPagesToApplyLayout31() throws IOException {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    var op = createOperation();
+    long fileId = composeFileId(100, STORAGE_ID);
+    when(writeCache.loadFile("deleted.dat")).thenReturn(fileId);
+    when(writeCache.fileNameById(fileId)).thenReturn("deleted.dat");
+    op.loadFile("deleted.dat");
+    op.allocatePageForWrite(fileId, 0).getChanges().setByteValue(null, (byte) 1, 100);
+    op.deleteFile(fileId);
+    op.setPageApplyHook(new PageApplyHook() {
+      @Override
+      public long[] orderPageApplications(long id, long[] pages) {
+        Assert.fail("Deleted files must not offer pages");
+        return null;
+      }
+    });
+
+    var endLsn = op.commitChanges(42, wal);
+    Assert.assertNotNull(endLsn);
+    Assert.assertTrue(appliedPageOrder.isEmpty());
+    verify(readCache).deleteFile(fileId, writeCache, endLsn);
+    Assert.assertEquals(1, epoch.enterSeq());
+    Assert.assertEquals(1, epoch.exitSeq());
+  }
+
+  /**
+   * Same-name recreation reuses the loaded file without physical deletion or creation.
+   * Only the changed allocation is applied, not the unchanged tail allocation.
+   */
+  @Test
+  public void testDeletedThenRecreatedSameNameAppliesChangedPageLayout31() throws IOException {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    var op = createOperation();
+    long fileId = composeFileId(100, STORAGE_ID);
+    when(writeCache.loadFile("recreated.dat")).thenReturn(fileId);
+    when(writeCache.fileNameById(fileId)).thenReturn("recreated.dat");
+    Assert.assertEquals(fileId, op.loadFile("recreated.dat"));
+    op.deleteFile(fileId);
+    Assert.assertEquals(fileId, op.addFile("recreated.dat"));
+    var page = op.allocatePageForWrite(fileId, 0);
+    page.getChanges().setByteValue(null, (byte) 7, 100);
+    page.setInitialLSN(new LogSequenceNumber(-1, -1));
+    op.registerPageOperation(fileId, 0,
+        new TestPageOperation(0, fileId, 0, new LogSequenceNumber(0, 0), 0));
+    op.allocatePageForWrite(fileId, 1);
+
+    var offered = new HashMap<Long, List<Long>>();
+    observePerFileSet(op, offered);
+    Assert.assertNotNull(op.commitChanges(42, wal));
+    Assert.assertEquals(Map.of(fileId, List.of(0L)), offered);
+    Assert.assertEquals(List.of(0L), appliedPageOrder);
+    verify(readCache).loadOrAddForWrite(eq(fileId), eq(0L), eq(writeCache),
+        anyBoolean(), any());
+    verify(readCache, never()).deleteFile(anyLong(), eq(writeCache));
+    verify(readCache, never()).deleteFile(anyLong(), eq(writeCache), any());
+    verify(readCache, never()).addFile(any(), anyLong(), eq(writeCache), anyBoolean());
+    verify(readCache, never()).addFile(any(), anyLong(), eq(writeCache), anyBoolean(), any());
+    var records = ArgumentCaptor.forClass(WriteableWALRecord.class);
+    verify(wal, atLeastOnce()).log(records.capture());
+    Assert.assertTrue(records.getAllValues().stream().noneMatch(
+        record -> record instanceof FileDeletedWALRecord
+            || record instanceof FileCreatedWALRecord));
+    Assert.assertEquals(1, epoch.enterSeq());
+    Assert.assertEquals(1, epoch.exitSeq());
+  }
+
+  /**
+   * A mixed commit applies exactly each surviving file's changed pages, excludes the
+   * deleted file, and logs deletion before creation of the fresh durable file.
+   */
+  @Test
+  public void testMixedFilesApplyPerFileSetsAndDeleteBeforeCreateLayout31() throws IOException {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    var op = createOperation();
+    long deletedId = composeFileId(99, STORAGE_ID);
+    when(writeCache.loadFile("deleted.dat")).thenReturn(deletedId);
+    when(writeCache.fileNameById(deletedId)).thenReturn("deleted.dat");
+    op.loadFile("deleted.dat");
+    op.allocatePageForWrite(deletedId, 4).getChanges().setByteValue(null, (byte) 9, 100);
+    op.deleteFile(deletedId);
+
+    when(writeCache.bookFileIdWithOwnership("durable.dat", null, false))
+        .thenReturn(new WriteCache.FileBooking(
+            composeFileId(fileIdCounter.get(), STORAGE_ID), () -> {
+            }));
+    long durableId = setupNewFileWithPages(op, "durable.dat", 2);
+    long nonDurableId = composeFileId(101, STORAGE_ID);
+    when(writeCache.bookFileIdWithOwnership("non-durable.dat", null, false))
+        .thenReturn(new WriteCache.FileBooking(nonDurableId, () -> {
+        }));
+    Assert.assertEquals(nonDurableId, op.addFile("non-durable.dat", true));
+    op.allocatePageForWrite(nonDurableId, 2).getChanges()
+        .setByteValue(null, (byte) 3, 100);
+    op.allocatePageForWrite(nonDurableId, 3);
+
+    var offered = new HashMap<Long, List<Long>>();
+    observePerFileSet(op, offered);
+    var endLsn = op.commitChanges(42, wal);
+    Assert.assertNotNull(endLsn);
+    var expected = Map.of(durableId, List.of(0L, 1L), nonDurableId, List.of(2L));
+    Assert.assertEquals(expected, offered);
+
+    var files = ArgumentCaptor.forClass(Long.class);
+    var pages = ArgumentCaptor.forClass(Long.class);
+    verify(readCache, org.mockito.Mockito.times(3)).loadOrAddForWrite(
+        files.capture(), pages.capture(), eq(writeCache), anyBoolean(), any());
+    var applied = new HashMap<Long, List<Long>>();
+    for (int i = 0; i < files.getAllValues().size(); i++) {
+      applied.computeIfAbsent(files.getAllValues().get(i), id -> new ArrayList<>())
+          .add(pages.getAllValues().get(i));
+    }
+    applied.values().forEach(Collections::sort);
+    Assert.assertEquals(expected, applied);
+    verify(readCache).deleteFile(deletedId, writeCache, endLsn);
+    var cacheOrder = inOrder(readCache);
+    cacheOrder.verify(readCache).deleteFile(deletedId, writeCache, endLsn);
+    cacheOrder.verify(readCache, org.mockito.Mockito.times(3)).loadOrAddForWrite(
+        anyLong(), anyLong(), eq(writeCache), anyBoolean(), any());
     var records = ArgumentCaptor.forClass(WriteableWALRecord.class);
     verify(wal, atLeastOnce()).log(records.capture());
     Assert.assertEquals(List.of(FileDeletedWALRecord.class, FileCreatedWALRecord.class),

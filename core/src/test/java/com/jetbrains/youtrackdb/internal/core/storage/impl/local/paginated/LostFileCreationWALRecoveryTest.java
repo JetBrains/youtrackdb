@@ -4,43 +4,75 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.CALLS_REAL_METHODS;
+import static org.mockito.Mockito.mockStatic;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
+import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
+import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
+import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.UpdatePageRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import it.unimi.dsi.fastutil.ints.IntSet;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import net.jpountz.xxhash.XXHashFactory;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
+import org.junit.function.ThrowingRunnable;
 
 /** Exercises recovery from a durable WAL with the file-creation apply phase absent. */
 public class LostFileCreationWALRecoveryTest {
 
   private static final String INDEX = "WalTarget.name";
   private static final String NAME_ID_MAP = "name_id_map_v3.cm";
+  private static final String REGISTRY_PRIMARY = "non_durable_files.cm";
+  private static final String REGISTRY_SHADOW = "non_durable_files_shadow.cm";
+  private static final PageFileIdentity CONTROL = new PageFileIdentity(PageFileRole.RECORD_DATA,
+      12023);
+  private static final PageFileIdentity CANDIDATE = new PageFileIdentity(PageFileRole.RECORD_DATA,
+      12024);
+  private static final int STARTUP_DIRTY_OFFSET = Long.BYTES + Integer.BYTES;
+  private static final int STARTUP_OPEN_VERSION_LENGTH_OFFSET = 25;
   private Path directory;
 
   @Before
@@ -67,7 +99,632 @@ public class LostFileCreationWALRecoveryTest {
     runRecoveryScenario(true);
   }
 
+  /** Layout 31 replays creating units without any map variant, including same-name replacement. */
+  @Test
+  public void layout31MaplessCreationAndLaterTransactionSurviveRecovery() throws Exception {
+    runRecoveryScenario(true, true);
+  }
+
+  /** Recovery recreates a registered file that has not received its first page write. */
+  @Test(timeout = 120_000)
+  public void replaysNewFileWithNoPath() throws Exception {
+    assertPendingFileRecovery(-1);
+  }
+
+  /** Recovery recognizes the new file even when its path has zero bytes. */
+  @Test(timeout = 120_000)
+  public void replaysNewFileWithZeroBytes() throws Exception {
+    assertPendingFileRecovery(0);
+  }
+
+  /** Recovery retains the first written page and reconstructs the missing second page. */
+  @Test(timeout = 120_000)
+  public void replaysNewFileWithOneOfTwoPagesWritten() throws Exception {
+    assertPendingFileRecovery(1);
+  }
+
+  private void assertPendingFileRecovery(int writtenPages) throws Exception {
+    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12020);
+    var name = PageFileNames.layout28(identity);
+    var diskName = PageFileNames.layout28DiskName(identity);
+    var source = directory.resolve("source");
+    var image = directory.resolve("recovered");
+    var sourceFile = source.resolve(diskName);
+    var imageFile = image.resolve(diskName);
+    byte[] committedBytes;
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      createPendingRecoverySource(manager);
+      try (var session = manager.open("source", "admin", "admin")) {
+        var storage = (DiskStorage) session.getStorage();
+        var cache = storage.getWriteCache();
+        var wal = storage.getWALInstance();
+        checkpointRecoverySource(storage);
+        WalTestUtils.withWalProtection(session, () -> {
+          assertMapFreeDiskOwner(storage, source);
+          assertPeriodicFlushDisabled(storage);
+          var before = wal.end();
+          long id = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            long newId = op.addFile(name, false);
+            writeRecoveryPage(op, newId, 0, 42);
+            writeRecoveryPage(op, newId, 1, 84);
+            return newId;
+          });
+          // A pending file is registered in the cache but has no path on disk.
+          assertTrue("The new file must be registered", cache.exists(id));
+          assertTrue("The new file must be pending before any explicit flush",
+              Files.notExists(sourceFile, LinkOption.NOFOLLOW_LINKS));
+          wal.flush();
+          var records = wal.next(before, 1_000);
+
+          if (writtenPages >= 0) {
+            cache.flush(id);
+          }
+          copyRecoveryImage(storage, source, image);
+          assertCopiedCreatingUnit(storage, source, image, records, name, 2);
+
+          if (writtenPages < 0) {
+            assertTrue("The image must have no page-file path",
+                Files.notExists(imageFile, LinkOption.NOFOLLOW_LINKS));
+            cache.flush(id);
+          } else {
+            // Keep any complete leading pages that could reach disk before a stop.
+            long extent = (long) writtenPages * cache.pageSize();
+            try (var channel = FileChannel.open(imageFile, StandardOpenOption.WRITE)) {
+              channel.truncate(extent);
+            }
+            assertEquals("The image must have the requested written extent",
+                extent, Files.size(imageFile));
+          }
+        });
+        committedBytes = Files.readAllBytes(sourceFile);
+        assertEquals("The flushed source must contain both committed pages",
+            2L * cache.pageSize(), committedBytes.length);
+      }
+    }
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString());
+        var session = manager.open("recovered", "admin", "admin")) {
+      assertMapFreeDiskOwner((DiskStorage) session.getStorage(), image);
+      assertTrue("The image must go through WAL recovery",
+          session.getStorage().wereDataRestoredAfterOpen());
+      assertArrayEquals("Recovered file bytes", committedBytes, Files.readAllBytes(imageFile));
+    }
+  }
+
+  /** Dirty open clears the saved registration of a non-durable file with no disk path. */
+  @Test(timeout = 120_000)
+  public void discardsPendingNonDurableFileOnReopen() throws Exception {
+    var transientFile = new PageFileIdentity(PageFileRole.RECORD_DATA, 12021);
+    var durableFile = new PageFileIdentity(PageFileRole.RECORD_DATA, 12022);
+    var transientName = PageFileNames.layout28(transientFile);
+    var durableName = PageFileNames.layout28(durableFile);
+    var transientDiskName = PageFileNames.layout28DiskName(transientFile);
+    var source = directory.resolve("source");
+    var image = directory.resolve("recovered");
+    var transientPath = image.resolve(transientDiskName);
+    var durablePath = image.resolve(PageFileNames.layout28DiskName(durableFile));
+    var primary = image.resolve("non_durable_files.cm");
+    var shadow = image.resolve("non_durable_files_shadow.cm");
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      createPendingRecoverySource(manager);
+      try (var session = manager.open("source", "admin", "admin")) {
+        var storage = (DiskStorage) session.getStorage();
+        var cache = storage.getWriteCache();
+        var wal = storage.getWALInstance();
+        checkpointRecoverySource(storage);
+        WalTestUtils.withWalProtection(session, () -> {
+          assertMapFreeDiskOwner(storage, source);
+          assertPeriodicFlushDisabled(storage);
+          var before = wal.end();
+          long id = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            long transientId = op.addFile(transientName, true);
+            writeRecoveryPage(op, transientId, 0, 42);
+            // A durable file in the same commit gives recovery a logged change to replay.
+            long durableId = op.addFile(durableName, false);
+            writeRecoveryPage(op, durableId, 0, 84);
+            return transientId;
+          });
+          assertTrue("The non-durable file must be registered", cache.exists(id));
+          assertTrue("The registration must be non-durable", cache.isNonDurable(id));
+          assertTrue("The non-durable file must be pending on the source",
+              Files.notExists(source.resolve(transientDiskName), LinkOption.NOFOLLOW_LINKS));
+          wal.flush();
+          var records = wal.next(before, 1_000);
+          assertFalse("A non-durable file must not have a WAL create record",
+              records.stream().anyMatch(record -> record instanceof FileCreatedWALRecord created
+                  && transientName.equals(created.getFileName())));
+
+          copyRecoveryImage(storage, source, image);
+          assertCopiedCreatingUnit(storage, source, image, records, durableName, 1);
+          assertTrue("The image must have no non-durable page-file path",
+              Files.notExists(transientPath, LinkOption.NOFOLLOW_LINKS));
+          assertTrue("The image must have no durable page-file path",
+              Files.notExists(durablePath, LinkOption.NOFOLLOW_LINKS));
+          assertTrue("The primary registry must retain the pending ID",
+              registryContains(primary, transientFile));
+          assertTrue("The shadow registry must retain the pending ID",
+              registryContains(shadow, transientFile));
+        });
+      }
+    }
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString());
+        var session = manager.open("recovered", "admin", "admin")) {
+      var storage = (DiskStorage) session.getStorage();
+      var cache = storage.getWriteCache();
+      assertMapFreeDiskOwner(storage, image);
+      assertTrue("The image must go through WAL recovery", storage.wereDataRestoredAfterOpen());
+      assertTrue("The durable file from the same unit must be recovered",
+          cache.exists(durableName));
+      assertEquals("Recovery must write the durable page from the same unit",
+          cache.pageSize(), Files.size(durablePath));
+      assertFalse("Recovery must not publish the discarded file", cache.exists(transientName));
+      assertTrue("Recovery must not materialize the discarded file",
+          Files.notExists(transientPath, LinkOption.NOFOLLOW_LINKS));
+      assertFalse("Recovery must clear the pending ID from the primary registry",
+          registryContains(primary, transientFile));
+      assertFalse("Recovery must clear the pending ID from the shadow registry",
+          registryContains(shadow, transientFile));
+      int durableValue = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+        try (var page = op.loadPageForRead(op.loadFile(durableName), 0)) {
+          return new PaginatedCollectionStateV2(page).getFileSize();
+        }
+      });
+      assertEquals("Recovery must replay the durable page value from the same unit", 84,
+          durableValue);
+    }
+  }
+
+  /** Cold open recovers the shadow ID, and an interrupted save leaves it recoverable. */
+  @Test(timeout = 120_000)
+  public void layout31StoppedFirstRegistryWritePreservesShadowOnColdOpen() throws Exception {
+    var source = directory.resolve("source");
+    var stopped = directory.resolve("stopped");
+    var primary = source.resolve(REGISTRY_PRIMARY);
+    var shadow = source.resolve(REGISTRY_SHADOW);
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      createPendingRecoverySource(manager);
+      try (var session = manager.open("source", "admin", "admin")) {
+        var storage = (DiskStorage) session.getStorage();
+        assertMapFreeDiskOwner(storage, source);
+        assertEquals(externalId(storage.getWriteCache(), CONTROL),
+            addRegistryFile(storage.getWriteCache(), CONTROL, true));
+      }
+    }
+    assertEquals(Set.of(CONTROL.internalId()), registryIds(shadow));
+    byte[] survivor = Files.readAllBytes(shadow);
+    Files.write(primary, new byte[] {1});
+
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString());
+        var session = manager.open("source", "admin", "admin")) {
+      var storage = (DiskStorage) session.getStorage();
+      assertMapFreeDiskOwner(storage, source);
+      var cache = storage.getWriteCache();
+      assertFalse(storage.wereDataRestoredAfterOpen());
+      assertTrue("The invalid primary must not hide the shadow ID",
+          cache.isNonDurable(externalId(cache, CONTROL)));
+      checkpointRecoverySource(storage);
+      // Startup rebuilds page-free auxiliary files and repairs the primary before returning.
+      assertArrayEquals(survivor, Files.readAllBytes(primary));
+      assertArrayEquals(survivor, Files.readAllBytes(shadow));
+      WalTestUtils.withWalProtection(session, () -> {
+        stopRegistryWrite(source, List.of(shadow), () -> addRegistryFile(cache, CANDIDATE, true));
+        assertEquals(0, Files.size(shadow));
+        assertArrayEquals(survivor, Files.readAllBytes(primary));
+        assertUnpublished(cache, source);
+        var startup = readValidStartupMetadata(storage);
+        assertEquals("Use clean metadata to observe selection without discarding the ID", 0,
+            startup[STARTUP_DIRTY_OFFSET]);
+        copyStorageWithStartupMetadata(source, stopped, startup);
+      });
+    }
+    assertEquals(0, Files.size(stopped.resolve(REGISTRY_SHADOW)));
+    assertArrayEquals(survivor, Files.readAllBytes(stopped.resolve(REGISTRY_PRIMARY)));
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString());
+        var session = manager.open("stopped", "admin", "admin")) {
+      var storage = (DiskStorage) session.getStorage();
+      assertMapFreeDiskOwner(storage, stopped);
+      assertFalse(storage.wereDataRestoredAfterOpen());
+      var cache = storage.getWriteCache();
+      assertTrue("The stopped-state owner must select the surviving primary",
+          cache.isNonDurable(externalId(cache, CONTROL)));
+      assertUnpublished(cache, stopped);
+    }
+  }
+
+  @Test(timeout = 120_000)
+  public void layout31DurableAddRepairsRegistryBeforeDirtyReplay() throws Exception {
+    assertRegistryRepairBeforeAdmission(false);
+  }
+
+  @Test(timeout = 120_000)
+  public void layout31FirstRestoreAdmissionRepairsRegistryBeforeDirtyReplay() throws Exception {
+    assertRegistryRepairBeforeAdmission(true);
+  }
+
+  private void assertRegistryRepairBeforeAdmission(boolean restore) throws Exception {
+    var source = directory.resolve("source");
+    var image = directory.resolve("recovered");
+    var primary = source.resolve(REGISTRY_PRIMARY);
+    var shadow = source.resolve(REGISTRY_SHADOW);
+    var durableName = PageFileNames.layout28(CANDIDATE);
+    var durableDiskName = PageFileNames.layout28DiskName(CANDIDATE);
+    var controlDiskName = PageFileNames.layout28DiskName(CONTROL);
+    var sourceFile = source.resolve(durableDiskName);
+    var imageFile = image.resolve(durableDiskName);
+    int committedValue = 0x12345678;
+    byte[] committedBytes;
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      createPendingRecoverySource(manager);
+      try (var session = manager.open("source", "admin", "admin")) {
+        var storage = (DiskStorage) session.getStorage();
+        assertMapFreeDiskOwner(storage, source);
+        var cache = storage.getWriteCache();
+        var wal = storage.getWALInstance();
+        long durableId = externalId(cache, CANDIDATE);
+        checkpointRecoverySource(storage);
+        WalTestUtils.withWalProtection(session, () -> {
+          assertPeriodicFlushDisabled(storage);
+          assertFalse(storage.getContextConfiguration().getValueAsBoolean(
+              GlobalConfiguration.STORAGE_USE_DOUBLE_WRITE_LOG));
+          var beforeControl = wal.end();
+          long controlId = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            long id = op.addFile(PageFileNames.layout28(CONTROL), true);
+            writeRecoveryPage(op, id, 0, 42);
+            return id;
+          });
+          cache.flush(controlId);
+          assertTrue(cache.isNonDurable(controlId));
+          assertEquals(cache.pageSize(),
+              Files.size(source.resolve(controlDiskName)));
+          assertRegistryContainsOnlyControl(source);
+
+          stopRegistryWrite(source, List.of(shadow, primary),
+              () -> addRegistryFile(cache, CANDIDATE, true));
+          assertEquals(0, Files.size(primary));
+          assertEquals(Set.of(CONTROL.internalId(), CANDIDATE.internalId()), registryIds(shadow));
+          byte[] survivor = Files.readAllBytes(shadow);
+          assertUnpublished(cache, source);
+
+          WalTestUtils.ThrowingRunnable admit = restore
+              ? () -> assertTrue(cache.resolveRecoveryFile(durableName, durableId,
+                  RecoveryFilePermission.RESTORE))
+              : () -> assertEquals(durableId, addRegistryFile(cache, CANDIDATE, false));
+          // The directory blocks registry I/O on either caller or worker, without a thread mock.
+          Files.delete(primary);
+          Files.createDirectory(primary);
+          try {
+            var refusal = assertThrows(IOException.class, admit::run);
+            assertTrue("Admission must propagate a registry repair failure: " + refusal,
+                Arrays.stream(refusal.getStackTrace())
+                    .anyMatch(frame -> frame.getClassName().equals(WOWCache.class.getName())
+                        && frame.getMethodName().equals("writeNonDurableRegistry")));
+            assertUnpublished(cache, source);
+            assertArrayEquals(survivor, Files.readAllBytes(shadow));
+          } finally {
+            Files.delete(primary);
+          }
+
+          // Retry from the stopped write's truncated regular file, not a missing primary.
+          Files.createFile(primary);
+          assertTrue(Files.isRegularFile(primary));
+          assertEquals(0, Files.size(primary));
+          admit.run();
+          assertTrue(cache.exists(durableId));
+          assertFalse(cache.isNonDurable(durableId));
+          assertRegistryContainsOnlyControl(source);
+          WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            writeRecoveryPage(op, durableId, 0, 7);
+            return null;
+          });
+          cache.flush(durableId);
+          byte[] baseline = Files.readAllBytes(sourceFile);
+          var beforeUpdate = wal.end();
+          WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            var page = op.loadPageForWrite(durableId, 0, 1, true);
+            try {
+              new PaginatedCollectionStateV2(page).setFileSize(committedValue);
+            } finally {
+              op.releasePageFromWrite(page);
+            }
+            return null;
+          });
+          wal.flush();
+          assertFalse("A must have no WAL creation evidence",
+              wal.next(beforeControl, 1_000).stream()
+                  .anyMatch(record -> record instanceof FileCreatedWALRecord created
+                      && PageFileNames.layout28(CONTROL).equals(created.getFileName())));
+          assertArrayEquals("The update must not have reached the source page", baseline,
+              Files.readAllBytes(sourceFile));
+          copyRecoveryImage(storage, source, image);
+          assertTrue(Files.notExists(image.resolve(NAME_ID_MAP), LinkOption.NOFOLLOW_LINKS));
+          assertRegistryContainsOnlyControl(image);
+          assertEquals(cache.pageSize(),
+              Files.size(image.resolve(controlDiskName)));
+          assertArrayEquals(baseline, Files.readAllBytes(imageFile));
+          assertCopiedUpdateUnit(storage, source, image, wal.next(beforeUpdate, 1_000), durableId);
+          // Obtain the exact committed bytes on the source only after taking the dirty image.
+          cache.flush(durableId);
+          assertFalse("The captured page must differ from the committed page",
+              Arrays.equals(baseline, Files.readAllBytes(sourceFile)));
+        });
+        committedBytes = Files.readAllBytes(sourceFile);
+      }
+    }
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString());
+        var session = manager.open("recovered", "admin", "admin")) {
+      var storage = (DiskStorage) session.getStorage();
+      assertMapFreeDiskOwner(storage, image);
+      assertTrue("The image must go through WAL recovery", storage.wereDataRestoredAfterOpen());
+      assertArrayEquals("WAL recovery must write the exact committed page bytes", committedBytes,
+          Files.readAllBytes(imageFile));
+      assertTrue("Recovery must physically discard the non-durable control",
+          Files.notExists(image.resolve(controlDiskName), LinkOption.NOFOLLOW_LINKS));
+      assertEquals(Set.of(), registryIds(image.resolve(REGISTRY_PRIMARY)));
+      assertEquals(Set.of(), registryIds(image.resolve(REGISTRY_SHADOW)));
+      var cache = storage.getWriteCache();
+      assertTrue(cache.admitExpectedFile(CANDIDATE));
+      int value = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+        try (var page = op.loadPageForRead(op.loadFile(durableName), 0)) {
+          return new PaginatedCollectionStateV2(page).getFileSize();
+        }
+      });
+      assertEquals(committedValue, value);
+    }
+  }
+
+  private static void stopRegistryWrite(Path root, List<Path> expected, ThrowingRunnable save)
+      throws IOException {
+    var failure = new IOException("Stopped registry write");
+    var targets = new ArrayList<Path>();
+    var channels = new ArrayList<FileChannel>();
+    try (var opens = mockStatic(FileChannel.class, invocation -> {
+      var channel = (FileChannel) invocation.callRealMethod();
+      Path path = invocation.getArgument(0);
+      if ((root.resolve(REGISTRY_PRIMARY).equals(path)
+          || root.resolve(REGISTRY_SHADOW).equals(path))
+          && Arrays.asList(invocation.getArguments())
+              .contains(StandardOpenOption.TRUNCATE_EXISTING)) {
+        targets.add(path);
+        channels.add(channel);
+      }
+      return channel;
+    }); var io = mockStatic(IOUtils.class, CALLS_REAL_METHODS)) {
+      io.when(() -> IOUtils.writeByteBuffer(any(ByteBuffer.class), any(FileChannel.class), eq(0L)))
+          .thenAnswer(invocation -> {
+            FileChannel channel = invocation.getArgument(1);
+            if (channels.indexOf(channel) == expected.size() - 1) {
+              assertEquals("The writer must have already truncated its target", 0, channel.size());
+              throw failure;
+            }
+            return invocation.callRealMethod();
+          });
+      assertSame(failure, assertThrows(IOException.class, save));
+    }
+    assertEquals("Registry write targets in actual open order", expected, targets);
+  }
+
+  private static void assertMapFreeDiskOwner(DiskStorage storage, Path path) {
+    assertEquals(path, storage.getStoragePath());
+    assertEquals(StorageFormat.LAYOUT_31, storage.getStorageFormat());
+    assertTrue(storage.getWriteCache().usesLogicalPageFiles());
+    assertTrue(Files.notExists(path.resolve(NAME_ID_MAP), LinkOption.NOFOLLOW_LINKS));
+  }
+
+  private static long externalId(WriteCache cache, PageFileIdentity identity) {
+    return cache.externalFileId(identity.internalId());
+  }
+
+  private static long addRegistryFile(WriteCache cache, PageFileIdentity identity,
+      boolean nonDurable) throws IOException {
+    return cache.addFile(PageFileNames.layout28(identity), externalId(cache, identity), nonDurable);
+  }
+
+  private static void assertRegistryContainsOnlyControl(Path root) throws IOException {
+    assertEquals(Set.of(CONTROL.internalId()), registryIds(root.resolve(REGISTRY_PRIMARY)));
+    assertEquals(Set.of(CONTROL.internalId()), registryIds(root.resolve(REGISTRY_SHADOW)));
+  }
+
+  private static void assertUnpublished(WriteCache cache, Path root) throws Exception {
+    long id = externalId(cache, CANDIDATE);
+    assertFalse(cache.exists(id));
+    assertFalse(cache.exists(PageFileNames.layout28(CANDIDATE)));
+    assertFalse(cache.isNonDurable(id));
+    assertTrue(Files.notExists(root.resolve(PageFileNames.layout28DiskName(CANDIDATE)),
+        LinkOption.NOFOLLOW_LINKS));
+    var saved = WOWCache.class.getDeclaredField("savedNonDurableFileIds");
+    saved.setAccessible(true);
+    assertFalse("Failed registry save must not authorize creation",
+        ((IntSet) saved.get(cache)).contains(CANDIDATE.internalId()));
+  }
+
+  private static void checkpointRecoverySource(DiskStorage storage) throws IOException {
+    storage.synch();
+    assertEquals("A checkpoint must leave clean startup metadata", 0,
+        readValidStartupMetadata(storage)[STARTUP_DIRTY_OFFSET]);
+  }
+
+  private static void copyRecoveryImage(DiskStorage storage, Path source, Path image)
+      throws IOException {
+    var main = readValidStartupMetadata(storage);
+    assertTrue("The committed source must persist a dirty flag at capture",
+        main[STARTUP_DIRTY_OFFSET] > 0);
+    copyStorageWithStartupMetadata(source, image, main);
+  }
+
+  private static void copyStorageWithStartupMetadata(Path source, Path image, byte[] main)
+      throws IOException {
+    WalTestUtils.copyDirtyStorage(source, image);
+    // Keep the main bytes read through the owning channel and any protective copy.
+    Files.write(image.resolve("dirty.fl"), main);
+    var backup = source.resolve("dirty.flb");
+    if (Files.exists(backup)) {
+      Files.copy(backup, image.resolve("dirty.flb"));
+    }
+  }
+
+  private static byte[] readValidStartupMetadata(DiskStorage storage) throws IOException {
+    var main = storage.readStartupMetadataForTesting();
+    int fixedSize = STARTUP_OPEN_VERSION_LENGTH_OFFSET + Integer.BYTES;
+    assertTrue("Startup metadata must contain the current format header",
+        main.length >= fixedSize);
+    var data = ByteBuffer.wrap(main);
+    assertEquals("Startup metadata checksum", data.getLong(0),
+        XXHashFactory.fastestInstance().hash64()
+            .hash(main, Long.BYTES, main.length - Long.BYTES, 0xADF678FE45L));
+    assertEquals("Startup metadata format", StorageStartupMetadata.VERSION,
+        data.getInt(Long.BYTES));
+    int versionLength = data.getInt(STARTUP_OPEN_VERSION_LENGTH_OFFSET);
+    assertTrue("Startup metadata version string length must be valid", versionLength >= -1);
+    assertEquals("Startup metadata must contain the whole version string",
+        fixedSize + Math.max(0L, versionLength), main.length);
+    return main;
+  }
+
+  private static boolean registryContains(Path registry, PageFileIdentity file) throws IOException {
+    return registryIds(registry).contains(file.internalId());
+  }
+
+  private static Set<Integer> registryIds(Path registry) throws IOException {
+    if (Files.notExists(registry, LinkOption.NOFOLLOW_LINKS)) {
+      return Set.of();
+    }
+    var bytes = ByteBuffer.wrap(Files.readAllBytes(registry));
+    assertTrue("The registry must contain a header and count", bytes.remaining() >= 16);
+    assertEquals("Registry format version", 1, bytes.getInt());
+    long checksum = bytes.getLong();
+    // The checksum covers the count and internal file IDs, not the header.
+    assertEquals("Registry payload checksum", checksum,
+        XXHashFactory.fastestInstance().hash64()
+            .hash(bytes, bytes.position(), bytes.remaining(), 0xADF678FE45L));
+    int count = bytes.getInt();
+    assertEquals("Registry count must match its payload", (long) count * Integer.BYTES,
+        bytes.remaining());
+    var ids = new HashSet<Integer>();
+    for (int i = 0; i < count; i++) {
+      assertTrue("Registry IDs must be unique", ids.add(bytes.getInt()));
+    }
+    return ids;
+  }
+
+  private static void createPendingRecoverySource(YouTrackDBImpl manager) throws Exception {
+    var config = YouTrackDBConfig.builder()
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT, false)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL, 3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_COLLECTION_GC_PAUSE_INTERVAL,
+            3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.DISK_WRITE_CACHE_PAGE_FLUSH_INTERVAL,
+            0)
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_CALL_FSYNC, true)
+        // The double-write log stores page copies. Leave only the WAL as a recovery source.
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_USE_DOUBLE_WRITE_LOG, false)
+        .build();
+    try (var selection = StorageBirthTestSupport.selectBirthFormat(
+        manager, "source", StorageFormat.LAYOUT_31)) {
+      manager.create("source", DatabaseType.DISK, config, "admin", "admin", "admin");
+    }
+  }
+
+  private static void assertPeriodicFlushDisabled(DiskStorage storage) {
+    assertEquals("Periodic page flushing must be disabled", 0,
+        storage.getContextConfiguration().getValueAsInteger(
+            GlobalConfiguration.DISK_WRITE_CACHE_PAGE_FLUSH_INTERVAL));
+  }
+
+  private static void writeRecoveryPage(AtomicOperation operation, long id, long index, int value)
+      throws IOException {
+    var page = operation.allocatePageForWrite(id, index);
+    try {
+      new PaginatedCollectionStateV2(page).setFileSize(value);
+    } finally {
+      operation.releasePageFromWrite(page);
+    }
+  }
+
+  private static void assertCopiedCreatingUnit(DiskStorage storage, Path source, Path image,
+      List<? extends WALRecord> records, String name, int pageCount) throws IOException {
+    var creation = records.stream().filter(FileCreatedWALRecord.class::isInstance)
+        .map(FileCreatedWALRecord.class::cast)
+        .filter(record -> name.equals(record.getFileName()))
+        .findFirst().orElseThrow(() -> new AssertionError("Missing file creation in WAL"));
+    long unitId = creation.getOperationUnitId();
+    var start = records.stream().filter(AtomicUnitStartRecord.class::isInstance)
+        .map(AtomicUnitStartRecord.class::cast)
+        .filter(record -> record.getOperationUnitId() == unitId)
+        .findFirst().orElseThrow(() -> new AssertionError("Missing creating unit start in WAL"));
+    var end = records.stream().filter(AtomicUnitEndRecord.class::isInstance)
+        .map(AtomicUnitEndRecord.class::cast)
+        .filter(record -> record.getOperationUnitId() == unitId && !record.isRollback())
+        .findFirst().orElseThrow(() -> new AssertionError("Missing creating unit commit in WAL"));
+    assertTrue("The WAL must have forced the complete creating unit",
+        storage.getWALInstance().getFlushedLsn().compareTo(end.getLsn()) >= 0);
+    var loggedPages = new HashSet<Long>();
+    var unitSegments = new HashSet<Long>();
+    // WAL records in the same unit can compare equal. Use positions to delimit the unit.
+    for (var record : records) {
+      var lsn = record.getLsn();
+      if (lsn.compareTo(start.getLsn()) < 0 || lsn.compareTo(end.getLsn()) > 0) {
+        continue;
+      }
+      unitSegments.add(lsn.getSegment());
+      if (record instanceof PageOperation page && page.getOperationUnitId() == unitId
+          && storage.getWriteCache().fileIdsAreEqual(page.getFileId(), creation.getFileId())) {
+        loggedPages.add(page.getPageIndex());
+      }
+    }
+    for (long index = 0; index < pageCount; index++) {
+      assertTrue("The creating unit must log the changes for page " + index,
+          loggedPages.contains(index));
+    }
+    assertCopiedWalSegments(storage, source, image, unitSegments);
+  }
+
+  private static void assertCopiedUpdateUnit(DiskStorage storage, Path source, Path image,
+      List<? extends WALRecord> records, long id) throws IOException {
+    var update = records.stream().filter(PageOperation.class::isInstance)
+        .map(PageOperation.class::cast)
+        .filter(record -> record.getPageIndex() == 0
+            && storage.getWriteCache().fileIdsAreEqual(record.getFileId(), id))
+        .findFirst().orElseThrow(() -> new AssertionError("Missing candidate update in WAL"));
+    long unit = update.getOperationUnitId();
+    var start = records.stream().filter(AtomicUnitStartRecord.class::isInstance)
+        .map(AtomicUnitStartRecord.class::cast)
+        .filter(record -> record.getOperationUnitId() == unit)
+        .findFirst().orElseThrow(() -> new AssertionError("Missing update start in WAL"));
+    var end = records.stream().filter(AtomicUnitEndRecord.class::isInstance)
+        .map(AtomicUnitEndRecord.class::cast)
+        .filter(record -> record.getOperationUnitId() == unit && !record.isRollback())
+        .findFirst().orElseThrow(() -> new AssertionError("Missing update commit in WAL"));
+    assertTrue(start.getLsn().compareTo(update.getLsn()) < 0);
+    assertTrue(update.getLsn().compareTo(end.getLsn()) < 0);
+    assertTrue(storage.getWALInstance().getFlushedLsn().compareTo(end.getLsn()) >= 0);
+    var segments = new HashSet<Long>();
+    for (var record : records) {
+      if (record.getLsn().compareTo(start.getLsn()) >= 0
+          && record.getLsn().compareTo(end.getLsn()) <= 0) {
+        segments.add(record.getLsn().getSegment());
+      }
+    }
+    assertCopiedWalSegments(storage, source, image, segments);
+  }
+
+  private static void assertCopiedWalSegments(DiskStorage storage, Path source, Path image,
+      Set<Long> unitSegments) throws IOException {
+    var walName = storage.getContextConfiguration().getValueAsString(
+        ContextConfiguration.WAL_BASE_NAME, ContextConfiguration.WAL_DEFAULT_NAME);
+    for (long segment : unitSegments) {
+      var segmentName = walName + "." + segment + WriteAheadLog.WAL_SEGMENT_EXTENSION;
+      var copiedSegment = image.resolve(segmentName);
+      assertTrue("The image must contain the WAL segment " + segmentName,
+          Files.isRegularFile(copiedSegment));
+      assertEquals("The image must retain every byte of " + segmentName,
+          -1, Files.mismatch(source.resolve(segmentName), copiedSegment));
+    }
+  }
+
   private void runRecoveryScenario(boolean replaceIndex) throws Exception {
+    runRecoveryScenario(replaceIndex, false);
+  }
+
+  private void runRecoveryScenario(boolean replaceIndex, boolean layout31) throws Exception {
     var config = YouTrackDBConfig.builder()
         .addGlobalConfigurationParameter(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL,
             100000000)
@@ -75,13 +732,30 @@ public class LostFileCreationWALRecoveryTest {
             0)
         .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_CALL_FSYNC, true)
         .build();
+    var pageFreeFiles = new HashSet<String>();
     try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
-      manager.create("source", DatabaseType.DISK, config, "admin", "admin", "admin");
+      if (layout31) {
+        try (var selection = StorageBirthTestSupport.selectBirthFormat(
+            manager, "source", StorageFormat.LAYOUT_31)) {
+          manager.create("source", DatabaseType.DISK, config, "admin", "admin", "admin");
+        }
+      } else {
+        manager.create("source", DatabaseType.DISK, config, "admin", "admin", "admin");
+      }
       try (var session = manager.open("source", "admin", "admin")) {
         session.getMetadata().getSchema().createClass("Baseline");
         session.executeInTx(tx -> session.newEntity("Baseline").setProperty("value", "before"));
         if (replaceIndex) {
-          var target = session.getMetadata().getSchema().createClass("WalTarget");
+          var schema = session.getMetadata().getSchema();
+          var target = layout31 ? schema.createClass("WalTarget", 1)
+              : schema.createClass("WalTarget");
+          if (layout31) {
+            // Materialize the existing collection before the replay window. A first write to an
+            // earlier pathless registration does not carry creation evidence in its WAL unit.
+            session.executeInTx(tx -> session.newEntity("WalTarget").setProperty("name", "seed"));
+            // The replacement index must still be built on an empty class.
+            session.executeInTx(tx -> session.command("delete from WalTarget"));
+          }
           target.createProperty("name", PropertyType.STRING);
           target.createIndex(INDEX, SchemaClass.INDEX_TYPE.NOTUNIQUE, "name");
         }
@@ -94,12 +768,23 @@ public class LostFileCreationWALRecoveryTest {
           var wal = storage.getWALInstance();
           var source = directory.resolve("source");
           var copy = Files.createDirectory(directory.resolve("recovered"));
-          var baselineMap = Files.readAllBytes(source.resolve(NAME_ID_MAP));
+          if (layout31) {
+            assertMapFreeDiskOwner(storage, source);
+          }
+          var baselineMap = layout31 ? null : Files.readAllBytes(source.resolve(NAME_ID_MAP));
           var baselineFiles = new HashMap<String, byte[]>();
+          var absentBaselineFiles = new HashSet<String>();
           var baselineNames = new HashSet<>(cache.files().keySet());
           for (var id : cache.files().values()) {
             var nativeName = cache.nativeFileNameById(id);
-            baselineFiles.put(nativeName, Files.readAllBytes(source.resolve(nativeName)));
+            var path = source.resolve(nativeName);
+            if (layout31 && Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
+              assertEquals("A pathless baseline file must have no pages: " + nativeName,
+                  0, cache.getFilledUpTo(id));
+              absentBaselineFiles.add(nativeName);
+            } else {
+              baselineFiles.put(nativeName, Files.readAllBytes(path));
+            }
           }
           var beforeA = wal.end();
 
@@ -134,6 +819,15 @@ public class LostFileCreationWALRecoveryTest {
 
           // Drain blank-page initialization tasks as well as periodic writes before the raw copy.
           cache.pauseBackgroundFlush();
+          if (layout31) {
+            for (var id : cache.files().values()) {
+              var nativeName = cache.nativeFileNameById(id);
+              if (cache.getFilledUpTo(id) == 0
+                  && Files.notExists(source.resolve(nativeName), LinkOption.NOFOLLOW_LINKS)) {
+                pageFreeFiles.add(nativeName);
+              }
+            }
+          }
           try (var paths = Files.list(source)) {
             for (var path : paths.toList()) {
               var name = path.getFileName().toString();
@@ -145,7 +839,9 @@ public class LostFileCreationWALRecoveryTest {
           // Restore the registry too. A negative booked-id entry would enable restoreFileById
           // and hide a missing pending-create consult. Restore every baseline page to exclude
           // already-flushed effects of the later transaction. No double-write log is retained.
-          Files.write(copy.resolve(NAME_ID_MAP), baselineMap);
+          if (!layout31) {
+            Files.write(copy.resolve(NAME_ID_MAP), baselineMap);
+          }
           for (var nativeName : newFiles.values()) {
             Files.deleteIfExists(copy.resolve(nativeName));
             assertFalse(Files.exists(copy.resolve(nativeName)));
@@ -153,19 +849,50 @@ public class LostFileCreationWALRecoveryTest {
           for (var entry : baselineFiles.entrySet()) {
             Files.write(copy.resolve(entry.getKey()), entry.getValue());
           }
-          assertArrayEquals(baselineMap, Files.readAllBytes(copy.resolve(NAME_ID_MAP)));
+          if (layout31) {
+            for (var nativeName : absentBaselineFiles) {
+              var path = copy.resolve(nativeName);
+              Files.deleteIfExists(path);
+              assertTrue(Files.notExists(path, LinkOption.NOFOLLOW_LINKS));
+            }
+          } else {
+            assertArrayEquals(baselineMap, Files.readAllBytes(copy.resolve(NAME_ID_MAP)));
+          }
         });
       }
     }
     // New managers force storage close, so the second open also checks persisted recovery effects.
     for (var open = 0; open < 2; open++) {
+      if (layout31) {
+        StorageBirthTestSupport.removeNameIdMaps(directory.resolve("recovered"));
+      }
       try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString());
           var session = manager.open("recovered", "admin", "admin")) {
+        assertEquals(layout31 ? 31 : 29, session.getStorage().getStorageFormat().layoutVersion());
+        if (layout31) {
+          assertTrue(session.getStorage().getWriteCache().usesLogicalPageFiles());
+        }
         assertRecoveredData(session, replaceIndex);
+        if (layout31 && open == 0) {
+          assertFalse("Recovery admission must not recreate the name-id map",
+              Files.exists(directory.resolve("recovered").resolve(NAME_ID_MAP)));
+        }
         var cache = ((DiskStorage) session.getStorage()).getWriteCache();
         for (var id : cache.files().values()) {
-          assertTrue(Files.exists(directory.resolve("recovered")
-              .resolve(cache.nativeFileNameById(id))));
+          if (!layout31) {
+            assertTrue(Files.exists(directory.resolve("recovered")
+                .resolve(cache.nativeFileNameById(id))));
+            continue;
+          }
+          var nativeName = cache.nativeFileNameById(id);
+          var path = directory.resolve("recovered").resolve(nativeName);
+          if (pageFreeFiles.contains(nativeName)
+              && Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
+            assertEquals("A pathless recovered file must have no pages: " + nativeName,
+                0, cache.getFilledUpTo(id));
+          } else {
+            assertTrue("Missing recovered file: " + nativeName, Files.exists(path));
+          }
         }
       }
     }

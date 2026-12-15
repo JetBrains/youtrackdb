@@ -24,6 +24,7 @@ import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
 import com.jetbrains.youtrackdb.internal.core.command.CommandOutputListener;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.BackgroundExceptionListener;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.PageIsBrokenListener;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import java.io.IOException;
@@ -46,6 +47,24 @@ public interface WriteCache {
   void removePageIsBrokenListener(PageIsBrokenListener listener);
 
   long bookFileId(String fileName);
+
+  /** A booking and an idempotent release of only the reservation acquired by this call. */
+  record FileBooking(long fileId, Runnable release) {
+  }
+
+  /** Legacy and memory caches keep their existing session-scoped booking lifecycle. */
+  default FileBooking bookFileIdWithOwnership(String name, @Nullable Long suppliedId,
+      boolean reconstructAuxiliary) {
+    long booked = suppliedId == null ? bookFileId(name)
+        : bookFileId(name, suppliedId, reconstructAuxiliary);
+    return new FileBooking(booked, () -> {
+    });
+  }
+
+  /** Whether this cache uses logical page files without the name-id map. */
+  default boolean usesLogicalPageFiles() {
+    return false;
+  }
 
   /**
    * Books a positive supplied internal id without creating or changing a backing file.
@@ -89,6 +108,54 @@ public interface WriteCache {
    * @return Id of registered file
    */
   long loadFile(String fileName) throws IOException;
+
+  /**
+   * Admits a present expected disk file without creating it or persisting registration.
+   * The caller owns storage lifecycle write exclusion. Missing roles remain absent so their
+   * component load paths retain required-file failure and auxiliary reconstruction policy.
+   * Repeated admission preserves logical extents and is safe during restore reseeding.
+   */
+  default boolean admitExpectedFile(PageFileIdentity identity) throws IOException {
+    throw new UnsupportedOperationException("Expected-file admission is not supported");
+  }
+
+  /**
+   * Admits a required configured file after recovery. If definitely absent, registers it with
+   * zero pages and no backing file. The caller owns storage lifecycle write exclusion and must
+   * establish that the component can open this role without pages.
+   */
+  default boolean admitExpectedFileOrRegisterEmpty(PageFileIdentity identity) throws IOException {
+    throw new UnsupportedOperationException("Configured empty-file admission is not supported");
+  }
+
+  enum RecoveryFilePermission {
+    OPEN_ONLY, REPLAY_CREATE, RESTORE
+  }
+
+  /**
+   * Resolves a computed disk identity before inventory hydration without using the name-id map.
+   * Layout 31 orders resolution with first page writes. OPEN_ONLY returns false for an absent
+   * file. REPLAY_CREATE authorizes creation from a complete creating WAL unit. RESTORE authorizes
+   * creation after archive admission. The creating forms reuse registered published handles
+   * and throw IOException if the path is not visible. Resolution refuses an unowned pending path.
+   * Creation of a pending file publishes its disk presence without publishing any written pages.
+   */
+  default boolean resolveRecoveryFile(
+      @Nullable String fileName, long fileId, RecoveryFilePermission permission)
+      throws IOException {
+    throw new UnsupportedOperationException("Identity recovery is not supported");
+  }
+
+  /** Empties any unregistered page file before admitting the full backup entry. */
+  default void resolveFullRestoreFile(String fileName, long fileId) throws IOException {
+    throw new UnsupportedOperationException("Full restore file replacement is not supported");
+  }
+
+  /** Carries the complete creating-unit dependency. Legacy implementations keep eager routing. */
+  default long addFile(String fileName, long fileId, boolean nonDurable,
+      LogSequenceNumber creationLsn) throws IOException {
+    return addFile(fileName, fileId, nonDurable);
+  }
 
   long addFile(String fileName) throws IOException;
 
@@ -143,6 +210,16 @@ public interface WriteCache {
   boolean exists(String fileName);
 
   boolean exists(long fileId);
+
+  /**
+   * Tests whether the backing file of a registered or logically live file exists on disk.
+   * This query does not find unregistered leftover files. Memory caches use their live inventory.
+   * Callers must check identity and logical membership separately. This query does not admit or
+   * create a file.
+   */
+  default boolean physicalFileExists(long fileId) {
+    return exists(fileId);
+  }
 
   void restoreModeOn() throws IOException;
 
@@ -399,6 +476,23 @@ public interface WriteCache {
   void deleteFile(long fileId) throws IOException;
 
   /**
+   * Redoes a committed drop. The default calls the ordinary delete.
+   * A normal return does not guarantee that the cache physically removed the file.
+   */
+  default void deleteFileForReplay(long fileId) throws IOException {
+    deleteFile(fileId);
+  }
+
+  /**
+   * Applies a drop during commit. The position is the log sequence number of the end record
+   * of the dropping atomic unit. A null position requests immediate deletion. A non-null
+   * position hides the file in the layout 31 disk cache. Other caches delete immediately.
+   */
+  default void deleteFile(long fileId, LogSequenceNumber dropEndLsn) throws IOException {
+    deleteFile(fileId);
+  }
+
+  /**
    * One-way shrink primitive: reduces the on-disk physical size of {@code fileId} to
    * {@code targetBytes}, dropping any cached dirty page entries that sit at or above
    * the target. This primitive carries an explicit target and never grows the file:
@@ -484,6 +578,18 @@ public interface WriteCache {
    */
   default List<String> deletedFiles() {
     return List.of();
+  }
+
+  /**
+   * Registration evidence for component-id seeding. Layout 31 disk caches return hydrated live
+   * logical names and session reservations and deletions, never map-only evidence. Map-backed
+   * caches may include persisted aliases and malformed names so the allocator can validate them.
+   */
+  record RegistrationEvidence(List<String> positiveNames, List<String> negativeNames) {
+  }
+
+  default RegistrationEvidence registrationEvidence() {
+    return new RegistrationEvidence(List.copyOf(files().keySet()), deletedFiles());
   }
 
   /**
