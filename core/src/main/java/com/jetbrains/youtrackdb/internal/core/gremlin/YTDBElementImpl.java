@@ -4,28 +4,25 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBElement;
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBProperty;
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Entity;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Identifiable;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
-import java.lang.ref.ReferenceQueue;
-import java.lang.ref.WeakReference;
 import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.structure.Graph.Hidden;
 import org.apache.tinkerpop.gremlin.structure.Property;
 import org.apache.tinkerpop.gremlin.structure.util.ElementHelper;
 
 public abstract class YTDBElementImpl implements YTDBElement {
-  private static final int COLLECTED_THREAD_CLEANUP_LIMIT = 16;
   private static final char INTERNAL_PREFIX = '@';
   private static final List<String> EDGE_LINK_FIELDS =
       List.of(Edge.DIRECTION_IN, Edge.DIRECTION_OUT);
@@ -33,7 +30,7 @@ public abstract class YTDBElementImpl implements YTDBElement {
   @Nullable private final Entity fastPathEntity;
 
   // Fallback infrastructure stays absent for wrappers that always use their direct entity.
-  @Nullable private volatile HolderInfrastructure holderInfrastructure;
+  @Nullable private volatile ElementEntityHolders holderInfrastructure;
 
   protected YTDBGraphInternal graph;
   protected final RID rid;
@@ -189,75 +186,48 @@ public abstract class YTDBElementImpl implements YTDBElement {
     var graphTx = graph.tx();
     var session = graphTx.getDatabaseSession();
 
-    if (fastPathEntity == null || fastPathEntity.isNotBound(session)) {
-      var tx = session.getActiveTransaction();
-
-      var infrastructure = holderInfrastructure();
-      cleanCollectedThreadHolders(infrastructure);
-
-      var holderReference = infrastructure.threadLocalHolder.get();
-      var holder = holderReference == null ? null : holderReference.get();
-      if (holder == null) {
-        holder = new EntityHolder(tx.loadEntity(rid));
-        infrastructure.entityHolders.put(
-            new ThreadReference(Thread.currentThread(), infrastructure.collectedThreads), holder);
-        infrastructure.threadLocalHolder.set(new WeakReference<>(holder));
-      } else if (holder.entity.isNotBound(session)) {
-        holder.entity = tx.load(holder.entity);
-      }
-
-      return holder.entity;
-    } else {
-      return fastPathEntity;
+    var entity = fastPathEntity;
+    if (entity != null && !entity.isNotBound(session)) {
+      return entity;
     }
+    return resolveFallbackEntity(session);
   }
 
-  private HolderInfrastructure holderInfrastructure() {
+  private Entity resolveFallbackEntity(DatabaseSessionEmbedded session) {
+    var tx = session.getActiveTransaction();
+    var infrastructure = holderInfrastructure();
+    infrastructure.cleanCollectedHolders();
+
+    var thread = Thread.currentThread();
+    var threadId = thread.threadId();
+    var holder = infrastructure.find(thread, threadId);
+    if (holder == null) {
+      // A load can re-enter element reads through hooks. Load before taking the table lock.
+      var entity = tx.loadEntity(rid);
+      infrastructure.add(thread, threadId, entity);
+      return entity;
+    }
+
+    var entity = holder.entity;
+    if (entity.isNotBound(session)) {
+      entity = tx.load(entity);
+      holder.entity = entity;
+    }
+    return entity;
+  }
+
+  private ElementEntityHolders holderInfrastructure() {
     var infrastructure = holderInfrastructure;
     if (infrastructure == null) {
       synchronized (this) {
         infrastructure = holderInfrastructure;
         if (infrastructure == null) {
-          infrastructure = new HolderInfrastructure();
+          infrastructure = new ElementEntityHolders();
           holderInfrastructure = infrastructure;
         }
       }
     }
     return infrastructure;
-  }
-
-  private static void cleanCollectedThreadHolders(HolderInfrastructure infrastructure) {
-    // Bound cleanup work so one access never scans all accumulated holders.
-    for (var cleaned = 0; cleaned < COLLECTED_THREAD_CLEANUP_LIMIT; cleaned++) {
-      var threadReference = infrastructure.collectedThreads.poll();
-      if (threadReference == null) {
-        return;
-      }
-
-      infrastructure.entityHolders.remove(threadReference);
-    }
-  }
-
-  private static final class HolderInfrastructure {
-    // The thread stores only a weak holder reference. The wrapper owns holders and their entities.
-    private final ThreadLocal<WeakReference<EntityHolder>> threadLocalHolder = new ThreadLocal<>();
-    private final ReferenceQueue<Thread> collectedThreads = new ReferenceQueue<>();
-    // Weak thread keys prevent a live wrapper from retaining terminated threads.
-    private final Map<ThreadReference, EntityHolder> entityHolders = new ConcurrentHashMap<>();
-  }
-
-  private static final class EntityHolder {
-    private Entity entity;
-
-    private EntityHolder(Entity entity) {
-      this.entity = entity;
-    }
-  }
-
-  private static final class ThreadReference extends WeakReference<Thread> {
-    private ThreadReference(Thread thread, ReferenceQueue<Thread> collectedThreads) {
-      super(thread, collectedThreads);
-    }
   }
 
   private static boolean keyExists(Entity entity, String key) {
