@@ -26,6 +26,8 @@ The collection ID identifies the collection. The position can exceed 32 bits.
 
 The database never issues the same RID twice in committed operations.
 This guarantee assumes you do not restore an older backup or downgrade to an older version.
+The guarantee also does not cover collections that an older version dropped.
+A stale RID from one of those drops can still identify a later record.
 The database can issue a position again if the operation that issued it rolls back.
 
 The database keeps one minimum position for new collections. This value can only rise.
