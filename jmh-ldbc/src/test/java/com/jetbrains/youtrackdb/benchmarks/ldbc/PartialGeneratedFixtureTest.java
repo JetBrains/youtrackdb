@@ -15,7 +15,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
-public class T5GeneratedFixtureTest {
+public class PartialGeneratedFixtureTest {
   @Rule
   public TemporaryFolder temporary = TemporaryFolder.builder().assureDeletion().build();
 
@@ -23,7 +23,7 @@ public class T5GeneratedFixtureTest {
   public void topologyMatchesPinnedArchiveGeneratorForBothDistributions() throws Exception {
     // Golden bytes come from the archived GraphData source, not this fixture's output.
     for (String distribution : List.of("uniform", "skewed")) {
-      var d = new T5GeneratedFixture(200, 20261020L, distribution);
+      var d = new PartialGeneratedFixture(200, 20261020L, distribution);
       var bytes = new ByteArrayOutputStream();
       try (var out = new DataOutputStream(bytes)) {
         for (int i = 0; i < d.n; i++) {
@@ -43,15 +43,17 @@ public class T5GeneratedFixtureTest {
           HexFormat.of()
               .formatHex(MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray())));
     }
-    assertThrows(IllegalArgumentException.class, () -> new T5GeneratedFixture(199, 1, "uniform"));
-    assertThrows(IllegalArgumentException.class, () -> new T5GeneratedFixture(200, 1, "other"));
+    assertThrows(IllegalArgumentException.class,
+        () -> new PartialGeneratedFixture(199, 1, "uniform"));
+    assertThrows(IllegalArgumentException.class,
+        () -> new PartialGeneratedFixture(200, 1, "other"));
   }
 
   @Test
   public void archivedScaleSkewedTopologyHasTenThousandEdgeHubAndFiveEdgesPerVertexBudget() {
     // The archived n20000-skewed graph reserves a 10,000-edge hub within 100,000 edges.
     // Inspect only topology arrays so this scale check does not need database population.
-    var d = new T5GeneratedFixture(20_000, 20261020L, "skewed");
+    var d = new PartialGeneratedFixture(20_000, 20261020L, "skewed");
     assertEquals(10_000, java.util.Arrays.stream(d.outgoing).max().orElseThrow());
     assertEquals(100_000, java.util.Arrays.stream(d.outgoing).sum());
     assertEquals(100_000, java.util.Arrays.stream(d.incoming).sum());
@@ -60,7 +62,7 @@ public class T5GeneratedFixtureTest {
   @Test
   public void populatedCreationDatesIncludeDayTwoHundredAndWrapAfterDayThreeHundredSixtyFour()
       throws Exception {
-    var d = new T5GeneratedFixture(367, 20261020L, "uniform");
+    var d = new PartialGeneratedFixture(367, 20261020L, "uniform");
     try (var db = YourTracks.instance(temporary.newFolder().toString())) {
       db.create("dates", DatabaseType.MEMORY, "admin", "admin", "admin");
       try (var g = db.openTraversal("dates", "admin", "admin")) {
@@ -81,7 +83,7 @@ public class T5GeneratedFixtureTest {
 
   @Test
   public void populatedGraphHasAsymmetricEdgesPropertiesAndExactIndexes() throws Exception {
-    var d = new T5GeneratedFixture(200, 20261020L, "uniform");
+    var d = new PartialGeneratedFixture(200, 20261020L, "uniform");
     assertThrows(NullPointerException.class, () -> d.rid(0));
     try (var db = YourTracks.instance(temporary.newFolder().toString())) {
       db.create("fixture", DatabaseType.MEMORY, "admin", "admin", "admin");
@@ -94,7 +96,7 @@ public class T5GeneratedFixtureTest {
           for (int i = 0; i < d.n; i++) {
             for (int j = 0; j < d.targets[i].length; j++) {
               assertEquals(List.of((long) d.targets[i][j]), t.V(d.rid(i))
-                  .out(T5GeneratedFixture.LABELS[d.labels[i][j]])
+                  .out(PartialGeneratedFixture.LABELS[d.labels[i][j]])
                   .has("id", (long) d.targets[i][j]).values("id").toList());
             }
           }

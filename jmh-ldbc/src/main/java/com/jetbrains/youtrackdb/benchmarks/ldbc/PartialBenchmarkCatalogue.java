@@ -16,8 +16,8 @@ import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 
-/** Shared T5 populations. Archive observations do not certify current cut admission. */
-public final class T5BenchmarkCatalogue {
+/** Shared partial-translation populations. Archive observations do not certify current cut admission. */
+public final class PartialBenchmarkCatalogue {
   static final String SHA256 =
       "e95ee18109097d4f83a03ff8295499cb894a6d251e22b7b50c06bbb2bcae4f47";
 
@@ -100,7 +100,8 @@ public final class T5BenchmarkCatalogue {
   }
 
   public static List<Form> load() {
-    try (var input = T5BenchmarkCatalogue.class.getResourceAsStream("/t5/generated-gate.json")) {
+    try (var input = PartialBenchmarkCatalogue.class
+        .getResourceAsStream("/partial-catalogue/generated-gate.json")) {
       if (input == null) {
         throw new IllegalStateException("Missing generated gate catalogue");
       }
@@ -138,7 +139,8 @@ public final class T5BenchmarkCatalogue {
   }
 
   public static List<WhereForm> loadWhere() {
-    try (var in = T5BenchmarkCatalogue.class.getResourceAsStream("/t5/where-gate.json")) {
+    try (var in =
+        PartialBenchmarkCatalogue.class.getResourceAsStream("/partial-catalogue/where-gate.json")) {
       if (in == null) {
         throw new IllegalStateException("Missing B catalogue");
       }
@@ -166,7 +168,7 @@ public final class T5BenchmarkCatalogue {
 
   /** Executable C declarations. Feed names refer to the unchanged benchmark accessors. */
   public record LdbcForm(String identity, String builder, List<String> arguments,
-      T5ResultComparison.Order order, boolean crossLabel) {
+      PartialResultComparison.Order order, boolean crossLabel) {
     public LdbcForm {
       arguments = List.copyOf(arguments);
     }
@@ -207,7 +209,8 @@ public final class T5BenchmarkCatalogue {
   }
 
   public static List<LdbcForm> loadLdbc() {
-    try (var in = T5BenchmarkCatalogue.class.getResourceAsStream("/t5/ldbc-gate.json")) {
+    try (var in =
+        PartialBenchmarkCatalogue.class.getResourceAsStream("/partial-catalogue/ldbc-gate.json")) {
       if (in == null) {
         throw new IllegalStateException("Missing C declarations");
       }
@@ -229,13 +232,13 @@ public final class T5BenchmarkCatalogue {
   }
 
   /** A and C typed captures enter the same contract. No rendered archive answer is a capture. */
-  public static T5ResultComparison.Expected expected(String identity,
-      T5ResultComparison.Order order, List<?> typedRows) {
-    return new T5ResultComparison.Expected(identity, order, typedRows);
+  public static PartialResultComparison.Expected expected(String identity,
+      PartialResultComparison.Order order, List<?> typedRows) {
+    return new PartialResultComparison.Expected(identity, order, typedRows);
   }
 
   /** B answers use explicit logical identities, not arbitrary toString conversion. */
-  public static T5ResultComparison.Expected expected(WhereForm form) {
+  public static PartialResultComparison.Expected expected(WhereForm form) {
     var rows = form.expected().stream().map(s -> {
       if (form.q().equals("LONG")) {
         return (Object) Integer.valueOf(s);
@@ -247,10 +250,10 @@ public final class T5BenchmarkCatalogue {
       }
       Object key = s.startsWith("OrderedItem/") ? Integer.valueOf(s.substring(slash + 1))
           : s.substring(slash + 1);
-      return new T5ResultComparison.ElementKey("vertex", s.substring(0, slash), key);
+      return new PartialResultComparison.ElementKey("vertex", s.substring(0, slash), key);
     }).toList();
     return expected(form.identity(), form.q().equals("U1")
-        ? T5ResultComparison.Order.SEQUENCE : T5ResultComparison.Order.MULTISET, rows);
+        ? PartialResultComparison.Order.SEQUENCE : PartialResultComparison.Order.MULTISET, rows);
   }
 
   /** Exact formula of the shared 64-slot IC2-limit/IC9 feed, after SF1 seed resolution. */
@@ -263,6 +266,6 @@ public final class T5BenchmarkCatalogue {
         : minMs + 1L + (span * slot) / 63);
   }
 
-  private T5BenchmarkCatalogue() {
+  private PartialBenchmarkCatalogue() {
   }
 }

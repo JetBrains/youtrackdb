@@ -13,7 +13,7 @@ import java.util.Random;
 import org.apache.tinkerpop.gremlin.structure.T;
 
 /** Archived A topology. Logical ids are global, while indexes are class-local. */
-public final class T5GeneratedFixture {
+public final class PartialGeneratedFixture {
   static final String[] CLASSES = {"Person", "Post", "Comment", "Tag", "Company", "Forum"};
   static final String[] LABELS = {
       "KNOWS", "HAS_CREATOR", "LIKES", "HAS_TAG", "WORK_AT", "CONTAINER_OF", "REPLY_OF"};
@@ -27,7 +27,7 @@ public final class T5GeneratedFixture {
   final byte[][] labels;
   final Map<String, List<Integer>> members = new LinkedHashMap<>();
 
-  T5GeneratedFixture(int n, long seed, String distribution) {
+  PartialGeneratedFixture(int n, long seed, String distribution) {
     if (n < 200 || !(distribution.equals("uniform") || distribution.equals("skewed"))) {
       throw new IllegalArgumentException("Use n >= 200 and uniform or skewed");
     }

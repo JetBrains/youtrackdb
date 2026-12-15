@@ -57,7 +57,7 @@ public class GeneratedDedupCatalogueTest {
     var forms = GeneratedDedupCatalogue.load();
     requireMembership(forms);
     // This digest pins every archived definition and every binding, not only family cardinality.
-    try (var input = getClass().getResourceAsStream("/t5/generated-dedup.json")) {
+    try (var input = getClass().getResourceAsStream("/partial-catalogue/generated-dedup.json")) {
       assertEquals("ec1bdc2819a34010e2ee1ad5f274d1c0e0cefc90bf754bd5f83e10d5e74e2d1d",
           HexFormat.of()
               .formatHex(MessageDigest.getInstance("SHA-256").digest(input.readAllBytes())));
@@ -132,7 +132,7 @@ public class GeneratedDedupCatalogueTest {
   private static Map<String, JsonNode> archivedForms() throws Exception {
     var result = new HashMap<String, JsonNode>();
     try (var input = GeneratedDedupCatalogueTest.class
-        .getResourceAsStream("/t5/generated-dedup.json")) {
+        .getResourceAsStream("/partial-catalogue/generated-dedup.json")) {
       for (var form : new ObjectMapper().readTree(input)) {
         String identity = form.get("graph").asText() + "/" + form.get("family").asText()
             + "/q" + form.get("definition").get("id").asInt();

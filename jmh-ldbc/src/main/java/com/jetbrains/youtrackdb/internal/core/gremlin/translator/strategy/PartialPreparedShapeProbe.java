@@ -19,7 +19,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.strategy.AbstractTraversal
 import org.apache.tinkerpop.gremlin.process.traversal.util.ConnectiveP;
 
 /** Benchmark-only declaration capture immediately before root MATCH selection, never execution. */
-public final class T5PreparedShapeProbe
+public final class PartialPreparedShapeProbe
     extends AbstractTraversalStrategy<TraversalStrategy.ProviderOptimizationStrategy>
     implements TraversalStrategy.ProviderOptimizationStrategy {
 
@@ -49,7 +49,7 @@ public final class T5PreparedShapeProbe
 
   private final Consumer<Declaration> capture;
 
-  public T5PreparedShapeProbe(Consumer<Declaration> capture) {
+  public PartialPreparedShapeProbe(Consumer<Declaration> capture) {
     this.capture = capture;
   }
 

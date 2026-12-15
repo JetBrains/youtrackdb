@@ -16,11 +16,11 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
-public class T5RunnerInventoryTest {
+public class PartialRunnerInventoryTest {
   @Rule
   public TemporaryFolder temporary = TemporaryFolder.builder().assureDeletion().build();
 
-  private T5RunnerFeeds feeds() throws Exception {
+  private PartialRunnerFeeds feeds() throws Exception {
     Path curated = temporary.newFile().toPath();
     Files.writeString(curated, """
         {
@@ -40,7 +40,7 @@ public class T5RunnerInventoryTest {
         """);
     Path factors = temporary.newFile().toPath();
     Files.writeString(factors, "{\"personFriendCounts\":[[9999,7]]}");
-    return new T5RunnerFeeds(curated, factors, new T5RunnerFeeds.Lookup() {
+    return new PartialRunnerFeeds(curated, factors, new PartialRunnerFeeds.Lookup() {
       public boolean exists(String label, long id) {
         return label.equals("Person") ? id == 102 || id == 103 : id == 202;
       }
@@ -81,21 +81,21 @@ public class T5RunnerInventoryTest {
     assertEquals(new Date(74), feeds.value("arm.ic9MaxDate", 63));
     assertThrows(IllegalArgumentException.class, () -> feeds.value("state.noSuchFeed", 0));
     assertThrows(IllegalArgumentException.class, () -> feeds.value("arm.personId", 64));
-    var form = T5BenchmarkCatalogue.loadLdbc().stream()
+    var form = PartialBenchmarkCatalogue.loadLdbc().stream()
         .filter(f -> f.identity().equals("gremlin_ic2_friendsMessagesOrdered")).findFirst()
         .orElseThrow();
-    assertEquals(Map.of("state.ic2PersonId", T5FreezeCapture.Value.of(301L),
-        "state.ic2MaxDate", T5FreezeCapture.Value.of(new Date(444))), feeds.feeds(form, 0));
+    assertEquals(Map.of("state.ic2PersonId", PartialFreezeCapture.Value.of(301L),
+        "state.ic2MaxDate", PartialFreezeCapture.Value.of(new Date(444))), feeds.feeds(form, 0));
     assertThrows(IllegalArgumentException.class,
-        () -> T5CatalogueWorkload.cases((f, slot) -> Map.of("wrong-feed",
-            T5FreezeCapture.Value.of(1L))));
+        () -> PartialCatalogueWorkload.cases((f, slot) -> Map.of("wrong-feed",
+            PartialFreezeCapture.Value.of(1L))));
   }
 
   @Test
   public void fullInventoryMatchesLiteralMembershipAndAllBindingArmRegimeProducts()
       throws Exception {
     var feeds = feeds();
-    var cases = T5CatalogueWorkload.cases(feeds::feeds);
+    var cases = PartialCatalogueWorkload.cases(feeds::feeds);
     Set<String> expectedA = new HashSet<>();
     // Each graph has this independently pinned 122-member population.
     String members = """
@@ -161,7 +161,7 @@ public class T5RunnerInventoryTest {
     for (var expected : List.of(expectedA, expectedB, expectedC)) {
       String prefix = expected.iterator().next().substring(0, 2);
       assertEquals(expected, cases.stream().filter(c -> c.identity().startsWith(prefix))
-          .map(T5BaselineRunner.Case::identity).collect(java.util.stream.Collectors.toSet()));
+          .map(PartialBaselineRunner.Case::identity).collect(java.util.stream.Collectors.toSet()));
     }
     assertEquals(5062, cases.size());
     for (var c : cases) {
@@ -169,23 +169,25 @@ public class T5RunnerInventoryTest {
           : Integer.parseInt(c.binding()) >= 0
               && Integer.parseInt(c.binding()) < (c.identity().startsWith("A/") ? 5 : 64));
     }
-    var request = new T5BaselineRunner.Request(T5CatalogueWorkload.class.getName(), cases,
-        Map.of(), T5BaselineRunnerTest.REVISION);
-    var inventory = T5BaselineRunner.inventory(request);
+    var request = new PartialBaselineRunner.Request(PartialCatalogueWorkload.class.getName(), cases,
+        Map.of(), PartialBaselineRunnerTest.REVISION);
+    var inventory = PartialBaselineRunner.inventory(request);
     assertEquals(30372, inventory.size());
-    assertEquals(30372, inventory.stream().map(T5FreezeCapture.Required::key).distinct().count());
+    assertEquals(30372,
+        inventory.stream().map(PartialFreezeCapture.Required::key).distinct().count());
     assertEquals(Set.of("native", "baseline"), inventory.stream().map(r -> r.key().arm())
         .collect(java.util.stream.Collectors.toSet()));
-    assertEquals(Set.of(T5FreezeCapture.Regime.values()), inventory.stream()
+    assertEquals(Set.of(PartialFreezeCapture.Regime.values()), inventory.stream()
         .map(r -> r.key().regime()).collect(java.util.stream.Collectors.toSet()));
     var missing = new ArrayList<>(cases);
     missing.removeFirst();
-    assertThrows(IllegalArgumentException.class, () -> T5CatalogueWorkload.validate(missing));
+    assertThrows(IllegalArgumentException.class, () -> PartialCatalogueWorkload.validate(missing));
     var noFeed = new ArrayList<>(cases);
     var c = noFeed.getLast();
-    noFeed.set(noFeed.size() - 1, new T5BaselineRunner.Case(c.identity(), c.binding(), Map.of(),
-        c.order(), c.stepLabelFixDifference()));
-    assertThrows(IllegalArgumentException.class, () -> T5CatalogueWorkload.validate(noFeed));
+    noFeed.set(noFeed.size() - 1,
+        new PartialBaselineRunner.Case(c.identity(), c.binding(), Map.of(),
+            c.order(), c.stepLabelFixDifference()));
+    assertThrows(IllegalArgumentException.class, () -> PartialCatalogueWorkload.validate(noFeed));
     // Independent literal q ids pin every positive and negative A decision in every graph.
     Set<Integer> nativeA = java.util.Arrays.stream("""
         0 2 8 10 14 15 20 25 26 30 32 38 40 44 45 50 55 56 60 62 65 68 70 74 75
@@ -212,7 +214,7 @@ public class T5RunnerInventoryTest {
     }
     wholeNative.add("C/gremlin_vertexByRid");
     assertEquals(305, wholeNative.size());
-    try (var workload = new T5CatalogueWorkload()) {
+    try (var workload = new PartialCatalogueWorkload()) {
       for (var query : cases) {
         assertEquals(query.identity(), wholeNative.contains(query.identity()),
             workload.wholeNative(query));

@@ -25,7 +25,7 @@ import java.util.Set;
 import org.apache.tinkerpop.gremlin.structure.T;
 
 /** Internal, versioned correctness evidence. This format does not certify cut safety. */
-public final class T5FreezeCapture {
+public final class PartialFreezeCapture {
   private static final ObjectMapper JSON = JsonMapper.builder()
       .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
       .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
@@ -64,11 +64,11 @@ public final class T5FreezeCapture {
       Map<String, String> refusedCuts) {
   }
 
-  public record Item(Key key, Map<String, Value> feeds, T5ResultComparison.Order order,
+  public record Item(Key key, Map<String, Value> feeds, PartialResultComparison.Order order,
       List<Value> answers, String outcome, String reason, Cache cache, Declaration declaration,
       boolean knownBaselineDifference, String differenceReason, String failure) {
-    public T5ResultComparison.Expected expected() {
-      return new T5ResultComparison.Expected(key.identity(), order,
+    public PartialResultComparison.Expected expected() {
+      return new PartialResultComparison.Expected(key.identity(), order,
           answers.stream().map(Value::decode).toList());
     }
   }
@@ -113,7 +113,7 @@ public final class T5FreezeCapture {
       if (value instanceof Map.Entry<?, ?> entry) {
         return new Value("entry", null, List.of(of(entry.getKey()), of(entry.getValue())));
       }
-      if (value instanceof T5ResultComparison.ElementKey key) {
+      if (value instanceof PartialResultComparison.ElementKey key) {
         return new Value("element", null, List.of(of(key.kind()), of(key.label()), of(key.key())));
       }
       Class<?> c = value.getClass();
@@ -167,7 +167,7 @@ public final class T5FreezeCapture {
         }
         case "element" -> {
           require(children.size() == 3, "Element arity");
-          yield new T5ResultComparison.ElementKey((String) children.get(0).decode(),
+          yield new PartialResultComparison.ElementKey((String) children.get(0).decode(),
               (String) children.get(1).decode(), children.get(2).decode());
         }
         case "map" -> {
@@ -330,6 +330,6 @@ public final class T5FreezeCapture {
     }
   }
 
-  private T5FreezeCapture() {
+  private PartialFreezeCapture() {
   }
 }

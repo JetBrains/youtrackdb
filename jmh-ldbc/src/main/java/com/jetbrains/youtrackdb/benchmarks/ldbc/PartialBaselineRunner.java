@@ -7,7 +7,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphInternal;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinPlanCache;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinTranslationMetrics;
-import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.T5PreparedShapeProbe;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.PartialPreparedShapeProbe;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,7 +22,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.structure.Element;
 
 /** Internal correctness-only process harness. It never measures execution time. */
-public final class T5BaselineRunner {
+public final class PartialBaselineRunner {
   public static final String BASELINE = "6f180c31ee4de9ddd61e88267efc65f5d03289f5";
   static final ObjectMapper JSON = new ObjectMapper();
   static final List<String> ARMS = List.of("native", "baseline");
@@ -47,14 +47,14 @@ public final class T5BaselineRunner {
       return wholeNative(query) ? "Record-identifier-bearing member" : "";
     }
 
-    T5ResultComparison.ElementKey logicalKey(Element element);
+    PartialResultComparison.ElementKey logicalKey(Element element);
 
     @Override
     void close() throws Exception;
   }
 
-  public record Case(String identity, String binding, Map<String, T5FreezeCapture.Value> feeds,
-      T5ResultComparison.Order order, boolean stepLabelFixDifference) {
+  public record Case(String identity, String binding, Map<String, PartialFreezeCapture.Value> feeds,
+      PartialResultComparison.Order order, boolean stepLabelFixDifference) {
   }
 
   public record Request(String provider, List<Case> cases, Map<String, String> inputHashes,
@@ -64,23 +64,24 @@ public final class T5BaselineRunner {
   public record Arm(String name, String revision, String classpath) {
   }
 
-  public static List<T5FreezeCapture.Required> inventory(Request request) {
-    if (request.provider().equals(T5CatalogueWorkload.class.getName())) {
-      T5CatalogueWorkload.validate(request.cases());
+  public static List<PartialFreezeCapture.Required> inventory(Request request) {
+    if (request.provider().equals(PartialCatalogueWorkload.class.getName())) {
+      PartialCatalogueWorkload.validate(request.cases());
     }
-    var result = new ArrayList<T5FreezeCapture.Required>();
+    var result = new ArrayList<PartialFreezeCapture.Required>();
     for (var c : request.cases()) {
       for (String arm : ARMS) {
-        for (var regime : T5FreezeCapture.Regime.values()) {
-          result.add(new T5FreezeCapture.Required(key(c, arm, regime), c.feeds().keySet()));
+        for (var regime : PartialFreezeCapture.Regime.values()) {
+          result.add(new PartialFreezeCapture.Required(key(c, arm, regime), c.feeds().keySet()));
         }
       }
     }
     return List.copyOf(result);
   }
 
-  private static T5FreezeCapture.Key key(Case c, String arm, T5FreezeCapture.Regime regime) {
-    return new T5FreezeCapture.Key(c.identity(), c.binding(), arm, regime);
+  private static PartialFreezeCapture.Key key(Case c, String arm,
+      PartialFreezeCapture.Regime regime) {
+    return new PartialFreezeCapture.Key(c.identity(), c.binding(), arm, regime);
   }
 
   /** Parent-only feed resolution. Derived dates must already be represented as typed values. */
@@ -94,7 +95,7 @@ public final class T5BaselineRunner {
       }
       // Refuse unsupported values before launching either child.
       for (var c : request.cases()) {
-        c.feeds().values().forEach(T5FreezeCapture.Value::decode);
+        c.feeds().values().forEach(PartialFreezeCapture.Value::decode);
       }
       return request;
     }
@@ -105,7 +106,7 @@ public final class T5BaselineRunner {
   }
 
   /** Runs sequential isolated JVMs and publishes only a checked, merged capture. */
-  public static T5FreezeCapture.Capture run(Request request, List<Arm> arms, Path directory,
+  public static PartialFreezeCapture.Capture run(Request request, List<Arm> arms, Path directory,
       Path output, Duration timeout) throws Exception {
     if (arms.size() != 2 || !arms.get(0).name().equals("native")
         || !arms.get(1).name().equals("baseline")
@@ -119,7 +120,7 @@ public final class T5BaselineRunner {
     files.add(input);
     try {
       JSON.writeValue(input.toFile(), request);
-      var items = new ArrayList<T5FreezeCapture.Item>();
+      var items = new ArrayList<PartialFreezeCapture.Item>();
       for (var arm : arms) {
         Path result = Files.createTempFile(directory, arm.name(), ".json");
         Files.delete(result);
@@ -127,10 +128,10 @@ public final class T5BaselineRunner {
         files.add(result);
         files.add(log);
         var command = javaCommand(arm.classpath());
-        command.addAll(List.of(T5BaselineRunner.class.getName(), "child", input.toString(),
+        command.addAll(List.of(PartialBaselineRunner.class.getName(), "child", input.toString(),
             arm.name(), arm.revision(), result.toString()));
         execute(command, log, timeout);
-        var capture = T5FreezeCapture.read(result);
+        var capture = PartialFreezeCapture.read(result);
         requireComplete(capture, inventory(request).stream()
             .filter(r -> r.key().arm().equals(arm.name())).toList());
         if (!capture.revisions().equals(Map.of(arm.name(), arm.revision()))
@@ -140,11 +141,11 @@ public final class T5BaselineRunner {
         items.addAll(capture.items());
       }
       items = markDifferences(request, items);
-      var capture = new T5FreezeCapture.Capture(1, true,
+      var capture = new PartialFreezeCapture.Capture(1, true,
           Map.of("native", request.nativeRevision(), "baseline", BASELINE),
           request.inputHashes(), items);
       check(capture, request);
-      T5FreezeCapture.write(output, capture);
+      PartialFreezeCapture.write(output, capture);
       return capture;
     } finally {
       for (Path file : files) {
@@ -164,7 +165,7 @@ public final class T5BaselineRunner {
       command.add("--add-opens=java.base/" + pkg + "=ALL-UNNAMED");
     }
     command.add("--add-opens=jdk.unsupported/sun.misc=ALL-UNNAMED");
-    for (String property : List.of("t5.dbRoot", "t5.inputs")) {
+    for (String property : List.of("partial.dbRoot", "partial.inputs")) {
       if (System.getProperty(property) != null) {
         command.add("-D" + property + "=" + System.getProperty(property));
       }
@@ -231,11 +232,11 @@ public final class T5BaselineRunner {
     requireUnforced();
     GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED.setValue(arm.equals("baseline"));
     try (var workload = open(request.provider())) {
-      var items = new ArrayList<T5FreezeCapture.Item>();
+      var items = new ArrayList<PartialFreezeCapture.Item>();
       inventory(request);
       for (var query : request.cases()) {
         workload.prepare(query);
-        for (var regime : T5FreezeCapture.Regime.values()) {
+        for (var regime : PartialFreezeCapture.Regime.values()) {
           var graph = (YTDBGraphInternal) workload.source().getGraph();
           graph.tx().readWrite();
           try {
@@ -246,16 +247,17 @@ public final class T5BaselineRunner {
           }
         }
       }
-      var capture = new T5FreezeCapture.Capture(1, true, Map.of(arm, revision),
+      var capture = new PartialFreezeCapture.Capture(1, true, Map.of(arm, revision),
           request.inputHashes(), items);
       requireComplete(capture, inventory(request).stream()
           .filter(r -> r.key().arm().equals(arm)).toList());
-      T5FreezeCapture.write(output, capture);
+      PartialFreezeCapture.write(output, capture);
     }
   }
 
-  static T5FreezeCapture.Item observe(Workload workload, Case query, String arm, String revision,
-      T5FreezeCapture.Regime regime) throws Exception {
+  static PartialFreezeCapture.Item observe(Workload workload, Case query, String arm,
+      String revision,
+      PartialFreezeCapture.Regime regime) throws Exception {
     requireUnforced();
     var graph = (YTDBGraphInternal) workload.source().getGraph();
     graph.tx().readWrite();
@@ -270,15 +272,15 @@ public final class T5BaselineRunner {
     cache.invalidate();
     long generation = cache.getGeneration();
     // Schema state is an existing, explicit cache veto. Rollback belongs to the provider's source.
-    if (regime == T5FreezeCapture.Regime.UNCACHEABLE) {
-      session.createVertexClass("T5UncacheableWitness" + generation);
+    if (regime == PartialFreezeCapture.Regime.UNCACHEABLE) {
+      session.createVertexClass("PartialUncacheableWitness" + generation);
       if (session.getTxSchemaState() == null) {
         throw new IllegalStateException("Schema veto did not engage");
       }
     }
     // Include priming fallback errors, but measure cache lookups only for the recorded execution.
     long errors = metrics.getErrors();
-    if (regime == T5FreezeCapture.Regime.WARM) {
+    if (regime == PartialFreezeCapture.Regime.WARM) {
       try (var warm = execution(workload, query)) {
         warm.toList();
       }
@@ -288,13 +290,14 @@ public final class T5BaselineRunner {
     long successes = metrics.getSuccesses();
     long declines = metrics.getDeclines();
     long nativeCalls = metrics.getRuleNative();
-    List<T5FreezeCapture.Value> rows;
+    List<PartialFreezeCapture.Value> rows;
     int boundaries;
     try (var traversal = execution(workload, query)) {
       traversal.asAdmin().applyStrategies();
       boundaries = GremlinTraversalShapes.countBoundarySteps(traversal.asAdmin());
-      rows = traversal.toList().stream().map(v -> T5FreezeCapture.Value.of(logical(v, workload)))
-          .toList();
+      rows =
+          traversal.toList().stream().map(v -> PartialFreezeCapture.Value.of(logical(v, workload)))
+              .toList();
     }
     if (metrics.getErrors() != errors || arm.equals("native") && boundaries != 0) {
       throw new IllegalStateException("Translation error or native MATCH boundary");
@@ -302,11 +305,11 @@ public final class T5BaselineRunner {
     long hitDelta = cache.getTranslationHits() - hits;
     long missDelta = cache.getTranslationMisses() - misses;
     String bypass = arm.equals("native") ? "translator-disabled; zero translation lookups"
-        : regime == T5FreezeCapture.Regime.UNCACHEABLE ? "schema-transaction veto"
+        : regime == PartialFreezeCapture.Regime.UNCACHEABLE ? "schema-transaction veto"
             : "no translation lookup for this shape";
     var observation = observed(hitDelta, missDelta);
-    if ((arm.equals("native") || regime == T5FreezeCapture.Regime.UNCACHEABLE)
-        && observation != T5FreezeCapture.Observation.BYPASS) {
+    if ((arm.equals("native") || regime == PartialFreezeCapture.Regime.UNCACHEABLE)
+        && observation != PartialFreezeCapture.Observation.BYPASS) {
       throw new IllegalStateException("Cache veto unexpectedly performed a lookup");
     }
     String outcome = metrics.getSuccesses() > successes ? "match"
@@ -314,17 +317,18 @@ public final class T5BaselineRunner {
             : metrics.getDeclines() > declines ? "decline" : "native";
     var declaration = workload.wholeNative(query) || arm.equals("native")
         ? declare(workload, query)
-        : new T5FreezeCapture.Declaration(T5FreezeCapture.Value.of("current-arm-only"),
+        : new PartialFreezeCapture.Declaration(PartialFreezeCapture.Value.of("current-arm-only"),
             Map.of(),
             Map.of("all", "Prepared declarations require current core"));
-    return new T5FreezeCapture.Item(key(query, arm, regime), query.feeds(), query.order(), rows,
+    return new PartialFreezeCapture.Item(key(query, arm, regime), query.feeds(), query.order(),
+        rows,
         outcome,
         (workload.wholeNative(query) ? "whole-native: " + workload.wholeNativeReason(query) + "; "
             : "")
             + "boundary-count=" + boundaries,
-        new T5FreezeCapture.Cache(revision,
+        new PartialFreezeCapture.Cache(revision,
             "invalidate generation=" + generation + "; hits=" + hitDelta + "; misses=" + missDelta,
-            observation, observation == T5FreezeCapture.Observation.BYPASS ? bypass : ""),
+            observation, observation == PartialFreezeCapture.Observation.BYPASS ? bypass : ""),
         declaration, false, "", "");
   }
 
@@ -339,24 +343,25 @@ public final class T5BaselineRunner {
     return traversal;
   }
 
-  static T5FreezeCapture.Observation observed(long hits, long misses) {
+  static PartialFreezeCapture.Observation observed(long hits, long misses) {
     if (hits < 0 || misses < 0 || hits > 0 && misses > 0) {
       throw new IllegalStateException("Ambiguous cache observation");
     }
-    return hits > 0 ? T5FreezeCapture.Observation.HIT
-        : misses > 0 ? T5FreezeCapture.Observation.MISS : T5FreezeCapture.Observation.BYPASS;
+    return hits > 0 ? PartialFreezeCapture.Observation.HIT
+        : misses > 0 ? PartialFreezeCapture.Observation.MISS
+            : PartialFreezeCapture.Observation.BYPASS;
   }
 
-  static T5FreezeCapture.Declaration declare(Workload workload, Case query) throws Exception {
+  static PartialFreezeCapture.Declaration declare(Workload workload, Case query) throws Exception {
     if (workload.wholeNative(query)) {
-      return new T5FreezeCapture.Declaration(T5FreezeCapture.Value.of("whole-native"),
+      return new PartialFreezeCapture.Declaration(PartialFreezeCapture.Value.of("whole-native"),
           Map.of(), Map.of("all", workload.wholeNativeReason(query)));
     }
-    var captured = new ArrayList<T5PreparedShapeProbe.Declaration>();
+    var captured = new ArrayList<PartialPreparedShapeProbe.Declaration>();
     try (var traversal = workload.traversal(query)) {
       // Clone strategies without closing a source that owns the provider's shared graph.
       var strategies = workload.source().getStrategies().clone();
-      strategies.addStrategies(new T5PreparedShapeProbe(captured::add));
+      strategies.addStrategies(new PartialPreparedShapeProbe(captured::add));
       traversal.asAdmin().setStrategies(strategies);
       traversal.asAdmin().applyStrategies();
     }
@@ -373,14 +378,14 @@ public final class T5BaselineRunner {
         refused.put(Integer.toString(cut), "inside recogniser unit or outside recognised prefix");
       }
     }
-    return new T5FreezeCapture.Declaration(T5FreezeCapture.Value.of(List.of(
-        d.steps().stream().map(T5BaselineRunner::identity).toList(), d.completedUnits())),
+    return new PartialFreezeCapture.Declaration(PartialFreezeCapture.Value.of(List.of(
+        d.steps().stream().map(PartialBaselineRunner::identity).toList(), d.completedUnits())),
         cuts, refused);
   }
 
   private static Object identity(Object value) {
-    if (value instanceof T5PreparedShapeProbe.Identity i) {
-      return List.of(i.kind(), i.parts().stream().map(T5BaselineRunner::identity).toList());
+    if (value instanceof PartialPreparedShapeProbe.Identity i) {
+      return List.of(i.kind(), i.parts().stream().map(PartialBaselineRunner::identity).toList());
     }
     return value;
   }
@@ -410,29 +415,29 @@ public final class T5BaselineRunner {
     return value;
   }
 
-  static ArrayList<T5FreezeCapture.Item> markDifferences(Request request,
-      List<T5FreezeCapture.Item> items) {
-    var result = new ArrayList<T5FreezeCapture.Item>();
+  static ArrayList<PartialFreezeCapture.Item> markDifferences(Request request,
+      List<PartialFreezeCapture.Item> items) {
+    var result = new ArrayList<PartialFreezeCapture.Item>();
     for (var item : items) {
       var query = request.cases().stream().filter(c -> c.identity().equals(item.key().identity())
           && c.binding().equals(item.key().binding())).findFirst().orElseThrow();
       if (!query.feeds().equals(item.feeds()) || query.order() != item.order()) {
         throw new IllegalArgumentException("Child changed resolved feeds or result order");
       }
-      var cold = items.stream().filter(i -> i.key().equals(new T5FreezeCapture.Key(
+      var cold = items.stream().filter(i -> i.key().equals(new PartialFreezeCapture.Key(
           item.key().identity(), item.key().binding(), item.key().arm(),
-          T5FreezeCapture.Regime.COLD)))
+          PartialFreezeCapture.Regime.COLD)))
           .findFirst().orElseThrow();
-      T5ResultComparison.requireEqual(cold.expected(), item.expected().rows(), e -> {
+      PartialResultComparison.requireEqual(cold.expected(), item.expected().rows(), e -> {
         throw new IllegalStateException("Physical element in capture");
       });
       boolean different = false;
       if (item.key().arm().equals("baseline")) {
-        var reference = items.stream().filter(i -> i.key().equals(new T5FreezeCapture.Key(
+        var reference = items.stream().filter(i -> i.key().equals(new PartialFreezeCapture.Key(
             item.key().identity(), item.key().binding(), "native", item.key().regime())))
             .findFirst().orElseThrow();
         try {
-          T5ResultComparison.requireEqual(reference.expected(), item.expected().rows(), e -> {
+          PartialResultComparison.requireEqual(reference.expected(), item.expected().rows(), e -> {
             throw new IllegalStateException("Physical element in capture");
           });
         } catch (AssertionError mismatch) {
@@ -443,22 +448,23 @@ public final class T5BaselineRunner {
           different = true;
         }
       }
-      result.add(new T5FreezeCapture.Item(item.key(), item.feeds(), item.order(), item.answers(),
+      result.add(new PartialFreezeCapture.Item(item.key(), item.feeds(), item.order(),
+          item.answers(),
           item.outcome(), item.reason(), item.cache(), item.declaration(), different,
-          different ? "Pinned 6f180c31ee lacks T5.6 hasLabel step-label fix" : "", item.failure()));
+          different ? "Pinned 6f180c31ee lacks the hasLabel step-label fix" : "", item.failure()));
     }
     return result;
   }
 
-  static void requireComplete(T5FreezeCapture.Capture capture,
-      List<T5FreezeCapture.Required> inventory) throws IOException {
-    var check = T5FreezeCapture.check(capture, inventory);
+  static void requireComplete(PartialFreezeCapture.Capture capture,
+      List<PartialFreezeCapture.Required> inventory) throws IOException {
+    var check = PartialFreezeCapture.check(capture, inventory);
     if (!check.complete()) {
       throw new IOException(String.join("\n", check.problems()));
     }
   }
 
-  static void check(T5FreezeCapture.Capture capture, Request request) throws IOException {
+  static void check(PartialFreezeCapture.Capture capture, Request request) throws IOException {
     requireComplete(capture, inventory(request));
     if (!capture.revisions()
         .equals(Map.of("native", request.nativeRevision(), "baseline", BASELINE))
@@ -475,10 +481,10 @@ public final class T5BaselineRunner {
       throw new IllegalArgumentException("Expected capture, check, run or child");
     }
     if (args[0].equals("capture") && args.length == 10) {
-      System.setProperty("t5.dbRoot", args[1]);
-      System.setProperty("t5.inputs", args[2]);
-      var hashes = T5CatalogueWorkload.hashes(Path.of(args[2]), args[3]);
-      var request = resolve(T5CatalogueWorkload.class.getName(), hashes, args[9]);
+      System.setProperty("partial.dbRoot", args[1]);
+      System.setProperty("partial.inputs", args[2]);
+      var hashes = PartialCatalogueWorkload.hashes(Path.of(args[2]), args[3]);
+      var request = resolve(PartialCatalogueWorkload.class.getName(), hashes, args[9]);
       inventory(request);
       JSON.writeValue(Path.of(args[8]).toFile(), request);
       run(request, List.of(new Arm("native", request.nativeRevision(), args[4]),
@@ -486,7 +492,7 @@ public final class T5BaselineRunner {
           Duration.ofHours(24));
     } else if (args[0].equals("check") && args.length == 3) {
       var request = JSON.readValue(Path.of(args[2]).toFile(), Request.class);
-      check(T5FreezeCapture.read(Path.of(args[1])), request);
+      check(PartialFreezeCapture.read(Path.of(args[1])), request);
     } else if (args[0].equals("child") && args.length == 5) {
       child(JSON.readValue(Path.of(args[1]).toFile(), Request.class), args[2], args[3],
           Path.of(args[4]));
@@ -500,6 +506,6 @@ public final class T5BaselineRunner {
     }
   }
 
-  private T5BaselineRunner() {
+  private PartialBaselineRunner() {
   }
 }

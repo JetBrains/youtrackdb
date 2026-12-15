@@ -15,8 +15,8 @@ import org.apache.tinkerpop.gremlin.structure.Element;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
 
-/** Lossless comparison for every T5 population. No physical record identity enters an answer. */
-public final class T5ResultComparison {
+/** Lossless comparison for every catalogue population. No physical record identity enters an answer. */
+public final class PartialResultComparison {
   public enum Order {
     SEQUENCE, MULTISET
   }
@@ -113,6 +113,6 @@ public final class T5ResultComparison {
     throw new IllegalArgumentException("Unsupported result type: " + v.getClass().getName());
   }
 
-  private T5ResultComparison() {
+  private PartialResultComparison() {
   }
 }

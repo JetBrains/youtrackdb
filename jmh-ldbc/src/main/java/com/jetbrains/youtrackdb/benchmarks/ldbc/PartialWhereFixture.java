@@ -13,7 +13,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.structure.T;
 
 /** Deterministic archived B graph. Physical ids belong only to this replay database. */
-public final class T5WhereFixture {
+public final class PartialWhereFixture {
   private final Object[] categories = new Object[1000];
   private final Object[] users = new Object[1000];
 
@@ -125,7 +125,7 @@ public final class T5WhereFixture {
   }
 
   public GraphTraversal<?, ?> traversal(YTDBGraphTraversalSource g,
-      T5BenchmarkCatalogue.WhereForm c) {
+      PartialBenchmarkCatalogue.WhereForm c) {
     return switch (c.q()) {
       case "5" -> g.V().has("slug", c.slug()).where(__.out("category_link")
           .hasId(Objects.requireNonNull(categories[c.cat()], "Populate fixture first")))

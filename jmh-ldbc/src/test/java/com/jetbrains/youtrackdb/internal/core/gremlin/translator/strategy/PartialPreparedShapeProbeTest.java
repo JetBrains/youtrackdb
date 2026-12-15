@@ -15,7 +15,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
-public class T5PreparedShapeProbeTest {
+public class PartialPreparedShapeProbeTest {
   @Rule
   public TemporaryFolder temporary = TemporaryFolder.builder().assureDeletion().build();
 
@@ -26,13 +26,14 @@ public class T5PreparedShapeProbeTest {
       db.create("typed", DatabaseType.MEMORY, "admin", "admin", "admin");
       try (var g = db.openTraversal("typed", "admin", "admin")) {
         g.executeInTx(t -> {
-          var captures = new ArrayList<T5PreparedShapeProbe.Declaration>();
-          var source = t.withStrategies(new T5PreparedShapeProbe(captures::add),
+          var captures = new ArrayList<PartialPreparedShapeProbe.Declaration>();
+          var source = t.withStrategies(new PartialPreparedShapeProbe(captures::add),
               new GremlinToMatchStrategy(query -> null));
-          java.util.function.Function<Object, T5PreparedShapeProbe.Declaration> capture = value -> {
-            source.V().has("binding", value).optional(__.out()).asAdmin().applyStrategies();
-            return captures.getLast();
-          };
+          java.util.function.Function<Object, PartialPreparedShapeProbe.Declaration> capture =
+              value -> {
+                source.V().has("binding", value).optional(__.out()).asAdmin().applyStrategies();
+                return captures.getLast();
+              };
           var input = new java.util.Date(100);
           var first = capture.apply(input);
           var matching = capture.apply(new java.util.Date(100));
@@ -56,8 +57,8 @@ public class T5PreparedShapeProbeTest {
   /** Nested operand trees are copied, unsupported and cyclic values fail closed. */
   @Test
   public void nestedSnapshotOwnsCollectionsArraysPredicatesAndScalarTypes() {
-    var captures = new ArrayList<T5PreparedShapeProbe.Declaration>();
-    var probe = new T5PreparedShapeProbe(captures::add);
+    var captures = new ArrayList<PartialPreparedShapeProbe.Declaration>();
+    var probe = new PartialPreparedShapeProbe(captures::add);
     var values = new ArrayList<Object>(List.of("x", 1, 1L, 1.0, 1.0f, (short) 1,
         (byte) 1, true, 'x', java.math.BigInteger.ONE, java.math.BigDecimal.ONE,
         new java.util.Date(100), Map.of("key", List.of(1L)), new int[] {1, 2}));
@@ -84,16 +85,16 @@ public class T5PreparedShapeProbeTest {
     assertThrows(IllegalArgumentException.class, () -> probe.apply(cyclicTraversal));
     assertThrows(IllegalArgumentException.class,
         () -> probe.apply(__.has("value", new Object()).asAdmin()));
-    var expected = new T5PreparedShapeProbe.Identity("list",
+    var expected = new PartialPreparedShapeProbe.Identity("list",
         List.of("x", 1, 1L, 1.0, 1.0f, (short) 1, (byte) 1, true, 'x',
             java.math.BigInteger.ONE, java.math.BigDecimal.ONE,
-            new T5PreparedShapeProbe.Identity("date-millis", List.of(100L)),
-            new T5PreparedShapeProbe.Identity("map", List.of(
-                new T5PreparedShapeProbe.Identity("entry", List.of("key",
-                    new T5PreparedShapeProbe.Identity("list", List.of(1L)))))),
-            new T5PreparedShapeProbe.Identity("[I", List.of(1, 2))));
-    var retainedHas = (T5PreparedShapeProbe.Identity) first.steps().getFirst().parts().get(2);
-    var retainedPredicate = (T5PreparedShapeProbe.Identity) retainedHas.parts().get(1);
+            new PartialPreparedShapeProbe.Identity("date-millis", List.of(100L)),
+            new PartialPreparedShapeProbe.Identity("map", List.of(
+                new PartialPreparedShapeProbe.Identity("entry", List.of("key",
+                    new PartialPreparedShapeProbe.Identity("list", List.of(1L)))))),
+            new PartialPreparedShapeProbe.Identity("[I", List.of(1, 2))));
+    var retainedHas = (PartialPreparedShapeProbe.Identity) first.steps().getFirst().parts().get(2);
+    var retainedPredicate = (PartialPreparedShapeProbe.Identity) retainedHas.parts().get(1);
     assertEquals("The retained nested contents match independent literal values",
         expected, retainedPredicate.parts().get(1));
   }
@@ -114,8 +115,8 @@ public class T5PreparedShapeProbeTest {
             var expected = admin.getSteps().size() == 4 ? List.of(1, 2, 3, 4)
                 : List.of(1, 2, 3);
             assertEquals(expected, events);
-            var captures = new ArrayList<T5PreparedShapeProbe.Declaration>();
-            new T5PreparedShapeProbe(captures::add).apply(admin);
+            var captures = new ArrayList<PartialPreparedShapeProbe.Declaration>();
+            new PartialPreparedShapeProbe(captures::add).apply(admin);
             assertEquals(expected, captures.getFirst().completedUnits());
           }
         });
@@ -130,8 +131,8 @@ public class T5PreparedShapeProbeTest {
       db.create("ordered", DatabaseType.MEMORY, "admin", "admin", "admin");
       try (var g = db.openTraversal("ordered", "admin", "admin")) {
         g.executeInTx(t -> {
-          var captures = new ArrayList<T5PreparedShapeProbe.Declaration>();
-          new T5PreparedShapeProbe(captures::add).apply(t.V().order().by("name").out("knows")
+          var captures = new ArrayList<PartialPreparedShapeProbe.Declaration>();
+          new PartialPreparedShapeProbe(captures::add).apply(t.V().order().by("name").out("knows")
               .has("name", "X").limit(1).values("name").asAdmin());
           var declaration = captures.getFirst();
           assertEquals(List.of(1, 2, 6), declaration.completedUnits());
@@ -157,8 +158,8 @@ public class T5PreparedShapeProbeTest {
           t.yql("CREATE CLASS KNOWS EXTENDS E").iterate();
         });
         g.executeInTx(t -> {
-          var captures = new ArrayList<T5PreparedShapeProbe.Declaration>();
-          var source = t.withStrategies(new T5PreparedShapeProbe(captures::add),
+          var captures = new ArrayList<PartialPreparedShapeProbe.Declaration>();
+          var source = t.withStrategies(new PartialPreparedShapeProbe(captures::add),
               new GremlinToMatchStrategy(query -> null));
           var q = source.V().hasLabel("Person").outE("KNOWS").has("weight", 1).inV()
               .optional(__.out("KNOWS"));
@@ -176,11 +177,12 @@ public class T5PreparedShapeProbeTest {
               () -> declaration.requireCut(declaration, 0));
           assertThrows(IllegalArgumentException.class, () -> declaration.requireCut(declaration,
               declaration.steps().size()));
-          var drift = new T5PreparedShapeProbe.Declaration(
-              List.of(new T5PreparedShapeProbe.Identity("changed", List.of())),
+          var drift = new PartialPreparedShapeProbe.Declaration(
+              List.of(new PartialPreparedShapeProbe.Identity("changed", List.of())),
               declaration.completedUnits());
           assertThrows(IllegalArgumentException.class, () -> declaration.requireCut(drift, 5));
-          var boundaryDrift = new T5PreparedShapeProbe.Declaration(declaration.steps(), List.of(1));
+          var boundaryDrift =
+              new PartialPreparedShapeProbe.Declaration(declaration.steps(), List.of(1));
           assertThrows(IllegalArgumentException.class,
               () -> declaration.requireCut(boundaryDrift, 5));
           assertFalse("Preparation is not partial execution", q.asAdmin().getSteps().stream()

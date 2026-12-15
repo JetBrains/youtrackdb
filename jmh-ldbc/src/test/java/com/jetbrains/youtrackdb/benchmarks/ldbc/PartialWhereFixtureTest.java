@@ -27,7 +27,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
-public class T5WhereFixtureTest {
+public class PartialWhereFixtureTest {
   @Rule
   public TemporaryFolder temporary = TemporaryFolder.builder().assureDeletion().build();
 
@@ -39,7 +39,7 @@ public class T5WhereFixtureTest {
     var mapping = java.nio.ByteBuffer.allocate(400_000);
     int[] counts = new int[1000];
     for (int i = 0; i < 100_000; i++) {
-      int c = T5WhereFixture.target(i);
+      int c = PartialWhereFixture.target(i);
       mapping.putInt(c);
       if (c >= 0) {
         counts[c]++;
@@ -59,9 +59,9 @@ public class T5WhereFixtureTest {
     assertEquals(1, counts[998]);
     assertEquals(0, counts[999]);
     assertEquals(90000, IntStream.of(counts).sum());
-    assertEquals(-1, T5WhereFixture.target(9));
-    assertEquals(997, T5WhereFixture.target(1));
-    assertEquals(998, T5WhereFixture.target(99998));
+    assertEquals(-1, PartialWhereFixture.target(9));
+    assertEquals(997, PartialWhereFixture.target(1));
+    assertEquals(998, PartialWhereFixture.target(99998));
   }
 
   @Test
@@ -72,7 +72,7 @@ public class T5WhereFixtureTest {
     try (var db = YourTracks.instance(temporary.newFolder().toString())) {
       db.create("where", DatabaseType.MEMORY, "admin", "admin", "admin");
       try (var g = db.openTraversal("where", "admin", "admin")) {
-        var f = new T5WhereFixture();
+        var f = new PartialWhereFixture();
         int[] items = IntStream.concat(IntStream.range(0, 1030),
             IntStream.of(39999, 40000, 59999, 60000, 60001, 80000, 99998, 99999)).toArray();
         // Observe actual creation calls without mocking the database or reading fixture fields.
@@ -156,7 +156,7 @@ public class T5WhereFixtureTest {
               assertEquals(item + "/closed lookups", activeQueries,
                   session.getActiveQueries().size());
             }
-            for (var c : T5BenchmarkCatalogue.loadWhere()) {
+            for (var c : PartialBenchmarkCatalogue.loadWhere()) {
               if (!c.variant().equals(variant)) {
                 continue;
               }
@@ -210,7 +210,7 @@ public class T5WhereFixtureTest {
           }
         }
         // A setup error must roll back its active work and restore process-wide configuration.
-        assertThrows(RuntimeException.class, () -> new T5WhereFixture().populate(g, items));
+        assertThrows(RuntimeException.class, () -> new PartialWhereFixture().populate(g, items));
         assertFalse(((YTDBGraphInternal) g.getGraph()).tx().isOpen());
         assertEquals(collections, GlobalConfiguration.CLASS_COLLECTIONS_COUNT.getValue());
         GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED.setValue(true);
@@ -220,7 +220,7 @@ public class T5WhereFixtureTest {
           var cache = GremlinPlanCache.instance(session);
           var metrics = GremlinTranslationMetrics.of(session);
           cache.invalidate();
-          var control = T5BenchmarkCatalogue.loadWhere().stream()
+          var control = PartialBenchmarkCatalogue.loadWhere().stream()
               .filter(c -> c.q().equals("CONTROL")).findFirst().orElseThrow();
           for (int call = 0; call < 2; call++) {
             long hits = cache.getTranslationHits();
@@ -235,7 +235,7 @@ public class T5WhereFixtureTest {
               throw new IllegalStateException(e);
             }
           }
-          var c = T5BenchmarkCatalogue.loadWhere().stream().filter(x -> x.q().equals("LONG"))
+          var c = PartialBenchmarkCatalogue.loadWhere().stream().filter(x -> x.q().equals("LONG"))
               .findFirst().orElseThrow();
           long declines = metrics.getDeclines();
           try (var q = f.traversal(t, c)) {

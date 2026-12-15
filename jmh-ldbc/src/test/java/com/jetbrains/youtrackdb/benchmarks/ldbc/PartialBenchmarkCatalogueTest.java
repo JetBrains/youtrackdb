@@ -18,7 +18,7 @@ import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
-public class T5BenchmarkCatalogueTest {
+public class PartialBenchmarkCatalogueTest {
   @Rule
   public TemporaryFolder temporary = TemporaryFolder.builder().assureDeletion().build();
   private static final String IDS =
@@ -29,7 +29,7 @@ public class T5BenchmarkCatalogueTest {
           + "230,233,234,235,236,240,242,248,250,254,255,257,258,260,265,266,270,272,274,278,280,281,"
           + "282,284,285,290,295,296,298";
 
-  private static void membership(List<T5BenchmarkCatalogue.Form> forms) {
+  private static void membership(List<PartialBenchmarkCatalogue.Form> forms) {
     assertEquals(366, forms.size());
     for (String graph : List.of("n20000-skewed", "n20000-uniform", "n200000-skewed")) {
       assertEquals(IDS, forms.stream().filter(f -> f.graph().equals(graph))
@@ -66,10 +66,10 @@ public class T5BenchmarkCatalogueTest {
   public void everyParsedFieldMatchesPinnedRawArchiveAndRejectsMembershipAndBindingDrift()
       throws Exception {
     var mapper = new ObjectMapper();
-    var forms = T5BenchmarkCatalogue.load();
+    var forms = PartialBenchmarkCatalogue.load();
     membership(forms);
     byte[] bytes;
-    try (var input = getClass().getResourceAsStream("/t5/generated-gate.json")) {
+    try (var input = getClass().getResourceAsStream("/partial-catalogue/generated-gate.json")) {
       bytes = input.readAllBytes();
     }
     var raw = mapper.readTree(bytes);
@@ -90,7 +90,7 @@ public class T5BenchmarkCatalogueTest {
       assertThrows(AssertionError.class, () -> fields(raw, wrongType));
     }
     bytes[bytes.length / 2] ^= 1;
-    assertThrows(IllegalStateException.class, () -> T5BenchmarkCatalogue.decode(bytes));
+    assertThrows(IllegalStateException.class, () -> PartialBenchmarkCatalogue.decode(bytes));
     assertThrows(UnsupportedOperationException.class, () -> forms.getFirst().parameters().clear());
     var previous =
         GeneratedDedupCatalogue.load().stream().filter(f -> !f.family().equals("bareLimit"))
@@ -107,34 +107,36 @@ public class T5BenchmarkCatalogueTest {
 
   @Test
   public void bArchiveMembershipBindingsAndIdentityMultiplicityAreBytePinned() throws Exception {
-    try (var provenance = getClass().getResourceAsStream("/t5/where-gate-provenance.json")) {
+    try (var provenance =
+        getClass().getResourceAsStream("/partial-catalogue/where-gate-provenance.json")) {
       assertEquals("ef0d2a178721137c7ede531ca61b7a4cde3441bd73d571a4715e9924fec5fd85",
           java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
               .digest(provenance.readAllBytes())));
     }
-    var forms = T5BenchmarkCatalogue.loadWhere();
+    var forms = PartialBenchmarkCatalogue.loadWhere();
     assertEquals(32, forms.size());
     assertEquals(32,
-        forms.stream().map(T5BenchmarkCatalogue.WhereForm::identity).distinct().count());
+        forms.stream().map(PartialBenchmarkCatalogue.WhereForm::identity).distinct().count());
     for (String variant : List.of("indexed", "no-index")) {
       var selected = forms.stream().filter(c -> c.variant().equals(variant)).toList();
       assertEquals(16, selected.size());
       assertEquals(variant.equals("indexed") ? 14 : 13,
-          selected.stream().filter(T5BenchmarkCatalogue.WhereForm::archivedBypass).count());
+          selected.stream().filter(PartialBenchmarkCatalogue.WhereForm::archivedBypass).count());
       assertEquals(Map.of("5", 4L, "H", 5L, "U2", 4L, "U1", 1L, "CONTROL", 1L, "LONG", 1L),
-          selected.stream().collect(Collectors.groupingBy(T5BenchmarkCatalogue.WhereForm::q,
+          selected.stream().collect(Collectors.groupingBy(PartialBenchmarkCatalogue.WhereForm::q,
               Collectors.counting())));
       assertEquals(List.of("e2@test", "e1@test", "e99998@test", "e0@test"), selected.stream()
-          .filter(c -> c.q().equals("U2")).map(T5BenchmarkCatalogue.WhereForm::email).toList());
+          .filter(c -> c.q().equals("U2")).map(PartialBenchmarkCatalogue.WhereForm::email)
+          .toList());
     }
     byte[] bytes;
-    try (var input = getClass().getResourceAsStream("/t5/where-gate.json")) {
+    try (var input = getClass().getResourceAsStream("/partial-catalogue/where-gate.json")) {
       bytes = input.readAllBytes();
     }
     fields(new ObjectMapper().readTree(bytes), new ObjectMapper().valueToTree(forms));
     for (String changed : List.of(new String(bytes, java.nio.charset.StandardCharsets.UTF_8)
         .replace("e2@test", "e3@test"), "[]")) {
-      assertThrows(IllegalStateException.class, () -> T5BenchmarkCatalogue.decodeWhere(
+      assertThrows(IllegalStateException.class, () -> PartialBenchmarkCatalogue.decodeWhere(
           changed.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
     }
     assertThrows(UnsupportedOperationException.class, () -> forms.getFirst().expected().clear());
@@ -148,19 +150,19 @@ public class T5BenchmarkCatalogueTest {
         "ldbc-archive.json", "27bf9d8610a5fda5e69ab1ea5b0ee6e06be78c71d94e6894d82d3b790f360bae",
         "ldbc-provenance.json", "2983bb92493f28fcbfbfa1ddf283a61cefb7800b82eea3c5ea0c2a31ab10e5b5")
         .entrySet()) {
-      try (var in = getClass().getResourceAsStream("/t5/" + entry.getKey())) {
+      try (var in = getClass().getResourceAsStream("/partial-catalogue/" + entry.getKey())) {
         assertEquals(entry.getValue(), java.util.HexFormat.of().formatHex(
             java.security.MessageDigest.getInstance("SHA-256").digest(in.readAllBytes())));
       }
     }
-    var forms = T5BenchmarkCatalogue.loadLdbc();
+    var forms = PartialBenchmarkCatalogue.loadLdbc();
     assertEquals(50, forms.size());
     var benchmarks = java.util.Arrays.stream(LdbcGremlinTranslatorBenchmark.class.getMethods())
         .filter(m -> m.isAnnotationPresent(org.openjdk.jmh.annotations.Benchmark.class))
         .map(java.lang.reflect.Method::getName).collect(Collectors.toSet());
-    // Develop keeps five rotating RID JMH methods outside the T5 LDBC gate catalogue.
+    // Develop keeps five rotating RID JMH methods outside the partial LDBC gate catalogue.
     var catalogueIds = forms.stream().filter(f -> !f.identity().startsWith("G7/"))
-        .map(T5BenchmarkCatalogue.LdbcForm::identity).collect(Collectors.toSet());
+        .map(PartialBenchmarkCatalogue.LdbcForm::identity).collect(Collectors.toSet());
     var developRid = Set.of("gremlin_ridCount", "gremlin_ridValues", "gremlin_ridOrder",
         "gremlin_ridFirstNameCount", "gremlin_ridWorkFromCount");
     assertTrue(benchmarks.containsAll(developRid));
@@ -170,8 +172,9 @@ public class T5BenchmarkCatalogueTest {
         .filter(n -> !developRid.contains(n) && !n.startsWith("gremlin_partial_"))
         .collect(Collectors.toSet()));
     assertEquals(7, forms.stream().filter(f -> f.builder().startsWith("BulkingForm.")).count());
-    var mappings = forms.stream().collect(Collectors.toMap(T5BenchmarkCatalogue.LdbcForm::identity,
-        T5BenchmarkCatalogue.LdbcForm::arguments));
+    var mappings =
+        forms.stream().collect(Collectors.toMap(PartialBenchmarkCatalogue.LdbcForm::identity,
+            PartialBenchmarkCatalogue.LdbcForm::arguments));
     assertEquals(List.of("state.ic2PersonId", "state.ic2MaxDate"),
         mappings.get("gremlin_ic2_friendsMessagesOrdered"));
     assertEquals(List.of("arm.ic2PersonId", "arm.ic2MaxDate"),
@@ -190,7 +193,7 @@ public class T5BenchmarkCatalogueTest {
     assertEquals(List.of("arm.ic2PersonId", "arm.ic2MaxDate"),
         mappings.get("G7/recentFriendMessages"));
     var archived = new ObjectMapper().readTree(getClass().getResourceAsStream(
-        "/t5/ldbc-archive.json"));
+        "/partial-catalogue/ldbc-archive.json"));
     assertEquals(430, archived.size());
     for (int fork = 0; fork < 2; fork++) {
       var ids = new java.util.HashSet<String>();
@@ -269,8 +272,8 @@ public class T5BenchmarkCatalogueTest {
   @Test
   public void everyDispatcherMappingMatchesIndependentBuilderAndSentinelFeeds() throws Exception {
     var expected = independentMappings();
-    var forms = T5BenchmarkCatalogue.loadLdbc();
-    assertEquals(expected.keySet(), forms.stream().map(T5BenchmarkCatalogue.LdbcForm::identity)
+    var forms = PartialBenchmarkCatalogue.loadLdbc();
+    assertEquals(expected.keySet(), forms.stream().map(PartialBenchmarkCatalogue.LdbcForm::identity)
         .collect(Collectors.toSet()));
     try (var db = YourTracks.instance(temporary.newFolder().toString())) {
       db.create("mapping", DatabaseType.MEMORY, "admin", "admin", "admin");
@@ -353,7 +356,7 @@ public class T5BenchmarkCatalogueTest {
           var nativeSource = t.withoutStrategies(
               com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.class);
           var root = t.addV("Person").property("id", -99L).next();
-          for (var form : T5BenchmarkCatalogue.loadLdbc()) {
+          for (var form : PartialBenchmarkCatalogue.loadLdbc()) {
             var requested = new ArrayList<String>();
             try (var q = form.traversal(nativeSource, binding -> {
               requested.add(binding);
@@ -372,8 +375,8 @@ public class T5BenchmarkCatalogueTest {
                   || form.builder().equals("knowsFirstNamesFolded")
                   || form.builder().equals("PartialTraversalShapes.recentFriendMessages")
                   || form.builder().equals("PartialTraversalShapes.fullIc5");
-              assertEquals(form.identity(), observesOrder ? T5ResultComparison.Order.SEQUENCE
-                  : T5ResultComparison.Order.MULTISET, form.order());
+              assertEquals(form.identity(), observesOrder ? PartialResultComparison.Order.SEQUENCE
+                  : PartialResultComparison.Order.MULTISET, form.order());
               assertEquals(form.identity(),
                   List.of(independentMappings().get(form.identity())[2].split(",")).stream()
                       .map(s -> s.replace("+2592000000", "")).toList(),
@@ -382,10 +385,11 @@ public class T5BenchmarkCatalogueTest {
                 var expected = form.identity().endsWith("distinctForumCount")
                     ? List.of(0L) : List.of();
                 var actual = q.toList();
-                T5ResultComparison.requireEqual(T5BenchmarkCatalogue.expected(form.identity(),
-                    form.order(), expected), actual, e -> null);
-                assertThrows(AssertionError.class, () -> T5ResultComparison.requireEqual(
-                    T5BenchmarkCatalogue.expected(form.identity(), form.order(), List.of(99L)),
+                PartialResultComparison
+                    .requireEqual(PartialBenchmarkCatalogue.expected(form.identity(),
+                        form.order(), expected), actual, e -> null);
+                assertThrows(AssertionError.class, () -> PartialResultComparison.requireEqual(
+                    PartialBenchmarkCatalogue.expected(form.identity(), form.order(), List.of(99L)),
                     actual, e -> null));
               }
               if (form.identity().startsWith("gremlin_ic3_")
@@ -405,29 +409,31 @@ public class T5BenchmarkCatalogueTest {
   /** Seed interpolation and thirty-day windows use milliseconds, not rendered Date strings. */
   @Test
   public void derivedDatesAndSharedComparisonAdaptersRejectWrongAnswers() {
-    assertEquals(new java.util.Date(101), T5BenchmarkCatalogue.derivedDate(100, 226, 0));
-    assertEquals(new java.util.Date(163), T5BenchmarkCatalogue.derivedDate(100, 226, 31));
-    assertEquals(new java.util.Date(227), T5BenchmarkCatalogue.derivedDate(100, 226, 63));
-    assertThrows(IllegalArgumentException.class, () -> T5BenchmarkCatalogue.derivedDate(1, 0, 0));
-    assertThrows(IllegalArgumentException.class, () -> T5BenchmarkCatalogue.derivedDate(0, 1, 64));
-    var b = T5BenchmarkCatalogue.loadWhere().getFirst();
-    T5ResultComparison.requireEqual(T5BenchmarkCatalogue.expected(b),
-        List.of(new T5ResultComparison.ElementKey("vertex", "Article", "s0")), e -> null);
-    assertThrows(AssertionError.class, () -> T5ResultComparison.requireEqual(
-        T5BenchmarkCatalogue.expected(b), List.of(), e -> null));
-    for (String id : List.of(T5BenchmarkCatalogue.load().getFirst().identity(), "C/fixture")) {
-      var expected = T5BenchmarkCatalogue.expected(id, T5ResultComparison.Order.SEQUENCE,
+    assertEquals(new java.util.Date(101), PartialBenchmarkCatalogue.derivedDate(100, 226, 0));
+    assertEquals(new java.util.Date(163), PartialBenchmarkCatalogue.derivedDate(100, 226, 31));
+    assertEquals(new java.util.Date(227), PartialBenchmarkCatalogue.derivedDate(100, 226, 63));
+    assertThrows(IllegalArgumentException.class,
+        () -> PartialBenchmarkCatalogue.derivedDate(1, 0, 0));
+    assertThrows(IllegalArgumentException.class,
+        () -> PartialBenchmarkCatalogue.derivedDate(0, 1, 64));
+    var b = PartialBenchmarkCatalogue.loadWhere().getFirst();
+    PartialResultComparison.requireEqual(PartialBenchmarkCatalogue.expected(b),
+        List.of(new PartialResultComparison.ElementKey("vertex", "Article", "s0")), e -> null);
+    assertThrows(AssertionError.class, () -> PartialResultComparison.requireEqual(
+        PartialBenchmarkCatalogue.expected(b), List.of(), e -> null));
+    for (String id : List.of(PartialBenchmarkCatalogue.load().getFirst().identity(), "C/fixture")) {
+      var expected = PartialBenchmarkCatalogue.expected(id, PartialResultComparison.Order.SEQUENCE,
           List.of(Map.of("count", 2L)));
-      T5ResultComparison.requireEqual(expected, List.of(Map.of("count", 2L)), e -> null);
-      assertThrows(AssertionError.class, () -> T5ResultComparison.requireEqual(expected,
+      PartialResultComparison.requireEqual(expected, List.of(Map.of("count", 2L)), e -> null);
+      assertThrows(AssertionError.class, () -> PartialResultComparison.requireEqual(expected,
           List.of(Map.of("count", 2)), e -> null));
     }
   }
 
-  private static T5BenchmarkCatalogue.Form probe(String start, List<String> hops,
+  private static PartialBenchmarkCatalogue.Form probe(String start, List<String> hops,
       String filter, String terminal) {
-    return new T5BenchmarkCatalogue.Form("probe", terminal,
-        new T5BenchmarkCatalogue.Definition(0, start, "Person", hops, hops.size(), filter,
+    return new PartialBenchmarkCatalogue.Form("probe", terminal,
+        new PartialBenchmarkCatalogue.Definition(0, start, "Person", hops, hops.size(), filter,
             "LIKES", terminal, 32, true),
         List.of(), true, false);
   }
@@ -570,7 +576,7 @@ public class T5BenchmarkCatalogueTest {
             }
           }
           // Every archived hop sequence is checked before any strategy can rewrite it.
-          for (var f : T5BenchmarkCatalogue.load()) {
+          for (var f : PartialBenchmarkCatalogue.load()) {
             for (var binding : f.parameters()) {
               try (var q = f.traversal(t, binding, id -> a.id())) {
                 var actual = new StringBuilder();

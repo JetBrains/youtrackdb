@@ -19,20 +19,22 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.structure.Element;
 
 /** Complete correctness inventory. Graphs are populated one at a time, never selected by timing. */
-final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
+final class PartialCatalogueWorkload implements PartialBaselineRunner.Workload {
   static final String CURATED_SHA =
       "a32c482c97899ddafe90dbe9635e4ac9732fa5c19feec90c732767ac73212f18";
-  private final List<T5BenchmarkCatalogue.Form> generated = T5BenchmarkCatalogue.load();
-  private final List<T5BenchmarkCatalogue.WhereForm> where = T5BenchmarkCatalogue.loadWhere();
-  private final List<T5BenchmarkCatalogue.LdbcForm> ldbc = T5BenchmarkCatalogue.loadLdbc();
+  private final List<PartialBenchmarkCatalogue.Form> generated = PartialBenchmarkCatalogue.load();
+  private final List<PartialBenchmarkCatalogue.WhereForm> where =
+      PartialBenchmarkCatalogue.loadWhere();
+  private final List<PartialBenchmarkCatalogue.LdbcForm> ldbc =
+      PartialBenchmarkCatalogue.loadLdbc();
   private YouTrackDB db;
   private YTDBGraphTraversalSource g;
   private Path temporary;
   private String graph = "";
-  private T5GeneratedFixture a;
-  private T5WhereFixture b;
+  private PartialGeneratedFixture a;
+  private PartialWhereFixture b;
 
-  public T5CatalogueWorkload() {
+  public PartialCatalogueWorkload() {
   }
 
   static Map<String, String> hashes(Path inputs, String factorHash) throws Exception {
@@ -47,7 +49,8 @@ final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
       result.put(name, actual);
     }
     for (String name : List.of("generated-gate.json", "where-gate.json", "ldbc-gate.json")) {
-      try (var in = T5CatalogueWorkload.class.getResourceAsStream("/t5/" + name)) {
+      try (var in =
+          PartialCatalogueWorkload.class.getResourceAsStream("/partial-catalogue/" + name)) {
         result.put(name, HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
             .digest(java.util.Objects.requireNonNull(in).readAllBytes())));
       }
@@ -55,31 +58,33 @@ final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
     return Map.copyOf(result);
   }
 
-  static List<T5BaselineRunner.Case> cases(
-      BiFunction<T5BenchmarkCatalogue.LdbcForm, Integer,
-          Map<String, T5FreezeCapture.Value>> feeds) {
-    var result = new ArrayList<T5BaselineRunner.Case>();
-    for (var form : T5BenchmarkCatalogue.load()) {
+  static List<PartialBaselineRunner.Case> cases(
+      BiFunction<PartialBenchmarkCatalogue.LdbcForm, Integer,
+          Map<String, PartialFreezeCapture.Value>> feeds) {
+    var result = new ArrayList<PartialBaselineRunner.Case>();
+    for (var form : PartialBenchmarkCatalogue.load()) {
       for (var p : form.parameters()) {
-        result.add(new T5BaselineRunner.Case("A/" + form.identity(), Integer.toString(p.slot()),
-            Map.of("rootId", T5FreezeCapture.Value.of(p.rootId()),
-                "endpointId", T5FreezeCapture.Value.of(p.endpointId()),
-                "bucket", T5FreezeCapture.Value.of(p.bucket())),
-            form.definition().terminal().equals("orderLimit")
-                || form.definition().terminal().equals("limit")
-                    && form.definition().deterministicCaps()
-                        ? T5ResultComparison.Order.SEQUENCE : T5ResultComparison.Order.MULTISET,
-            false));
+        result
+            .add(new PartialBaselineRunner.Case("A/" + form.identity(), Integer.toString(p.slot()),
+                Map.of("rootId", PartialFreezeCapture.Value.of(p.rootId()),
+                    "endpointId", PartialFreezeCapture.Value.of(p.endpointId()),
+                    "bucket", PartialFreezeCapture.Value.of(p.bucket())),
+                form.definition().terminal().equals("orderLimit")
+                    || form.definition().terminal().equals("limit")
+                        && form.definition().deterministicCaps()
+                            ? PartialResultComparison.Order.SEQUENCE
+                            : PartialResultComparison.Order.MULTISET,
+                false));
       }
     }
-    for (var form : T5BenchmarkCatalogue.loadWhere()) {
-      result.add(new T5BaselineRunner.Case(form.identity(), "archive",
-          Map.of("cat", T5FreezeCapture.Value.of(form.cat()),
-              "slug", T5FreezeCapture.Value.of(form.slug()),
-              "email", T5FreezeCapture.Value.of(form.email())),
-          T5BenchmarkCatalogue.expected(form).order(), form.q().equals("5")));
+    for (var form : PartialBenchmarkCatalogue.loadWhere()) {
+      result.add(new PartialBaselineRunner.Case(form.identity(), "archive",
+          Map.of("cat", PartialFreezeCapture.Value.of(form.cat()),
+              "slug", PartialFreezeCapture.Value.of(form.slug()),
+              "email", PartialFreezeCapture.Value.of(form.email())),
+          PartialBenchmarkCatalogue.expected(form).order(), form.q().equals("5")));
     }
-    for (var form : T5BenchmarkCatalogue.loadLdbc()) {
+    for (var form : PartialBenchmarkCatalogue.loadLdbc()) {
       for (int slot = 0; slot < 64; slot++) {
         var values = feeds.apply(form, slot);
         var names = form.arguments().stream().map(s -> s.split("\\+")[0])
@@ -87,16 +92,16 @@ final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
         if (!values.keySet().equals(names)) {
           throw new IllegalArgumentException("Missing or unexpected feed for " + form.identity());
         }
-        values.values().forEach(T5FreezeCapture.Value::decode);
-        result.add(new T5BaselineRunner.Case("C/" + form.identity(), Integer.toString(slot),
+        values.values().forEach(PartialFreezeCapture.Value::decode);
+        result.add(new PartialBaselineRunner.Case("C/" + form.identity(), Integer.toString(slot),
             values, form.order(), false));
       }
     }
     return List.copyOf(result);
   }
 
-  static void validate(List<T5BaselineRunner.Case> actual) {
-    var byKey = new LinkedHashMap<String, T5BaselineRunner.Case>();
+  static void validate(List<PartialBaselineRunner.Case> actual) {
+    var byKey = new LinkedHashMap<String, PartialBaselineRunner.Case>();
     for (var c : actual) {
       if (byKey.put(c.identity() + ":" + c.binding(), c) != null) {
         throw new IllegalArgumentException("Duplicate catalogue binding");
@@ -115,11 +120,11 @@ final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
   }
 
   @Override
-  public List<T5BaselineRunner.Case> resolve() throws Exception {
+  public List<PartialBaselineRunner.Case> resolve() throws Exception {
     select("C");
-    Path inputs = Path.of(System.getProperty("t5.inputs"));
-    var feeds = new T5RunnerFeeds(inputs.resolve("curated-params-v3.json"),
-        inputs.resolve("factor-tables.json"), new T5RunnerFeeds.Lookup() {
+    Path inputs = Path.of(System.getProperty("partial.inputs"));
+    var feeds = new PartialRunnerFeeds(inputs.resolve("curated-params-v3.json"),
+        inputs.resolve("factor-tables.json"), new PartialRunnerFeeds.Lookup() {
           public boolean exists(String label, long id) {
             return g.V().hasLabel(label).has("id", id).hasNext();
           }
@@ -149,7 +154,7 @@ final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
   }
 
   @Override
-  public void prepare(T5BaselineRunner.Case query) throws Exception {
+  public void prepare(PartialBaselineRunner.Case query) throws Exception {
     String selected = query.identity().startsWith("C/") ? "C"
         : query.identity().substring(0, query.identity().indexOf('/', 2));
     select(selected);
@@ -161,7 +166,7 @@ final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
     }
     close();
     if (selected.equals("C")) {
-      Path root = Path.of(System.getProperty("t5.dbRoot"));
+      Path root = Path.of(System.getProperty("partial.dbRoot"));
       if (!Files.isDirectory(root.resolve("ldbc_benchmark"))) {
         throw new IllegalArgumentException("Existing LDBC database required");
       }
@@ -177,10 +182,10 @@ final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
       g = db.openTraversal("fixture", "admin", "admin");
       if (selected.startsWith("A/")) {
         String[] parts = selected.substring(3).split("-");
-        a = new T5GeneratedFixture(Integer.parseInt(parts[0]), 20261020L, parts[1]);
+        a = new PartialGeneratedFixture(Integer.parseInt(parts[0]), 20261020L, parts[1]);
         a.populate(g, 1000);
       } else if (List.of("B/indexed", "B/no-index").contains(selected)) {
-        b = new T5WhereFixture();
+        b = new PartialWhereFixture();
         b.populate(g);
         if (selected.equals("B/no-index")) {
           b.dropIndexes(g);
@@ -198,7 +203,7 @@ final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
   }
 
   @Override
-  public Traversal<?, ?> traversal(T5BaselineRunner.Case query) {
+  public Traversal<?, ?> traversal(PartialBaselineRunner.Case query) {
     if (query.identity().startsWith("A/")) {
       var form = generated.stream().filter(f -> ("A/" + f.identity()).equals(query.identity()))
           .findFirst().orElseThrow();
@@ -222,7 +227,7 @@ final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
   }
 
   @Override
-  public boolean wholeNative(T5BaselineRunner.Case query) {
+  public boolean wholeNative(PartialBaselineRunner.Case query) {
     if (query.identity().startsWith("A/")) {
       var form = generated.stream().filter(f -> ("A/" + f.identity()).equals(query.identity()))
           .findFirst().orElseThrow();
@@ -237,13 +242,13 @@ final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
   }
 
   @Override
-  public String wholeNativeReason(T5BaselineRunner.Case query) {
+  public String wholeNativeReason(PartialBaselineRunner.Case query) {
     return query.identity().endsWith("/LONG-late-seeded-fold")
-        ? "Lambda-bearing member" : T5BaselineRunner.Workload.super.wholeNativeReason(query);
+        ? "Lambda-bearing member" : PartialBaselineRunner.Workload.super.wholeNativeReason(query);
   }
 
   @Override
-  public T5ResultComparison.ElementKey logicalKey(Element element) {
+  public PartialResultComparison.ElementKey logicalKey(Element element) {
     String property = switch (element.label()) {
       case "Article" -> "slug";
       case "Category" -> "uid";
@@ -251,7 +256,8 @@ final class T5CatalogueWorkload implements T5BaselineRunner.Workload {
       case "OrderedItem" -> "rank";
       default -> "id";
     };
-    return new T5ResultComparison.ElementKey("vertex", element.label(), element.value(property));
+    return new PartialResultComparison.ElementKey("vertex", element.label(),
+        element.value(property));
   }
 
   @Override

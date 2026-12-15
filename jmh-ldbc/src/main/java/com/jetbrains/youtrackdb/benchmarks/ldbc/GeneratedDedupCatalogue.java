@@ -93,7 +93,8 @@ public final class GeneratedDedupCatalogue {
 
   public static List<Form> load() {
     try (
-        var input = GeneratedDedupCatalogue.class.getResourceAsStream("/t5/generated-dedup.json")) {
+        var input = GeneratedDedupCatalogue.class
+            .getResourceAsStream("/partial-catalogue/generated-dedup.json")) {
       if (input == null) {
         throw new IllegalStateException("Missing generated dedup catalogue");
       }

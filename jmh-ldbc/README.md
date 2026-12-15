@@ -757,25 +757,25 @@ The generated dataset directory must contain `static/` and `dynamic/` subdirecto
 
 ## Archived generated gate replay
 
-`T5BenchmarkCatalogue.load()` contains 366 additional archived A forms and 1,830 bindings.
-Each graph keeps its own 122 forms. T5.7 supplies the other 38 archived gate identities
+`PartialBenchmarkCatalogue.load()` contains 366 additional archived A forms and 1,830 bindings.
+Each graph keeps its own 122 forms. The archive supplies the other 38 archived gate identities
 and 12 separate bare-limit counterparts per graph. Selection uses archived declines or
 zero router sample cache hits, not measured speed. Families retain their terminal names.
 `generated-gate-provenance.json` pins the source files and external answer witnesses.
 Archived answers use physical RIDs and a lossy encoding. They are provenance, not typed oracles.
 
-Create an empty database, then call `new T5GeneratedFixture(n, 20261020L, distribution)`
+Create an empty database, then call `new PartialGeneratedFixture(n, 20261020L, distribution)`
 and `populate(g, batch)` without an active transaction. Use `fixture::rid` with
 `form.traversal(g, parameter, fixture::rid)`. Logical ids resolve in the replay database.
 The archived regimes are 20,000 uniform, 20,000 skewed and 200,000 skewed vertices.
 The fixture preserves the generic label topology, properties and class-local indexes.
 Archive decline and bypass flags do not prove current admission, cache behavior or benefit.
-Full-scale typed results and prepared-cut checks require the T5.5 correctness check
+Full-scale typed results and prepared-cut checks require the untimed SF1 correctness check
 on the timing server.
 
 ## Archived B native controls
 
-`T5BenchmarkCatalogue.loadLdbc()` declares all 43 existing Gremlin benchmarks, including
+`PartialBenchmarkCatalogue.loadLdbc()` declares all 43 existing Gremlin benchmarks, including
 seven G6 forms, and the seven G7 bodies in `PartialTraversalShapes`. The three existing
 IS4, IS7 and IC1 controls retain their benchmark identities. `ldbc-archive.json` preserves
 all 215 archived C cases from each fork, including bindings rendered in the original query.
@@ -799,16 +799,16 @@ ids. Tag counts use IC6 Person ids. The cycle uses resolved Person ids. Full IC5
 `ic5PersonId/ic5Date`. Known endpoint uses paired IC13 ids.
 
 `LdbcForm.traversal` binds those declarations through a caller-supplied feed resolver.
-Capture exact resolved feed values and typed SF1 answers during the T5.5 correctness check
+Capture exact resolved feed values and typed SF1 answers during the untimed SF1 correctness check
 on the timing server.
 No SF1 capture, prefix-payload capture or completed correctness freeze is supplied here.
-`T5ResultComparison` compares all populations through the same `Expected` contract.
+`PartialResultComparison` compares all populations through the same `Expected` contract.
 It preserves scalar types, token keys, absent versus null values, nested-list order and row
 multiplicity. Root order is explicitly sequence or multiset. The caller supplies immutable
 logical element keys. Parallel edges need distinct keys. Physical RIDs are not answer keys.
 B archive answers have an explicit adapter. A and C require typed captures, not string parsing.
 
-Install benchmark-only `T5PreparedShapeProbe` alongside the ordinary translator strategy for
+Install benchmark-only `PartialPreparedShapeProbe` alongside the ordinary translator strategy for
 an untimed declaration pass. It captures the root immediately before MATCH selection and
 before native provider folding. Immutable structural snapshots retain typed bindings and full
 Date milliseconds. Unsupported identity operands are refused rather than stringified.
@@ -819,7 +819,7 @@ refusal records no units. Only root steps count, starting with the source as ste
 Boundaries include transparent steps consumed by the unit, but not those skipped by the next
 unit's lookahead. Child and synthetic union-fork walks emit no events. Callback failures propagate.
 The declaration rejects typed identity drift, boundary drift and cuts inside a unit.
-Capture actual shapes, cuts and refused cuts during the T5.5 correctness check on the timing server.
+Capture actual shapes, cuts and refused cuts during the untimed SF1 correctness check on the timing server.
 This probe does not install a partial plan, prove suffix safety,
 prove a prefix open or establish partial engagement. Keep baseline arms free of forced MATCH.
 Cold, warm, uncacheable, PF-6 and execution witnesses use the correctness runner below.
@@ -827,17 +827,17 @@ Cold, warm, uncacheable, PF-6 and execution witnesses use the correctness runner
 ### Internal two-arm correctness runner
 
 Required local runner verification uses an immutable baseline core jar. Missing baseline input
-fails the tests when `t5.requireBaselineCore=true`. Without that property, only baseline-dependent
+fails the tests when `partial.requireBaselineCore=true`. Without that property, only baseline-dependent
 tests skip. All current-core and standalone CLI refusal checks still run.
 
 ```bash
 ./mvnw -pl jmh-ldbc -am package \
-  -Dtest='com.jetbrains.youtrackdb.benchmarks.ldbc.T5BaselineRunnerTest,com.jetbrains.youtrackdb.benchmarks.ldbc.T5RunnerInventoryTest' \
+  -Dtest='com.jetbrains.youtrackdb.benchmarks.ldbc.PartialBaselineRunnerTest,com.jetbrains.youtrackdb.benchmarks.ldbc.PartialRunnerInventoryTest' \
   -Dsurefire.failIfNoSpecifiedTests=false \
-  -Dt5.baselineCore="$BASELINE_CORE_JAR" -Dt5.requireBaselineCore=true
+  -Dpartial.baselineCore="$BASELINE_CORE_JAR" -Dpartial.requireBaselineCore=true
 ```
 
-`T5BaselineRunner` is a correctness-only process harness, not a JMH entry point.
+`PartialBaselineRunner` is a correctness-only process harness, not a JMH entry point.
 Its `Workload` provider resolves cases and exact tagged feeds once in the parent.
 Children receive that request and must use its feeds without resolving them again.
 A provider supplies a traversal source, query construction, logical element keys and cleanup.
@@ -849,14 +849,14 @@ The existing runner compares typed results for every catalogue query across two 
 The native arm uses current code with the translator off.
 The baseline arm uses `6f180c31ee` with the translator on.
 
-At the start of T5.5, run an untimed SF1 correctness check on the timing server.
-T5.5 adds a third arm using current code with partial translation and the translator on.
+Before timing, run an untimed SF1 correctness check on the timing server.
+That check adds a third arm using current code with partial translation and the translator on.
 Compare its typed results with both existing arms for every catalogue query before any timing.
 A difference stops timing for that query.
 
 Keep the query set, parameters, feed rules and declared cuts fixed in code and tests before timing.
 This check records cache-regime evidence and the PF-6 obligation.
-T5.13 requires no separate SF1 capture or committed freeze data.
+The catalogue check requires no separate SF1 capture or committed freeze data.
 
 Build the current checkout with `./mvnw package -DskipTests`. Build the unchanged baseline
 in a separate detached worktree at `6f180c31ee4de9ddd61e88267efc65f5d03289f5`.
@@ -878,8 +878,8 @@ Both actual hashes and the three catalogue hashes enter the capture.
 The first 64 canonical candidates feed separate resolved Person, Message and place pools.
 Canonical query arrays cycle at their own lengths. IC2-limit and IC9 share the derived
 64-slot date pool. Archived A slots never index those pools.
-This command runs only the two-arm part of the untimed T5.5 check on the timing server.
-T5.5 must add the third-arm comparisons before any timing.
+This command runs only the two-arm part of the untimed SF1 check on the timing server.
+The third-arm comparisons must land before any timing.
 
 ```bash
 JAVA_OPENS=()
@@ -891,10 +891,10 @@ JAVA_OPENS+=("--add-opens=jdk.unsupported/sun.misc=ALL-UNNAMED")
 java "${JAVA_OPENS[@]}" -ea -Xmx1g \
   -Dyoutrackdb.security.createDefaultUsers=false \
   -Dyoutrackdb.storage.diskCache.bufferSize=128 \
-  -cp "$CURRENT_CP" com.jetbrains.youtrackdb.benchmarks.ldbc.T5BaselineRunner \
+  -cp "$CURRENT_CP" com.jetbrains.youtrackdb.benchmarks.ldbc.PartialBaselineRunner \
   capture "$DB_ROOT" "$INPUT_DIR" "$FACTOR_SHA256" "$CURRENT_CP" "$BASELINE_CP" \
   scratch capture.json request.json "$CURRENT_CORE_REVISION" &&
-java -cp "$CURRENT_CP" com.jetbrains.youtrackdb.benchmarks.ldbc.T5BaselineRunner \
+java -cp "$CURRENT_CP" com.jetbrains.youtrackdb.benchmarks.ldbc.PartialBaselineRunner \
   check capture.json request.json
 ```
 
@@ -911,19 +911,19 @@ and rolls back that transaction. Native execution observes no translation-cache 
 Other shapes can also bypass or miss in WARM. The recorded observation is authoritative,
 not the regime name. Schema vetoes and zero-lookup bypasses have explicit reasons.
 Cuts remain `declared-not-validated`. Refused cuts retain reasons.
-Only an explicitly reviewed case may permit the known T5.6 step-label baseline difference.
+Only an explicitly reviewed case may permit the known hasLabel step-label baseline difference.
 A permitted difference is recorded evidence only.
 That query remains excluded from timing until the user reviews it.
 All other native-versus-baseline or within-arm regime differences fail capture.
 
-`T5BenchmarkCatalogue.loadWhere()` pins 32 B cases with logical bindings and answers.
+`PartialBenchmarkCatalogue.loadWhere()` pins 32 B cases with logical bindings and answers.
 Both index variants retain q5, H and U2 separately. Indexed U1 is an archived bypass.
 Its no-index counterpart is retained, but is not marked as a bypass. Each variant also
 has `CONTROL-warm-native` (`g.V().hasLabel("Category")`) and `LONG-late-seeded-fold`.
 The provenance resource pins the original harness and both forks' result files.
 
 Create an empty database with no active transaction, then call
-`new T5WhereFixture().populate(g)`. This creates 1,000 categories, 1,000 users and
+`new PartialWhereFixture().populate(g)`. This creates 1,000 categories, 1,000 users and
 100,000 each of Article, JPEmailContact and OrderedItem, with original properties,
 links, skew, singletons and missing target. Use `fixture.traversal(g, form)`.
 After indexed replay, call `fixture.dropIndexes(g)`. Category.uid remains indexed.
@@ -938,7 +938,7 @@ whole-traversal classification is decline at the seeded FoldStep. Tests require 
 entire prefix to translate, and require CONTROL to take native routing on an actual
 translation-cache hit. These are untimed checks, not performance evidence.
 Full-scale typed comparisons, prepared-cut declarations and baseline execution require
-the T5.5 correctness check on the timing server.
+the untimed SF1 correctness check on the timing server.
 No completed correctness check or benchmark freeze is supplied here.
 
 ## Project Structure

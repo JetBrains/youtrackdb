@@ -9,7 +9,7 @@ import java.util.List;
 import java.util.Map;
 
 /** Canonical arrays and resolved graph pools have separate slot spaces. Never curates parameters. */
-final class T5RunnerFeeds {
+final class PartialRunnerFeeds {
   interface Lookup {
     boolean exists(String label, long id);
 
@@ -25,10 +25,10 @@ final class T5RunnerFeeds {
   private final long seed;
   private final long[] range;
 
-  T5RunnerFeeds(Path curated, Path factors, Lookup lookup) throws Exception {
-    canonical = T5BaselineRunner.JSON.readTree(curated.toFile());
+  PartialRunnerFeeds(Path curated, Path factors, Lookup lookup) throws Exception {
+    canonical = PartialBaselineRunner.JSON.readTree(curated.toFile());
     // Parse the factor input too. It is provenance, not a replacement parameter source.
-    if (!T5BaselineRunner.JSON.readTree(factors.toFile()).isObject()) {
+    if (!PartialBaselineRunner.JSON.readTree(factors.toFile()).isObject()) {
       throw new IllegalArgumentException("Invalid factor tables");
     }
     for (int i = 0; i < 64; i++) {
@@ -93,7 +93,7 @@ final class T5RunnerFeeds {
       case "arm.placeName" -> places.get(slot % places.size());
       case "arm.ic2PersonId", "arm.ic9PersonId" -> seed;
       case "arm.ic2MaxDate", "arm.ic9MaxDate" ->
-          T5BenchmarkCatalogue.derivedDate(range[0], range[1], slot);
+          PartialBenchmarkCatalogue.derivedDate(range[0], range[1], slot);
       case "state.ic5Date" -> new Date(number(at("dates", slot)));
       case "state.ic11CountryName" -> text(at("ic11CountryNames", slot));
       case "state.ic13Person1Id" -> number(at("ic13PersonIds1", slot));
@@ -127,11 +127,11 @@ final class T5RunnerFeeds {
     return node.textValue();
   }
 
-  Map<String, T5FreezeCapture.Value> feeds(T5BenchmarkCatalogue.LdbcForm form, int slot) {
-    var result = new LinkedHashMap<String, T5FreezeCapture.Value>();
+  Map<String, PartialFreezeCapture.Value> feeds(PartialBenchmarkCatalogue.LdbcForm form, int slot) {
+    var result = new LinkedHashMap<String, PartialFreezeCapture.Value>();
     for (String argument : form.arguments()) {
       String name = argument.split("\\+")[0];
-      result.put(name, T5FreezeCapture.Value.of(value(name, slot)));
+      result.put(name, PartialFreezeCapture.Value.of(value(name, slot)));
     }
     return Map.copyOf(result);
   }
