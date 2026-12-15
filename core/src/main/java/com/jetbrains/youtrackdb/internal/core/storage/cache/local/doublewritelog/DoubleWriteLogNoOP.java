@@ -26,6 +26,10 @@ public class DoubleWriteLogNoOP implements DoubleWriteLog {
   }
 
   @Override
+  public void completeSyncKeepingSegments(long syncToken) {
+  }
+
+  @Override
   public void truncate(Set<Long> retainedSegments) {
   }
 
@@ -48,6 +52,10 @@ public class DoubleWriteLogNoOP implements DoubleWriteLog {
 
   @Override
   public void close() throws IOException {
+  }
+
+  @Override
+  public void closeKeepingSegments() {
   }
 
   @Override

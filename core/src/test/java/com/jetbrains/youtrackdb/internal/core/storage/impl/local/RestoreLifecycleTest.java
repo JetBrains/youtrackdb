@@ -1623,13 +1623,20 @@ public class RestoreLifecycleTest {
 
   @Test(timeout = 120_000)
   public void inPlaceRestoreUnlinksCoveredDropBeforeRestoringContents() throws Exception {
-    assertInPlaceRestoreDeferredDrop(true);
+    assertInPlaceRestoreDeferredDrop(true, false);
   }
 
   @Test(timeout = 120_000)
   public void inPlaceRestoreRefusesUncoveredDropWithoutChangingPageOrBootstrapBytes()
       throws Exception {
-    assertInPlaceRestoreDeferredDrop(false);
+    assertInPlaceRestoreDeferredDrop(false, false);
+  }
+
+  /** A recorded force failure blocks a covered drop before the restore can replace lineage. */
+  @Test(timeout = 120_000)
+  public void inPlaceRestorePreflightRetainsCoveredDropAfterRecordedForceFailure()
+      throws Exception {
+    assertInPlaceRestoreDeferredDrop(true, true);
   }
 
   /** A full restore replaces a dropped tree's retained bytes with the empty backup image. */
@@ -1724,7 +1731,8 @@ public class RestoreLifecycleTest {
     }
   }
 
-  private void assertInPlaceRestoreDeferredDrop(boolean covered) throws Exception {
+  private void assertInPlaceRestoreDeferredDrop(boolean covered, boolean recorded)
+      throws Exception {
     // Keep periodic maintenance outside the test timeout. Backup can rotate the WAL, so also
     // disable checkpoint requests from segment rotation and the WAL size limit.
     final var config = YouTrackDBConfig.builder()
@@ -1754,6 +1762,11 @@ public class RestoreLifecycleTest {
       cache.deleteFile(id, dropEnd);
       assertFalse(cache.exists(id));
       final var lineage = storage.getStorageLineageIdentity();
+      if (recorded) {
+        ((AbstractStorage) storage).recordRequiredForceFailure(
+            new AbstractStorage.OrderedCheckpointForceException(
+                new IOException("Earlier required force failure")));
+      }
 
       // Drain pending WAL writes before any inventory read. The synthetic drop remains uncovered.
       final var realWal = storage.writeAheadLog;
@@ -1780,7 +1793,7 @@ public class RestoreLifecycleTest {
       walField.set(cache, wal);
       WriteCache restoreCache = cache;
       try {
-        if (covered) {
+        if (covered && !recorded) {
           // The original cache is paused. Observe the first inventory read on the restore cache.
           final var observedCache = org.mockito.Mockito.spy(cache);
           final var inventoryRead = new java.util.concurrent.atomic.AtomicBoolean();
@@ -1818,6 +1831,10 @@ public class RestoreLifecycleTest {
               StorageException.class,
               () -> storage.restoreFromBackup(backupPath, null));
           assertTrue(failure.getCause().getMessage().contains("drop is still hidden"));
+          if (covered) {
+            assertEquals("The restore preflight must observe the covered drop", dropEnd,
+                flushed.get());
+          }
           assertEquals(inventory, restoreTargetInventory(rootPath));
           for (var entry : before.entrySet()) {
             assertArrayEquals(entry.getKey().toString(), entry.getValue(),

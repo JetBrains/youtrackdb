@@ -1303,12 +1303,17 @@ public class DiskStorage extends AbstractStorage {
   protected void checkpointOrdered(long boundary, boolean full, boolean clean) throws IOException {
     orderedCheckpointLock.lock();
     try {
+      rejectRecordedForceFailure();
       startupHistoryBarrier();
       var preflight = ChangedPageTracker.preflightForCheckpoint(writeAheadLog, boundary);
-      var writeCleanMarker = clean && !isInError() && isDirty();
-      if (preflight == null || (!preflight.removesSegments() && !writeCleanMarker)) {
+      var writeCleanMarker = clean && !isInError();
+      if (preflight == null || (!preflight.removesSegments() && !(writeCleanMarker && isDirty()))) {
         return;
       }
+      // Persist the recovery indication before a required force can fail. Marker write failures
+      // leave the release retryable and must not enter a required-force failure handler.
+      startupMetadata.makeDirtyForCheckpoint(YouTrackDBConstants::getRawVersion);
+
       var cache = (WOWCache) writeCache;
       var end = writeAheadLog.end();
       try {
@@ -1625,6 +1630,7 @@ public class DiskStorage extends AbstractStorage {
             contextConfiguration.getValueAsInteger(
                 GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT),
             getStorageFormat(),
+            this::hasRecordedForceFailure,
             beforeFirstCacheSubmissionForTesting);
 
     // Failure cleanup must see the constructed cache even when registry loading fails.

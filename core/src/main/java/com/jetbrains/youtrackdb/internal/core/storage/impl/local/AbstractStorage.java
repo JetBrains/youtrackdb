@@ -8315,11 +8315,21 @@ public abstract class AbstractStorage
 
   public final void checkRequiredForceFailureAtAdmission() {
     if (usesOrderedCheckpoint()) {
-      final var failure = error.get();
-      if (failure instanceof OrderedCheckpointForceException) {
-        throw storageError(failure);
-      }
+      rejectRecordedForceFailure();
     }
+  }
+
+  // The caller has selected layout 31 disk storage.
+  protected final void rejectRecordedForceFailure() {
+    final var failure = error.get();
+    if (failure instanceof OrderedCheckpointForceException) {
+      throw storageError(failure);
+    }
+  }
+
+  // Used by layout 31 disk caches without taking the storage or checkpoint lock.
+  protected final boolean hasRecordedForceFailure() {
+    return error.get() instanceof OrderedCheckpointForceException;
   }
 
   private RuntimeException storageError(Throwable failure) {

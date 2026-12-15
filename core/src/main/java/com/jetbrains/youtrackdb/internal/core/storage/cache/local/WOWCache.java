@@ -123,6 +123,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.zip.CRC32;
@@ -529,6 +530,7 @@ public final class WOWCache extends AbstractWriteCache
 
   private final @Nullable StorageFormat diskFormat;
   private LogicalPageFileTable logicalFiles;
+  private @Nullable BooleanSupplier requiredForceFailed;
   private final CachedPageCoverage cachedPageCoverage = new CachedPageCoverage();
   // Admission and close own these ids under filesLock, even if container insertion throws.
   private final IntOpenHashSet unpublishedFileIds = new IntOpenHashSet();
@@ -539,6 +541,12 @@ public final class WOWCache extends AbstractWriteCache
 
   /** Select the layout for a standalone cache fixture before loading registrations. */
   public void setStorageFormat(StorageFormat format) {
+    setStorageFormat(format, null);
+  }
+
+  /** Select the layout and release guard for a standalone cache fixture. */
+  public void setStorageFormat(StorageFormat format,
+      @Nullable BooleanSupplier requiredForceFailed) {
     filesLock.acquireWriteLock();
     try {
       if (diskFormat != null) {
@@ -547,15 +555,21 @@ public final class WOWCache extends AbstractWriteCache
       if (registrationLoadAttempted) {
         throw new IllegalStateException("The cache layout must be selected before loading files");
       }
-      initializeLogicalFiles(format);
+      initializeLogicalFiles(format, requiredForceFailed);
     } finally {
       filesLock.releaseWriteLock();
     }
   }
 
-  private void initializeLogicalFiles(@Nullable StorageFormat format) {
+  private void initializeLogicalFiles(@Nullable StorageFormat format,
+      @Nullable BooleanSupplier requiredForceFailed) {
     logicalFiles = format != null && format.usesLogicalPageFiles()
         ? new LogicalPageFileTable() : null;
+    this.requiredForceFailed = logicalFiles == null ? null : requiredForceFailed;
+  }
+
+  private boolean retainsRecoveryFiles() {
+    return requiredForceFailed != null && requiredForceFailed.getAsBoolean();
   }
 
   @Override
@@ -992,10 +1006,10 @@ public final class WOWCache extends AbstractWriteCache
     this(pageSize, logFileDeletion, bufferPool, writeAheadLog, doubleWriteLog, pagesFlushInterval,
         shutdownTimeout, exclusiveWriteCacheMaxSize, storagePath, storageName, files, id,
         doubleWriteLogFileName, checksumMode, iv, aesKey, callFsync, executor, changedPageTracker,
-        synchronizationLimit, null, null);
+        synchronizationLimit, null, null, null);
   }
 
-  /** Allows tests to observe the first background task before scheduling. */
+  /** Binds disk layout and recovery retention before publishing the first background task. */
   public WOWCache(
       final int pageSize,
       final boolean logFileDeletion,
@@ -1017,6 +1031,7 @@ public final class WOWCache extends AbstractWriteCache
       ChangedPageTracker changedPageTracker,
       final int synchronizationLimit,
       @Nullable StorageFormat diskFormat,
+      @Nullable BooleanSupplier requiredForceFailed,
       @Nullable java.util.function.Consumer<PeriodicFlushTask> beforeFirstSubmission) {
     // Reject invalid settings before this cache can schedule any periodic work.
     this.pageRetentionState = new PageRetentionState(
@@ -1071,7 +1086,7 @@ public final class WOWCache extends AbstractWriteCache
       this.doubleWriteLog = doubleWriteLog;
       this.diskFormat = diskFormat;
       // The first scheduled task must see the selected registration mode.
-      initializeLogicalFiles(diskFormat);
+      initializeLogicalFiles(diskFormat, requiredForceFailed);
 
       if (pagesFlushInterval > 0) {
         var task = new PeriodicFlushTask(this);
@@ -3926,7 +3941,11 @@ public final class WOWCache extends AbstractWriteCache
         }
       }
 
-      doubleWriteLog.close();
+      if (retainsRecoveryFiles()) {
+        doubleWriteLog.closeKeepingSegments();
+      } else {
+        doubleWriteLog.close();
+      }
       doubleWriteLogOpenAttempted = false;
 
       for (final var closedId : closedIds) {
@@ -5778,9 +5797,14 @@ public final class WOWCache extends AbstractWriteCache
       }
     }
 
-    // Close can start while a data-file force is in progress. Keep the token unacknowledged
-    // when cleanup is deferred so the DWL files remain available after a rejected close.
+    // Sample after the data-file forces. If a failure is recorded during truncation,
+    // the writer has already synchronized the pages covered by this token.
+    // Close can also start during a force and defer log cleanup.
     if (deferDwlCleanup) {
+      return;
+    }
+    if (retainsRecoveryFiles()) {
+      doubleWriteLog.completeSyncKeepingSegments(syncToken);
       return;
     }
     // Truncate even without fsync so that the double-write log does not grow without bound.
@@ -7900,6 +7924,11 @@ public final class WOWCache extends AbstractWriteCache
         for (int internalId : hiddenIds) {
           final var hidden = logicalFiles.hidden(internalId);
           if (flushed.compareTo(hidden.dropEndLsn()) >= 0) {
+            // Sample the force record after the WAL position. If a failure is recorded
+            // during this deletion, the drop was already covered by the earlier sample.
+            if (retainsRecoveryFiles()) {
+              break;
+            }
             deleteHiddenFile(internalId, hidden);
           }
         }
