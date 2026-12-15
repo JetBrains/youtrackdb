@@ -9723,6 +9723,10 @@ public abstract class AbstractStorage
       return true;
     }
 
+    // Read the allocation frontier while the position map still exists.
+    final var nextPosition = collection.getNextPosition(atomicOperation);
+    ((CollectionBasedStorageConfiguration) configuration)
+        .raiseGlobalPositionOffset(atomicOperation, nextPosition);
     collection.delete(atomicOperation);
     if (recordCache != null) {
       atomicOperation.stageRecordCacheRetire();

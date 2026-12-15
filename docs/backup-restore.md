@@ -123,6 +123,12 @@ Each service accepts a string `path` parameter. These service paths refer to the
 The `YouTrackDB.restore(...)` overloads also support remote connections. A remote restore path
 refers to the server host.
 
+When you restore an older backup, you restore its minimum position for new collections.
+The restored database can reuse record IDs that the database issued after the backup.
+Do not use record IDs from after the backup to refer to records in the restored database.
+
+See [record IDs after a collection drop](release-notes.md#record-ids-after-a-collection-drop).
+
 ## The header records the database format and creation completion evidence
 
 A backup header of this release also records two semantic values:

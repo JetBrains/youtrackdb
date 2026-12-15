@@ -1597,8 +1597,16 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       if (candidate > readGlobalPositionOffset(operation)) {
         final var bytes = new byte[Long.BYTES];
         LongSerializer.serializeNative(candidate, bytes, 0);
-        storeProperty(operation, GLOBAL_POSITION_OFFSET_PROPERTY, bytes,
-            CONFIGURATION_PROPERTY_VERSION);
+        // This offset is transactional metadata. Only the collection drop notifies listeners.
+        try {
+          writeProperty(operation, GLOBAL_POSITION_OFFSET_PROPERTY, bytes,
+              CONFIGURATION_PROPERTY_VERSION);
+        } catch (Exception e) {
+          final var failure = new StorageException(storage.getName(),
+              "Cannot write global position offset");
+          failure.initCause(e);
+          throw failure;
+        }
       }
     } finally {
       lock.writeLock().unlock();
@@ -2560,33 +2568,41 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     storeProperty(atomicOperation, name, property, 0);
   }
 
+  private void writeProperty(
+      AtomicOperation atomicOperation,
+      final String name,
+      final byte[] property,
+      final int propertyBinaryVersion) {
+    var identity = btree.get(name, atomicOperation);
+
+    if (identity == null) {
+      final var position =
+          collection.createRecord(property, (byte) 0, null, atomicOperation);
+      identity = new RecordId(propertyBinaryVersion, position.collectionPosition);
+      btree.put(atomicOperation, name, identity);
+    } else {
+      // The property's version tag rides the b-tree value's collection-id component and is
+      // written only on create — this update branch keeps the existing tag. A caller that
+      // bumps a property's format version must therefore delete+add, never update in place
+      // (the discipline engine entries rely on for INDEX_ENGINE_PROPERTY_VERSION); assert the
+      // tags agree so a version-crossing in-place update fails loudly under -ea instead of
+      // persisting bytes that disagree with their tag.
+      assert identity.getCollectionId() == propertyBinaryVersion
+          : "property '" + name + "' is stored under version tag " + identity.getCollectionId()
+              + " but an in-place update was attempted with version " + propertyBinaryVersion
+              + "; version-bumped properties must be deleted and re-added";
+      collection.updateRecord(identity.getCollectionPosition(), property, (byte) 0,
+          atomicOperation);
+    }
+  }
+
   private void storeProperty(
       AtomicOperation atomicOperation,
       final String name,
       final byte[] property,
       final int propertyBinaryVersion) {
     try {
-      var identity = btree.get(name, atomicOperation);
-
-      if (identity == null) {
-        final var position =
-            collection.createRecord(property, (byte) 0, null, atomicOperation);
-        identity = new RecordId(propertyBinaryVersion, position.collectionPosition);
-        btree.put(atomicOperation, name, identity);
-      } else {
-        // The property's version tag rides the b-tree value's collection-id component and is
-        // written only on create — this update branch keeps the existing tag. A caller that
-        // bumps a property's format version must therefore delete+add, never update in place
-        // (the discipline engine entries rely on for INDEX_ENGINE_PROPERTY_VERSION); assert the
-        // tags agree so a version-crossing in-place update fails loudly under -ea instead of
-        // persisting bytes that disagree with their tag.
-        assert identity.getCollectionId() == propertyBinaryVersion
-            : "property '" + name + "' is stored under version tag " + identity.getCollectionId()
-                + " but an in-place update was attempted with version " + propertyBinaryVersion
-                + "; version-bumped properties must be deleted and re-added";
-        collection.updateRecord(identity.getCollectionPosition(), property, (byte) 0,
-            atomicOperation);
-      }
+      writeProperty(atomicOperation, name, property, propertyBinaryVersion);
 
       final var pausedNotificationsState = pauseNotifications.get();
       if (updateListener != null) {
