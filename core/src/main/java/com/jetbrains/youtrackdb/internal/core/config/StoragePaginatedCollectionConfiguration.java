@@ -45,6 +45,7 @@ public class StoragePaginatedCollectionConfiguration implements StorageCollectio
    * Null means a layout 29 entry without a component id.
    */
   private final Integer componentId;
+  private final long startOffset;
 
   public StoragePaginatedCollectionConfiguration(
       final int id,
@@ -75,6 +76,28 @@ public class StoragePaginatedCollectionConfiguration implements StorageCollectio
       final String conflictStrategy,
       final int binaryVersion,
       final Integer componentId) {
+    this(id, name, location, useWal, recordOverflowGrowFactor, recordGrowFactor, compression,
+        iEncryption, iEncryptionKey, conflictStrategy, binaryVersion, componentId, 0);
+  }
+
+  public StoragePaginatedCollectionConfiguration(
+      final int id,
+      final String name,
+      final String location,
+      final boolean useWal,
+      final float recordOverflowGrowFactor,
+      final float recordGrowFactor,
+      final String compression,
+      final String iEncryption,
+      final String iEncryptionKey,
+      final String conflictStrategy,
+      final int binaryVersion,
+      final Integer componentId,
+      final long startOffset) {
+    if (startOffset < 0) {
+      throw new IllegalArgumentException("Negative collection start offset: " + startOffset);
+    }
+    this.startOffset = startOffset;
     this.componentId = componentId;
     this.id = id;
     this.name = name;
@@ -96,6 +119,10 @@ public class StoragePaginatedCollectionConfiguration implements StorageCollectio
    */
   public Integer getComponentId() {
     return componentId;
+  }
+
+  public long getStartOffset() {
+    return startOffset;
   }
 
   @Override

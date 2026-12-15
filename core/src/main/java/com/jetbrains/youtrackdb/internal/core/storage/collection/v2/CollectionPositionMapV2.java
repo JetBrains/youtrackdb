@@ -23,6 +23,7 @@ package com.jetbrains.youtrackdb.internal.core.storage.collection.v2;
 import com.jetbrains.youtrackdb.internal.common.util.CommonConst;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.exception.CollectionPositionMapException;
+import com.jetbrains.youtrackdb.internal.core.exception.ValidationException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailedException;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPositionMap;
@@ -71,7 +72,8 @@ import org.apache.commons.lang3.ArrayUtils;
  *
  * <h2>Position-to-Page Mapping</h2>
  *
- * <p>A collection position {@code P} maps to:
+ * <p>Subtract the collection's start offset to obtain the local position {@code P}.
+ * The local position maps to:
  * <ul>
  *   <li><b>Bucket page index</b>: {@code P / MAX_ENTRIES + 1} (the {@code +1} accounts for
  *       the entry-point page at index 0)</li>
@@ -79,7 +81,7 @@ import org.apache.commons.lang3.ArrayUtils;
  * </ul>
  *
  * <pre>{@code
- *  Collection position space:
+ *  Local position space:
  *
  *  Position:  0  1  2 ... MAX-1  MAX  MAX+1 ... 2*MAX-1  2*MAX ...
  *             |------Page 1------|  |-------Page 2------|  |--Page 3--...
@@ -115,6 +117,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
 
   private final @Nullable PageFileIdentity identity;
   private final @Nullable PaginatedCollectionV2 owner;
+  private final long startOffset;
 
   CollectionPositionMapV2(AbstractStorage storage, String name, String lockName, String extension) {
     this(storage, name, lockName, extension, null);
@@ -122,16 +125,57 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
 
   CollectionPositionMapV2(AbstractStorage storage, String name, String lockName, String extension,
       @Nullable PageFileIdentity identity) {
-    this(storage, name, lockName, extension, identity, null);
+    this(storage, name, lockName, extension, identity, null, 0);
   }
 
   CollectionPositionMapV2(AbstractStorage storage, String name, String lockName, String extension,
-      @Nullable PageFileIdentity identity, @Nullable PaginatedCollectionV2 owner) {
+      @Nullable PageFileIdentity identity, @Nullable PaginatedCollectionV2 owner,
+      long startOffset) {
     super(storage, name, extension, lockName, true);
     validateIdentity(storage, extension, identity, PageFileRole.POSITION_MAP,
         PageFileRole.CONFIG_POSITION_MAP);
     this.identity = identity;
     this.owner = owner;
+    if (startOffset < 0) {
+      throw new IllegalArgumentException("Negative collection start offset: " + startOffset);
+    }
+    this.startOffset = startOffset;
+  }
+
+  boolean isBelowStartOffset(long position) {
+    return position < startOffset;
+  }
+
+  private long localPosition(long position) {
+    return isBelowStartOffset(position) ? -1 : position - startOffset;
+  }
+
+  private static long localPosition(long bucketPage, int slot) {
+    return (bucketPage - 1) * CollectionPositionMapBucket.MAX_ENTRIES + slot;
+  }
+
+  private long fullPosition(long bucketPage, int slot) {
+    return Math.addExact(startOffset, localPosition(bucketPage, slot));
+  }
+
+  long getNextPosition(AtomicOperation operation) throws IOException {
+    final var lastPage = getLastPage(operation);
+    if (lastPage == 0) {
+      return startOffset;
+    }
+
+    // Bucket size counts every issued slot, including tombstones and reservations.
+    try (var entry = loadPageForRead(operation, fileId, lastPage)) {
+      return fullPosition(lastPage, new CollectionPositionMapBucket(entry).getSize());
+    }
+  }
+
+  private void checkAllocationLimit(long localPosition) {
+    // Keep Long.MAX_VALUE available as the next position after the last allocation.
+    if (localPosition >= Long.MAX_VALUE - startOffset) {
+      throw new ValidationException(storage.getName(),
+          "Collection '" + getName() + "' has no more record positions.");
+    }
   }
 
   /** Opens an existing position-map file by name through the disk cache. */
@@ -227,7 +271,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
    * slot with status {@link CollectionPositionMapBucket#ALLOCATED}.
    *
    * <p>The returned global collection position is computed as:
-   * {@code localIndex + (bucketPageIndex - 1) * MAX_ENTRIES}.
+   * {@code startOffset + localIndex + (bucketPageIndex - 1) * MAX_ENTRIES}.
    *
    * @param atomicOperation the current atomic operation context
    * @return the newly allocated global collection position
@@ -244,6 +288,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       final var lastPage = mapEntryPoint.getFileSize();
 
       if (lastPage == 0) {
+        checkAllocationLimit(0);
         // No bucket pages exist yet -- create the first one. The per-component
         // lock + entry-point page write lock + monotonic mapEntryPoint.fileSize
         // bookkeeping guarantee lastPage + 1 sits at or above the in-progress
@@ -268,6 +313,8 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
         var bucket = new CollectionPositionMapBucket(cacheEntry);
         if (clear) {
           bucket.init();
+        } else {
+          checkAllocationLimit(localPosition(lastPage, bucket.getSize()));
         }
 
         if (bucket.isFull()) {
@@ -290,9 +337,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
           bucket.init();
         }
         // Reserve a slot in the bucket and convert to a global collection position.
-        final long index = bucket.allocate();
-        return index
-            + (long) (cacheEntry.getPageIndex() - 1) * CollectionPositionMapBucket.MAX_ENTRIES;
+        return fullPosition(cacheEntry.getPageIndex(), bucket.allocate());
       } finally {
         cacheEntry.close();
       }
@@ -314,10 +359,11 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       final AtomicOperation atomicOperation)
       throws IOException {
 
-    final var index = (int) (collectionPosition % CollectionPositionMapBucket.MAX_ENTRIES);
+    final var local = localPosition(collectionPosition);
+    final var index = (int) (local % CollectionPositionMapBucket.MAX_ENTRIES);
 
     try (final var cacheEntry =
-        loadBucketPageForWrite(collectionPosition, atomicOperation)) {
+        loadBucketPageForWrite(collectionPosition, local, atomicOperation)) {
       final var bucket = new CollectionPositionMapBucket(cacheEntry);
       bucket.set(index, entry);
     }
@@ -334,10 +380,11 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       final AtomicOperation atomicOperation)
       throws IOException {
 
-    final var index = (int) (collectionPosition % CollectionPositionMapBucket.MAX_ENTRIES);
+    final var local = localPosition(collectionPosition);
+    final var index = (int) (local % CollectionPositionMapBucket.MAX_ENTRIES);
 
     try (final var cacheEntry =
-        loadBucketPageForWrite(collectionPosition, atomicOperation)) {
+        loadBucketPageForWrite(collectionPosition, local, atomicOperation)) {
       final var bucket = new CollectionPositionMapBucket(cacheEntry);
       bucket.updateVersion(index, recordVersion);
     }
@@ -348,14 +395,14 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
    * writing. Throws if the position is beyond the current range of allocated bucket pages.
    */
   private CacheEntry loadBucketPageForWrite(
-      final long collectionPosition,
+      final long collectionPosition, final long local,
       final AtomicOperation atomicOperation) throws IOException {
 
     // +1 because page 0 is the entry-point page, bucket pages start at index 1.
-    final var pageIndex = collectionPosition / CollectionPositionMapBucket.MAX_ENTRIES + 1;
+    final var pageIndex = local / CollectionPositionMapBucket.MAX_ENTRIES + 1;
 
     final var lastPage = getLastPage(atomicOperation);
-    if (collectionPosition < 0 || pageIndex > lastPage) {
+    if (local < 0 || pageIndex > lastPage) {
       throw new CollectionPositionMapException(storage.getName(),
           "Passed in collection position "
               + collectionPosition
@@ -376,12 +423,13 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
    */
   @Nullable public CollectionPositionMapBucket.PositionEntry get(
       final long collectionPosition, final AtomicOperation atomicOperation) throws IOException {
-    final var pageIndex = collectionPosition / CollectionPositionMapBucket.MAX_ENTRIES + 1;
-    final var index = (int) (collectionPosition % CollectionPositionMapBucket.MAX_ENTRIES);
+    final var local = localPosition(collectionPosition);
+    final var pageIndex = local / CollectionPositionMapBucket.MAX_ENTRIES + 1;
+    final var index = (int) (local % CollectionPositionMapBucket.MAX_ENTRIES);
 
     final var lastPage = getLastPage(atomicOperation);
 
-    if (collectionPosition < 0 || pageIndex > lastPage) {
+    if (local < 0 || pageIndex > lastPage) {
       return null;
     }
 
@@ -404,12 +452,13 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
   @Nonnull
   public CollectionPositionMapBucket.EntryWithStatus getWithStatus(
       final long collectionPosition, final AtomicOperation atomicOperation) throws IOException {
-    final var pageIndex = collectionPosition / CollectionPositionMapBucket.MAX_ENTRIES + 1;
-    final var index = (int) (collectionPosition % CollectionPositionMapBucket.MAX_ENTRIES);
+    final var local = localPosition(collectionPosition);
+    final var pageIndex = local / CollectionPositionMapBucket.MAX_ENTRIES + 1;
+    final var index = (int) (local % CollectionPositionMapBucket.MAX_ENTRIES);
 
     final var lastPage = getLastPage(atomicOperation);
 
-    if (collectionPosition < 0 || pageIndex > lastPage) {
+    if (local < 0 || pageIndex > lastPage) {
       return new CollectionPositionMapBucket.EntryWithStatus(
           CollectionPositionMapBucket.NOT_EXISTENT, null);
     }
@@ -422,8 +471,8 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
 
   @Nullable CollectionPositionMapBucket.PositionEntry getFilledOptimistic(
       final long collectionPosition, final AtomicOperation atomicOperation) {
-    if (collectionPosition < 0) {
-      // The pinned lookup checks the root before rejecting a negative position.
+    if (isBelowStartOffset(collectionPosition)) {
+      // The pinned lookup checks the root before rejecting a position below the offset.
       throw OptimisticReadFailedException.INSTANCE;
     }
     final var result = getWithStatusOptimistic(collectionPosition, atomicOperation);
@@ -443,10 +492,11 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
   @Nonnull
   CollectionPositionMapBucket.EntryWithStatus getWithStatusOptimistic(
       final long collectionPosition, final AtomicOperation atomicOperation) {
-    final var pageIndex = collectionPosition / CollectionPositionMapBucket.MAX_ENTRIES + 1;
-    final var index = (int) (collectionPosition % CollectionPositionMapBucket.MAX_ENTRIES);
+    final var local = localPosition(collectionPosition);
+    final var pageIndex = local / CollectionPositionMapBucket.MAX_ENTRIES + 1;
+    final var index = (int) (local % CollectionPositionMapBucket.MAX_ENTRIES);
 
-    if (collectionPosition < 0 || !hasRoot(atomicOperation)) {
+    if (local < 0 || !hasRoot(atomicOperation)) {
       return new CollectionPositionMapBucket.EntryWithStatus(
           CollectionPositionMapBucket.NOT_EXISTENT, null);
     }
@@ -491,11 +541,13 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
   public void remove(final long collectionPosition, final long deletionVersion,
       final AtomicOperation atomicOperation)
       throws IOException {
-    if (collectionPosition < 0) {
-      throw new IllegalArgumentException("Negative collection position: " + collectionPosition);
+    final var local = localPosition(collectionPosition);
+    if (local < 0) {
+      throw new IllegalArgumentException(
+          "Collection position is below the start offset: " + collectionPosition);
     }
-    final var pageIndex = collectionPosition / CollectionPositionMapBucket.MAX_ENTRIES + 1;
-    final var index = (int) (collectionPosition % CollectionPositionMapBucket.MAX_ENTRIES);
+    final var pageIndex = local / CollectionPositionMapBucket.MAX_ENTRIES + 1;
+    final var index = (int) (local % CollectionPositionMapBucket.MAX_ENTRIES);
 
     try (final var cacheEntry =
         loadPageForWrite(atomicOperation, fileId, pageIndex, true)) {
@@ -576,21 +628,19 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
 
   /// General logic for finding ceiling positions for the given position.
   private <T> T ceilingPositionsImpl(
-      long collectionPosition,
+      final long collectionPosition,
       int limit,
       final AtomicOperation atomicOperation,
       final PositionResultBuilder<T> resultBuilder,
       final boolean optimistic) throws IOException {
 
-    if (collectionPosition < 0) {
-      collectionPosition = 0;
-    }
+    final var local = Math.max(0, localPosition(collectionPosition));
     if (limit <= 0) {
       limit = Integer.MAX_VALUE;
     }
 
-    var pageIndex = collectionPosition / CollectionPositionMapBucket.MAX_ENTRIES + 1;
-    var index = (int) (collectionPosition % CollectionPositionMapBucket.MAX_ENTRIES);
+    var pageIndex = local / CollectionPositionMapBucket.MAX_ENTRIES + 1;
+    var index = (int) (local % CollectionPositionMapBucket.MAX_ENTRIES);
 
     final var lastPage = scanLastPage(atomicOperation, optimistic);
 
@@ -611,15 +661,12 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
           index = 0;
         } else {
           var entriesCount = 0;
-          final var startIndex =
-              (pageIndex - 1) * CollectionPositionMapBucket.MAX_ENTRIES
-                  + index;
-
           result = resultBuilder.newResultOfSize(resultSize);
           var currentLimit = Math.min(limit, resultSize);
           for (var i = 0; i < resultSize && entriesCount < currentLimit; i++) {
             if (bucket.exists(i + index)) {
-              resultBuilder.setElement(result, entriesCount, startIndex + i, bucket, i + index);
+              resultBuilder.setElement(result, entriesCount, fullPosition(pageIndex, i + index),
+                  bucket, i + index);
               entriesCount++;
             }
           }
@@ -659,7 +706,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       AtomicOperation atomicOperation,
       int limit,
       boolean optimistic) throws IOException {
-    if (collectionPosition <= 0) {
+    if (collectionPosition <= startOffset) {
       return CommonConst.EMPTY_LONG_ARRAY;
     }
 
@@ -682,7 +729,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       long collectionPosition,
       AtomicOperation atomicOperation,
       boolean optimistic) throws IOException {
-    if (collectionPosition <= 0) {
+    if (collectionPosition <= startOffset) {
       return new CollectionPositionEntry[] {};
     }
 
@@ -720,15 +767,16 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
       final PositionResultBuilder<T> resultBuilder,
       final boolean reverseOrder,
       final boolean optimistic) throws IOException {
-    if (collectionPosition < 0) {
+    final var local = localPosition(collectionPosition);
+    if (local < 0) {
       return resultBuilder.emptyResult();
     }
     if (limit <= 0) {
       limit = Integer.MAX_VALUE;
     }
 
-    var pageIndex = collectionPosition / CollectionPositionMapBucket.MAX_ENTRIES + 1;
-    var index = (int) (collectionPosition % CollectionPositionMapBucket.MAX_ENTRIES);
+    var pageIndex = local / CollectionPositionMapBucket.MAX_ENTRIES + 1;
+    var index = (int) (local % CollectionPositionMapBucket.MAX_ENTRIES);
 
     final var lastPage = scanLastPage(atomicOperation, optimistic);
 
@@ -754,14 +802,12 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
         var resultSize = index + 1;
         var entriesCount = 0;
 
-        final var startPosition =
-            (pageIndex - 1) * CollectionPositionMapBucket.MAX_ENTRIES;
         var currentLimit = Math.min(resultSize, limit);
         result = resultBuilder.newResultOfSize(resultSize);
 
         for (var i = resultSize - 1; i >= 0 && entriesCount < currentLimit; i--) {
           if (bucket.exists(i)) {
-            resultBuilder.setElement(result, entriesCount, startPosition + i, bucket, i);
+            resultBuilder.setElement(result, entriesCount, fullPosition(pageIndex, i), bucket, i);
             entriesCount++;
           }
         }
@@ -807,11 +853,12 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
    */
   public byte getStatus(final long collectionPosition, final AtomicOperation atomicOperation)
       throws IOException {
-    if (collectionPosition < 0) {
+    final var local = localPosition(collectionPosition);
+    if (local < 0) {
       return CollectionPositionMapBucket.NOT_EXISTENT;
     }
-    final var pageIndex = collectionPosition / CollectionPositionMapBucket.MAX_ENTRIES + 1;
-    final var index = (int) (collectionPosition % CollectionPositionMapBucket.MAX_ENTRIES);
+    final var pageIndex = local / CollectionPositionMapBucket.MAX_ENTRIES + 1;
+    final var index = (int) (local % CollectionPositionMapBucket.MAX_ENTRIES);
 
     final var lastPage = getLastPage(atomicOperation);
     if (pageIndex > lastPage) {
@@ -852,7 +899,7 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
         }
         validateScanPage(operation, optimistic);
         if (slot >= 0 && slot < size) {
-          return (page - 1) * CollectionPositionMapBucket.MAX_ENTRIES + slot;
+          return fullPosition(page, slot);
         }
       }
     }
@@ -920,14 +967,12 @@ public final class CollectionPositionMapV2 extends CollectionPositionMap {
           loadPageForRead(atomicOperation, fileId, pageIndex)) {
         final var bucket = new CollectionPositionMapBucket(cacheEntry);
         final var bucketSize = bucket.getSize();
-        final var startPosition =
-            (pageIndex - 1) * CollectionPositionMapBucket.MAX_ENTRIES;
 
         for (var i = 0; i < bucketSize; i++) {
           final var status = bucket.getStatus(i);
           if (status == CollectionPositionMapBucket.FILLED
               || status == CollectionPositionMapBucket.REMOVED) {
-            visitor.visit(startPosition + i, status, bucket.getRecordVersionAt(i));
+            visitor.visit(fullPosition(pageIndex, i), status, bucket.getRecordVersionAt(i));
           }
         }
       }

@@ -9442,10 +9442,11 @@ public abstract class AbstractStorage
       return -1;
     }
 
+    final var paginated = (StoragePaginatedCollectionConfiguration) config;
     collection =
         StorageCollectionFactory.createCollection(
             config.name(), configuration.getVersion(atomicOperation), config.getBinaryVersion(),
-            this, ((StoragePaginatedCollectionConfiguration) config).getComponentId());
+            this, paginated.getComponentId(), paginated.getStartOffset());
 
     collection.configure(this, config);
 
@@ -9563,9 +9564,9 @@ public abstract class AbstractStorage
     }
 
     collectionName = collectionName.toLowerCase(Locale.ROOT);
+    final var config = (CollectionBasedStorageConfiguration) configuration;
     CollectionBasedStorageConfiguration.CollectionNameCheck nameCheck = null;
     if (StorageFormat.usesIdentityOwnedPageFiles(getStorageFormat())) {
-      final var config = (CollectionBasedStorageConfiguration) configuration;
       if (isCollectionSlotOwned(collectionPos, atomicOperation)) {
         throw new ConfigurationException(name,
             "Collection slot or display name is still configured: " + collectionPos
@@ -9578,6 +9579,7 @@ public abstract class AbstractStorage
     // Allocate after the ownership guard, before construction binds the lock and epoch.
     final Integer componentId = StorageFormat.usesIdentityOwnedPageFiles(getStorageFormat())
         ? allocateComponentId(PageFileKind.COLLECTION, atomicOperation) : null;
+    final var startOffset = config.getGlobalPositionOffset(atomicOperation);
     final var collection =
         StorageCollectionFactory.createCollection(
             collectionName,
@@ -9585,7 +9587,7 @@ public abstract class AbstractStorage
             configuration
                 .getContextConfiguration()
                 .getValueAsInteger(GlobalConfiguration.STORAGE_COLLECTION_VERSION),
-            this, componentId);
+            this, componentId, startOffset);
     collection.configure(collectionPos, collectionName, componentId);
     if (created != null && componentId != null) {
       // Retain this entry before collection.create or configuration update can fail.
@@ -9600,8 +9602,7 @@ public abstract class AbstractStorage
 
     final var collectionConfig = collection.generateCollectionConfig();
     checkCollectionIdentity(collectionConfig);
-    ((CollectionBasedStorageConfiguration) configuration)
-        .updateCollection(atomicOperation, collectionConfig, nameCheck);
+    config.updateCollection(atomicOperation, collectionConfig, nameCheck);
 
     if (StorageFormat.usesIdentityOwnedPageFiles(getStorageFormat())) {
       linkCollectionsBTreeManager.createComponent(atomicOperation, collection);
@@ -9722,6 +9723,10 @@ public abstract class AbstractStorage
       return true;
     }
 
+    // Read the allocation frontier while the position map still exists.
+    final var nextPosition = collection.getNextPosition(atomicOperation);
+    ((CollectionBasedStorageConfiguration) configuration)
+        .raiseGlobalPositionOffset(atomicOperation, nextPosition);
     collection.delete(atomicOperation);
     if (recordCache != null) {
       atomicOperation.stageRecordCacheRetire();

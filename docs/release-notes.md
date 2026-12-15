@@ -5,6 +5,65 @@ between your current version and your target version.
 
 ## Unreleased
 
+### Record IDs after a collection drop
+
+A record ID contains a collection ID and a position. A collection holds records.
+With this feature, the database never issues the same record ID twice in committed operations.
+This guarantee assumes you do not restore an older backup or downgrade the database.
+The database can issue a position again if the operation that issued it rolls back.
+
+Existing databases do not need a migration for this feature.
+All existing collections keep their record IDs.
+A logical export and import does not preserve record IDs.
+The import assigns new record IDs to the records that it creates.
+If the import updates an existing record in the target database, that record keeps its record ID.
+
+The database keeps one minimum position for new collections across restarts.
+The value starts at 0 and can only rise.
+New collections start at 0 until the first drop of a collection that issued a position.
+Deleted records and reserved positions count as issued.
+A drop raises the minimum position if needed to exceed every position the collection issued.
+
+The start position of a collection equals the minimum position when the database creates it.
+The start position never changes for that collection.
+
+For example, collection 12 issues positions 0 through 99 before you drop it.
+If the next collection reuses collection ID 12, its first record has position 100 or higher.
+Here is what happens if you use a stale record ID from that drop, such as `#12:7`:
+
+- A read reports "record not found".
+- An existence check answers no.
+- An update fails in the same way as an update of a missing record.
+- A delete changes nothing.
+
+If you supply a position below the start position of a collection, the create fails.
+It writes nothing.
+
+Only a drop that raises the minimum position raises the start position of later collections.
+A position can exceed 32 bits.
+Compact encodings of links use more bytes for large positions.
+No setting disables this feature.
+
+The last valid position is 9,223,372,036,854,775,806.
+That value is one below the largest signed 64-bit number.
+An allocation beyond it fails with an error that names the collection.
+The failure does not stop the storage.
+The database rolls back the transaction that requested the allocation.
+Other transactions continue, including allocation in collections with positions left.
+
+Before a restore or a downgrade, consider these limits:
+
+- A restore of an older backup restores its earlier minimum position.
+  The database can issue record IDs that it issued after the backup.
+- The database does not know about drops that occurred before this feature.
+  A stale record ID from one of those drops can still identify a later record.
+- An older version that supports the storage format still cannot open the database
+  if any collection has a start position above 0.
+  If no such collection exists, this feature does not prevent the older version from opening it.
+  That version ignores the minimum position, even if it is above 0.
+  Its drops do not raise the minimum position. Its new collections start at 0.
+  An application with a stale record ID can then read, change, or delete a later record.
+
 ### Storage record cache
 
 YouTrackDB maintains an in-memory record cache for each storage.

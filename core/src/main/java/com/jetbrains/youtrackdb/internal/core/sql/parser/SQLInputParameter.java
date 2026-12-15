@@ -118,7 +118,7 @@ public class SQLInputParameter extends SimpleNode {
       c.setValue(Integer.parseInt(splitted[0]));
       rid.collection = c;
       var p = new SQLInteger(-1);
-      p.setValue(Integer.parseInt(splitted[1]));
+      p.setValue(1, splitted[1]);
       rid.position = p;
       rid.setLegacy(true);
       return rid;

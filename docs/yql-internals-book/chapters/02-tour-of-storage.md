@@ -17,13 +17,27 @@ distinction between "graph data" and "document data" at the storage level. They 
 thing.
 
 What makes records useful as a foundation is that every one of them carries a stable identity
-from the moment it is written. That identity is the ***RID***(record id).
+from the moment it is written. That identity is the record ID, or **RID**.
 
 ## 2.2 RIDs: physical addresses that double as primary keys
 
-A **_RID_** (record identifier) is written as `#collectionId:position`. The value `#12:0` means
-"the record at position 0 in collection 12". Two small integers encode everything the storage
-engine needs to find the bytes on disk.
+Write a RID as `#collectionId:position`. The value `#12:0` refers to position 0 in collection 12.
+The collection ID identifies the collection. The position can exceed 32 bits.
+
+The database never issues the same RID twice in committed operations.
+This guarantee assumes you do not restore an older backup or downgrade to an older version.
+The guarantee also does not cover collections that an older version dropped.
+A stale RID from one of those drops can still identify a later record.
+The database can issue a position again if the operation that issued it rolls back.
+
+The database keeps one minimum position for new collections. This value can only rise.
+A drop raises the minimum position if needed to exceed all positions the collection issued.
+The start position of a collection equals the minimum position at creation and never changes.
+
+Suppose collection 12 issued positions 0 through 99 and this version dropped it.
+A new collection that reuses collection ID 12 starts at position 100 or higher.
+A read of the stale RID `#12:7` reports "record not found" unless you restore an older backup
+or change the database with an older version.
 
 This design gives lookup a useful property: it is O(1). The collection id is a direct index into a
 table of files. The position is a logical sequence number, not a raw byte offset; it is resolved
