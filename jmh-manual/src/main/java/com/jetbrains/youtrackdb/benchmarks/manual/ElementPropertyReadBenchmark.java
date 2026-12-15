@@ -44,6 +44,8 @@ import org.openjdk.jmh.infra.ThreadParams;
 public class ElementPropertyReadBenchmark {
 
   static final int FIRST_VALUE = 2;
+  // The trailing space misses the fast check but is valid after the name is trimmed.
+  static final String LATE_KEY = "name ";
   private static final int WARMUP_CALLS = 20_000;
 
   public enum Kind {
@@ -237,6 +239,49 @@ public class ElementPropertyReadBenchmark {
     }
   }
 
+  @State(Scope.Benchmark)
+  public static class LateFixture extends Fixture {
+
+    @Override
+    YTDBElement seeded(YTDBElementImpl element) {
+      element.property(LATE_KEY, element.<Integer>value("name"));
+      return element;
+    }
+  }
+
+  @State(Scope.Thread)
+  public static class LateSteady {
+
+    @Param({"DIRECT", "VALID_HOLDER"})
+    public Path path;
+
+    final Steady steady = new Steady();
+
+    @Setup(Level.Trial)
+    public void recordReader(LateFixture fixture, ThreadParams params) {
+      steady.path = path;
+      steady.recordReader(fixture, params);
+    }
+
+    @Setup(Level.Iteration)
+    public void open(LateFixture fixture) {
+      steady.open(fixture);
+      try {
+        for (var element : steady.elements) {
+          readLate(element);
+        }
+      } catch (RuntimeException | Error failure) {
+        steady.close(fixture);
+        throw failure;
+      }
+    }
+
+    @TearDown(Level.Iteration)
+    public void close(LateFixture fixture) {
+      steady.close(fixture);
+    }
+  }
+
   @State(Scope.Thread)
   public static class Transactions {
 
@@ -347,6 +392,16 @@ public class ElementPropertyReadBenchmark {
   @Benchmark
   public int steadyRead(Steady worker) {
     return read(worker.nextElement());
+  }
+
+  @Benchmark
+  public int steadyLateNameRead(LateSteady worker) {
+    return readLate(worker.steady.nextElement());
+  }
+
+  private static int readLate(YTDBElement element) {
+    var property = element.<Integer>property(LATE_KEY);
+    return property.isPresent() ? property.value() : -1;
   }
 
   @Benchmark

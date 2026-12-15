@@ -431,11 +431,20 @@ Run from the repository root in Bash:
 BENCH=ElementPropertyReadBenchmark
 EXECUTOR='com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark$CollidingExecutor'
 short=(-f 1 -wi 1 -w 1s -i 1 -r 1s -foe true)
-java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH" "${short[@]}" -t 1 -p size=3
+java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH" -e steadyLateNameRead "${short[@]}" -t 1 -p size=3
 java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.steadyRead" "${short[@]}" -t 4 -p size=96 \
   -p path=VALID_HOLDER,RID_BUILT -jvmArgsAppend "-Djmh.executor=CUSTOM -Djmh.executor.class=$EXECUTOR"
 java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.(oneReadPerTransaction|transactionControl)" \
   "${short[@]}" -t 1 -p size=1 -prof gc
+```
+
+`steadyLateNameRead` reads a present scalar under the key `name` followed by one space.
+Valid names with a trailing space or a metadata prefix miss the fast check.
+Select both element kinds and both prepared paths with one reader:
+
+```bash
+java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.steadyLateNameRead$" "${short[@]}" \
+  -t 1 -p kind=VERTEX,EDGE -p path=DIRECT,VALID_HOLDER -p size=96
 ```
 
 ### Recorded run and noise
@@ -446,7 +455,8 @@ Run in a fresh results directory. Use an absolute `JAR` path if you change direc
 
 ```bash
 record=(-f 5 -wi 5 -w 3s -i 10 -r 3s -foe true -rf json)
-java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH" "${record[@]}" -t 1 -p size=1 -rff element-single.json
+java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH" -e steadyLateNameRead "${record[@]}" \
+  -t 1 -p size=1 -rff element-single.json
 for method in steadyRead scanNewElements scanControl
 do
   java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.$method" "${record[@]}" \

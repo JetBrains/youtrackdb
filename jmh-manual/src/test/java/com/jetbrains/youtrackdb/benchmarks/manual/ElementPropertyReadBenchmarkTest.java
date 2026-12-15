@@ -1,6 +1,7 @@
 package com.jetbrains.youtrackdb.benchmarks.manual;
 
 import static com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark.FIRST_VALUE;
+import static com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark.LATE_KEY;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -21,6 +22,8 @@ import com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark.C
 import com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark.FirstReadWarmup;
 import com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark.Fixture;
 import com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark.Kind;
+import com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark.LateFixture;
+import com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark.LateSteady;
 import com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark.OpenTransaction;
 import com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark.Path;
 import com.jetbrains.youtrackdb.benchmarks.manual.ElementPropertyReadBenchmark.Reader;
@@ -31,6 +34,8 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Entity;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RecordHook;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBElementImpl;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -73,6 +78,61 @@ public class ElementPropertyReadBenchmarkTest {
   private static final int REDIRECT_VALUE = FIRST_VALUE + 3;
 
   private final ElementPropertyReadBenchmark benchmark = new ElementPropertyReadBenchmark();
+
+  @Test
+  public void lateNameSteadyReadsReturnPresentValuesWithoutReloadingOwners() throws Exception {
+    assertNull("The legacy validator must accept the benchmark key",
+        SchemaShared.checkPropertyNameIfValid(LATE_KEY));
+    var commonName = EntityImpl.class.getDeclaredMethod("isCommonPropertyName", String.class);
+    commonName.setAccessible(true);
+    assertEquals("The benchmark key must miss the fast name check",
+        Boolean.FALSE, commonName.invoke(null, LATE_KEY));
+    assertEquals("The benchmark key must pass the fast name check up to its final character",
+        Boolean.TRUE, commonName.invoke(null, LATE_KEY.substring(0, LATE_KEY.length() - 1)));
+
+    var expectedKey = "name ";
+    for (var shape : SHAPES) {
+      try (var fixture = new LateFixture()) {
+        setup(fixture, shape, 1);
+        for (var path : List.of(Path.DIRECT, Path.VALID_HOLDER)) {
+          var worker = new LateSteady();
+          worker.path = path;
+          worker.recordReader(fixture, new ThreadParams(0, 1, 0, 1, 0, 1, 0, 1, 0, 1));
+          assertEquals(Thread.currentThread().threadId(), fixture.steadyReaders[0]);
+          worker.open(fixture);
+          try {
+            var session = fixture.graph.tx().getDatabaseSession();
+            var loads = recordLoads(session);
+            var recorder = new CountingFixture();
+            for (int i = 0; i < fixture.size; i++) {
+              var owner = worker.steady.elements[i];
+              assertEquals(path == Path.VALID_HOLDER, owner == fixture.shared[i]);
+              assertTrue(fixture.own[i].isNotBound(session));
+              var loaded = cached(session, owner);
+              assertNotNull(loaded);
+              assertFalse(loaded.isNotBound(session));
+              assertSame(loaded, raw(owner));
+              assertTrue(owner.property(expectedKey).isPresent());
+              var observed = recorder.record(owner);
+              worker.steady.elements[i] = observed;
+              try {
+                loads.clear();
+                assertEquals(FIRST_VALUE + i, benchmark.steadyLateNameRead(worker));
+                assertNoWarmLoads("Steady late-name read " + path, loads);
+                recorder.assertReadsForKey("Steady late-name read", null, expectedKey,
+                    reads(observed, 1));
+                assertSame(loaded, raw(owner));
+              } finally {
+                worker.steady.elements[i] = owner;
+              }
+            }
+          } finally {
+            worker.close(fixture);
+          }
+        }
+      }
+    }
+  }
 
   @Test
   public void steadyReadsVisitEveryElementAndReuseTheBoundEntity() throws Exception {
@@ -757,6 +817,10 @@ public class ElementPropertyReadBenchmarkTest {
     }
 
     void assertReads(String operation, Thread thread, Reads... expected) {
+      assertReadsForKey(operation, thread, "name", expected);
+    }
+
+    void assertReadsForKey(String operation, Thread thread, String key, Reads... expected) {
       // Distinct wrappers can have the same RID. Compare identities, not element equality.
       var actual = new IdentityHashMap<YTDBElement, Map<Thread, Integer>>();
       var propertyCalls = new IdentityHashMap<Call, List<String>>();
@@ -771,7 +835,7 @@ public class ElementPropertyReadBenchmarkTest {
         } else {
           assertEquals(operation + " may call only property(key) on a fixture wrapper",
               "property/1", call.method());
-          assertEquals(operation + " must read the seeded property", "name", call.key());
+          assertEquals(operation + " must read the seeded property", key, call.key());
           actual.computeIfAbsent(call.wrapper(), wrapper -> new HashMap<>())
               .merge(call.thread(), 1, Integer::sum);
           propertyCalls.put(call, new ArrayList<>());
