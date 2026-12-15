@@ -674,7 +674,7 @@ public final class GremlinToMatchStrategy
           }
           emitted = orderedRoute
               ? GremlinShapeExtractor.emitOrdered(traversal, inputs, environment,
-                  new GremlinShapeEncoder(inputs.schema(), lease, runtimeStart))
+                  orderedEncoder(inputs, lease, runtimeStart, eligible))
               : GremlinShapeExtractor.emit(GremlinStepWalker.PRODUCTION_RECOGNISERS,
                   GremlinStepWalker.TRANSPARENT_STEPS, traversal, orderIncludesMissingKey,
                   orderByNullsPlacements, polymorphic, environment,
@@ -686,7 +686,7 @@ public final class GremlinToMatchStrategy
           }
           extraction = orderedRoute
               ? GremlinShapeExtractor.emitOrdered(traversal, inputs, environment,
-                  new GremlinShapeEncoder(inputs.schema(), null, runtimeStart)).extraction()
+                  orderedEncoder(inputs, null, runtimeStart, eligible)).extraction()
               : GremlinStepWalker.extractShape(traversal, session, orderIncludesMissingKey,
                   orderByNullsPlacements, polymorphic, environment, runtimeStart);
         }
@@ -708,7 +708,9 @@ public final class GremlinToMatchStrategy
         if (cache.getGeneration() != generation || !cache.canUse(session, cacheScope)) {
           cached = null;
         }
-        if (cached instanceof GremlinTranslationTemplate.Decline) {
+        // A structural decline must not suppress a RID-list plan. The list key can hold a
+        // seeded decline that this query is still able to translate.
+        if (!listStart && cached instanceof GremlinTranslationTemplate.Decline) {
           metrics.recordDeclineTraversal(traversal);
           return null;
         }
@@ -725,28 +727,63 @@ public final class GremlinToMatchStrategy
           rejected = entry;
         }
         if (cached instanceof GremlinTranslationTemplate.Translate translate) {
-          // Complete structural identity needs no MATCH bindings for a resident native decision.
-          if (translate.decision().plain() && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())
-              && cache.getGeneration() == generation) {
+          // A warm plain decision needs no binding harvest. A decision planted before lookup is
+          // reusable only when the extraction already in hand has the same layout.
+          if (!listStart && translate.decision().plain()
+              && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())
+              && cache.getGeneration() == generation
+              && (extraction == null || plainLayoutAgrees(extraction, translate))) {
             metrics.recordRuleNative();
             return null;
           }
-          extraction = extraction == null ? emitted.extraction() : extraction;
-          GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.BIND);
-          var boundShaping = extraction.runtimeRidSlot() == translate.runtimeRidSlot()
-              && extraction.bindings().size() == translate.bindingCount()
-              && matchingLayout(extraction.hasContributions(), translate.hasContributions())
-              && extraction.propertyMapBulkingCapacity()
-                  == translate.shaping().propertyMapBulkingCapacity()
-                      ? OrderedFilterBinding.fromExtraction(translate.shaping(), extraction) : null;
-          if (boundShaping != null && cache.getGeneration() == generation) {
-            spliceFromTranslationCache(traversal, translate, extraction.bindings(), boundShaping);
-            metrics.recordSuccess();
-            return null;
+          if (listStart) {
+            var hook = afterListTranslationLookup;
+            if (hook != null) {
+              hook.run();
+            }
           }
-          // Invalidation can race binding harvest. Stale generations are ordinary misses.
-          if (boundShaping == null) {
-            reportAgreementFailure("Translation cache binding agreement failed", session);
+          extraction = extraction == null ? emitted.extraction() : extraction;
+          // Reading the slot harvests deferred bindings. A list scope can go stale during that.
+          int runtimeSlot = extraction.runtimeRidSlot();
+          if (!listStart || cache.canUse(session, cacheScope)) {
+            GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.BIND);
+            var boundShaping = runtimeSlot == translate.runtimeRidSlot()
+                && (!listStart
+                    || matchingListHit(runtimeStart, extraction, translate, runtimeSlot))
+                && extraction.bindings().size() == translate.bindingCount()
+                && matchingLayout(extraction.hasContributions(), translate.hasContributions())
+                && extraction.propertyMapBulkingCapacity()
+                    == translate.shaping().propertyMapBulkingCapacity()
+                        ? OrderedFilterBinding.fromExtraction(translate.shaping(), extraction)
+                        : null;
+            if (listStart && cache.canUse(session, cacheScope)) {
+              if (boundShaping != null) {
+                spliceFromTranslationCache(traversal, translate, extraction.bindings(),
+                    boundShaping);
+                metrics.recordSuccess();
+                return null;
+              }
+              reportAgreementFailure("Translation cache binding agreement failed", session);
+              retryLiteral(traversal);
+              return null;
+            }
+            boolean sameRole = java.util.Objects.equals(
+                translate.fixedEndRequest(), extraction.fixedEndRequest());
+            if (!listStart && boundShaping != null && sameRole
+                && cache.getGeneration() == generation) {
+              spliceFromTranslationCache(traversal, translate, extraction.bindings(),
+                  boundShaping);
+              metrics.recordSuccess();
+              return null;
+            }
+            // A different fixed-end role under the same coarse key is a miss. A plain decision
+            // whose layout does not match is also a miss, unless this call is forced to install
+            // MATCH: that path still has to report the broken layout before the fresh walk.
+            if (!listStart && boundShaping == null && sameRole
+                && (!translate.decision().plain()
+                    || Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get()))) {
+              reportAgreementFailure("Translation cache binding agreement failed", session);
+            }
           }
         }
       }
@@ -760,7 +797,7 @@ public final class GremlinToMatchStrategy
           : gate != EarlyGate.PASS ? null
               : completions != null
                   ? GremlinStepWalker.production().walkOrdered(traversal, inputs, environment,
-                      runtimeStart, completions::add)
+                      runtimeStart, completions::add, extraction.encoder().linkTarget())
                   : translator.translate(traversal, orderIncludesMissingKey, orderByNullsPlacements,
                       polymorphic, environment, runtimeStart, extraction.encoder().linkTarget());
       if (translation == null) {
@@ -996,6 +1033,18 @@ public final class GremlinToMatchStrategy
     }
   }
 
+  /**
+   * Ordered emission is also the key of a shape full translation may still cache. A where-filter
+   * record id has to stay a binding on that key, the same as on the ordinary encoder.
+   */
+  private GremlinShapeEncoder orderedEncoder(GremlinStepWalker.WalkInputs inputs,
+      @Nullable GremlinShapeBuffer lease,
+      @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart, boolean eligible) {
+    var encoder = new GremlinShapeEncoder(inputs.schema(), lease, runtimeStart);
+    encoder.admitLinkTarget = eligible && translator == PRODUCTION_TRANSLATOR;
+    return encoder;
+  }
+
   private GremlinShapeEncoder linkEncoder(
       DatabaseSessionEmbedded session, @Nullable GremlinShapeBuffer lease,
       @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart, boolean eligible) {
@@ -1049,6 +1098,17 @@ public final class GremlinToMatchStrategy
   static boolean matchingLayout(List<HasBindingContext.Contribution> extracted,
       List<HasBindingContext.Contribution> walked) {
     return extracted.equals(walked);
+  }
+
+  /** A retained plain decision matches only the extraction that was already built for this call. */
+  private static boolean plainLayoutAgrees(GremlinShapeExtractor.Extraction extraction,
+      GremlinTranslationTemplate.Translate translate) {
+    return extraction.runtimeRidSlot() == translate.runtimeRidSlot()
+        && extraction.bindings().size() == translate.bindingCount()
+        && java.util.Objects.equals(translate.fixedEndRequest(), extraction.fixedEndRequest())
+        && matchingLayout(extraction.hasContributions(), translate.hasContributions())
+        && extraction.propertyMapBulkingCapacity()
+            == translate.shaping().propertyMapBulkingCapacity();
   }
 
   /** Runtime starts and harvested values must use the same positional slot on both routes. */

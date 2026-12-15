@@ -509,7 +509,8 @@ public class PrivatePrefixDiscoveryTest extends GraphBaseTest {
     assertThat(cacheSpy.getTranslationHits()).isEqualTo(hits + 1);
     assertThat(extractions.get()).isZero();
     verify(cacheSpy).getTranslationEntry(org.mockito.ArgumentMatchers.any(),
-        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyLong());
+        org.mockito.ArgumentMatchers.any(),
+        org.mockito.ArgumentMatchers.any(GremlinToMatchStrategy.CacheScope.class));
     assertThat(safetyChecks.get()).isEqualTo(1);
   }
 

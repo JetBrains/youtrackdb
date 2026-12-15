@@ -3,6 +3,7 @@ package com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
@@ -2324,11 +2325,15 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
     var extractions = new AtomicInteger();
     var lookups = new AtomicInteger();
     var keys = new ArrayList<Object>();
-    doAnswer(call -> {
+    org.mockito.stubbing.Answer<Object> recordLookup = call -> {
       lookups.incrementAndGet();
       keys.add(call.getArgument(0));
       return call.callRealMethod();
-    }).when(cache).getTranslationEntry(any(Object.class), any());
+    };
+    // Preparation looks up with the captured generation. The two-argument form reads a resident.
+    doAnswer(recordLookup).when(cache).getTranslationEntry(any(Object.class), any());
+    doAnswer(recordLookup).when(cache).getTranslationEntry(any(Object.class),
+        any(DatabaseSessionEmbedded.class), anyLong());
     try (var caches = mockStatic(GremlinPlanCache.class, CALLS_REAL_METHODS);
         var extractor = mockStatic(GremlinShapeExtractor.class, call -> {
           if (call.getMethod().getName().equals("extractPartial")) {
@@ -3118,14 +3123,19 @@ public class PrivateCandidatePreparationTest extends GraphBaseTest {
 
     PublicationProbe() {
       statics.when(() -> GremlinPlanCache.instance(session)).thenReturn(cache);
-      doAnswer(call -> {
+      org.mockito.stubbing.Answer<Object> recordLookup = call -> {
         key = call.getArgument(0);
         var callback = beforeLookup;
         beforeLookup = () -> {
         };
         callback.run();
         return call.callRealMethod();
-      }).when(cache).getTranslationEntry(any(Object.class), any());
+      };
+      // Private preparation looks up with the captured generation. The two-argument form is what
+      // the fixture itself uses to read a resident back.
+      doAnswer(recordLookup).when(cache).getTranslationEntry(any(Object.class), any());
+      doAnswer(recordLookup).when(cache).getTranslationEntry(any(Object.class),
+          any(DatabaseSessionEmbedded.class), anyLong());
       cache.getTranslationEntry("synchronise-timeout", session);
     }
 

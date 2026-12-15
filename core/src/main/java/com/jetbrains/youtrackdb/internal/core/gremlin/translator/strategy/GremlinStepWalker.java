@@ -579,9 +579,10 @@ final class GremlinStepWalker {
   @Nullable GremlinToMatchTranslator.TranslationResult walkOrdered(
       Traversal.Admin<?, ?> traversal, WalkInputs inputs, TranslationEnvironment environment,
       @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart,
-      java.util.function.IntConsumer completion) {
+      java.util.function.IntConsumer completion,
+      @Nullable GremlinShapeEncoder.LinkTarget linkTarget) {
     return walkObserved(traversal, NO_CHILD_SCOPE, inputs.includesMissing(), inputs.nulls(),
-        inputs.polymorphic(), true, runtimeStart, completion, inputs, environment, null);
+        inputs.polymorphic(), true, runtimeStart, completion, inputs, environment, linkTarget);
   }
 
   /** Observes only this invocation's root dispatch, after all unit admission and latch updates. */

@@ -2279,18 +2279,19 @@ public class OrderRangeStepRecogniserTest extends GraphBaseTest {
   }
 
   /**
-   * {@code dedup()} captures {@code RETURN DISTINCT}, which MATCH also applies after the pattern, so
-   * a hop after it reads a stream the {@code DISTINCT} has not collapsed yet:
-   * {@code g.V().in("knows").dedup().out("knows")} returned two rows against native's three, the
-   * duplicate being the shared target reached from both of its in-neighbours.
+   * {@code dedup()} stays in the MATCH prefix and the following hop stays native. Putting both in
+   * one plan applies {@code RETURN DISTINCT} after the hop, so
+   * {@code g.V().in("knows").dedup().out("knows")} would return two rows against native's three.
+   * The prefix cut keeps native's three, and that result still differs from dedup-last.
    */
   @Test
-  public void dedupThenHop_declinesAndReturnsNativeRows() {
+  public void dedupThenHop_installsThePrefixAndReturnsNativeRows() {
     seedSharedTargetWithDuplicateNames();
-    assertClauseThenStepDeclines(
+    assertClauseThenStep(
         "g.V().in(knows).dedup().out(knows)",
         () -> graph.traversal().V().in("knows").dedup().out("knows"),
-        () -> graph.traversal().V().in("knows").out("knows").dedup());
+        () -> graph.traversal().V().in("knows").out("knows").dedup(),
+        1);
   }
 
   /**
@@ -2966,6 +2967,14 @@ public class OrderRangeStepRecogniserTest extends GraphBaseTest {
       String scenario,
       Supplier<GraphTraversal<?, ?>> shape,
       Supplier<GraphTraversal<?, ?>> clauseLastSpelling) {
+    assertClauseThenStep(scenario, shape, clauseLastSpelling, 0);
+  }
+
+  private void assertClauseThenStep(
+      String scenario,
+      Supplier<GraphTraversal<?, ?>> shape,
+      Supplier<GraphTraversal<?, ?>> clauseLastSpelling,
+      int expectedBoundary) {
     var original = translatorEnabled();
     try {
       setTranslatorEnabled(true);
@@ -2995,8 +3004,8 @@ public class OrderRangeStepRecogniserTest extends GraphBaseTest {
           .as(scenario + ": translator-on and translator-off multisets must match")
           .isEqualTo(offIds);
       assertThat(boundaryOn)
-          .as(scenario + ": a step after a captured slice must decline the whole walk")
-          .isEqualTo(0);
+          .as(scenario + ": boundary steps")
+          .isEqualTo(expectedBoundary);
     } finally {
       setTranslatorEnabled(original);
     }

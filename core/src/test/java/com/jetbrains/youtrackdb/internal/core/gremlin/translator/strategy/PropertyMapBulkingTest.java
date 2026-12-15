@@ -80,7 +80,10 @@ public class PropertyMapBulkingTest extends GraphBaseTest {
           support.setTranslatorEnabled(true);
           var admin = shape.get().asAdmin();
           admin.applyStrategies();
-          assertThat(TranslatorEquivalenceSupport.countBoundarySteps(admin)).isZero();
+          assertThat(admin.getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
+          var boundary = (YTDBMatchPlanStep<?, ?>) admin.getStartStep();
+          assertThat(boundary.isMixedBoundary()).isTrue();
+          assertThat(boundary.getPropertyMapBulkingCapacity()).isZero();
           assertThat(PropertyMapBulkingAdmission.capacity(admin)).isZero();
           assertThat(new ArrayList<Object>(admin.toList()))
               .containsExactlyElementsOf(nativeRows);

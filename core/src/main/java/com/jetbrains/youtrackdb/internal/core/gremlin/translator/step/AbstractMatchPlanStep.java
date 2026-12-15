@@ -356,6 +356,14 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
     }
   }
 
+  /**
+   * True while the transaction captured at installation is still the session's current one.
+   * A sessionless request must not roll that transaction back before the first pull.
+   */
+  public final boolean retainsLivePartialTransaction() {
+    return partialStartup != null && partialStartup.isLive();
+  }
+
   /** Gives the installed eager boundary ownership of its pristine plan. */
   public final void bindPartialStartup(PartialQueryStartup startup) {
     if (!mixed || partialStartup != null || state != State.NEW) {

@@ -374,7 +374,7 @@ public class PositiveExistsTranslationTest extends GraphBaseTest {
     var target = graph.addVertex(T.label, "Target", "name", "B");
     source.addEdge("a", target);
     graph.tx().commit();
-    equivalent("later hop", Recognition.DECLINED,
+    equivalent("later hop", Recognition.RECOGNIZED,
         () -> graph.traversal().V().hasLabel("Article")
             .where(__.out("a")).out("a"));
     equivalent("union after exists", Recognition.DECLINED,

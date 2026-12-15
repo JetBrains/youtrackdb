@@ -1643,12 +1643,13 @@ public class ProjectionEquivalenceTest extends GraphBaseTest {
   }
 
   /**
-   * {@code out(knows).dedup().count()} declines to native. A parallel edge makes Bob reachable
-   * twice, so {@code out} yields {Bob, Bob, Carol}; native dedups to {Bob, Carol} before counting
-   * (2). A mistranslation to {@code RETURN DISTINCT count(*)} would count the duplicates (3).
+   * {@code out(knows).dedup().count()} installs the hop and {@code dedup} as a MATCH prefix and
+   * leaves {@code count} native. A parallel edge makes Bob reachable twice, so {@code out} yields
+   * {Bob, Bob, Carol}; dedup collapses that to {Bob, Carol} before counting (2). Folding the count
+   * into {@code RETURN DISTINCT count(*)} would count the duplicates (3).
    */
   @Test
-  public void outDedupCount_declinesToNative() {
+  public void outDedupCount_installsThePrefixAndCountsDedupedRows() {
     var alice = graph.addVertex(T.label, "Person", "name", "Alice");
     var bob = graph.addVertex(T.label, "Person", "name", "Bob");
     var carol = graph.addVertex(T.label, "Person", "name", "Carol");
@@ -1659,7 +1660,7 @@ public class ProjectionEquivalenceTest extends GraphBaseTest {
 
     assertEquivalent(
         "g.V().out(knows).dedup().count()",
-        Recognition.DECLINED,
+        Recognition.RECOGNIZED,
         () -> graph.traversal().V().out("knows").dedup().count());
     assertThat(graph.traversal().V().out("knows").dedup().count().next()).isEqualTo(2L);
   }

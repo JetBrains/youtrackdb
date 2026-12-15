@@ -479,13 +479,13 @@ public class StackedParityEquivalenceTest extends GraphBaseTest {
             .otherV());
   }
 
-  /** Mid-path dedup then hop declines (sibling of out.limit.out). */
+  /** Mid-path dedup stays in the MATCH prefix. The following hop is the native suffix. */
   @Test
-  public void out_dedup_out_declines() {
+  public void out_dedup_out_installsThePrefix() {
     ModernGraphFixture.seed(graph, session);
     assertEquivalent(
         "g.V().has(name,marko).out(knows).dedup().out(created)",
-        Recognition.DECLINED,
+        Recognition.RECOGNIZED,
         () -> graph.traversal().V()
             .has("name", "marko")
             .out("knows")
