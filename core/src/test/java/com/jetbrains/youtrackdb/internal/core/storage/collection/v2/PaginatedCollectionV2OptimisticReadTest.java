@@ -11,6 +11,7 @@ import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YouTrackDB.LocalUserCredential;
 import com.jetbrains.youtrackdb.api.YouTrackDB.PredefinedLocalRole;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
@@ -19,16 +20,20 @@ import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSeria
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
+import com.jetbrains.youtrackdb.internal.core.exception.ValidationException;
 import com.jetbrains.youtrackdb.internal.core.storage.PhysicalPosition;
 import com.jetbrains.youtrackdb.internal.core.storage.RawPageBuffer;
+import com.jetbrains.youtrackdb.internal.core.storage.StorageCollection.ReadHead;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailedException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailureCounters;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailureCounters.Cause;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPage;
+import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPositionMap;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPositionMapBucket;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.PaginatedCollection;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.PaginatedCollection.RECORD_STATUS;
+import com.jetbrains.youtrackdb.internal.core.storage.collection.SnapshotKey;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.CollectionAccessProbe.PageRequest;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.CollectionBrowsePage;
@@ -1367,6 +1372,245 @@ public class PaginatedCollectionV2OptimisticReadTest {
     var exists = atomicOps().calculateInsideAtomicOperation(
         op -> collection.exists(pos.collectionPosition, op));
     Assert.assertFalse("Deleted record should not exist", exists);
+  }
+
+  @Test
+  public void largeStartOffsetScansReturnFullPositionsOnOptimisticAndPinnedPaths()
+      throws IOException {
+    long start = 5_000_000_000L;
+    collection = createOffsetCollection("offsetScan", start);
+    var first = createPointLookupRecord();
+    var second = createPointLookupRecord();
+    Assert.assertTrue(first.collectionPosition > Integer.MAX_VALUE);
+    Assert.assertEquals(start, first.collectionPosition);
+    Assert.assertEquals(start + 1, second.collectionPosition);
+    // Read the first record to warm the map without switching collection instances.
+    assertRecord(first, new byte[] {9});
+    var probe = new CollectionAccessProbe(storage, collection);
+    var map = fileId(".cpm");
+    var requests = List.of(new PageRequest("optimistic", map, 0),
+        new PageRequest("optimistic", map, 1));
+
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> Assert.assertEquals(start, collection.getFirstPosition(op)));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> Assert.assertEquals(start + 1, collection.getLastPosition(op)));
+    var below = new PhysicalPosition(start - 1);
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> assertScanPositions(collection.higherPositions(below, 2, op), start, start + 1));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> assertScanPositions(collection.ceilingPositions(below, 2, op), start, start + 1));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> assertScanPositions(collection.higherPositions(first, 2, op), start + 1));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> assertScanPositions(collection.ceilingPositions(first, 2, op), start, start + 1));
+    assertWithAndWithoutEpoch(probe, requests, List.of(), List.of(),
+        op -> assertScanPositions(collection.floorPositions(first, 2, op), start));
+    assertWithAndWithoutEpoch(probe, List.of(), List.of(), List.of(), op -> {
+      assertScanPositions(collection.lowerPositions(first, 2, op));
+      assertScanPositions(collection.lowerPositions(below, 2, op));
+      assertScanPositions(collection.floorPositions(below, 2, op));
+      Assert.assertNull(collection.nextPage(start, false, op));
+      Assert.assertNull(collection.nextPage(start - 1, false, op));
+    });
+
+    atomicOps().executeInsideAtomicOperation(op -> {
+      assertBrowsePositions(collection.nextPage(start - 1, true, op), start, start + 1);
+      assertBrowsePositions(collection.nextPage(start, true, op), start + 1);
+      assertBrowsePositions(collection.nextPage(Long.MAX_VALUE, false, op), start + 1, start);
+    });
+  }
+
+  @Test
+  public void staleSuppliedPositionFailsBeforeCreatingCollectionRoots() throws IOException {
+    long start = 5_000_000_000L;
+    collection = createOffsetCollection("offsetUninitialized", start);
+    var probe = new CollectionAccessProbe(storage, collection);
+
+    Assert.assertThrows(RecordNotFoundException.class,
+        () -> atomicOps().executeInsideAtomicOperation(
+            op -> collection.createRecord(new byte[] {9}, (byte) 7, new PhysicalPosition(0L),
+                probe.observe(op))));
+    Assertions.assertThat(probe.pages).isEmpty();
+
+    var reserved = atomicOps().calculateInsideAtomicOperation(
+        op -> collection.allocatePosition((byte) 7, op));
+    Assert.assertTrue(reserved.collectionPosition > 0);
+    Assert.assertEquals(start, reserved.collectionPosition);
+  }
+
+  @Test
+  public void staleReservationCannotFillReusedSlotOrAccessReplacementRecord() throws IOException {
+    var old = atomicOps().calculateInsideAtomicOperation(
+        op -> collection.allocatePosition((byte) 2, op));
+    Assert.assertEquals(0L, old.collectionPosition);
+    atomicOps().executeInsideAtomicOperation(op -> collection.delete(op));
+    long start = 5_000_000_000L;
+    collection = createOffsetCollection("optReadCollection", start);
+    var reserved = atomicOps().calculateInsideAtomicOperation(
+        op -> collection.allocatePosition((byte) 2, op));
+    Assert.assertTrue(reserved.collectionPosition > 0);
+    Assert.assertEquals(start, reserved.collectionPosition);
+
+    var probe = new CollectionAccessProbe(storage, collection);
+    var content = new byte[] {9};
+    Assert.assertThrows(RecordNotFoundException.class,
+        () -> atomicOps().executeInsideAtomicOperation(
+            op -> collection.createRecord(content, (byte) 2, old, probe.observe(op))));
+    Assertions.assertThat(probe.pages).isEmpty();
+
+    var live = atomicOps().calculateInsideAtomicOperation(
+        op -> collection.createRecord(content, (byte) 2, reserved, op));
+    atomicOps().executeInsideAtomicOperation(op -> {
+      long stale = old.collectionPosition;
+      Assert.assertThrows(RecordNotFoundException.class, () -> collection.readRecord(stale, op));
+      Assert.assertThrows(RecordNotFoundException.class,
+          () -> collection.readCurrentRecord(stale, op));
+      Assert.assertThrows(RecordNotFoundException.class,
+          () -> collection.readRecordForCache(stale, op, new ReadHead()));
+      Assert.assertFalse(collection.exists(stale, op));
+      Assert.assertNull(collection.getPhysicalPosition(old, op));
+      Assert.assertEquals(RECORD_STATUS.NOT_EXISTENT, collection.getRecordStatus(stale, op));
+      Assert.assertThrows(RecordNotFoundException.class,
+          () -> collection.updateRecord(stale, new byte[] {8}, (byte) 2, op));
+      Assert.assertThrows(RecordNotFoundException.class,
+          () -> collection.updateRecordVersion(stale, op));
+      Assert.assertFalse(collection.deleteRecord(op, stale));
+    });
+    assertRecord(live, content);
+  }
+
+  @Test
+  public void staleHistoryKeyDoesNotFollowPointerIntoReplacementCollection() throws IOException {
+    long start = 5_000_000_000L;
+    collection = createOffsetCollection("offsetHistory", start);
+    var live = createPointLookupRecord();
+    Assert.assertTrue(live.collectionPosition > 0);
+    Assert.assertEquals(start, live.collectionPosition);
+    var probe = new CollectionAccessProbe(storage, collection);
+    var op = startOperation();
+    try {
+      var observed = probe.observe(op);
+      var version = live.recordVersion;
+      Assert.assertTrue(op.getAtomicOperationsSnapshot().isEntryVisible(version));
+      var map = fileId(".cpm");
+      try (var page = op.loadPageForRead(map, 1)) {
+        var pointer = new CollectionPositionMapBucket(page).get(0);
+        op.putSnapshotEntry(new SnapshotKey(collection.getId(), start, version), pointer);
+        op.putSnapshotEntry(new SnapshotKey(collection.getId(), 0, version), pointer);
+      }
+      Assert.assertNotNull(collection.readHistoricalRecordVersion(start, version, observed));
+      probe.clear();
+      Assert.assertNull(collection.readHistoricalRecordVersion(0, version, observed));
+      Assertions.assertThat(probe.pages).isEmpty();
+    } finally {
+      endOperation(op, false);
+    }
+  }
+
+  @Test
+  public void updatePreservesPreviousPayloadForDirectHistoryReadAtFullPosition()
+      throws IOException {
+    long start = 5_000_000_000L;
+    collection = createOffsetCollection("offsetUpdateHistory", start);
+    var original = createPointLookupRecord();
+    Assert.assertTrue(original.collectionPosition > 0);
+    Assert.assertEquals(start, original.collectionPosition);
+
+    var reader = startOperation();
+    try {
+      atomicOps().executeInsideAtomicOperation(
+          op -> collection.updateRecord(start, new byte[] {8}, (byte) 7, op));
+      var previous = collection.readHistoricalRecordVersion(start, original.recordVersion, reader);
+      Assert.assertNotNull(previous);
+      Assert.assertArrayEquals(new byte[] {9}, previous.buffer());
+    } finally {
+      endOperation(reader, false);
+    }
+    assertRecord(original, new byte[] {8});
+  }
+
+  @Test
+  public void cleanupReclaimsOnlyDeadVersionOnPageWithLiveFullPosition() throws IOException {
+    // Memory storage does not schedule records GC, so eviction and reclamation run on demand.
+    var databaseName = "offsetReclaimDb";
+    youTrackDB.create(databaseName, DatabaseType.MEMORY,
+        new LocalUserCredential("admin", "admin", PredefinedLocalRole.ADMIN));
+    try (var session = youTrackDB.open(databaseName, "admin", "admin")) {
+      storage = (AbstractStorage) session.getStorage();
+      long start = 5_000_000_000L;
+      collection = createOffsetCollection("offsetReclaim", start);
+      var original = createPointLookupRecord();
+      Assert.assertTrue(original.collectionPosition > Integer.MAX_VALUE);
+      Assert.assertEquals(start, original.collectionPosition);
+      var replacement = new byte[] {8};
+      var config = storage.getContextConfiguration();
+      config.setValue(GlobalConfiguration.STORAGE_SNAPSHOT_INDEX_CLEANUP_THRESHOLD,
+          Integer.MAX_VALUE);
+      atomicOps().executeInsideAtomicOperation(
+          op -> collection.updateRecord(start, replacement, (byte) 7, op));
+
+      var snapshotIndex = storage.getSharedSnapshotIndex();
+      var oldKey = new SnapshotKey(collection.getId(), start, original.recordVersion);
+      var dead = snapshotIndex.get(oldKey);
+      Assert.assertNotNull(dead);
+      var map = fileId(".cpm");
+      // Both versions must share the dirty page so cleanup examines the live slot.
+      atomicOps().executeInsideAtomicOperation(op -> {
+        try (var page = op.loadPageForRead(map, 1)) {
+          var live = new CollectionPositionMapBucket(page).get(0);
+          Assert.assertEquals(dead.getPageIndex(), live.getPageIndex());
+          Assert.assertNotEquals(dead.getRecordPosition(), live.getRecordPosition());
+        }
+      });
+
+      // The storage GC pass evicts history but does not visit this unregistered collection.
+      config.setValue(GlobalConfiguration.STORAGE_SNAPSHOT_INDEX_CLEANUP_THRESHOLD, 0);
+      storage.periodicRecordsGc();
+      Assert.assertFalse(snapshotIndex.containsKey(oldKey));
+      Assert.assertEquals(1L, collection.collectDeadRecords(snapshotIndex));
+      assertRecord(original, replacement);
+      Assert.assertEquals(0L, collection.collectDeadRecords(snapshotIndex));
+    } finally {
+      youTrackDB.drop(databaseName);
+    }
+  }
+
+  @Test
+  public void allocationAfterLastPositionFailsWithoutPoisoningStorage() throws IOException {
+    var otherCollection = collection;
+    long start = Long.MAX_VALUE - 1;
+    collection = createOffsetCollection("offsetExhausted", start);
+    var last = createPointLookupRecord();
+    Assert.assertTrue(last.collectionPosition > 0);
+    Assert.assertEquals(start, last.collectionPosition);
+    var failure = Assert.assertThrows(ValidationException.class,
+        () -> atomicOps().executeInsideAtomicOperation(op -> collection.allocatePosition((byte) 2,
+            op)));
+    Assertions.assertThat(failure).hasMessageContaining(collection.getName());
+    atomicOps().executeInsideAtomicOperation(op -> {
+      Assert.assertEquals(Long.MAX_VALUE, collection.getNextPosition(op));
+      Assert.assertEquals(start, collection.getLastPosition(op));
+      assertBrowsePositions(collection.nextPage(Long.MAX_VALUE, false, op), start);
+      Assert.assertNull(collection.nextPage(Long.MAX_VALUE, true, op));
+      assertScanPositions(collection.higherPositions(new PhysicalPosition(Long.MAX_VALUE), 1, op));
+    });
+    assertRecord(last, new byte[] {9});
+    atomicOps().executeInsideAtomicOperation(op -> {
+      Assert.assertTrue(collection.deleteRecord(op, start));
+      Assert.assertEquals(Long.MAX_VALUE, collection.getNextPosition(op));
+      otherCollection.createRecord(new byte[] {3}, (byte) 2, null, op);
+    });
+  }
+
+  private PaginatedCollectionV2 createOffsetCollection(String name, long startOffset)
+      throws IOException {
+    var result = new PaginatedCollectionV2(name, PaginatedCollection.DEF_EXTENSION,
+        CollectionPositionMap.DEF_EXTENSION, FreeSpaceMap.DEF_EXTENSION,
+        CollectionDirtyPageBitSet.DEF_EXTENSION, storage, null, startOffset);
+    result.configure(collection.getId(), name);
+    atomicOps().executeInsideAtomicOperation(result::create);
+    return result;
   }
 
   @Test

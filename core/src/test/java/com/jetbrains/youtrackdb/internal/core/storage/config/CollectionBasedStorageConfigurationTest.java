@@ -420,8 +420,13 @@ public class CollectionBasedStorageConfigurationTest {
 
   private static StoragePaginatedCollectionConfiguration collectionEntry(
       int id, Integer componentId) {
+    return collectionEntry(id, componentId, 0);
+  }
+
+  private static StoragePaginatedCollectionConfiguration collectionEntry(
+      int id, Integer componentId, long startOffset) {
     return new StoragePaginatedCollectionConfiguration(
-        id, "x", null, false, 0, 0, "c", "e", null, "s", 7, componentId);
+        id, "x", null, false, 0, 0, "c", "e", null, "s", 7, componentId, startOffset);
   }
 
   private Object invokeConfig(String method, Class<?>[] types, Object... args) throws Exception {
@@ -610,6 +615,143 @@ public class CollectionBasedStorageConfigurationTest {
         preloadCollections();
         assertCollectionFields(config.getCollections().get(80), null);
         config.dropCollection(op, 80);
+      });
+    }
+  }
+
+  @Test
+  public void legacyCollectionTagsDecodeAndEncodeExactlyWithZeroOffset() throws Exception {
+    for (var componentId : new Integer[] {null, 1234567}) {
+      var expected = componentId == null ? legacyCollectionBytes()
+          : ByteBuffer.allocate(legacyCollectionBytes().length + Integer.BYTES)
+              .order(ByteOrder.nativeOrder()).put(legacyCollectionBytes()).putInt(componentId)
+              .array();
+      var tag = componentId == null ? 0 : 1;
+      atomicOps.executeInsideAtomicOperation(op -> {
+        collectionTestOperation = op;
+        storeCollectionBytes(expected, tag);
+        preloadCollections();
+        var decoded = (StoragePaginatedCollectionConfiguration) config.getCollections().get(80);
+        assertCollectionFields(decoded, componentId);
+        assertEquals(0, decoded.getStartOffset());
+        config.dropCollection(op, 80);
+        config.updateCollection(op, collectionEntry(80, componentId));
+        var stored = storedCollection(80);
+        assertEquals(tag, stored.second);
+        assertArrayEquals(expected, stored.first);
+        config.dropCollection(op, 80);
+      });
+    }
+  }
+
+  @Test
+  public void offsetTagsRejectTruncationTrailingBytesAndNonpositiveOffsets() throws Exception {
+    for (var tag : new int[] {2, 3}) {
+      var body = legacyCollectionBytes();
+      var fullSize = body.length + (tag == 3 ? Integer.BYTES : 0) + Long.BYTES;
+      var buffer = ByteBuffer.allocate(fullSize).order(ByteOrder.nativeOrder()).put(body);
+      if (tag == 3) {
+        buffer.putInt(1234567);
+      }
+      var valid = buffer.putLong(1L << 33).array();
+      var zero = buffer.putLong(fullSize - Long.BYTES, 0).array().clone();
+      var negative = buffer.putLong(fullSize - Long.BYTES, -1).array().clone();
+      buffer.putLong(fullSize - Long.BYTES, 1L << 33);
+      for (var malformed : new byte[][] {
+          Arrays.copyOf(valid, fullSize - 1), Arrays.copyOf(valid, fullSize + 1), zero, negative}) {
+        assertInvalidCollectionEntry(malformed, tag);
+      }
+      assertInvalidCollectionEntry(valid, tag + 100);
+    }
+  }
+
+  @Test
+  public void offsetTagsRejectInvalidWalAndEveryInvalidStringMarker() throws Exception {
+    for (var tag : new int[] {2, 3}) {
+      var body = legacyCollectionBytes();
+      var buffer = ByteBuffer.allocate(
+          body.length + (tag == 3 ? Integer.BYTES : 0) + Long.BYTES)
+          .order(ByteOrder.nativeOrder()).put(body);
+      if (tag == 3) {
+        buffer.putInt(1234567);
+      }
+      var valid = buffer.putLong(1L << 33).array();
+      // Change just one marker at a time: name, WAL, encryption, conflict strategy or compression.
+      for (var pos : new int[] {0, 9, 14, 23, 32}) {
+        var malformed = valid.clone();
+        malformed[pos] = 2;
+        assertInvalidCollectionEntry(malformed, tag);
+      }
+    }
+  }
+
+  @Test
+  public void legacyTagsStillDecodeInvalidWalAsFalseAndNonzeroStringMarkersAsPresent()
+      throws Exception {
+    for (var tag : new int[] {0, 1}) {
+      var body = legacyCollectionBytes();
+      for (var pos : new int[] {0, 9, 14, 23, 32}) {
+        body[pos] = 2;
+      }
+      var bytes = tag == 0 ? body
+          : ByteBuffer.allocate(body.length + Integer.BYTES).order(ByteOrder.nativeOrder())
+              .put(body).putInt(1234567).array();
+      atomicOps.executeInsideAtomicOperation(op -> {
+        collectionTestOperation = op;
+        storeCollectionBytes(bytes, tag);
+        preloadCollections();
+        assertCollectionFields(config.getCollections().get(80), tag == 0 ? null : 1234567);
+        config.dropCollection(op, 80);
+      });
+    }
+  }
+
+  @Test
+  public void updateCollectionRejectsChangingPositiveOffsetUnderSameTag() throws Exception {
+    var offset = 1L << 33;
+    for (var componentId : new Integer[] {null, 1234567}) {
+      atomicOps.executeInsideAtomicOperation(op -> {
+        collectionTestOperation = op;
+        config.updateCollection(op, collectionEntry(80, componentId, offset));
+        var before = storedCollection(80);
+        assertEquals(componentId == null ? 2 : 3, before.second);
+
+        var replacement = collectionEntry(80, componentId, offset + 1);
+        assertThrows(StorageException.class, () -> config.updateCollection(op, replacement));
+
+        var after = storedCollection(80);
+        assertEquals(before.second, after.second);
+        assertArrayEquals(before.first, after.first);
+        preloadCollections();
+        var decoded = (StoragePaginatedCollectionConfiguration) config.getCollections().get(80);
+        assertEquals(offset, decoded.getStartOffset());
+        config.dropCollection(op, 80);
+      });
+    }
+  }
+
+  private void assertInvalidCollectionEntry(byte[] bytes, int tag) throws Exception {
+    atomicOps.executeInsideAtomicOperation(op -> {
+      collectionTestOperation = op;
+      storeCollectionBytes(bytes, tag);
+      assertThrows(StorageException.class, this::preloadCollections);
+      config.dropCollection(op, 80);
+    });
+  }
+
+  @Test
+  public void presentGlobalOffsetRejectsWrongSizeTagAndNegativeValue() throws Exception {
+    var negative = ByteBuffer.allocate(Long.BYTES).order(ByteOrder.nativeOrder())
+        .putLong(-1).array();
+    for (var bytes : new byte[][] {
+        new byte[Long.BYTES - 1], new byte[Long.BYTES + 1], negative, new byte[Long.BYTES]}) {
+      atomicOps.executeInsideAtomicOperation(op -> {
+        invokeConfig("storeProperty",
+            new Class<?>[] {AtomicOperation.class, String.class, byte[].class, int.class},
+            op, "global_position_offset", bytes, bytes.length == Long.BYTES && bytes != negative
+                ? 1 : 0);
+        assertThrows(StorageException.class, () -> config.getGlobalPositionOffset(op));
+        op.rollbackInProgress();
       });
     }
   }

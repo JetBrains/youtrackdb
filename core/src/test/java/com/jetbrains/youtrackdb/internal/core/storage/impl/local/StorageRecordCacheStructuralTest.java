@@ -152,7 +152,8 @@ public class StorageRecordCacheStructuralTest {
     assertNull("A drop must retire the whole cache", lookup(unrelated));
 
     var replacement = create(collection, AFTER);
-    assertEquals(old, replacement);
+    assertEquals(old.getCollectionId(), replacement.getCollectionId());
+    assertTrue(replacement.getCollectionPosition() > old.getCollectionPosition());
     assertArrayEquals(AFTER, readAndCache(replacement).buffer());
     assertNotNull(lookup(replacement));
   }

@@ -129,6 +129,9 @@ public interface StorageCollection {
 
   long getLastPosition(@Nonnull AtomicOperation atomicOperation) throws IOException;
 
+  /** Returns the next position, including deleted records and unfilled reservations. */
+  long getNextPosition(@Nonnull AtomicOperation atomicOperation) throws IOException;
+
   String getFileName();
 
   int getId();

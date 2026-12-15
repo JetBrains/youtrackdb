@@ -314,6 +314,7 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
 
   /** Strategy for resolving concurrent-modification conflicts on records in this collection. */
   private volatile RecordConflictStrategy recordConflictStrategy;
+  private final long startOffset;
 
   public PaginatedCollectionV2(
       @Nonnull final String name, @Nonnull final AbstractStorage storage) {
@@ -340,6 +341,14 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
   public PaginatedCollectionV2(
       String name, String dataExtension, String cpmExtension, String fsmExtension,
       String dpbExtension, AbstractStorage storage, PageFileIdentity dataIdentity) {
+    this(name, dataExtension, cpmExtension, fsmExtension, dpbExtension, storage, dataIdentity, 0);
+  }
+
+  /** Prepares the collection with its fixed start offset before the files are bound. */
+  public PaginatedCollectionV2(
+      String name, String dataExtension, String cpmExtension, String fsmExtension,
+      String dpbExtension, AbstractStorage storage, PageFileIdentity dataIdentity,
+      long startOffset) {
     super(storage, name, dataExtension,
         dataIdentity == null ? name + dataExtension : PageFileNames.layout28(dataIdentity), true);
     validateIdentity(storage, dataExtension, dataIdentity,
@@ -352,7 +361,8 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
     collectionPositionMap = new CollectionPositionMapV2(storage, getName(), getLockName(),
         cpmExtension, dataIdentity == null ? null : new PageFileIdentity(
             PageFileRole.fromCode(dataIdentity.kind(), 1), dataIdentity.componentId()),
-        this);
+        this, startOffset);
+    this.startOffset = startOffset;
     freeSpaceMap = new FreeSpaceMap(storage, name, fsmExtension, getLockName(),
         dataIdentity == null ? null : new PageFileIdentity(
             PageFileRole.fromCode(dataIdentity.kind(), 2), dataIdentity.componentId()),
@@ -420,7 +430,8 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
             .map(RecordConflictStrategy::getName)
             .orElse(null),
         BINARY_VERSION,
-        componentId);
+        componentId,
+        startOffset);
   }
 
   @Override
@@ -428,13 +439,14 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       throws IOException {
     acquireExclusiveLock();
     try {
-      validateConfiguredIdentity(
-          ((StoragePaginatedCollectionConfiguration) config).getComponentId());
-      init(
-          config.id(),
-          config.name(),
-          ((StoragePaginatedCollectionConfiguration) config).conflictStrategy);
-      componentId = ((StoragePaginatedCollectionConfiguration) config).getComponentId();
+      final var paginated = (StoragePaginatedCollectionConfiguration) config;
+      if (paginated.getStartOffset() != startOffset) {
+        throw new StorageException(storageName,
+            "Cannot replace start offset for collection '" + config.name() + "'");
+      }
+      validateConfiguredIdentity(paginated.getComponentId());
+      init(config.id(), config.name(), paginated.conflictStrategy);
+      componentId = paginated.getComponentId();
     } finally {
       releaseExclusiveLock();
     }
@@ -706,6 +718,11 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
         operation -> {
           acquireExclusiveLock();
           try {
+            if (allocatedPosition != null
+                && collectionPositionMap.isBelowStartOffset(allocatedPosition.collectionPosition)) {
+              throw new RecordNotFoundException(storageName,
+                  new RecordId(id, allocatedPosition.collectionPosition));
+            }
             ensureRoots(atomicOperation);
             return doCreateRecord(content, recordType, allocatedPosition,
                 atomicOperation);
@@ -1128,7 +1145,8 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
   /** Reads a known historical version without scanning the snapshot history. */
   @Nullable public RawBuffer readHistoricalRecordVersion(long collectionPosition, long version,
       AtomicOperation atomicOperation) throws IOException {
-    if (!atomicOperation.getAtomicOperationsSnapshot().isEntryVisible(version)) {
+    if (collectionPositionMap.isBelowStartOffset(collectionPosition)
+        || !atomicOperation.getAtomicOperationsSnapshot().isEntryVisible(version)) {
       return null;
     }
     acquireSharedLock();
@@ -2251,6 +2269,16 @@ public final class PaginatedCollectionV2 extends PaginatedCollection {
       touchedContinuationPages.add(contCacheEntry);
       currentPage = new CollectionPage(contCacheEntry);
       currentPosition = nextRecordPosition;
+    }
+  }
+
+  @Override
+  public long getNextPosition(@Nonnull AtomicOperation atomicOperation) throws IOException {
+    acquireSharedLock();
+    try {
+      return collectionPositionMap.getNextPosition(atomicOperation);
+    } finally {
+      releaseSharedLock();
     }
   }
 
