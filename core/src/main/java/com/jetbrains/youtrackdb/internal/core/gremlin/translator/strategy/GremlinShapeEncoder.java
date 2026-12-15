@@ -354,6 +354,11 @@ class GremlinShapeEncoder {
     return runtimeRidSlot;
   }
 
+  /** Slot stored so far. Deferred binds stay at -1 until {@link #harvest()}. */
+  int visibleRuntimeRidSlot() {
+    return runtimeRidSlot;
+  }
+
   @Nullable Schema schema() {
     return schema;
   }

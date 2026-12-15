@@ -189,9 +189,10 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
         try (var observation = GremlinTranslationMetrics.observeWork(work::add)) {
           PartialMatchExecutionTest.tracePreparation(route, query.asAdmin()::applyStrategies);
         }
+        // The slot is read before the bind mark, so a list scope can go stale first.
         assertThat(work).containsExactly(GremlinTranslationMetrics.Work.EXTRACT,
-            GremlinTranslationMetrics.Work.LOOKUP, GremlinTranslationMetrics.Work.BIND,
-            GremlinTranslationMetrics.Work.HARVEST, GremlinTranslationMetrics.Work.INSTALL);
+            GremlinTranslationMetrics.Work.LOOKUP, GremlinTranslationMetrics.Work.HARVEST,
+            GremlinTranslationMetrics.Work.BIND, GremlinTranslationMetrics.Work.INSTALL);
         assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
         assertThat(query.asAdmin().getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
         // The boundary opens its live copy, not the shared template exposed before the pull.

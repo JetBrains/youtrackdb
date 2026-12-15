@@ -727,12 +727,12 @@ public final class GremlinToMatchStrategy
           rejected = entry;
         }
         if (cached instanceof GremlinTranslationTemplate.Translate translate) {
-          // A warm plain decision needs no binding harvest. A decision planted before lookup is
-          // reusable only when the extraction already in hand has the same layout.
+          // A warm plain decision needs no binding harvest. A planted decision is reusable
+          // only when the role, capacity and slot already visible on the encoder agree.
           if (!listStart && translate.decision().plain()
               && !Boolean.TRUE.equals(FORCE_MATCH_FOR_TESTS.get())
               && cache.getGeneration() == generation
-              && (extraction == null || plainLayoutAgrees(extraction, translate))) {
+              && warmPlainReuse(extraction, translate)) {
             metrics.recordRuleNative();
             return null;
           }
@@ -1098,6 +1098,35 @@ public final class GremlinToMatchStrategy
   static boolean matchingLayout(List<HasBindingContext.Contribution> extracted,
       List<HasBindingContext.Contribution> walked) {
     return extracted.equals(walked);
+  }
+
+  /**
+   * True when a warm plain decision can be reused without collecting deferred binds.
+   * An extraction that has not harvested can still reject a planted fixed-end role,
+   * capacity, or slot that emission already stored. A stored slot assigned only by a
+   * deferred bind is compared after harvest.
+   */
+  private static boolean warmPlainReuse(
+      @Nullable GremlinShapeExtractor.Extraction extraction,
+      GremlinTranslationTemplate.Translate translate) {
+    if (extraction == null) {
+      return true;
+    }
+    var encoder = extraction.encoder();
+    if (encoder == null || encoder.harvested()) {
+      return plainLayoutAgrees(extraction, translate);
+    }
+    if (!java.util.Objects.equals(translate.fixedEndRequest(), encoder.fixedEndRequest)) {
+      return false;
+    }
+    if (encoder.propertyMapBulkingCapacity
+        != translate.shaping().propertyMapBulkingCapacity()) {
+      return false;
+    }
+    if (translate.runtimeRidSlot() == -1 && encoder.visibleRuntimeRidSlot() == -1) {
+      return true;
+    }
+    return plainLayoutAgrees(extraction, translate);
   }
 
   /** A retained plain decision matches only the extraction that was already built for this call. */
