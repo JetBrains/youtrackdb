@@ -203,53 +203,52 @@ public class DatabasePoolImpl implements DatabasePoolInternal {
     return pool.get() == null;
   }
 
+  /**
+   * An uninstalled root only rewinds its steps. Installed partial boundaries are refused
+   * before this check. Refuse when a stable sample shows both translation switches on.
+   * An unreadable sample allows the reset: there is no partial plan to protect, and the
+   * check does not wait on configuration or lifecycle work.
+   */
   boolean permitsVertexReset(YouTrackDBInternal manager,
       java.util.function.Supplier<AbstractStorage> borrowedStorage) {
     var currentPool = pool.get();
     if (currentPool == null || factory != manager
         || !(manager instanceof YouTrackDBInternalEmbedded embedded)) {
-      throw unavailableResetSettings();
+      return true;
     }
     long revision = embedded.resetLifecycleRevision();
     if (revision == -1) {
-      throw unavailableResetSettings();
+      return true;
     }
     var borrowed = borrowedStorage.get();
     var storage = embedded.storageForReset(databaseName);
     // No registration under this pool's exact name, and this graph holds no session.
-    // A database that was opened earlier and then unloaded qualifies. The lifecycle
-    // revision checked above and below refuses while open or close is in progress.
+    // A database that was opened earlier and then unloaded qualifies.
     if (storage == null) {
-      if (borrowed == null
-          && borrowedStorage.get() == null && pool.get() == currentPool
-          && embedded.resetLifecycleRevision() == revision) {
-        return true;
-      }
-      throw unavailableResetSettings();
+      return true;
     }
     var ready = embedded.readyContextForReset(databaseName, storage);
     if (ready == null || (borrowed != null && borrowed != storage)
         || embedded.resetLifecycleRevision() != revision) {
-      throw unavailableResetSettings();
+      return true;
     }
     var context = storage.tryContextConfigurationForReset();
     if (context == null || embedded.resetLifecycleRevision() != revision) {
-      throw unavailableResetSettings();
+      return true;
     }
-    boolean allowed = !context.getValueAsBoolean(
+    // Full switch first. The partial switch is read only when full translation is on.
+    boolean bothOn = context.getValueAsBoolean(
         GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED)
-        || !context.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED);
+        && context.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED);
+    if (!bothOn) {
+      return true;
+    }
     if (context != storage.tryContextConfigurationForReset()
         || ready != embedded.readyContextForReset(databaseName, storage)
         || pool.get() != currentPool || borrowedStorage.get() != borrowed
         || embedded.resetLifecycleRevision() != revision) {
-      throw unavailableResetSettings();
+      return true;
     }
-    return allowed;
-  }
-
-  static IllegalStateException unavailableResetSettings() {
-    return new IllegalStateException(
-        "Cannot reset traversal: live translation settings are unavailable. Use a fresh traversal.");
+    return false;
   }
 }

@@ -1402,14 +1402,24 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       var raw = settings.setValue(flag, false);
       try {
         long misses = cache.getTranslationMisses();
+        long hits = cache.getTranslationHits();
         assertGeneratedNativeCanReset("disabled-first-miss", true);
         assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+        // The full-translation decline is cached while partial is off. The next call
+        // stops on that resident and does not walk the shape again.
+        assertGeneratedNativeCanReset("disabled-cached-decline", true);
+        assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+        assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
       } finally {
         settings.setValue(flag, raw);
       }
       long misses = cache.getTranslationMisses();
+      long hits = cache.getTranslationHits();
+      // The stored decline is a hit, then prefix discovery replaces it. It does not
+      // count as another shape miss, and it does not keep the traversal native.
       runGeneratedMixed(query, session, false, 1, "visited", "visited");
-      assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses);
+      assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
     } finally {
       if (force != null) {
         GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.set(force);

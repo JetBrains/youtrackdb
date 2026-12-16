@@ -713,8 +713,20 @@ public final class GremlinToMatchStrategy
         // A structural decline must not suppress a RID-list plan. The list key can hold a
         // seeded decline that this query is still able to translate.
         if (!listStart && cached instanceof GremlinTranslationTemplate.Decline) {
-          metrics.recordDeclineTraversal(traversal);
-          return null;
+          // This decline records a failed full translation. It must not hide a prefix
+          // once partial translation is on; that discovery publishes its own resident.
+          if (!(orderedRoute && partialEnabled(session))) {
+            // The unsupported gate already counted this call. A cached full-translation
+            // decline has not, so count it here.
+            if (gate != EarlyGate.UNSUPPORTED) {
+              metrics.recordDeclineTraversal(traversal);
+            }
+            return null;
+          }
+          // Let prefix discovery replace this decline. First publication would otherwise
+          // keep it, and every later enabled call would walk again.
+          rejected = entry;
+          cached = null;
         }
         if (cached instanceof GremlinTranslationTemplate.Candidate candidate && orderedRoute) {
           // A planless resident already decided to stay native. Re-opening the schema scope
@@ -805,21 +817,25 @@ public final class GremlinToMatchStrategy
                   : translator.translate(traversal, orderIncludesMissingKey, orderByNullsPlacements,
                       polymorphic, environment, runtimeStart, extraction.encoder().linkTarget());
       if (translation == null) {
-        if (orderedRoute && exclusion == null) {
+        if (orderedRoute && exclusion == null
+            && (rejected != null || partialEnabled(session))) {
           if (gate == EarlyGate.PASS) {
             metrics.recordDeclineTraversal(traversal);
           }
-          return rejected != null || partialEnabled(session)
-              ? prepareOrdered(traversal, session, generation, inputs, extraction,
-                  eligible && extraction.complete(), rejected, completions, false)
-              : null;
+          return prepareOrdered(traversal, session, generation, inputs, extraction,
+              eligible && extraction.complete(), rejected, completions, false);
         }
         if (request == null && !listStart && populateTranslationCache && eligible
             && extraction.complete()) {
+          // Same full-translation decline as the ordinary route, including when partial is off.
+          // The next call stops on this resident instead of walking the shape again.
           GremlinPlanCache.putTranslation(
               extraction.key(), new GremlinTranslationTemplate.Decline(), session, cacheScope);
         }
-        metrics.recordDeclineTraversal(traversal);
+        // The unsupported gate already counted this traversal. A pass that reaches here has not.
+        if (gate != EarlyGate.UNSUPPORTED) {
+          metrics.recordDeclineTraversal(traversal);
+        }
         return null;
       }
       if ((request != null || translation.fixedEndRequest() != null)

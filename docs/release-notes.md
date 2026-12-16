@@ -74,17 +74,16 @@ Turning the first setting off bypasses both modes. Turning only the second off l
 translation available. When a database has no override for a setting, the check uses the live
 global value.
 
-For an idle, uninstalled generated local `V()` root, reset is allowed when that pool name
-has no storage registered in this manager and the calling graph holds no session, or when
-the registered database is ready and either switch is off. A database that was opened and
-later unloaded qualifies again. Reset samples the full switch first and reads the partial
-switch only if full is on. These reads are sequential, not atomic. Preparation samples its
-own settings when it runs, even if reset previously succeeded. A root with an installed
-partial plan refuses reset even if a switch is now off or the database is no longer
-registered. Reset also refuses when a registered database is not ready, when open or close
-is still in progress, or when it cannot read the needed live settings without waiting.
-The check uses the pool's exact name. It does not look for the same files under another
-name. Build a fresh traversal to retry.
+For an idle, uninstalled generated local `V()` root, reset is refused only when a stable
+sample shows both switches on. No storage under that pool name, an unloaded database, a
+database that is not ready, and an open or close still in progress all allow the reset.
+The same applies when the live settings cannot be read without waiting. Reset samples the
+full switch first and reads the partial switch only when full translation is on. These
+reads are sequential, not atomic. An unstable sample allows the reset instead of using a
+torn value. Preparation samples its own settings when it runs, even if reset previously
+succeeded. A root with an installed partial plan refuses reset even if a switch is now off
+or the database is no longer registered. The check uses the pool's exact name. It does not
+look for the same files under another name. Build a fresh traversal to retry.
 
 ### Storage record cache
 

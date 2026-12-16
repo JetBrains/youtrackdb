@@ -36,8 +36,7 @@ public class YTDBGraphEmbedded extends YTDBGraphImplAbstract {
 
   public void checkVertexResetSettings() {
     if (!(sessionPool instanceof SessionPoolImpl pool)) {
-      throw new IllegalStateException(
-          "Cannot reset traversal: live translation settings are unavailable. Use a fresh traversal.");
+      return;
     }
     if (!pool.permitsVertexReset(this::borrowedStorageForReset)) {
       throw new IllegalStateException(

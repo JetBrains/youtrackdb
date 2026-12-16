@@ -239,7 +239,7 @@ public class DatabasePoolImplTest {
         }
       });
       var reset = new FutureTask<>(() -> {
-        assertResetRefused(root, "live translation settings are unavailable");
+        root.reset();
         return null;
       });
       Thread.ofPlatform().daemon().start(reset);
@@ -255,7 +255,7 @@ public class DatabasePoolImplTest {
           settings.setValue(full, raw);
         }
       }
-      assertResetRefused(root, "live translation settings are unavailable");
+      root.reset();
       try (var replacement = new SessionPoolImpl(db, name, "admin", PASSWORD)) {
         var freshRoot = replacement.asGraph().traversal().V().asAdmin();
         var start = Mockito.spy(freshRoot.getStartStep());
@@ -269,7 +269,8 @@ public class DatabasePoolImplTest {
         evictDuringReset(manager, name, evicted, freshRoot);
         assertNull(manager.getStorage(name));
         assertFalse(replacement.isClosed());
-        // The in-flight reset above was refused. A later call sees no registration and resets.
+        // The in-flight reset above already rewound the start. A later call still resets.
+        Mockito.clearInvocations(start);
         freshRoot.reset();
         Mockito.verify(start).reset();
         Mockito.clearInvocations(start);
@@ -280,7 +281,7 @@ public class DatabasePoolImplTest {
         }
         freshRoot.reset();
         Mockito.verify(start).reset();
-        assertResetRefused(root, "live translation settings are unavailable");
+        root.reset();
       }
     }
   }
@@ -309,7 +310,7 @@ public class DatabasePoolImplTest {
     };
     var oldFull = settings.setValue(full, blockingOff);
     var reset = new FutureTask<>(() -> {
-      assertResetRefused(root, "live translation settings are unavailable");
+      root.reset();
       return null;
     });
     var evict = new FutureTask<>(() -> {
@@ -331,7 +332,7 @@ public class DatabasePoolImplTest {
       assertEquals("did not reach shutdown remark", 0, remarked.getCount());
       reset.get(10, TimeUnit.SECONDS);
       System.out.println("Reset eviction: sampled live storage, deregistered at shutdown remark,"
-          + " then rejected the pending reset");
+          + " then the pending reset still rewound its steps");
     } finally {
       settings.setValue(full, oldFull);
       resume.countDown();
@@ -341,7 +342,7 @@ public class DatabasePoolImplTest {
 
   @Test
   @Category(SequentialTest.class)
-  public void storageOnlyOpenRefusesUntilSessionLoadAndDefaultPoolResetReadsReadySettings()
+  public void storageOnlyOpenResetsBeforeSessionLoadAndReadySettingsStillRefuseBothSwitches()
       throws Exception {
     String name = "resetStorageOnly";
     var directory = diskDirectories.newFolder("storage-only").toPath();
@@ -354,7 +355,7 @@ public class DatabasePoolImplTest {
       manager.loadAllDatabases();
       var storage = manager.getStorage(name);
       assertTrue(storage.isReadyForResetSettings());
-      assertResetRefused(root, "live translation settings are unavailable");
+      root.reset();
       var defaultMin = GlobalConfiguration.DB_POOL_MIN.getValueAsInteger();
       assertTrue(defaultMin > 0);
       var poolSettings = new BaseConfiguration();
@@ -379,7 +380,8 @@ public class DatabasePoolImplTest {
 
   @Test
   @Category(SequentialTest.class)
-  public void freshRestoreRequiresNormalSessionLoadBeforeSamplingSettings() throws Exception {
+  public void freshRestoreResetsBeforeSessionLoadAndRefusesOnceBothSwitchesAreReadable()
+      throws Exception {
     String name = "resetRestored";
     var sourcePath = diskDirectories.newFolder("restore-source").toPath();
     var destination = diskDirectories.newFolder("restore-destination").toPath();
@@ -401,7 +403,7 @@ public class DatabasePoolImplTest {
       manager.restore(name, backup.toString(), YouTrackDBConfig.defaultConfig());
       var restored = manager.getStorage(name);
       assertTrue("restore registered storage", restored != null);
-      assertResetRefused(root, "live translation settings are unavailable");
+      root.reset();
       try (var session = db.open(name, "admin", PASSWORD)) {
         assertSame(restored, session.getStorage());
         assertTrue(session.getMetadata().getSchema().existsClass("RestoredMarker"));
@@ -412,7 +414,8 @@ public class DatabasePoolImplTest {
 
   @Test
   @Category(SequentialTest.class)
-  public void customPathRegistrationRefusesResetUntilSettingsLoad() throws Exception {
+  public void customPathRegistrationResetsBeforeSettingsLoadAndRefusesOnceBothSwitchesAreReadable()
+      throws Exception {
     String name = "resetCustom";
     var defaultPath = diskDirectories.newFolder("custom-manager").toPath();
     var otherPath = diskDirectories.newFolder("custom-source").toPath();
@@ -435,7 +438,7 @@ public class DatabasePoolImplTest {
       var custom = (DiskStorage) manager.getStorage(name);
       assertEquals(customPath, custom.getStoragePath());
       assertFalse(custom.isReadyForResetSettings());
-      assertResetRefused(root, "live translation settings are unavailable");
+      root.reset();
       try (var session = db.open(name, "admin", PASSWORD)) {
         assertSame(custom, session.getStorage());
         assertTrue(session.getMetadata().getSchema().existsClass("CustomMarker"));
@@ -506,7 +509,8 @@ public class DatabasePoolImplTest {
 
   @Test
   @Category(SequentialTest.class)
-  public void resetRejectsActiveAndCompletedLifecycleWorkOnAnotherDatabase() throws Exception {
+  public void resetDuringAnotherDatabaseLifecycleRewindsWithoutAcquiringASession()
+      throws Exception {
     var directory = diskDirectories.newFolder("resetLifecycle").toPath();
     try (var db = resetManager(directory, 0, false)) {
       createDatabase(db, "target");
@@ -531,7 +535,7 @@ public class DatabasePoolImplTest {
         try {
           awaitResetWitness(entering);
           onFreshThread(() -> {
-            assertResetRefused(root, "live translation settings are unavailable");
+            root.reset();
             return null;
           });
         } finally {
@@ -539,7 +543,8 @@ public class DatabasePoolImplTest {
           create.get(10, TimeUnit.SECONDS);
         }
 
-        // A complete transition leaves the target identities unchanged but invalidates the sample.
+        // Closing another database during the sample used to fail the reset closed.
+        // The steps still rewind, and the pool does not acquire a session.
         var settings = manager.getStorage("target").getContextConfiguration();
         var full = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED;
         var old = settings.setValue(full, new Object() {
@@ -550,12 +555,13 @@ public class DatabasePoolImplTest {
           }
         });
         try {
-          assertResetRefused(root, "live translation settings are unavailable");
+          root.reset();
         } finally {
           settings.setValue(full, old);
         }
-        Mockito.verify(start, Mockito.never()).reset();
+        Mockito.verify(start, Mockito.atLeastOnce()).reset();
         Mockito.verify(internal, Mockito.never()).acquire();
+        Mockito.clearInvocations(start);
         root.reset();
         Mockito.verify(start).reset();
       }
@@ -564,7 +570,7 @@ public class DatabasePoolImplTest {
 
   @Test
   @Category(SequentialTest.class)
-  public void resetRefusesUnavailableLiveConfigurationAtCaptureAndRecheck() throws Exception {
+  public void resetProceedsWhenLiveConfigurationCannotBeReadWithoutWaiting() throws Exception {
     var directory = diskDirectories.newFolder("resetConfiguration").toPath();
     try (var db = resetManager(directory, 0, false)) {
       createDatabase(db, "target");
@@ -606,16 +612,17 @@ public class DatabasePoolImplTest {
           assertTrue(write.tryLock());
           try {
             onFreshThread(() -> {
-              assertResetRefused(root, "live translation settings are unavailable");
+              root.reset();
               return null;
             });
-            assertEquals("capture must refuse without sampling", 0, samples.get());
+            assertEquals("capture resets without sampling while the write lock is held", 0,
+                samples.get());
           } finally {
             write.unlock();
           }
 
           var reset = new FutureTask<>(() -> {
-            assertResetRefused(root, "live translation settings are unavailable");
+            root.reset();
             return null;
           });
           Thread.ofPlatform().daemon().start(reset);
@@ -633,7 +640,7 @@ public class DatabasePoolImplTest {
           settings.setValue(full, old);
           settings.setValue(partial, oldPartial);
         }
-        Mockito.verify(start, Mockito.never()).reset();
+        Mockito.verify(start, Mockito.atLeastOnce()).reset();
         Mockito.verify(internal, Mockito.never()).acquire();
       }
     }

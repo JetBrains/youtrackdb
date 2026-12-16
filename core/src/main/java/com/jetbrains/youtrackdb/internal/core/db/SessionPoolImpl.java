@@ -140,7 +140,7 @@ public class SessionPoolImpl implements
     if (internal instanceof DatabasePoolImpl pool) {
       return pool.permitsVertexReset(youTrackDb.internal, borrowedStorage);
     }
-    throw DatabasePoolImpl.unavailableResetSettings();
+    return true;
   }
 
   @Override
