@@ -122,6 +122,8 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     db(graph).createVertexClass("OtherTarget");
     db(graph).createEdgeClass(LINK);
     db(graph).createEdgeClass("alt");
+    db(graph).createEdgeClass("third");
+    db(graph).createEdgeClass("fourth");
     var x = contact("x", true);
     var y = contact("y", true);
     var z = contact("z", true);
@@ -150,6 +152,16 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     m.addEdge("alt", a);
     m.addEdge("alt", foreign);
     n.addEdge("alt", b);
+    foreign.addEdge("alt", b);
+    b.addEdge("alt", foreign);
+    a.addEdge("alt", m);
+    a.addEdge("third", a);
+    b.addEdge("third", b);
+    foreign.addEdge("third", a);
+    m.addEdge("third", foreign);
+    x.addEdge("third", a);
+    a.addEdge("fourth", a);
+    b.addEdge("fourth", b);
     z.addEdge(LINK, deleted);
     graph.tx().commit();
     var deletedId = deleted.id();
@@ -159,7 +171,12 @@ public class LinkTargetCacheTest extends GraphBaseTest {
   }
 
   private static List<GraphTraversal<Vertex, Vertex>> newPaths() {
-    return List.of(__.in(LINK), __.both(LINK), __.out(LINK).out("alt"));
+    return List.of(__.in(LINK), __.both(LINK), __.out(LINK).out("alt"),
+        __.in(LINK).out("alt"), __.out(LINK).in("alt"), __.out(LINK).both("alt"),
+        __.both(LINK).both("alt"), __.out(LINK).out("alt").out("third"),
+        __.in(LINK).both("alt").out("third").out("fourth"),
+        __.out(LINK).barrier(10).out("alt"),
+        __.out(LINK).out(LINK).out(LINK), __.both(LINK).out("alt"));
   }
 
   private static GraphTraversal<Vertex, Vertex> pathQuery(GraphTraversalSource source,
@@ -211,7 +228,9 @@ public class LinkTargetCacheTest extends GraphBaseTest {
           var changed = pathQuery(reference, path, filter, f.b()).asAdmin();
           plan(changed);
           var expectedChanged = ids(changed.toList());
-          for (var rid : List.of(f.a(), missing, f.deleted(), f.foreign(), f.self())) {
+          var operands = i < 3 ? List.of(f.a(), missing, f.deleted(), f.foreign(), f.self())
+              : List.of(f.a());
+          for (var rid : operands) {
             cache.invalidate();
             var cold = pathQuery(source, path, filter, rid).asAdmin();
             var template = plan(cold).getPlan();
@@ -259,10 +278,12 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     };
     var paths = List.<GraphTraversal<Vertex, Vertex>>of(__.out(LINK), __.in(LINK), __.both(LINK),
         __.in("alt"), __.out(LINK).out("alt"), __.out("alt").out(LINK), __.out(LINK).out(LINK),
-        __.out(LINK, "alt").out("alt"));
+        __.out(LINK, "alt").out("alt"), __.in(LINK).out("alt"), __.out(LINK).in("alt"),
+        __.out(LINK).out("alt").out("third"), __.out(LINK).out("third").out("alt"));
     var rows = List.of(List.of(f.self(), f.z()), List.of(f.self(), f.y()),
         List.of(f.self(), f.y(), f.z()), List.of(f.z()), List.of(f.self()),
-        List.of(f.self(), f.z()), List.of(f.self()), List.of(f.self(), f.z()));
+        List.of(f.self(), f.z()), List.of(f.self()), List.of(f.self(), f.z()),
+        List.of(), List.of(f.self()), List.of(f.self(), f.y()), List.of());
     for (int i = 0; i < paths.size(); i++) {
       var traversal = pathQuery(source, paths.get(i), false, f.a()).asAdmin();
       var misses = cache.getTranslationMisses();
@@ -270,7 +291,13 @@ public class LinkTargetCacheTest extends GraphBaseTest {
       assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
       assertThat(ids(traversal.toList())).as("%s", paths.get(i)).isEqualTo(rows.get(i));
     }
-    assertThat(keys).allMatch(cache::containsTranslation);
+    var barrier = pathQuery(source, __.out(LINK).barrier(10).out("alt"), false, f.a()).asAdmin();
+    var misses = cache.getTranslationMisses();
+    // The physical plan can ignore the barrier. The translation key must retain it.
+    plan(barrier);
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+    assertThat(ids(barrier.toList())).containsExactly(f.self());
+    assertThat(keys).hasSize(paths.size() + 1).allMatch(cache::containsTranslation);
   }
 
   @Test
@@ -285,8 +312,11 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     security.setSecurityPolicy(admin, security.getRole(admin, "reader"), "database.class." + USER,
         policy);
     graph.tx().commit();
+    var paths = List.<GraphTraversal<Vertex, Vertex>>of(
+        __.in(LINK), __.both(LINK), __.out(LINK).out("alt"),
+        __.out(LINK).both("alt"), __.out(LINK).out("alt").out("third"));
     var templates = new ArrayList<InternalExecutionPlan>();
-    for (var path : newPaths()) {
+    for (var path : paths) {
       var cold = pathQuery(graph.traversal(), path, false, f.b()).asAdmin();
       templates.add(plan(cold).getPlan());
       assertThat(cold.toList()).isNotEmpty();
@@ -301,11 +331,10 @@ public class LinkTargetCacheTest extends GraphBaseTest {
       var builds = new AtomicInteger();
       cache.beforeUncachedPlanning = (inputs, context) -> builds.incrementAndGet();
       try {
-        var paths = newPaths();
         for (int i = 0; i < paths.size(); i++) {
           var path = paths.get(i);
-          // The foreign endpoint is visible. Only the middle vertex on that path is hidden.
-          for (var rid : i == 2 ? List.of(f.a(), f.foreign()) : List.of(f.a())) {
+          // The foreign endpoint is visible. The read policy hides its intermediate records.
+          for (var rid : i >= 2 ? List.of(f.a(), f.foreign()) : List.of(f.a())) {
             var bound = pathQuery(reader.traversal(), path, false, rid).asAdmin();
             var reference = pathQuery(literal(reader), path, false, rid).asAdmin();
             assertWarm(bound, templates.get(i), cache, builds);
@@ -513,16 +542,10 @@ public class LinkTargetCacheTest extends GraphBaseTest {
         source.V().where(__.out(LINK).hasId(temp.id())),
         source.V().not(a.clone()), source.V().and(a.clone(), __.has(EMAIL)),
         source.V().or(a.clone(), __.has(EMAIL)),
-        source.V().where(__.out(LINK).out(LINK).out(LINK).hasId(f.a())),
-        source.V().where(__.in(LINK).out(LINK).hasId(f.a())),
-        source.V().where(__.out(LINK).in(LINK).hasId(f.a())),
-        source.V().where(__.both(LINK).out(LINK).hasId(f.a())),
-        source.V().where(__.out(LINK).both(LINK).hasId(f.a())),
         source.V().where(__.outE(LINK).hasId(f.edge())),
         source.V().where(__.out(LINK).hasLabel(USER).out(LINK).hasId(f.a())),
         source.V().where(__.out(LINK).out(LINK).hasLabel(USER).hasId(f.a())),
         source.V().where(__.out(LINK).out(LINK).hasId(f.a()).limit(1)),
-        source.V().where(__.out(LINK).barrier(10).out(LINK).hasId(f.a())),
         source.V().filter(__.out(LINK).out(LINK).barrier(10).as("barrier").hasId(f.a())),
         source.V().where(__.out(" ").out(LINK).hasId(f.a())),
         source.V().where(__.out(LINK).out(" ").hasId(f.a())),
@@ -530,6 +553,9 @@ public class LinkTargetCacheTest extends GraphBaseTest {
         source.V().where(__.out(LINK).out((String) null).hasId(f.a())),
         source.V().where(__.out().out(LINK).hasId(f.a())),
         source.V().where(__.out(LINK).out().hasId(f.a())),
+        source.V().where(__.out(LINK).out(" ").out(LINK).hasId(f.a())),
+        source.V().where(__.out(LINK).out((String) null).out(LINK).hasId(f.a())),
+        source.V().where(__.out(LINK).out().out(LINK).hasId(f.a())),
         source.V().where(a.clone()).where(__.out(LINK).hasId(f.b())),
         source.V().where(a.clone()).hasId(f.aContact()),
         source.V().hasId(f.aContact()).where(a.clone()),

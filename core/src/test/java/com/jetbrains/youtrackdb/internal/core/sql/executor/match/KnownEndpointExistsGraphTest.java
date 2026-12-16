@@ -94,12 +94,21 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
   @Test
   public void boundEndpointsKeepLiteralAccessAcrossDirectionsAndDegreeChanges() throws Exception {
     session.createEdgeClass("GraphTail");
+    session.createEdgeClass("GraphMix");
+    session.createEdgeClass("GraphThird");
+    session.createEdgeClass("GraphFourth");
     session.begin();
     var low = session.loadVertex(target);
     var high = session.newVertex("GraphTarget");
     var bridge = session.newVertex("GraphTarget");
     session.loadVertex(first).addEdge(bridge, "GraphLink");
     bridge.addEdge(low, "GraphTail");
+    bridge.addEdge(bridge, "GraphLink");
+    low.addEdge(bridge, "GraphTail");
+    low.addEdge(bridge, "GraphMix");
+    bridge.addEdge(bridge, "GraphThird");
+    bridge.addEdge(low, "GraphFourth");
+    high.addEdge(high, "GraphMix");
     low.addEdge(session.loadVertex(first), "GraphLink");
     try (var records = session.browseClass("GraphSource")) {
       while (records.hasNext()) {
@@ -109,6 +118,9 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
           // Each self-link gives the high endpoint a distinct two-hop candidate.
           row.addEdge(row, "GraphLink");
           row.addEdge(high, "GraphTail");
+          high.addEdge(row, "GraphTail");
+          high.addEdge(row, "GraphThird");
+          row.addEdge(high, "GraphFourth");
         }
       }
     }
@@ -124,26 +136,11 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
         assertEndpointAccess(actual, expected, path == KnownEndpointExistsStep.Path.SOURCE
             ? "source" : "target", false);
       }
-      for (var order : List.of(List.of(target, highRid), List.of(highRid, target))) {
-        cache.invalidate();
-        InternalExecutionPlan template = null;
-        List<Object> coldRows = null;
-        for (var rid : order) {
-          var hits = cache.getTranslationHits();
-          var actual = endpointAccess(graph.traversal(), direction,
-              KnownEndpointExistsStep.Path.AUTO, rid, false);
-          if (template == null) {
-            template = actual.template();
-            coldRows = actual.rows();
-          } else {
-            assertThat(actual.template()).isSameAs(template);
-            assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
-            assertThat(actual.rows()).isNotEqualTo(coldRows);
-          }
-          var expected = endpointAccess(LinkTargetCacheTest.literal(graph), direction,
-              KnownEndpointExistsStep.Path.AUTO, rid, false);
-          assertEndpointAccess(actual, expected, rid.equals(target) ? "target" : "source", false);
-        }
+      assertReusedEndpointAccess(direction, KnownEndpointExistsStep.Path.AUTO, highRid, cache);
+    }
+    for (var direction : List.of("mixed two hops", "three hops", "mixed four hops")) {
+      for (var path : KnownEndpointExistsStep.Path.values()) {
+        assertReusedEndpointAccess(direction, path, highRid, cache);
       }
     }
     graph.tx().rollback();
@@ -159,6 +156,33 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
     }
   }
 
+  private void assertReusedEndpointAccess(String direction, KnownEndpointExistsStep.Path path,
+      RecordIdInternal highRid, GremlinPlanCache cache) throws Exception {
+    for (var order : List.of(List.of(target, highRid), List.of(highRid, target))) {
+      cache.invalidate();
+      InternalExecutionPlan template = null;
+      List<Object> coldRows = null;
+      for (var rid : order) {
+        var hits = cache.getTranslationHits();
+        var actual = endpointAccess(graph.traversal(), direction, path, rid, false);
+        if (template == null) {
+          template = actual.template();
+          coldRows = actual.rows();
+        } else {
+          assertThat(actual.template()).isSameAs(template);
+          assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+          assertThat(actual.rows()).isNotEqualTo(coldRows);
+        }
+        var expected = endpointAccess(LinkTargetCacheTest.literal(graph), direction, path, rid,
+            false);
+        // High-degree reverse walks can fall back even when the selector requests TARGET.
+        var expectedPath = path != KnownEndpointExistsStep.Path.SOURCE && rid.equals(target)
+            ? "target" : "source";
+        assertEndpointAccess(actual, expected, expectedPath, false);
+      }
+    }
+  }
+
   private record EndpointAccess(InternalExecutionPlan template, List<Object> rows,
       List<Class<?>> operators, String source, String path, List<Object> work) {
   }
@@ -169,6 +193,10 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
       case "in" -> __.in("GraphLink");
       case "both" -> __.both("GraphLink");
       case "two hops" -> __.out("GraphLink").out("GraphTail");
+      case "mixed two hops" -> __.out("GraphLink").in("GraphTail");
+      case "three hops" -> __.out("GraphLink").out("GraphLink").out("GraphTail");
+      case "mixed four hops" -> __.in("GraphLink").both("GraphMix")
+          .out("GraphThird").out("GraphFourth");
       default -> throw new AssertionError(direction);
     };
     try (var forced = KnownEndpointExistsStep.forcePath(path);

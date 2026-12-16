@@ -27,7 +27,6 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.map.VertexStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer;
 import org.apache.tinkerpop.gremlin.process.traversal.util.AndP;
 import org.apache.tinkerpop.gremlin.process.traversal.util.OrP;
-import org.apache.tinkerpop.gremlin.structure.Direction;
 
 /**
  * Structural token writer with deferred positional-parameter harvest for the translation-cache
@@ -269,25 +268,27 @@ class GremlinShapeEncoder {
   private static boolean isLinkTargetPath(HasStep<?> terminal) {
     var child = terminal.getTraversal();
     var steps = child.getSteps();
-    int size = steps.size();
-    if (size < 2 || size > 4 || steps.getLast() != terminal
-        || !isNamedVertexHop(steps.getFirst(), size > 2)) {
+    if (steps.size() < 2 || steps.getLast() != terminal
+        || GremlinStepLabels.hasUserLabel(terminal)) {
       return false;
     }
-    if (size == 2) {
-      return true;
+    boolean hasHop = false;
+    boolean hasBarrier = false;
+    for (int i = 0; i < steps.size() - 1; i++) {
+      var step = steps.get(i);
+      if (isNamedVertexHop(step)) {
+        hasHop = true;
+      } else if (step.getClass() == NoOpBarrierStep.class && step.getLabels().isEmpty()) {
+        hasBarrier = true;
+      } else {
+        return false;
+      }
     }
-    if (!isNamedVertexHop(steps.get(1), true)) {
-      return false;
-    }
-    // The standard rewrites can insert one barrier immediately after the second hop.
-    return size == 3 || (steps.get(2).getClass() == NoOpBarrierStep.class
-        && steps.get(2).getLabels().isEmpty() && DetachedChildGrammar.accepts(child));
+    return hasHop && (!hasBarrier || DetachedChildGrammar.accepts(child));
   }
 
-  private static boolean isNamedVertexHop(Step<?, ?> step, boolean outgoingOnly) {
-    if (!(step instanceof VertexStep<?> hop) || !hop.returnsVertex()
-        || (outgoingOnly && hop.getDirection() != Direction.OUT)) {
+  private static boolean isNamedVertexHop(Step<?, ?> step) {
+    if (!(step instanceof VertexStep<?> hop) || !hop.returnsVertex()) {
       return false;
     }
     var labels = hop.getEdgeLabels();
