@@ -17,10 +17,12 @@ import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Compare;
 import org.apache.tinkerpop.gremlin.process.traversal.NotP;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
+import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Text;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.HasStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.TraversalFilterStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.NoOpBarrierStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.VertexStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer;
 import org.apache.tinkerpop.gremlin.process.traversal.util.AndP;
@@ -245,21 +247,8 @@ class GremlinShapeEncoder {
     var child = step.getTraversal();
     if (anotherId || runtimeRidStart != null || containerCount != 1
         || !(child.getParent() instanceof TraversalFilterStep<?> filter)
-        || !filter.getTraversal().isRoot() || child.getSteps().size() != 2
-        || child.getSteps().getLast() != step
-        || !(child.getSteps().getFirst() instanceof VertexStep<?> hop)
-        || !hop.returnsVertex() || hop.getDirection() != Direction.OUT) {
+        || !filter.getTraversal().isRoot() || !isLinkTargetPath(step)) {
       return false;
-    }
-    var labels = hop.getEdgeLabels();
-    if (labels.length == 0) {
-      return false;
-    }
-    // Preserve the walker's literal decline key if any label makes the hop invalid.
-    for (var label : labels) {
-      if (label == null || label.isBlank()) {
-        return false;
-      }
     }
     var predicate = container.getPredicate();
     if (container.getClass() != HasContainer.class || predicate == null
@@ -275,6 +264,40 @@ class GremlinShapeEncoder {
     linkTargetToken = tokens.size();
     appendRaw("boundLinkTarget");
     return true;
+  }
+
+  private static boolean isLinkTargetPath(HasStep<?> terminal) {
+    var child = terminal.getTraversal();
+    var steps = child.getSteps();
+    int size = steps.size();
+    if (size < 2 || size > 4 || steps.getLast() != terminal
+        || !isNamedVertexHop(steps.getFirst(), size > 2)) {
+      return false;
+    }
+    if (size == 2) {
+      return true;
+    }
+    if (!isNamedVertexHop(steps.get(1), true)) {
+      return false;
+    }
+    // The standard rewrites can insert one barrier immediately after the second hop.
+    return size == 3 || (steps.get(2).getClass() == NoOpBarrierStep.class
+        && steps.get(2).getLabels().isEmpty() && DetachedChildGrammar.accepts(child));
+  }
+
+  private static boolean isNamedVertexHop(Step<?, ?> step, boolean outgoingOnly) {
+    if (!(step instanceof VertexStep<?> hop) || !hop.returnsVertex()
+        || (outgoingOnly && hop.getDirection() != Direction.OUT)) {
+      return false;
+    }
+    var labels = hop.getEdgeLabels();
+    // Preserve the literal key if any label makes the hop invalid.
+    for (var label : labels) {
+      if (label == null || label.isBlank()) {
+        return false;
+      }
+    }
+    return labels.length > 0;
   }
 
   void finishLinkTarget() {

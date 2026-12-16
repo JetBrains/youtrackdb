@@ -11,6 +11,8 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction;
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphInternal;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinPlanCache;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.LinkTargetCacheTest;
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaClassInternal;
@@ -20,6 +22,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.security.Role;
 import com.jetbrains.youtrackdb.internal.core.metadata.security.Rule.ResourceGeneric;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -27,7 +30,9 @@ import java.util.Map;
 import java.util.Set;
 import org.apache.tinkerpop.gremlin.process.traversal.Order;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
+import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
+import org.apache.tinkerpop.gremlin.structure.Element;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.experimental.categories.Category;
@@ -84,6 +89,127 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
     if (graph != null) {
       graph.close();
     }
+  }
+
+  @Test
+  public void boundEndpointsKeepLiteralAccessAcrossDirectionsAndDegreeChanges() throws Exception {
+    session.createEdgeClass("GraphTail");
+    session.begin();
+    var low = session.loadVertex(target);
+    var high = session.newVertex("GraphTarget");
+    var bridge = session.newVertex("GraphTarget");
+    session.loadVertex(first).addEdge(bridge, "GraphLink");
+    bridge.addEdge(low, "GraphTail");
+    low.addEdge(session.loadVertex(first), "GraphLink");
+    try (var records = session.browseClass("GraphSource")) {
+      while (records.hasNext()) {
+        var row = records.next().asVertex();
+        if (!row.getIdentity().equals(first)) {
+          high.addEdge(row, "GraphLink");
+          // Each self-link gives the high endpoint a distinct two-hop candidate.
+          row.addEdge(row, "GraphLink");
+          row.addEdge(high, "GraphTail");
+        }
+      }
+    }
+    session.commit();
+    var highRid = (RecordIdInternal) high.getIdentity();
+    var cache = GremlinPlanCache.instance(graphSession());
+    for (var direction : List.of("in", "both", "two hops")) {
+      for (var path : KnownEndpointExistsStep.Path.values()) {
+        cache.invalidate();
+        var actual = endpointAccess(graph.traversal(), direction, path, target, false);
+        var expected = endpointAccess(LinkTargetCacheTest.literal(graph), direction, path, target,
+            false);
+        assertEndpointAccess(actual, expected, path == KnownEndpointExistsStep.Path.SOURCE
+            ? "source" : "target", false);
+      }
+      for (var order : List.of(List.of(target, highRid), List.of(highRid, target))) {
+        cache.invalidate();
+        InternalExecutionPlan template = null;
+        List<Object> coldRows = null;
+        for (var rid : order) {
+          var hits = cache.getTranslationHits();
+          var actual = endpointAccess(graph.traversal(), direction,
+              KnownEndpointExistsStep.Path.AUTO, rid, false);
+          if (template == null) {
+            template = actual.template();
+            coldRows = actual.rows();
+          } else {
+            assertThat(actual.template()).isSameAs(template);
+            assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+            assertThat(actual.rows()).isNotEqualTo(coldRows);
+          }
+          var expected = endpointAccess(LinkTargetCacheTest.literal(graph), direction,
+              KnownEndpointExistsStep.Path.AUTO, rid, false);
+          assertEndpointAccess(actual, expected, rid.equals(target) ? "target" : "source", false);
+        }
+      }
+    }
+    graph.tx().rollback();
+    session.activateOnCurrentThread();
+    session.execute("CREATE INDEX GraphSource.n ON GraphSource (n) NOTUNIQUE").close();
+    for (var direction : List.of("in", "both", "two hops")) {
+      var path = KnownEndpointExistsStep.Path.AUTO;
+      var actual = endpointAccess(graph.traversal(), direction, path, target, true);
+      var expected = endpointAccess(LinkTargetCacheTest.literal(graph), direction, path, target,
+          true);
+      assertEndpointAccess(actual, expected, "none", true);
+      assertThat(actual.rows()).containsExactly(first);
+    }
+  }
+
+  private record EndpointAccess(InternalExecutionPlan template, List<Object> rows,
+      List<Class<?>> operators, String source, String path, List<Object> work) {
+  }
+
+  private EndpointAccess endpointAccess(GraphTraversalSource source, String direction,
+      KnownEndpointExistsStep.Path path, RecordIdInternal rid, boolean indexed) throws Exception {
+    var hop = switch (direction) {
+      case "in" -> __.in("GraphLink");
+      case "both" -> __.both("GraphLink");
+      case "two hops" -> __.out("GraphLink").out("GraphTail");
+      default -> throw new AssertionError(direction);
+    };
+    try (var forced = KnownEndpointExistsStep.forcePath(path);
+        var traversal = source.V().hasLabel("GraphSource").where(hop.hasId(rid))) {
+      if (indexed) {
+        traversal.has("n", 7);
+      }
+      var admin = traversal.asAdmin();
+      admin.applyStrategies();
+      assertThat(admin.getSteps()).hasSize(1);
+      assertThat(admin.getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
+      var boundary = (YTDBMatchPlanStep<?, ?>) admin.getStartStep();
+      var template = boundary.getPlan();
+      var rows = traversal.toList().stream().map(Element::id).toList();
+      var executed = boundary.getPlan();
+      var choice = executed.getSteps().getFirst() instanceof KnownEndpointExistsStep known
+          ? known : null;
+      // Compare the class scan fallback or the indexed start. Compare runtime choice separately.
+      var sourcePlan = choice == null ? executed
+          : (InternalExecutionPlan) choice.getSubExecutionPlans().getFirst();
+      var operators = new ArrayList<Class<?>>();
+      sourcePlan.getSteps().forEach(step -> operators.add(step.getClass()));
+      var counts = choice == null ? null : choice.counters();
+      return new EndpointAccess(template, rows, operators, sourcePlan.prettyPrint(0, 2),
+          counts == null ? "none" : counts.path,
+          counts == null ? List.of() : List.of(counts.reason, counts.candidates, counts.edgeReads,
+              counts.targetLoads, counts.sourceRecordsRead, counts.budgetSwitch, counts.workBudget,
+              counts.discoveryWork));
+    }
+  }
+
+  private static void assertEndpointAccess(EndpointAccess actual, EndpointAccess literal,
+      String path, boolean indexed) {
+    assertThat(actual.rows()).isEqualTo(literal.rows()).isNotEmpty();
+    assertThat(actual.operators()).isEqualTo(literal.operators())
+        .contains(FilterExistsMatchPatternStep.class);
+    var start = indexed ? "GraphSource.n" : "FETCH FROM CLASS";
+    assertThat(actual.source()).contains(start);
+    assertThat(literal.source()).contains(start);
+    assertThat(actual.path()).isEqualTo(literal.path()).isEqualTo(path);
+    assertThat(actual.work()).isEqualTo(literal.work());
   }
 
   /** Parallel edges, arrival order, explicit order and paging agree in both translation modes. */

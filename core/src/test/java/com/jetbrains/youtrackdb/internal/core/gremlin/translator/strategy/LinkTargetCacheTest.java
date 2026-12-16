@@ -15,7 +15,9 @@ import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE;
 import com.jetbrains.youtrackdb.internal.core.sql.ResolvedOrderByNullsPlacement;
+import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -105,9 +107,217 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     return rows.stream().map(Element::id).toList();
   }
 
-  private GraphTraversalSource literal(YTDBGraph current) {
+  public static GraphTraversalSource literal(YTDBGraph current) {
     return current.traversal().withStrategies(
         new GremlinToMatchStrategy(GremlinToMatchTranslator::translate));
+  }
+
+  private record Paths(Object a, Object b, Object foreign, Object deleted, Object self,
+      Object y, Object z) {
+  }
+
+  private Paths seedPaths() {
+    db(graph).createVertexClass(CONTACT);
+    db(graph).createVertexClass(USER);
+    db(graph).createVertexClass("OtherTarget");
+    db(graph).createEdgeClass(LINK);
+    db(graph).createEdgeClass("alt");
+    var x = contact("x", true);
+    var y = contact("y", true);
+    var z = contact("z", true);
+    var a = graph.addVertex(T.label, USER, "login", "hidden");
+    var b = graph.addVertex(T.label, USER, "login", "visible");
+    var m = graph.addVertex(T.label, USER, "login", "hidden");
+    var n = graph.addVertex(T.label, USER, "login", "visible");
+    var foreign = graph.addVertex(T.label, "OtherTarget");
+    var deleted = graph.addVertex(T.label, USER);
+    x.addEdge(LINK, a);
+    x.addEdge(LINK, a);
+    a.addEdge(LINK, x);
+    a.addEdge(LINK, y);
+    z.addEdge(LINK, a);
+    y.addEdge(LINK, b);
+    b.addEdge(LINK, z);
+    x.addEdge(LINK, x);
+    x.addEdge("alt", x);
+    a.addEdge("alt", z);
+    z.addEdge(LINK, foreign);
+    foreign.addEdge(LINK, x);
+    x.addEdge(LINK, m);
+    y.addEdge(LINK, n);
+    z.addEdge("alt", m);
+    m.addEdge(LINK, a);
+    m.addEdge("alt", a);
+    m.addEdge("alt", foreign);
+    n.addEdge("alt", b);
+    z.addEdge(LINK, deleted);
+    graph.tx().commit();
+    var deletedId = deleted.id();
+    deleted.remove();
+    graph.tx().commit();
+    return new Paths(a.id(), b.id(), foreign.id(), deletedId, x.id(), y.id(), z.id());
+  }
+
+  private static List<GraphTraversal<Vertex, Vertex>> newPaths() {
+    return List.of(__.in(LINK), __.both(LINK), __.out(LINK).out("alt"));
+  }
+
+  private static GraphTraversal<Vertex, Vertex> pathQuery(GraphTraversalSource source,
+      GraphTraversal<Vertex, Vertex> path, boolean filter, Object rid) {
+    var traversal = source.V().hasLabel(CONTACT);
+    var child = path.asAdmin().clone().hasId(rid);
+    return (filter ? traversal.filter(child) : traversal.where(child)).order().by(EMAIL);
+  }
+
+  private static void assertWarm(Traversal.Admin<?, ?> traversal,
+      InternalExecutionPlan template, GremlinPlanCache cache, AtomicInteger builds) {
+    var hits = cache.getTranslationHits();
+    var misses = cache.getTranslationMisses();
+    var before = builds.get();
+    var counters = new GremlinShapeBuffer.Counters();
+    GremlinShapeBuffer.startCounting(counters);
+    YTDBMatchPlanStep<?, ?> boundary;
+    try {
+      boundary = plan(traversal);
+    } finally {
+      GremlinShapeBuffer.stopCounting();
+    }
+    assertThat(boundary.getPlan()).isSameAs(template);
+    assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses);
+    assertThat(builds).hasValue(before);
+    assertThat(counters.emissions).isOne();
+    // A detached child uses the full extractor once. A literal retry cannot reuse the template.
+    assertThat(counters.fallbacks).isOne();
+    assertThat(counters.extractions).isOne();
+  }
+
+  @Test
+  public void newWhereAndFilterPathsRebindAndMatchLiteralAndNativeRows() {
+    var f = seedPaths();
+    var a = (RID) f.a();
+    var missing = new RecordId(a.getCollectionId(), Long.MAX_VALUE);
+    var source = graph.traversal();
+    var reference = literal(graph);
+    var cache = GremlinPlanCache.instance(db(graph));
+    var support = new TranslatorEquivalenceSupport(() -> db(graph));
+    var builds = new AtomicInteger();
+    cache.beforeUncachedPlanning = (inputs, context) -> builds.incrementAndGet();
+    try {
+      var paths = newPaths();
+      for (int i = 0; i < paths.size(); i++) {
+        var path = paths.get(i);
+        for (boolean filter : List.of(false, true)) {
+          var changed = pathQuery(reference, path, filter, f.b()).asAdmin();
+          plan(changed);
+          var expectedChanged = ids(changed.toList());
+          for (var rid : List.of(f.a(), missing, f.deleted(), f.foreign(), f.self())) {
+            cache.invalidate();
+            var cold = pathQuery(source, path, filter, rid).asAdmin();
+            var template = plan(cold).getPlan();
+            var literal = pathQuery(reference, path, filter, rid).asAdmin();
+            plan(literal);
+            var rows = ids(cold.toList());
+            assertThat(rows).as("%s with %s", path, rid).isEqualTo(ids(literal.toList()));
+            if (i == 1 && rid.equals(f.self())) {
+              assertThat(rows).containsExactly(f.self());
+            }
+
+            var warm = pathQuery(source, path, filter, f.b()).asAdmin();
+            assertWarm(warm, template, cache, builds);
+            assertThat(ids(warm.toList())).as("%s rebinding %s to %s", path, rid, f.b())
+                .isEqualTo(expectedChanged).isNotEqualTo(rows);
+            var rebound = pathQuery(source, path, filter, rid).asAdmin();
+            assertWarm(rebound, template, cache, builds);
+            assertThat(ids(rebound.toList())).isEqualTo(rows);
+            for (var operand : List.of(rid, f.b())) {
+              support.assertEquivalent(path + " at " + operand,
+                  TranslatorEquivalenceSupport.Recognition.RECOGNIZED,
+                  TranslatorEquivalenceSupport.Cardinality.MAY_BE_EMPTY,
+                  result -> result.stream().map(row -> ((Element) row).id().toString()).toList(),
+                  () -> pathQuery(reference, path, filter, operand));
+            }
+          }
+        }
+      }
+    } finally {
+      cache.beforeUncachedPlanning = null;
+    }
+  }
+
+  @Test
+  public void directionLabelOrderAndLengthHaveSeparateTranslationEntries() {
+    var f = seedPaths();
+    var strategy = GremlinToMatchStrategy.withTranslationCache(true);
+    var source = graph.traversal().withStrategies(strategy);
+    var keys = new HashSet<GremlinShapeKey>();
+    var templates = new HashSet<InternalExecutionPlan>();
+    var cache = GremlinPlanCache.instance(db(graph));
+    strategy.extractionObserver = extraction -> {
+      assertThat(extraction.encoder().linkTarget()).isNotNull();
+      assertThat(keys.add(extraction.key())).isTrue();
+    };
+    var paths = List.<GraphTraversal<Vertex, Vertex>>of(__.out(LINK), __.in(LINK), __.both(LINK),
+        __.in("alt"), __.out(LINK).out("alt"), __.out("alt").out(LINK), __.out(LINK).out(LINK),
+        __.out(LINK, "alt").out("alt"));
+    var rows = List.of(List.of(f.self(), f.z()), List.of(f.self(), f.y()),
+        List.of(f.self(), f.y(), f.z()), List.of(f.z()), List.of(f.self()),
+        List.of(f.self(), f.z()), List.of(f.self()), List.of(f.self(), f.z()));
+    for (int i = 0; i < paths.size(); i++) {
+      var traversal = pathQuery(source, paths.get(i), false, f.a()).asAdmin();
+      var misses = cache.getTranslationMisses();
+      assertThat(templates.add(plan(traversal).getPlan())).isTrue();
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+      assertThat(ids(traversal.toList())).as("%s", paths.get(i)).isEqualTo(rows.get(i));
+    }
+    assertThat(keys).allMatch(cache::containsTranslation);
+  }
+
+  @Test
+  public void newPathsReuseWarmTemplatesWithHiddenTargetsAndMiddleVertices() throws Exception {
+    var f = seedPaths();
+    var admin = db(graph);
+    var security = admin.getSharedContext().getSecurity();
+    var policy = security.createSecurityPolicy(admin, "hidePathVertices");
+    policy.setActive(true);
+    policy.setReadRule("login = 'visible'");
+    security.saveSecurityPolicy(admin, policy);
+    security.setSecurityPolicy(admin, security.getRole(admin, "reader"), "database.class." + USER,
+        policy);
+    graph.tx().commit();
+    var templates = new ArrayList<InternalExecutionPlan>();
+    for (var path : newPaths()) {
+      var cold = pathQuery(graph.traversal(), path, false, f.b()).asAdmin();
+      templates.add(plan(cold).getPlan());
+      assertThat(cold.toList()).isNotEmpty();
+    }
+    graph.tx().rollback();
+    var config = getBaseConfiguration();
+    config.setProperty(YTDBGraphFactory.CONFIG_USER_NAME, readerUser);
+    config.setProperty(YTDBGraphFactory.CONFIG_USER_PWD, readerPassword);
+    config.setProperty(YTDBGraphFactory.CONFIG_CREATE_IF_NOT_EXISTS, false);
+    try (var reader = (YTDBGraph) GraphFactory.open(config)) {
+      var cache = GremlinPlanCache.instance(db(reader));
+      var builds = new AtomicInteger();
+      cache.beforeUncachedPlanning = (inputs, context) -> builds.incrementAndGet();
+      try {
+        var paths = newPaths();
+        for (int i = 0; i < paths.size(); i++) {
+          var path = paths.get(i);
+          // The foreign endpoint is visible. Only the middle vertex on that path is hidden.
+          for (var rid : i == 2 ? List.of(f.a(), f.foreign()) : List.of(f.a())) {
+            var bound = pathQuery(reader.traversal(), path, false, rid).asAdmin();
+            var reference = pathQuery(literal(reader), path, false, rid).asAdmin();
+            assertWarm(bound, templates.get(i), cache, builds);
+            plan(reference);
+            assertThat(outcome(bound)).as("%s at %s", path, rid).isEqualTo(outcome(reference));
+            reader.tx().rollback();
+          }
+        }
+      } finally {
+        cache.beforeUncachedPlanning = null;
+      }
+    }
   }
 
   @Test
@@ -303,8 +513,23 @@ public class LinkTargetCacheTest extends GraphBaseTest {
         source.V().where(__.out(LINK).hasId(temp.id())),
         source.V().not(a.clone()), source.V().and(a.clone(), __.has(EMAIL)),
         source.V().or(a.clone(), __.has(EMAIL)),
-        source.V().where(__.out(LINK).out(LINK).hasId(f.a())),
-        source.V().where(__.in(LINK).hasId(f.a())),
+        source.V().where(__.out(LINK).out(LINK).out(LINK).hasId(f.a())),
+        source.V().where(__.in(LINK).out(LINK).hasId(f.a())),
+        source.V().where(__.out(LINK).in(LINK).hasId(f.a())),
+        source.V().where(__.both(LINK).out(LINK).hasId(f.a())),
+        source.V().where(__.out(LINK).both(LINK).hasId(f.a())),
+        source.V().where(__.outE(LINK).hasId(f.edge())),
+        source.V().where(__.out(LINK).hasLabel(USER).out(LINK).hasId(f.a())),
+        source.V().where(__.out(LINK).out(LINK).hasLabel(USER).hasId(f.a())),
+        source.V().where(__.out(LINK).out(LINK).hasId(f.a()).limit(1)),
+        source.V().where(__.out(LINK).barrier(10).out(LINK).hasId(f.a())),
+        source.V().filter(__.out(LINK).out(LINK).barrier(10).as("barrier").hasId(f.a())),
+        source.V().where(__.out(" ").out(LINK).hasId(f.a())),
+        source.V().where(__.out(LINK).out(" ").hasId(f.a())),
+        source.V().where(__.out((String) null).out(LINK).hasId(f.a())),
+        source.V().where(__.out(LINK).out((String) null).hasId(f.a())),
+        source.V().where(__.out().out(LINK).hasId(f.a())),
+        source.V().where(__.out(LINK).out().hasId(f.a())),
         source.V().where(a.clone()).where(__.out(LINK).hasId(f.b())),
         source.V().where(a.clone()).hasId(f.aContact()),
         source.V().hasId(f.aContact()).where(a.clone()),
@@ -318,7 +543,7 @@ public class LinkTargetCacheTest extends GraphBaseTest {
       assertThat(encoder.linkTarget()).as(admin.toString()).isNull();
       assertThat(extraction.key()).isEqualTo(GremlinStepWalker.extractShape(admin, db(graph), null,
           ResolvedOrderByNullsPlacement.SHIPPED, true).key());
-      assertThat(extraction.bindings()).isEmpty();
+      assertThat(extraction.bindings()).as(admin.toString()).isEmpty();
 
       // Isolate both maps so the literal arm cannot supply the production arm's warm entry.
       cache.invalidate();

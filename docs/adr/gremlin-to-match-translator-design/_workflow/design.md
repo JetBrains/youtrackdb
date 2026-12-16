@@ -1307,10 +1307,12 @@ flow through it.
   low-cardinality, so keeping them in the key costs little.
 
 A traversal with a literal record ID (RID) skips the plan cache. An eligible root lookup
-binds its RID as a runtime start. A single root `where` or `filter` on an outgoing
-vertex hop can bind one persistent target RID as `@rid IN [?]`. The hop must have one
-or more nonblank labels, and the traversal must have no other literal RID. Bound RIDs
-do not enter the cache keys.
+binds its RID as a runtime start. A direct child of a root `where` or `filter` can bind
+one persistent target RID as `@rid IN [?]` when it ends with an equality test on that RID.
+The path can have one `out`, `in` or `both` vertex hop, or exactly two `out` vertex hops.
+Each hop must have at least one label, with no blank or null label. Only a transparent
+barrier after the second hop is allowed as an extra step. The traversal must have no
+other ID operand or runtime RID start. Bound RIDs do not enter the cache keys.
 
 `SQLPositionalParameter.toGenericStatement` renders a bound value as a
 placeholder. `GremlinPlanFingerprint` builds the `GremlinPlanCache` key from
