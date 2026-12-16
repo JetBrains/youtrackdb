@@ -908,6 +908,10 @@ public class AbstractStorageWALCutDiskTest {
               yield invocation.callRealMethod();
             }
             case "forceFolder" -> {
+              if (invocation.getArguments().length == 2 && invocation.getArgument(1) == null) {
+                // The null recorder delegates to the one-argument force observed below.
+                yield invocation.callRealMethod();
+              }
               assertEquals(directory, invocation.getArgument(0));
               assertTrue("Directory force must precede clearing the marker", storage.isDirty());
               if (condition.equals("failed-explicit-force")

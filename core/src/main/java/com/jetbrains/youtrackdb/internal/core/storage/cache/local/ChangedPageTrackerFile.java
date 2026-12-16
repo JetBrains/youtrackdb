@@ -95,7 +95,7 @@ public final class ChangedPageTrackerFile {
           files.windowsMove(temporary, target);
         } else {
           files.move(temporary, target);
-          files.forcePublicationFolder(target.getParent(), forceFailureRecorder);
+          files.forceFolder(target.getParent(), forceFailureRecorder);
         }
         // A mark can fail during either force or rename. A published file must not certify that
         // capture. Invalidate its name durably before allowing a cut instead.
@@ -316,18 +316,12 @@ public final class ChangedPageTrackerFile {
       }
     }
 
-    // Dispatch separately so the fault seam observes one force call per publication.
-    void forcePublicationFolder(Path folder, @Nullable Consumer<Throwable> forceFailureRecorder)
+    void forceFolder(Path folder, @Nullable Consumer<Throwable> forceFailureRecorder)
         throws IOException {
       if (forceFailureRecorder == null) {
         forceFolder(folder);
-      } else {
-        forceFolder(folder, forceFailureRecorder);
+        return;
       }
-    }
-
-    void forceFolder(Path folder, Consumer<Throwable> forceFailureRecorder)
-        throws IOException {
       try (var channel = openFolder(folder)) {
         try {
           channel.force(true);

@@ -2367,8 +2367,11 @@ public class IncrementalBackupExtensionTest {
             }
           }
           case "forceFolder" -> {
-            assertEquals(1, moves.get());
-            folders.incrementAndGet();
+            // The null recorder delegates to the one-argument force.
+            if (call.getArguments().length == 1 || call.getArgument(1) != null) {
+              assertEquals(1, moves.get());
+              folders.incrementAndGet();
+            }
           }
           default -> {
           }
