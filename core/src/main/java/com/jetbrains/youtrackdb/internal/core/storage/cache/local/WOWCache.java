@@ -3802,9 +3802,7 @@ public final class WOWCache extends AbstractWriteCache
    *     forcing files. A null callback or a failed confirmation prevents recovery file release.
    * @param recordForceFailure records a required force failure
    * @param forceWasInterrupted identifies interruptions in failures checked before resource close.
-   *     The force failure recorder does not record failures classified as interruptions. If the
-   *     check detects an interruption, the cache throws before closing resources. The double-write
-   *     log segments stay in place.
+   *     The force failure recorder does not record failures classified as interruptions.
    * @param storageInError reports whether storage is in an error state at the release decision
    * @return {@code true} only if this close authorized recovery file release. Disk storage
    *     requires this result before it can publish the clean marker.
