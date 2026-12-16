@@ -110,6 +110,8 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
     bridge.addEdge(low, "GraphFourth");
     high.addEdge(high, "GraphMix");
     low.addEdge(session.loadVertex(first), "GraphLink");
+    bridge.addEdge(session.loadVertex(first), "GraphLink");
+    high.addEdge(high, "GraphTail");
     try (var records = session.browseClass("GraphSource")) {
       while (records.hasNext()) {
         var row = records.next().asVertex();
@@ -138,7 +140,8 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
         assertReusedEndpointAccess(direction, path, highRid, cache);
       }
     }
-    for (var direction : List.of("mixed two hops", "three hops", "mixed four hops")) {
+    for (var direction : List.of("in then out", "mixed two hops", "out then both",
+        "both then both", "three hops", "mixed four hops", "two hops with barrier")) {
       for (var path : KnownEndpointExistsStep.Path.values()) {
         assertReusedEndpointAccess(direction, path, highRid, cache);
       }
@@ -175,10 +178,11 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
         }
         var expected = endpointAccess(LinkTargetCacheTest.literal(graph), direction, path, rid,
             false);
-        // Only the multi-hop reverse walk has a discovery budget.
-        boolean unbudgetedTarget = path == KnownEndpointExistsStep.Path.TARGET
-            && (direction.equals("in") || direction.equals("both"));
-        var expectedPath = unbudgetedTarget
+        // Single-hop walks are unbudgeted. Both/both also finishes within the discovery budget.
+        boolean targetAtBothDegrees = path == KnownEndpointExistsStep.Path.TARGET
+            && (direction.equals("in") || direction.equals("both")
+                || direction.equals("both then both"));
+        var expectedPath = targetAtBothDegrees
             || (path != KnownEndpointExistsStep.Path.SOURCE && rid.equals(target))
                 ? "target" : "source";
         assertEndpointAccess(actual, expected, expectedPath, false);
@@ -187,7 +191,7 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
   }
 
   private record EndpointAccess(InternalExecutionPlan template, List<Object> rows,
-      List<Class<?>> operators, String source, String path, List<Object> work) {
+      List<Class<?>> operators, String source, String start, String path, List<Object> work) {
   }
 
   private EndpointAccess endpointAccess(GraphTraversalSource source, String direction,
@@ -196,7 +200,11 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
       case "in" -> __.in("GraphLink");
       case "both" -> __.both("GraphLink");
       case "two hops" -> __.out("GraphLink").out("GraphTail");
+      case "in then out" -> __.in("GraphLink").out("GraphTail");
       case "mixed two hops" -> __.out("GraphLink").in("GraphTail");
+      case "out then both" -> __.out("GraphLink").both("GraphTail");
+      case "both then both" -> __.both("GraphLink").both("GraphTail");
+      case "two hops with barrier" -> __.out("GraphLink").barrier(10).out("GraphTail");
       case "three hops" -> __.out("GraphLink").out("GraphLink").out("GraphTail");
       case "mixed four hops" -> __.in("GraphLink").both("GraphMix")
           .out("GraphThird").out("GraphFourth");
@@ -224,7 +232,7 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
       sourcePlan.getSteps().forEach(step -> operators.add(step.getClass()));
       var counts = choice == null ? null : choice.counters();
       return new EndpointAccess(template, rows, operators, sourcePlan.prettyPrint(0, 2),
-          counts == null ? "none" : counts.path,
+          sourcePlan.getSteps().getFirst().getDescription(), counts == null ? "none" : counts.path,
           counts == null ? List.of() : List.of(counts.reason, counts.candidates, counts.edgeReads,
               counts.targetLoads, counts.sourceRecordsRead, counts.budgetSwitch, counts.workBudget,
               counts.discoveryWork));
@@ -239,6 +247,7 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
     var start = indexed ? "GraphSource.n" : "FETCH FROM CLASS";
     assertThat(actual.source()).contains(start);
     assertThat(literal.source()).contains(start);
+    assertThat(actual.start()).isEqualTo(literal.start());
     assertThat(actual.path()).isEqualTo(literal.path()).isEqualTo(path);
     assertThat(actual.work()).isEqualTo(literal.work());
   }

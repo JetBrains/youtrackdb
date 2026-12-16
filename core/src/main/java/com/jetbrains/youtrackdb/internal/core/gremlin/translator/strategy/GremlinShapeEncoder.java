@@ -288,7 +288,11 @@ class GremlinShapeEncoder {
   }
 
   private static boolean isNamedVertexHop(Step<?, ?> step) {
-    if (!(step instanceof VertexStep<?> hop) || !hop.returnsVertex()) {
+    if (step.getClass() != VertexStep.class) {
+      return false;
+    }
+    var hop = (VertexStep<?>) step;
+    if (!hop.returnsVertex()) {
       return false;
     }
     var labels = hop.getEdgeLabels();

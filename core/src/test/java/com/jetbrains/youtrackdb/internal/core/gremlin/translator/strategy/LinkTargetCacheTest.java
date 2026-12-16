@@ -26,6 +26,8 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.VertexStep;
+import org.apache.tinkerpop.gremlin.structure.Direction;
 import org.apache.tinkerpop.gremlin.structure.Element;
 import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.Vertex;
@@ -160,7 +162,7 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     foreign.addEdge("third", a);
     m.addEdge("third", foreign);
     x.addEdge("third", a);
-    a.addEdge("fourth", a);
+    foreign.addEdge("fourth", a);
     b.addEdge("fourth", b);
     z.addEdge(LINK, deleted);
     graph.tx().commit();
@@ -170,13 +172,23 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     return new Paths(a.id(), b.id(), foreign.id(), deletedId, x.id(), y.id(), z.id());
   }
 
-  private static List<GraphTraversal<Vertex, Vertex>> newPaths() {
-    return List.of(__.in(LINK), __.both(LINK), __.out(LINK).out("alt"),
-        __.in(LINK).out("alt"), __.out(LINK).in("alt"), __.out(LINK).both("alt"),
+  private static List<GraphTraversal<Vertex, Vertex>> widerPathSamples() {
+    return List.of(__.in(LINK).out("alt"), __.out(LINK).in("alt"), __.out(LINK).both("alt"),
         __.both(LINK).both("alt"), __.out(LINK).out("alt").out("third"),
         __.in(LINK).both("alt").out("third").out("fourth"),
-        __.out(LINK).barrier(10).out("alt"),
-        __.out(LINK).out(LINK).out(LINK), __.both(LINK).out("alt"));
+        __.out(LINK).barrier(10).out("alt"));
+  }
+
+  private static List<GraphTraversal<Vertex, Vertex>> basePaths() {
+    return List.of(__.in(LINK), __.both(LINK), __.out(LINK).out("alt"));
+  }
+
+  private static List<GraphTraversal<Vertex, Vertex>> newPaths() {
+    var paths = new ArrayList<>(basePaths());
+    paths.addAll(widerPathSamples());
+    paths.add(__.out(LINK).out(LINK).out(LINK));
+    paths.add(__.both(LINK).out("alt"));
+    return paths;
   }
 
   private static GraphTraversal<Vertex, Vertex> pathQuery(GraphTraversalSource source,
@@ -279,11 +291,14 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     var paths = List.<GraphTraversal<Vertex, Vertex>>of(__.out(LINK), __.in(LINK), __.both(LINK),
         __.in("alt"), __.out(LINK).out("alt"), __.out("alt").out(LINK), __.out(LINK).out(LINK),
         __.out(LINK, "alt").out("alt"), __.in(LINK).out("alt"), __.out(LINK).in("alt"),
-        __.out(LINK).out("alt").out("third"), __.out(LINK).out("third").out("alt"));
+        __.out(LINK).out("alt").out("third"), __.out(LINK).out("third").out("alt"),
+        __.in(LINK).both("alt").out("third").out("fourth"),
+        __.in(LINK).both("alt").out("third").in("fourth"));
     var rows = List.of(List.of(f.self(), f.z()), List.of(f.self(), f.y()),
         List.of(f.self(), f.y(), f.z()), List.of(f.z()), List.of(f.self()),
         List.of(f.self(), f.z()), List.of(f.self()), List.of(f.self(), f.z()),
-        List.of(), List.of(f.self()), List.of(f.self(), f.y()), List.of());
+        List.of(), List.of(f.self()), List.of(f.self(), f.y()), List.of(),
+        List.of(f.self(), f.y()), List.of());
     for (int i = 0; i < paths.size(); i++) {
       var traversal = pathQuery(source, paths.get(i), false, f.a()).asAdmin();
       var misses = cache.getTranslationMisses();
@@ -304,6 +319,19 @@ public class LinkTargetCacheTest extends GraphBaseTest {
   public void newPathsReuseWarmTemplatesWithHiddenTargetsAndMiddleVertices() throws Exception {
     var f = seedPaths();
     var admin = db(graph);
+    // Each wider sample reaches both endpoints from this contact through the hidden user.
+    var contact = contact("restricted", true);
+    var hidden = graph.addVertex(T.label, USER, "login", "hidden");
+    var visible = graph.addVertex(T.label, "OtherTarget");
+    contact.addEdge(LINK, hidden);
+    hidden.addEdge(LINK, contact);
+    hidden.addEdge("alt", hidden);
+    hidden.addEdge("third", hidden);
+    hidden.addEdge("fourth", hidden);
+    hidden.addEdge("alt", visible);
+    visible.addEdge("alt", hidden);
+    hidden.addEdge("third", visible);
+    hidden.addEdge("fourth", visible);
     var security = admin.getSharedContext().getSecurity();
     var policy = security.createSecurityPolicy(admin, "hidePathVertices");
     policy.setActive(true);
@@ -312,14 +340,21 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     security.setSecurityPolicy(admin, security.getRole(admin, "reader"), "database.class." + USER,
         policy);
     graph.tx().commit();
-    var paths = List.<GraphTraversal<Vertex, Vertex>>of(
-        __.in(LINK), __.both(LINK), __.out(LINK).out("alt"),
-        __.out(LINK).both("alt"), __.out(LINK).out("alt").out("third"));
+    var base = basePaths();
+    var paths = new ArrayList<>(base);
+    paths.addAll(widerPathSamples());
     var templates = new ArrayList<InternalExecutionPlan>();
-    for (var path : paths) {
+    for (int i = 0; i < paths.size(); i++) {
+      var path = paths.get(i);
       var cold = pathQuery(graph.traversal(), path, false, f.b()).asAdmin();
       templates.add(plan(cold).getPlan());
       assertThat(cold.toList()).isNotEmpty();
+      if (i >= base.size()) {
+        for (var rid : List.of(hidden.id(), visible.id())) {
+          assertThat(ids(pathQuery(graph.traversal(), path, false, rid).toList()))
+              .as("admin rows for %s at %s", path, rid).containsExactly(contact.id());
+        }
+      }
     }
     graph.tx().rollback();
     var config = getBaseConfiguration();
@@ -333,8 +368,14 @@ public class LinkTargetCacheTest extends GraphBaseTest {
       try {
         for (int i = 0; i < paths.size(); i++) {
           var path = paths.get(i);
-          // The foreign endpoint is visible. The read policy hides its intermediate records.
-          for (var rid : i >= 2 ? List.of(f.a(), f.foreign()) : List.of(f.a())) {
+          var operands = new ArrayList<>(List.of(f.a()));
+          if (i >= 2) {
+            operands.add(f.foreign());
+          }
+          if (i >= base.size()) {
+            operands.addAll(List.of(hidden.id(), visible.id()));
+          }
+          for (var rid : operands) {
             var bound = pathQuery(reader.traversal(), path, false, rid).asAdmin();
             var reference = pathQuery(literal(reader), path, false, rid).asAdmin();
             assertWarm(bound, templates.get(i), cache, builds);
@@ -532,7 +573,12 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     var referenceSource = source.withStrategies(reference);
     var cache = GremlinPlanCache.instance(db(graph));
     var textId = source.V().where(__.out(LINK).hasId(f.a().toString()));
+    var customHop = __.<Vertex>start();
+    customHop.asAdmin().addStep(
+        new VertexStep<Vertex>(customHop.asAdmin(), Vertex.class, Direction.OUT, LINK) {
+        });
     for (var traversal : List.of(
+        source.V().where(customHop.hasId(f.a())),
         source.V().where(__.out(LINK).hasId(f.a(), f.b())),
         source.V().where(__.out(LINK).hasId(P.within(f.a()))),
         source.V().where(__.out(LINK).hasId(P.neq(f.a()))),
