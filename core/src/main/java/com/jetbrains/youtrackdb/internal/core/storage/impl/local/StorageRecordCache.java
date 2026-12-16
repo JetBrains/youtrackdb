@@ -13,6 +13,7 @@ import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityHelper;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import it.unimi.dsi.fastutil.HashCommon;
 import java.time.Duration;
@@ -32,7 +33,17 @@ public final class StorageRecordCache {
     int weight();
   }
 
-  public static final class Marker implements Item {
+  public sealed interface LoadResult permits Hit, Marker, Miss {
+  }
+
+  public record Hit(StorageRecordCacheEntry entry) implements LoadResult {
+  }
+
+  public enum Miss implements LoadResult {
+    WITHOUT_MARKER
+  }
+
+  public static final class Marker implements Item, LoadResult {
     // Keep only the generation identity, not its contents.
     private final Object epoch;
 
@@ -130,6 +141,31 @@ public final class StorageRecordCache {
         .executor(executor)
         .scheduler(scheduler)
         .build());
+  }
+
+  /** Looks up a load or reserves its vacant slot with a caller-owned marker. */
+  public LoadResult lookupOrPlaceMarker(RecordId id, AtomicOperationsSnapshot snapshot) {
+    try {
+      var generation = current.get();
+      if (generation == null) {
+        return Miss.WITHOUT_MARKER;
+      }
+      // Caffeine reports live accesses without waiting for the node or eviction lock.
+      // It decides absence and expiry atomically when installing the marker.
+      var marker = new Marker(generation.epoch);
+      var item = generation.cache.asMap().putIfAbsent(new CacheKey(id), marker);
+      if (item == null) {
+        return generation == current.get() ? marker : Miss.WITHOUT_MARKER;
+      }
+      if (item instanceof StorageRecordCacheEntry entry && EntityHelper.isEntity(entry.type())
+          && snapshot.isEntryVisible(entry.version()) && entry.version() <= snapshot.snapshotTs()
+          && generation == current.get()) {
+        return new Hit(entry);
+      }
+    } catch (Throwable failure) {
+      recover(failure);
+    }
+    return Miss.WITHOUT_MARKER;
   }
 
   @Nullable public StorageRecordCacheEntry lookup(RecordId id, AtomicOperationsSnapshot snapshot) {

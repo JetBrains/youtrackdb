@@ -16,11 +16,15 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_SELF;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import com.github.benmanes.caffeine.cache.Cache;
@@ -42,7 +46,14 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
+import com.jetbrains.youtrackdb.internal.core.record.impl.EdgeEntityImpl;
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
+import com.jetbrains.youtrackdb.internal.core.record.impl.RecordBytes;
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageRecordCache.Hit;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageRecordCache.Marker;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageRecordCache.Miss;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.lang.management.ManagementFactory;
@@ -51,10 +62,13 @@ import java.math.BigInteger;
 import java.time.Duration;
 import java.util.Date;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -64,6 +78,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import org.apache.commons.configuration2.BaseConfiguration;
+import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -75,6 +90,7 @@ public class StorageRecordCacheTest {
 
   private static final RecordId ID = new RecordId(1, 1);
   private static final AtomicOperationsSnapshot VISIBLE = snapshot(100);
+  private final AtomicReference<String> workerWaitFailure = new AtomicReference<>();
   private final AtomicLong nanos = new AtomicLong();
   private final StorageRecordCache cache = new StorageRecordCache(256, Duration.ofSeconds(10),
       nanos::get, Runnable::run, Scheduler.disabledScheduler());
@@ -91,6 +107,273 @@ public class StorageRecordCacheTest {
     var marker = target.placeMarker(ID);
     assertNotNull(marker);
     assertTrue(target.store(ID, marker, entry));
+  }
+
+  private static StorageRecordCacheEntry entity(long version, int weight) {
+    return new StorageRecordCacheEntry(version, EntityImpl.RECORD_TYPE, SharedRecordValues.empty(),
+        weight);
+  }
+
+  @Test
+  public void combinedCallReturnsTheSameEntryForEveryEntityType() {
+    for (byte type : new byte[] {EntityImpl.RECORD_TYPE, VertexEntityImpl.RECORD_TYPE,
+        EdgeEntityImpl.RECORD_TYPE}) {
+      var value = new StorageRecordCacheEntry(5, type, SharedRecordValues.empty(), 1);
+      seed(cache, value);
+      assertSame(value, ((Hit) cache.lookupOrPlaceMarker(ID, snapshot(5))).entry());
+      cache.remove(ID);
+    }
+  }
+
+  @Test
+  public void combinedCallReservesAnAbsentKeyAndDoesNotTakeAnotherReadersMarker() {
+    var marker = (Marker) cache.lookupOrPlaceMarker(ID, VISIBLE);
+    assertSame(Miss.WITHOUT_MARKER, cache.lookupOrPlaceMarker(ID, VISIBLE));
+    assertTrue(cache.store(ID, marker, entity(5, 1)));
+  }
+
+  @Test
+  public void combinedCallRejectsAnInvisibleVersionAndAVisibleVersionAboveTheCutoff() {
+    var value = entity(5, 1);
+    seed(cache, value);
+    assertSame(Miss.WITHOUT_MARKER, cache.lookupOrPlaceMarker(ID, snapshot(100, 5)));
+    var snapshotWithOlderCutoff = new AtomicOperationsSnapshot(6, 6, new LongOpenHashSet(), 4);
+    assertTrue(snapshotWithOlderCutoff.isEntryVisible(value.version()));
+    assertSame(Miss.WITHOUT_MARKER, cache.lookupOrPlaceMarker(ID, snapshotWithOlderCutoff));
+    assertSame(value, cache.lookup(ID, VISIBLE));
+  }
+
+  @Test
+  public void combinedCallRejectsANonEntityWrittenByContentUpdate() {
+    seed(cache, entity(5, 1));
+    cache.updateContent(ID, 6, RecordBytes.RECORD_TYPE, EMPTY_ENTRY_WEIGHT);
+    assertSame(Miss.WITHOUT_MARKER, cache.lookupOrPlaceMarker(ID, VISIBLE));
+    assertEquals(6, cache.lookup(ID, VISIBLE).version());
+  }
+
+  @Test
+  public void combinedCallReplacesExpiredEntriesAndMarkersWithOwnMarkers() {
+    seed(cache, entity(5, 1));
+    nanos.set(TimeUnit.SECONDS.toNanos(10));
+    var first = (Marker) cache.lookupOrPlaceMarker(ID, VISIBLE);
+    nanos.set(TimeUnit.SECONDS.toNanos(20));
+    var second = (Marker) cache.lookupOrPlaceMarker(ID, VISIBLE);
+    assertNotSame(first, second);
+    assertFalse(cache.store(ID, first, entity(6, 1)));
+    assertTrue(cache.store(ID, second, entity(6, 1)));
+  }
+
+  @Test
+  public void combinedCallDoesNotTouchTheLibraryOrLogWhenDisabled() throws Exception {
+    var ticker = mock(Ticker.class);
+    var target = cacheWithTicker(ticker);
+    seed(target, entity(5, 1));
+    clearInvocations(ticker);
+    target.disableUntilOpen();
+    var log = mock(LogManager.class);
+    try (var logging = mockStatic(LogManager.class)) {
+      logging.when(LogManager::instance).thenReturn(log);
+      assertSame(Miss.WITHOUT_MARKER, target.lookupOrPlaceMarker(ID, VISIBLE));
+      verifyNoInteractions(ticker, log);
+    }
+  }
+
+  @Test
+  public void combinedCallLogsLibraryFailureAndRetiresTheGeneration() throws Exception {
+    var onNextTick = new ThreadLocal<Runnable>();
+    var target = cacheWithTicker(() -> {
+      var action = onNextTick.get();
+      if (action != null) {
+        onNextTick.remove();
+        action.run();
+      }
+      return 0L;
+    });
+    seed(target, entity(5, 1));
+    var unrelatedId = new RecordId(1, 2);
+    var unrelatedMarker = target.placeMarker(unrelatedId);
+    assertNotNull(unrelatedMarker);
+    assertTrue(target.store(unrelatedId, unrelatedMarker, entity(6, 1)));
+    var failedGeneration = backingCache(target);
+
+    var beforeInsert = new CountDownLatch(1);
+    var resumePlacement = new CountDownLatch(1);
+    var placementReleased = new AtomicBoolean();
+    var vacantId = new RecordId(1, 3);
+    var placement = new FutureTask<>(() -> {
+      // For a vacant key, Caffeine samples time before inserting the node into the map.
+      onNextTick.set(() -> {
+        beforeInsert.countDown();
+        placementReleased.set(awaitWorkerRelease(resumePlacement, "paused placement"));
+      });
+      return target.lookupOrPlaceMarker(vacantId, VISIBLE);
+    });
+    var failure = new LinkageError("cache library failure");
+    var failedCall = new FutureTask<Void>(() -> {
+      var log = mock(LogManager.class);
+      try (var logging = mockStatic(LogManager.class)) {
+        logging.when(LogManager::instance).thenReturn(log);
+        onNextTick.set(() -> {
+          throw failure;
+        });
+        assertSame(Miss.WITHOUT_MARKER, target.lookupOrPlaceMarker(ID, VISIBLE));
+        verify(log).error(target, "Retired storage record cache after failure", failure);
+      }
+      return null;
+    });
+    var placementThread = Thread.ofPlatform().daemon().unstarted(placement);
+    var failureThread = Thread.ofPlatform().daemon().unstarted(failedCall);
+    placementThread.start();
+    try {
+      await(beforeInsert);
+      failureThread.start();
+      failedCall.get(10, TimeUnit.SECONDS);
+    } finally {
+      resumePlacement.countDown();
+      long timeoutMillis = TimeUnit.SECONDS.toMillis(10);
+      placementThread.join(timeoutMillis);
+      failureThread.join(timeoutMillis);
+      assertFalse("The placement thread must finish", placementThread.isAlive());
+      assertFalse("The failure thread must finish", failureThread.isAlive());
+    }
+    assertTrue("The paused placement must be released before its deadline",
+        placementReleased.get());
+    assertNotSame("Recovery must replace the generation, not clear it",
+        failedGeneration, backingCache(target));
+    assertTrue("The replacement generation must be empty after the paused placement",
+        backingMap(target).isEmpty());
+    assertTrue("Retirement must detach the failed key's entry",
+        target.lookupOrPlaceMarker(ID, VISIBLE) instanceof Marker);
+    assertTrue("Retirement must detach unrelated entries too",
+        target.lookupOrPlaceMarker(unrelatedId, VISIBLE) instanceof Marker);
+    assertSame("A placement paused in the retired generation must not return its marker",
+        Miss.WITHOUT_MARKER, placement.get(10, TimeUnit.SECONDS));
+  }
+
+  @Test
+  public void combinedCallRecoversTheSameWayAtEveryFailurePoint() throws Exception {
+    record FailurePoint(String name, RecordId id, AtomicOperationsSnapshot snapshot,
+        long time, int sample) {
+    }
+
+    var failure = new LinkageError("combined call failure");
+    var failingId = mock(RecordId.class);
+    when(failingId.collectionId()).thenThrow(failure);
+    var failingVisibility = mock(AtomicOperationsSnapshot.class);
+    when(failingVisibility.isEntryVisible(5)).thenThrow(failure);
+    var failingCutoff = mock(AtomicOperationsSnapshot.class);
+    when(failingCutoff.isEntryVisible(5)).thenReturn(true);
+    when(failingCutoff.snapshotTs()).thenThrow(failure);
+
+    // Caffeine samples time before insertion or a live hit. For an expired entry,
+    // it takes a second sample under the node lock.
+    var points = List.of(
+        new FailurePoint("key construction", failingId, VISIBLE, 0, 0),
+        new FailurePoint("vacant key", new RecordId(1, 2), VISIBLE, 0, 1),
+        new FailurePoint("live entry", ID, VISIBLE, 0, 1),
+        new FailurePoint("expired entry", ID, VISIBLE, TimeUnit.SECONDS.toNanos(10), 2),
+        new FailurePoint("visibility predicate", ID, failingVisibility, 0, 0),
+        new FailurePoint("cutoff predicate", ID, failingCutoff, 0, 0));
+    for (var point : points) {
+      var remainingSamples = new AtomicInteger();
+      var time = new AtomicLong();
+      var target = cacheWithTicker(() -> {
+        if (remainingSamples.get() > 0 && remainingSamples.decrementAndGet() == 0) {
+          throw failure;
+        }
+        return time.get();
+      });
+      seed(target, entity(5, 1));
+      var failedGeneration = backingCache(target);
+      time.set(point.time());
+      remainingSamples.set(point.sample());
+      var log = mock(LogManager.class);
+      try (var logging = mockStatic(LogManager.class)) {
+        logging.when(LogManager::instance).thenReturn(log);
+        StorageRecordCache.LoadResult result;
+        try {
+          result = target.lookupOrPlaceMarker(point.id(), point.snapshot());
+        } catch (LinkageError escaped) {
+          throw new AssertionError(point.name() + " must not let the injected failure escape",
+              escaped);
+        }
+        assertSame(point.name() + " must return a miss without a marker", Miss.WITHOUT_MARKER,
+            result);
+        // Checking the injected throwable also detects a fault that the call never reached.
+        verify(log).error(target, "Retired storage record cache after failure", failure);
+      }
+      assertEquals(point.name() + " must reach the selected time sample", 0,
+          remainingSamples.get());
+      assertNotSame(point.name() + " must replace the generation",
+          failedGeneration, backingCache(target));
+      assertTrue(point.name() + " must leave an empty generation", backingMap(target).isEmpty());
+    }
+  }
+
+  @Test
+  public void combinedCallDisablesTheCacheWhenItsRecoveryCannotRetire() {
+    seed(cache, entity(5, 1));
+    var failure = new LinkageError("key construction failure");
+    var id = mock(RecordId.class);
+    when(id.collectionId()).thenThrow(failure);
+    var retirementFailure = new LinkageError("builder failure");
+    var log = mock(LogManager.class);
+    try (var caffeine = mockStatic(Caffeine.class); var logging = mockStatic(LogManager.class)) {
+      caffeine.when(Caffeine::newBuilder).thenThrow(retirementFailure);
+      logging.when(LogManager::instance).thenReturn(log);
+      assertSame(Miss.WITHOUT_MARKER, cache.lookupOrPlaceMarker(id, VISIBLE));
+      verify(log).error(cache, "Retired storage record cache after failure", failure);
+      verify(log).error(cache, "Retired storage record cache after failure", retirementFailure);
+    }
+    assertSame(Miss.WITHOUT_MARKER, cache.lookupOrPlaceMarker(ID, VISIBLE));
+    assertNull(cache.placeMarker(new RecordId(1, 2)));
+  }
+
+  @Test
+  @SuppressWarnings("unchecked")
+  public void combinedCallUsesOneKeyedLibraryOperationForEachOutcome() {
+    // Count the Cache and ConcurrentMap boundary, while executing the real Caffeine map operations.
+    var real = Caffeine.newBuilder().maximumSize(10).build();
+    var map = (ConcurrentMap<Object, StorageRecordCache.Item>) mock(ConcurrentMap.class,
+        delegatesTo(real.asMap()));
+    var backing = (Cache<Object, StorageRecordCache.Item>) mock(Cache.class, delegatesTo(real));
+    when(backing.asMap()).thenReturn(map);
+    var builder = (Caffeine<Object, Object>) mock(Caffeine.class, RETURNS_SELF);
+    when(builder.<Object, StorageRecordCache.Item>build()).thenReturn(backing);
+    StorageRecordCache target;
+    try (var caffeine = mockStatic(Caffeine.class)) {
+      caffeine.when(Caffeine::newBuilder).thenReturn(builder);
+      target = cacheWithTicker(nanos::get);
+    }
+    var value = entity(5, 1);
+    var marker = (Marker) target.lookupOrPlaceMarker(ID, VISIBLE);
+    assertSinglePutIfAbsent(backing, map);
+    assertSame(Miss.WITHOUT_MARKER, target.lookupOrPlaceMarker(ID, VISIBLE));
+    assertSinglePutIfAbsent(backing, map);
+    assertTrue(target.store(ID, marker, value));
+    clearInvocations(backing, map);
+    assertSame(value, ((Hit) target.lookupOrPlaceMarker(ID, VISIBLE)).entry());
+    assertSinglePutIfAbsent(backing, map);
+
+    assertSame(Miss.WITHOUT_MARKER, target.lookupOrPlaceMarker(ID, snapshot(100, 5)));
+    assertSinglePutIfAbsent(backing, map);
+    var olderCutoff = new AtomicOperationsSnapshot(6, 6, new LongOpenHashSet(), 4);
+    assertTrue(olderCutoff.isEntryVisible(value.version()));
+    assertSame(Miss.WITHOUT_MARKER, target.lookupOrPlaceMarker(ID, olderCutoff));
+    assertSinglePutIfAbsent(backing, map);
+
+    target.updateContent(ID, 6, RecordBytes.RECORD_TYPE, EMPTY_ENTRY_WEIGHT);
+    clearInvocations(backing, map);
+    assertSame(Miss.WITHOUT_MARKER, target.lookupOrPlaceMarker(ID, VISIBLE));
+    assertSinglePutIfAbsent(backing, map);
+  }
+
+  private static void assertSinglePutIfAbsent(Cache<?, ?> cache,
+      ConcurrentMap<Object, StorageRecordCache.Item> map) {
+    verify(cache).asMap();
+    verify(map).putIfAbsent(any(), any(Marker.class));
+    verifyNoMoreInteractions(cache, map);
+    clearInvocations(cache, map);
   }
 
   @Test
@@ -234,12 +517,28 @@ public class StorageRecordCacheTest {
 
   @Test
   public void lookupProtectsAnEntryFromEvictionAtTheWeightLimit() throws Exception {
+    assertReadProtectsEntryFromEviction(entry(5, EMPTY_ENTRY_WEIGHT), StorageRecordCache::lookup);
+  }
+
+  @Test
+  public void combinedHitProtectsAnEntryFromEvictionAtTheWeightLimit() throws Exception {
+    assertReadProtectsEntryFromEviction(entity(5, EMPTY_ENTRY_WEIGHT),
+        (target, id, snapshot) -> ((Hit) target.lookupOrPlaceMarker(id, snapshot)).entry());
+  }
+
+  @FunctionalInterface
+  private interface CacheRead {
+    StorageRecordCacheEntry read(StorageRecordCache target, RecordId id,
+        AtomicOperationsSnapshot snapshot);
+  }
+
+  private void assertReadProtectsEntryFromEviction(StorageRecordCacheEntry hot, CacheRead read)
+      throws Exception {
     var tasks = new ConcurrentLinkedQueue<Runnable>();
     int weight = EMPTY_ENTRY_WEIGHT;
     int budget = 4 * weight;
     var target = new StorageRecordCache(budget, Duration.ofSeconds(10), nanos::get,
         tasks::add, Scheduler.disabledScheduler());
-    var hot = entry(5, weight);
     seed(target, hot);
     drainMaintenance(tasks);
 
@@ -253,7 +552,7 @@ public class StorageRecordCacheTest {
     }
     assertEquals(4, backingMap(target).size());
     for (int i = 0; i < 3; i++) {
-      assertSame(hot, target.lookup(ID, VISIBLE));
+      assertSame(hot, read.read(target, ID, VISIBLE));
     }
 
     // Maintenance drains buffered reads before processing the insertion that exceeds the budget.
@@ -267,6 +566,17 @@ public class StorageRecordCacheTest {
 
   @Test
   public void lookupReturnsVisibleEntryWhileMaintenanceHoldsEvictionLock() throws Exception {
+    assertReadDoesNotWaitForMaintenance(entry(5, EMPTY_ENTRY_WEIGHT), StorageRecordCache::lookup);
+  }
+
+  @Test
+  public void combinedHitReturnsWhileMaintenanceHoldsEvictionLock() throws Exception {
+    assertReadDoesNotWaitForMaintenance(entity(5, EMPTY_ENTRY_WEIGHT),
+        (target, id, snapshot) -> ((Hit) target.lookupOrPlaceMarker(id, snapshot)).entry());
+  }
+
+  private void assertReadDoesNotWaitForMaintenance(StorageRecordCacheEntry entry, CacheRead read)
+      throws Exception {
     var tasks = new ConcurrentLinkedQueue<Runnable>();
     var insideMaintenance = new CountDownLatch(1);
     var resumeMaintenance = new CountDownLatch(1);
@@ -275,16 +585,10 @@ public class StorageRecordCacheTest {
       if (Thread.currentThread() == maintenanceThread.get()) {
         // Caffeine samples the expiration ticker while holding the eviction lock.
         insideMaintenance.countDown();
-        try {
-          resumeMaintenance.await();
-        } catch (InterruptedException e) {
-          Thread.currentThread().interrupt();
-          throw new AssertionError(e);
-        }
+        assertTrue(awaitWorkerRelease(resumeMaintenance, "maintenance holding the eviction lock"));
       }
       return nanos.get();
     }, tasks::add, Scheduler.disabledScheduler());
-    var entry = entry(5, EMPTY_ENTRY_WEIGHT);
     seed(target, entry);
     try (var workers = Executors.newFixedThreadPool(2)) {
       var maintenance = workers.submit(() -> {
@@ -293,7 +597,7 @@ public class StorageRecordCacheTest {
       });
       try {
         await(insideMaintenance);
-        var lookup = workers.submit(() -> target.lookup(ID, VISIBLE));
+        var lookup = workers.submit(() -> read.read(target, ID, VISIBLE));
         assertSame(entry, lookup.get(10, TimeUnit.SECONDS));
       } finally {
         resumeMaintenance.countDown();
@@ -377,6 +681,26 @@ public class StorageRecordCacheTest {
         resumeStore.countDown();
       }
     }
+  }
+
+  private boolean awaitWorkerRelease(CountDownLatch latch, String situation) {
+    try {
+      if (latch.await(10, TimeUnit.SECONDS)) {
+        return true;
+      }
+      workerWaitFailure.compareAndSet(null, situation + " timed out");
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      workerWaitFailure.compareAndSet(null, situation + " was interrupted");
+    }
+    return false;
+  }
+
+  @After
+  public void checkWorkerWaits() {
+    // Cache callbacks can catch assertion failures. Check again after the workers finish.
+    var failure = workerWaitFailure.get();
+    assertNull("Stopped worker wait failed: " + failure, failure);
   }
 
   private static void await(CountDownLatch latch) {
@@ -717,6 +1041,212 @@ public class StorageRecordCacheTest {
 
   private enum CommitEffect {
     CONTENT, VERSION, REMOVE
+  }
+
+  @Test
+  public void combinedMarkerAndContentUpdateRespectBothOrders() throws Exception {
+    assertCombinedCallAndCommitOrder(CommitEffect.CONTENT);
+  }
+
+  @Test
+  public void combinedMarkerAndVersionUpdateRespectBothOrders() throws Exception {
+    assertCombinedCallAndCommitOrder(CommitEffect.VERSION);
+  }
+
+  @Test
+  public void combinedMarkerAndRemovalRespectBothOrders() throws Exception {
+    assertCombinedCallAndCommitOrder(CommitEffect.REMOVE);
+  }
+
+  private void assertCombinedCallAndCommitOrder(CommitEffect effect) throws Exception {
+    for (boolean readerFirst : new boolean[] {true, false}) {
+      // An expired entry sends putIfAbsent to its locked path. Its second time sample is locked.
+      var overlap = new CacheOverlap(readerFirst ? 2 : 1,
+          effect + (readerFirst ? " with reader first" : " with commit first"));
+      var target = overlap.target;
+      seed(target, entity(5, 1));
+      nanos.set(TimeUnit.SECONDS.toNanos(10));
+      Runnable commit = () -> {
+        switch (effect) {
+          case CONTENT -> target.updateContent(ID, 8, EntityImpl.RECORD_TYPE, EMPTY_ENTRY_WEIGHT);
+          case VERSION -> target.updateVersion(ID, 8);
+          case REMOVE -> target.remove(ID);
+        }
+      };
+      var marker = (Marker) (readerFirst
+          ? overlap.run(() -> target.lookupOrPlaceMarker(ID, VISIBLE), Executors.callable(commit))
+              .first()
+          : overlap.run(Executors.callable(commit), () -> target.lookupOrPlaceMarker(ID, VISIBLE))
+              .second());
+      if (readerFirst) {
+        assertTrue("The commit must remove the marker for " + effect,
+            backingMap(target).isEmpty());
+      }
+      assertEquals(!readerFirst, target.store(ID, marker, entity(8, 1)));
+      nanos.set(0);
+    }
+  }
+
+  @Test
+  public void combinedCallRechecksExpiryAfterAnotherReadersStore() throws Exception {
+    var overlap = new CacheOverlap(1, "reader store before expiry check");
+    var target = overlap.target;
+    var marker = target.placeMarker(ID);
+    var value = entity(5, 1);
+    nanos.set(TimeUnit.SECONDS.toNanos(9));
+    var results = overlap.run(() -> target.store(ID, marker, value), () -> {
+      nanos.set(TimeUnit.SECONDS.toNanos(10));
+      return target.lookupOrPlaceMarker(ID, VISIBLE);
+    });
+    assertTrue(results.first());
+    assertSame(value, ((Hit) results.second()).entry());
+  }
+
+  @Test
+  public void combinedMarkerPreventsAnExpiredOwnersOverlappingStore() throws Exception {
+    var overlap = new CacheOverlap(2, "marker replacement before expired owner store");
+    var target = overlap.target;
+    var expired = target.placeMarker(ID);
+    nanos.set(TimeUnit.SECONDS.toNanos(10));
+    var results = overlap.run(() -> target.lookupOrPlaceMarker(ID, VISIBLE),
+        () -> target.store(ID, expired, entity(5, 1)));
+    assertFalse(results.second());
+    assertTrue(target.store(ID, (Marker) results.first(), entity(6, 1)));
+  }
+
+  private record OverlapResults<A, B>(A first, B second) {
+  }
+
+  private final class CacheOverlap {
+
+    private final CountDownLatch inside = new CountDownLatch(1);
+    private final CountDownLatch resume = new CountDownLatch(1);
+    private final AtomicReference<Thread> owner = new AtomicReference<>();
+    private final StorageRecordCache target;
+
+    private CacheOverlap(int pauseAtSample, String situation) {
+      var samples = new AtomicInteger();
+      target = cacheWithTicker(() -> {
+        long now = nanos.get();
+        if (Thread.currentThread() == owner.get() && samples.incrementAndGet() == pauseAtSample) {
+          inside.countDown();
+          assertTrue(awaitWorkerRelease(resume, situation));
+        }
+        return now;
+      });
+    }
+
+    private <A, B> OverlapResults<A, B> run(Callable<A> first, Callable<B> second)
+        throws Exception {
+      var contender = new AtomicReference<Thread>();
+      try (var workers = Executors.newFixedThreadPool(2)) {
+        var stopped = workers.submit(() -> {
+          owner.set(Thread.currentThread());
+          return first.call();
+        });
+        Future<B> other;
+        try {
+          await(inside);
+          other = workers.submit(() -> {
+            contender.set(Thread.currentThread());
+            return second.call();
+          });
+          assertTrue("The second operation must wait for the first atomic step",
+              blockedBeforeCompletion(contender, other, owner.get()));
+        } finally {
+          resume.countDown();
+        }
+        return new OverlapResults<>(stopped.get(10, TimeUnit.SECONDS),
+            other.get(10, TimeUnit.SECONDS));
+      }
+    }
+  }
+
+  @Test
+  public void combinedCallDiscardsBothHitsAndMarkersFromARetiredGeneration() throws Exception {
+    for (var retirement : retirements()) {
+      for (boolean present : new boolean[] {true, false}) {
+        var situation = retirement.name() + (present ? " with a hit" : " with a vacant key");
+        var overlap = new CacheOverlap(1, situation);
+        var target = overlap.target;
+        if (present) {
+          seed(target, entity(5, 1));
+        }
+        try (var worker = Executors.newSingleThreadExecutor()) {
+          var result = worker.submit(() -> {
+            overlap.owner.set(Thread.currentThread());
+            return target.lookupOrPlaceMarker(ID, VISIBLE);
+          });
+          try {
+            // The first time sample is before any atomic write step. Retirement can finish first.
+            await(overlap.inside);
+            retirement.action().accept(target);
+          } finally {
+            overlap.resume.countDown();
+          }
+          assertSame(Miss.WITHOUT_MARKER, result.get(10, TimeUnit.SECONDS));
+          assertTrue(target.lookupOrPlaceMarker(ID, VISIBLE) instanceof Marker);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void combinedHitChecksGenerationAfterCheckingSnapshotVisibility() throws Exception {
+    for (var retirement : retirements()) {
+      assertCombinedHitDiscardsRetiredGeneration(retirement, false);
+      assertCombinedHitDiscardsRetiredGeneration(retirement, true);
+    }
+  }
+
+  private void assertCombinedHitDiscardsRetiredGeneration(Retirement retirement,
+      boolean pauseAtCutoff) throws Exception {
+    var target = cacheWithTicker(nanos::get);
+    seed(target, entity(5, 1));
+    var checkingSnapshot = new CountDownLatch(1);
+    var resume = new CountDownLatch(1);
+    var situation = retirement.name() + " with a hit during "
+        + (pauseAtCutoff ? "cutoff" : "visibility");
+    Runnable pause = () -> {
+      checkingSnapshot.countDown();
+      assertTrue(awaitWorkerRelease(resume, situation));
+    };
+    var snapshot = mock(AtomicOperationsSnapshot.class);
+    when(snapshot.snapshotTs()).thenAnswer(invocation -> {
+      if (pauseAtCutoff) {
+        pause.run();
+      }
+      return 100L;
+    });
+    when(snapshot.isEntryVisible(5)).thenAnswer(invocation -> {
+      if (!pauseAtCutoff) {
+        pause.run();
+      }
+      return true;
+    });
+    try (var worker = Executors.newSingleThreadExecutor()) {
+      var result = worker.submit(() -> target.lookupOrPlaceMarker(ID, snapshot));
+      try {
+        await(checkingSnapshot);
+        retirement.action().accept(target);
+      } finally {
+        resume.countDown();
+      }
+      assertSame(situation, Miss.WITHOUT_MARKER, result.get(10, TimeUnit.SECONDS));
+    }
+  }
+
+  private record Retirement(String name, Consumer<StorageRecordCache> action) {
+  }
+
+  // A generation can retire on request or in response to a combined-call failure.
+  private static List<Retirement> retirements() {
+    return List.of(new Retirement("direct retirement", StorageRecordCache::retire),
+        new Retirement("failure recovery", target -> {
+          var id = mock(RecordId.class);
+          when(id.collectionId()).thenThrow(new LinkageError("key construction failure"));
+          assertSame(Miss.WITHOUT_MARKER, target.lookupOrPlaceMarker(id, VISIBLE));
+        }));
   }
 
   private void assertCommitEffectAcrossExpiry(boolean fill, CommitEffect effect) throws Exception {
