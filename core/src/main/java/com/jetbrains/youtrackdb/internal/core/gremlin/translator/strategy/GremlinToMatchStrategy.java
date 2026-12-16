@@ -631,6 +631,7 @@ public final class GremlinToMatchStrategy
         return null;
       }
     }
+    // One snapshot for the encoding and the walk. A later read would let the two disagree.
     var inputs = orderedRoute ? GremlinStepWalker.WalkInputs.resolved(settings, environment,
         session.getMetadata().getImmutableSchemaSnapshot(),
         PropertyMapBulkingAdmission.permitsGrouping(traversal), commandTimeout) : null;
@@ -715,8 +716,10 @@ public final class GremlinToMatchStrategy
           metrics.recordDeclineTraversal(traversal);
           return null;
         }
-        if (cached instanceof GremlinTranslationTemplate.Candidate && orderedRoute) {
-          if (!partialEnabled(session)) {
+        if (cached instanceof GremlinTranslationTemplate.Candidate candidate && orderedRoute) {
+          // A planless resident already decided to stay native. Re-opening the schema scope
+          // would repeat that refusal on every call.
+          if (!partialEnabled(session) || candidate.translation() == null) {
             return null;
           }
           extraction = extraction == null ? emitted.extraction() : extraction;
