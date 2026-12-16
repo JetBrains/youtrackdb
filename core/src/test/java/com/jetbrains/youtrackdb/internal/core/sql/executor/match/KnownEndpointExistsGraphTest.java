@@ -135,8 +135,8 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
             false);
         assertEndpointAccess(actual, expected, path == KnownEndpointExistsStep.Path.SOURCE
             ? "source" : "target", false);
+        assertReusedEndpointAccess(direction, path, highRid, cache);
       }
-      assertReusedEndpointAccess(direction, KnownEndpointExistsStep.Path.AUTO, highRid, cache);
     }
     for (var direction : List.of("mixed two hops", "three hops", "mixed four hops")) {
       for (var path : KnownEndpointExistsStep.Path.values()) {
@@ -175,9 +175,12 @@ public class KnownEndpointExistsGraphTest extends DbTestBase {
         }
         var expected = endpointAccess(LinkTargetCacheTest.literal(graph), direction, path, rid,
             false);
-        // High-degree reverse walks can fall back even when the selector requests TARGET.
-        var expectedPath = path != KnownEndpointExistsStep.Path.SOURCE && rid.equals(target)
-            ? "target" : "source";
+        // Only the multi-hop reverse walk has a discovery budget.
+        boolean unbudgetedTarget = path == KnownEndpointExistsStep.Path.TARGET
+            && (direction.equals("in") || direction.equals("both"));
+        var expectedPath = unbudgetedTarget
+            || (path != KnownEndpointExistsStep.Path.SOURCE && rid.equals(target))
+                ? "target" : "source";
         assertEndpointAccess(actual, expected, expectedPath, false);
       }
     }
