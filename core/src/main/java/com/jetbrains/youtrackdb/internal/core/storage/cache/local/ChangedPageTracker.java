@@ -301,7 +301,7 @@ public final class ChangedPageTracker {
       var preflight = preflightForCheckpoint(wal, fixedBoundary);
       return preflight == null
           ? new CheckpointResult(CheckpointOutcome.PREFLIGHT_UNAVAILABLE, false)
-          : finishCheckpoint(sideFile, wal, preflight, files, null, false);
+          : finishCheckpoint(sideFile, wal, preflight, files, false, null);
     } finally {
       saveOrder.unlock();
     }
@@ -329,7 +329,7 @@ public final class ChangedPageTracker {
     saveOrder.lock();
     try {
       return finishCheckpoint(sideFile, wal, preflight,
-          new ChangedPageTrackerFile.FileOperations(), forceFailureRecorder, callFsync);
+          new ChangedPageTrackerFile.FileOperations(), callFsync, forceFailureRecorder);
     } finally {
       saveOrder.unlock();
     }
@@ -337,7 +337,7 @@ public final class ChangedPageTracker {
 
   private CheckpointResult finishCheckpoint(Path sideFile, WriteAheadLog wal,
       WriteAheadLog.CutPreflight preflight, ChangedPageTrackerFile.FileOperations files,
-      @Nullable Consumer<Throwable> forceFailureRecorder, boolean callFsync) throws IOException {
+      boolean callFsync, @Nullable Consumer<Throwable> forceFailureRecorder) throws IOException {
     var outcome = CheckpointOutcome.NO_SAVE;
     if (preflight.removesSegments()) {
       var coverage = preflight.coverageLsn();
