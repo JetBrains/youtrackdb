@@ -246,8 +246,18 @@ public final class GremlinPlanCache
   @Nullable static GremlinTranslationTemplate putTranslation(
       Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
       CacheScope scope) {
+    return putTranslation(shapeKey, template, db, scope, null);
+  }
+
+  /**
+   * Production publication that can also retain an empty-class guard. A null guard is the
+   * ordinary translation.
+   */
+  @Nullable static GremlinTranslationTemplate putTranslation(
+      Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
+      CacheScope scope, @Nullable EmptyClassGuard guard) {
     if (db != null && shapeKey != null && template != null) {
-      return instance(db).putTranslationInternal(shapeKey, template, db, scope);
+      return instance(db).putTranslationInternal(shapeKey, template, db, scope, guard);
     }
     return null;
   }

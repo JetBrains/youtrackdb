@@ -1415,7 +1415,7 @@ public final class GremlinToMatchStrategy
           template.close();
           ctx.detachPlanTemplate();
         }
-        var resident = GremlinPlanCache.instance(session).putTranslationInternal(
+        var resident = GremlinPlanCache.putTranslation(
             extraction.key(),
             new GremlinTranslationTemplate.Translate(
                 template,
