@@ -1890,6 +1890,36 @@ public class WOWCacheLoadOrAddTest {
     assertRetainedDropPass(DeleteCaller.CLOSE, true, false);
   }
 
+  @Test
+  public void legacyCacheNeverSamplesRequiredForceSupplierDuringRotationDeletionOrClose()
+      throws Exception {
+    wowCache.close();
+    files = new ClosableLinkedContainer<>(1024);
+    wowCache = newCache();
+    wowCache.setStorageFormat(StorageFormat.LAYOUT_29, () -> {
+      throw new AssertionError("Layout 29 must not sample the force supplier");
+    });
+    wowCache.loadRegisteredFiles();
+    wowCache.pauseBackgroundFlush();
+    var dwl = mock(DoubleWriteLog.class);
+    when(dwl.write(any(), any(), any())).thenReturn(new DoubleWriteLog.AppendResult(null, true, 7));
+    setCacheField("doubleWriteLog", dwl);
+    var fileId = wowCache.addFile(AUX, 123456);
+    var page = wowCache.loadOrAdd(fileId, 0, false);
+    try {
+      wowCache.store(fileId, 0, page);
+    } finally {
+      page.decrementReadersReferrer();
+    }
+    wowCache.flush(fileId);
+    Mockito.verify(dwl).acknowledgeSync(7);
+    reclaim(wowCache).deleteFile(fileId, DROP_END);
+    assertNull(files.get(fileId));
+    wowCache.close();
+    Mockito.verify(dwl).close();
+    wowCache = null;
+  }
+
   private enum DeleteCaller {
     EXPLICIT, PERIODIC, CLOSE
   }
