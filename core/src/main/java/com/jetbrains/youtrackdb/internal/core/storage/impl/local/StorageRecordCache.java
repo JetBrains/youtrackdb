@@ -16,7 +16,6 @@ import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import it.unimi.dsi.fastutil.HashCommon;
 import java.time.Duration;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicReference;
@@ -26,7 +25,8 @@ import javax.annotation.Nullable;
 /** Storage-local cache of shared values. Callers supply immutable record IDs. */
 public final class StorageRecordCache {
 
-  public static final int EMPTY_ENTRY_WEIGHT = 64;
+  static final int BASE_ENTRY_WEIGHT = 64;
+  public static final int EMPTY_ENTRY_WEIGHT = BASE_ENTRY_WEIGHT + HashSharedRecordValues.ADVANCE;
 
   sealed interface Item permits StorageRecordCacheEntry, Marker {
     int weight();
@@ -182,7 +182,7 @@ public final class StorageRecordCache {
 
   public void updateContent(RecordId id, long version, byte type, int weight) {
     try {
-      update(id, entry -> new StorageRecordCacheEntry(version, type, new ConcurrentHashMap<>(),
+      update(id, entry -> new StorageRecordCacheEntry(version, type, SharedRecordValues.empty(),
           weight));
     } catch (Throwable failure) {
       recover(failure);
@@ -198,17 +198,68 @@ public final class StorageRecordCache {
     }
   }
 
+  /** Adds a decoded item to the holder obtained by the reader for this record. */
+  void addSharedValue(RecordId id, SharedRecordValues values, SharedRecordValues.Item item) {
+    var generation = current.get();
+    try {
+      values.add(item, delta -> updateWeight(generation, id, values, delta));
+    } catch (Throwable failure) {
+      // Do not retire a successor if the failed fill was already in a detached generation.
+      if (generation != null && generation == current.get()) {
+        try {
+          current.compareAndSet(generation, newGeneration());
+        } catch (Throwable retirementFailure) {
+          current.compareAndSet(generation, null);
+          logFailure(this, retirementFailure);
+        }
+      }
+      logFailure(this, failure);
+    }
+  }
+
+  private static void updateWeight(@Nullable Generation generation, RecordId id,
+      SharedRecordValues values, int delta) {
+    if (generation == null) {
+      return;
+    }
+    try {
+      // Take the bin lock before checking expiry. A version update can be refreshing the entry.
+      generation.cache.asMap().compute(new CacheKey(id), (key, item) -> {
+        if (item == null) {
+          return null;
+        }
+        if (item instanceof StorageRecordCacheEntry entry && entry.sharedValues() == values) {
+          return new StorageRecordCacheEntry(entry.version(), entry.type(), values,
+              Math.addExact(entry.weight(), delta));
+        }
+        // Returning the old value would still touch its expiry or eviction metadata.
+        throw UnchangedEntry.INSTANCE;
+      });
+    } catch (UnchangedEntry ignored) {
+      // A marker or a different holder must remain untouched.
+    }
+  }
+
+  private static final class UnchangedEntry extends RuntimeException {
+
+    private static final UnchangedEntry INSTANCE = new UnchangedEntry();
+
+    private UnchangedEntry() {
+      super(null, null, false, false);
+    }
+  }
+
   private void update(RecordId id,
       Function<StorageRecordCacheEntry, StorageRecordCacheEntry> next) {
-    modify(generation -> generation.cache.asMap().computeIfPresent(new CacheKey(id),
+    // Check expiry under the bin lock so an in-flight store or reweigh cannot hide the entry.
+    modify(generation -> generation.cache.asMap().compute(new CacheKey(id),
         (key, item) -> item instanceof StorageRecordCacheEntry entry ? next.apply(entry) : null));
   }
 
   /** Removes either an entry or a marker. */
   public void remove(RecordId id) {
     try {
-      modify(generation -> generation.cache.asMap().computeIfPresent(new CacheKey(id),
-          (key, item) -> null));
+      modify(generation -> generation.cache.asMap().remove(new CacheKey(id)));
     } catch (Throwable failure) {
       recover(failure);
     }

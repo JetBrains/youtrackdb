@@ -379,7 +379,7 @@ public class StorageRecordCacheReaderTest {
       assertEquals(record.version(), entry.version());
       assertEquals(TYPE, entry.type());
       assertTrue(entry.sharedValues().isEmpty());
-      assertEquals(64, entry.weight());
+      assertEquals(StorageRecordCache.EMPTY_ENTRY_WEIGHT, entry.weight());
     }
   }
 

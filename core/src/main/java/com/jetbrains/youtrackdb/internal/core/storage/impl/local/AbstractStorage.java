@@ -3143,12 +3143,12 @@ public abstract class AbstractStorage
     duringRecordCacheEntryTestHook = duringEntryCreation;
   }
 
-  private ConcurrentHashMap<String, Object> newRecordCacheSharedValues(RecordId id) {
+  private SharedRecordValues newRecordCacheSharedValues(RecordId id) {
     var hook = duringRecordCacheEntryTestHook;
     if (hook != null) {
       hook.accept(id);
     }
-    return new ConcurrentHashMap<>();
+    return SharedRecordValues.empty();
   }
 
   public final AtomicOperationsManager getAtomicOperationsManager() {
