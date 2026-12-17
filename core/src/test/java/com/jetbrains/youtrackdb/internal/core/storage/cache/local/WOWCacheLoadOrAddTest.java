@@ -82,6 +82,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.FileChannel;
+import java.nio.file.DirectoryNotEmptyException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -428,6 +429,7 @@ public class WOWCacheLoadOrAddTest {
   public void orderedShrinkWaitsForHandleOwnershipAndFirstPublication() throws Exception {
     final long id = preparePendingPage(9344, null);
     cacheUnwrittenImage(id, 1, 119);
+    final var marks = new TrackerMarks(id, List.of(1L, 2L, 7L));
     files = Mockito.spy(files);
     setCacheField("files", files);
     final var gate = new ShrinkGate();
@@ -437,6 +439,7 @@ public class WOWCacheLoadOrAddTest {
       return null;
     }).when(files).add(eq(id), any());
     assertShrinkAfterWrite(id, 119, gate);
+    marks.assertRetained(true);
   }
 
   @Test
@@ -1203,6 +1206,8 @@ public class WOWCacheLoadOrAddTest {
   @Test
   public void hideBeforeQueuedWritesFinalizesAnAbsentFileWithoutForcingWal() throws Exception {
     final long id = preparePendingPage(9450, null);
+    final var marks = new TrackerMarks(id, List.of(2L, 7L));
+    marks.assertRetained(true);
     final int internal = wowCache.internalFileId(id);
     final var identity = PageFileIdentity.decode(internal);
     final var path = pendingPath(id);
@@ -1213,6 +1218,7 @@ public class WOWCacheLoadOrAddTest {
     final var flush = new FileFlushTask(wowCache, Set.of(internal));
 
     reclaim(wowCache).deleteFile(id, DROP_END);
+    marks.assertRetained(false);
     onFlushExecutor(blank::run);
     onFlushExecutor(() -> flush.call());
 
@@ -1335,7 +1341,7 @@ public class WOWCacheLoadOrAddTest {
   }
 
   @Test
-  public void hidePurgesNewDirtyImageAndMarksWithoutChangingMaterializedBytes() throws Exception {
+  public void hidePurgesNewDirtyImageButKeepsMarksAndMaterializedBytes() throws Exception {
     final long id = preparePendingPage(9456, null);
     final int internal = wowCache.internalFileId(id);
     flushWithSelector(id, 1);
@@ -1351,7 +1357,7 @@ public class WOWCacheLoadOrAddTest {
 
     assertTrue(((Map<?, ?>) cacheField("writeCachePages")).isEmpty());
     assertTrue(((Map<?, ?>) cacheField("dirtyPages")).isEmpty());
-    assertTrue(changedCandidates(tracker, internal).isEmpty());
+    assertEquals(List.of(2L), changedCandidates(tracker, internal));
     assertEquals(0, wowCache.getExclusiveWriteCachePagesSize());
     assertEquals(0, wowCache.getExclusiveWritePagesCountForTest());
     assertArrayEquals(before, Files.readAllBytes(path));
@@ -1514,10 +1520,8 @@ public class WOWCacheLoadOrAddTest {
     for (final var permission : RecoveryFilePermission.values()) {
       assertThrows(StorageException.class, () -> registerRecoveryMode(id, permission));
     }
-    final var marks = ((ChangedPageTracker) cacheField("changedPageTracker")).beginBackup();
-    final var pages = new java.util.ArrayList<Long>();
-    marks.pages().forEachCandidate(identity.internalId(), pages::add);
-    assertTrue(pages.isEmpty());
+    final var tracker = (ChangedPageTracker) cacheField("changedPageTracker");
+    assertEquals(List.of(2L), changedCandidates(tracker, identity.internalId()));
   }
 
   @Test
@@ -1639,17 +1643,20 @@ public class WOWCacheLoadOrAddTest {
   @Test
   public void coveredPathlessHiddenDropFinalizesAtOriginalEndLsn() throws Exception {
     final long id = registerPendingFixture(9480, null);
+    final var marks = new TrackerMarks(id, List.of(7L));
     final var path = deferredDropPath(id);
     // A path without a handle routes the drop through HIDDEN rather than immediate finalization.
     Files.createFile(path);
     reclaim(wowCache).deleteFile(id, DROP_END);
     assertHiddenDrop(id);
+    marks.assertRetained(true);
     assertNull(files.get(id));
     Files.delete(reclaim(path));
     deferredDeleteWal(DROP_END);
 
     wowCache.flush(id);
 
+    marks.assertRetained(false);
     final var state = wowCache.logicalFiles().state(wowCache.internalFileId(id));
     assertEquals(LogicalPageFileTable.Kind.DELETED, state.kind());
     assertEquals(DROP_END, state.dropEndLsn());
@@ -1695,6 +1702,88 @@ public class WOWCacheLoadOrAddTest {
     }
   }
 
+  @Test(timeout = 90_000)
+  public void materializedDropKeepsBothGenerationsUntilWalCoversUnlink() throws Exception {
+    final long id = preparePendingPage(9480, null);
+    flushWithSelector(id, 1);
+    final var marks = new TrackerMarks(id, List.of(2L, 7L));
+    final var path = deferredDropPath(id);
+    final var wal = deferredDeleteWal(new LogSequenceNumber(9, 9));
+    marks.assertRetained(true);
+
+    reclaim(wowCache).deleteFile(id, DROP_END);
+    marks.assertRetained(true);
+    // Run an empty periodic cycle. An explicit cache-wide flush could force the WAL.
+    wowCache = Mockito.spy(wowCache);
+    flushWithSelector(id, 3);
+    Mockito.verify(wal, Mockito.never()).flush();
+    assertHiddenDrop(id);
+    assertTrue(Files.exists(path));
+    marks.assertRetained(true);
+
+    final int internal = wowCache.internalFileId(id);
+    final var table = Mockito.spy(wowCache.logicalFiles());
+    final var hidden = table.hidden(internal);
+    Mockito.doAnswer(call -> {
+      // The file and its marks must be gone before another lifetime of this ID is allowed.
+      assertFalse(Files.exists(path));
+      marks.assertRetained(false);
+      return call.callRealMethod();
+    }).when(table).finalizeHiddenDrop(internal, hidden);
+    setCacheField("logicalFiles", table);
+    Mockito.doReturn(DROP_END).when(wal).getFlushedLsn();
+    flushWithSelector(id, 3);
+    Mockito.verify(table).finalizeHiddenDrop(internal, hidden);
+    assertTrue(table.deleted(internal));
+    assertFalse(Files.exists(path));
+    marks.assertRetained(false);
+  }
+
+  private final class TrackerMarks {
+
+    private final int target;
+    private final int control;
+    private final ChangedPageTracker tracker;
+    private final ChangedPageTracker.SealedGeneration seal;
+    private final List<Long> sealedTargetPages;
+
+    private TrackerMarks(long id, List<Long> sealedTargetPages) throws Exception {
+      target = wowCache.internalFileId(id);
+      control = wowCache.internalFileId(registerPendingFixture(9499, null));
+      this.sealedTargetPages = sealedTargetPages;
+      tracker = (ChangedPageTracker) cacheField("changedPageTracker");
+      tracker.mark(target, 7);
+      tracker.mark(control, 9);
+      seal = tracker.beginBackup();
+      assertNotNull(seal);
+      tracker.mark(target, 8);
+      tracker.mark(control, 10);
+    }
+
+    private void assertRetained(boolean retained) {
+      final var lock = tracker.saveOrderLock();
+      lock.lock();
+      try {
+        final var snapshot = tracker.capture();
+        assertSame(seal, snapshot.sealed());
+        assertEquals("Sealed target marks", retained ? sealedTargetPages : List.of(),
+            generationPages(seal.pages(), target));
+        assertEquals("Active target marks", retained ? List.of(8L) : List.of(),
+            generationPages(snapshot.active(), target));
+        assertEquals(List.of(9L), generationPages(seal.pages(), control));
+        assertEquals(List.of(10L), generationPages(snapshot.active(), control));
+      } finally {
+        lock.unlock();
+      }
+    }
+  }
+
+  private static List<Long> generationPages(ChangedPageTracker.Generation generation, int id) {
+    final var pages = new java.util.ArrayList<Long>();
+    generation.forEachCandidate(id, pages::add);
+    return pages;
+  }
+
   @Test
   public void missingPathCompletesTheDropAndDiscardsRetainedWrites() throws Exception {
     openLayout31Cache();
@@ -1703,7 +1792,12 @@ public class WOWCacheLoadOrAddTest {
     when(dwl.write(any(), any(), any()))
         .thenReturn(new DoubleWriteLog.AppendResult(41L, false, 0));
     setCacheField("doubleWriteLog", dwl);
-    final long id = hideMaterializedFile();
+    final long id = preparePendingPage(9480, null);
+    flushWithSelector(id, 1);
+    final var marks = new TrackerMarks(id, List.of(2L, 7L));
+    reclaim(wowCache).deleteFile(id, DROP_END);
+    assertHiddenDrop(id);
+    marks.assertRetained(true);
     final var path = deferredDropPath(id);
     final var handle = files.get(id);
     final int openBefore = files.openFilesCount();
@@ -1713,6 +1807,7 @@ public class WOWCacheLoadOrAddTest {
     deferredDeleteWal(DROP_END);
     wowCache.flush();
     assertUnlinkedDrop(id, path, handle, openBefore);
+    marks.assertRetained(false);
     assertRetainedSegments(Set.of());
   }
 
@@ -1737,6 +1832,67 @@ public class WOWCacheLoadOrAddTest {
     }
   }
 
+  @Test(timeout = 90_000)
+  public void realUnlinkRefusalFinalizesOnceAndKeepsBothGenerations() throws Exception {
+    final long id = registerPendingFixture(9480, null);
+    final int internal = wowCache.internalFileId(id);
+    final var marks = new TrackerMarks(id, List.of(7L));
+    final var path = hideFileWithNonEmptyBackingDirectory(id);
+    final var table = Mockito.spy(wowCache.logicalFiles());
+    final var hidden = table.hidden(internal);
+    setCacheField("logicalFiles", table);
+    deferredDeleteWal(DROP_END);
+
+    try (var logs = LogRecordCollector.attachTo(WOWCache.class)) {
+      wowCache.flush(id);
+      flushWithSelector(id, 3);
+
+      Mockito.verify(table).finalizeHiddenDrop(internal, hidden);
+      assertTrue(table.deleted(internal));
+      assertEquals(DROP_END, table.state(internal).dropEndLsn());
+      assertTrue(Files.isDirectory(path));
+      assertTrue(Files.isRegularFile(path.resolve("retained")));
+      final var refusals = logs.records().stream()
+          .filter(record -> record.getThrown() instanceof DirectoryNotEmptyException)
+          .toList();
+      assertEquals(1, refusals.size());
+      assertEquals(path.toString(),
+          ((DirectoryNotEmptyException) refusals.getFirst().getThrown()).getFile());
+      marks.assertRetained(true);
+    }
+  }
+
+  @Test(timeout = 90_000)
+  public void reusingIdAfterFinalizedUnlinkRefusalClearsBothGenerations() throws Exception {
+    final long id = registerPendingFixture(9480, null);
+    final int internal = wowCache.internalFileId(id);
+    final var marks = new TrackerMarks(id, List.of(7L));
+    final var path = hideFileWithNonEmptyBackingDirectory(id);
+    deferredDeleteWal(DROP_END);
+
+    wowCache.flush(id);
+    assertTrue(wowCache.logicalFiles().deleted(internal));
+    Files.delete(reclaim(path.resolve("retained")));
+    Files.delete(reclaim(path));
+    marks.assertRetained(true);
+
+    final var name = PageFileNames.layout28(PageFileIdentity.decode(internal));
+    assertEquals(id, wowCache.addFile(name, id));
+    assertNotNull(wowCache.logicalFiles().live(internal));
+    marks.assertRetained(false);
+  }
+
+  private Path hideFileWithNonEmptyBackingDirectory(long id) throws Exception {
+    final var path = deferredDropPath(id);
+    // A non-empty directory makes the real unlink fail without any file-handle or permission setup.
+    Files.createDirectory(path);
+    Files.createFile(path.resolve("retained"));
+    reclaim(wowCache).deleteFile(id, DROP_END);
+    assertHiddenDrop(id);
+    assertNull(files.get(id));
+    return path;
+  }
+
   @Test
   public void unlinkRefusalFinalizesOnceAndLeavesUnrelatedWritesUsable() throws Exception {
     assertUnlinkRefusal(false);
@@ -1755,7 +1911,11 @@ public class WOWCacheLoadOrAddTest {
         .thenReturn(new DoubleWriteLog.AppendResult(41L, false, 0));
     setCacheField("doubleWriteLog", dwl);
     setCacheField("callFsync", true);
-    final long id = hideMaterializedFile();
+    final long id = preparePendingPage(9480, null);
+    flushWithSelector(id, 1);
+    final var marks = new TrackerMarks(id, List.of(2L, 7L));
+    reclaim(wowCache).deleteFile(id, DROP_END);
+    assertHiddenDrop(id);
     final var path = deferredDropPath(id);
     final var original = Files.readAllBytes(path);
     final var handle = spyAsyncHandle(id);
@@ -1785,6 +1945,7 @@ public class WOWCacheLoadOrAddTest {
       assertNull(files.get(id));
       assertFalse(handle.isOpen());
       assertArrayEquals(original, Files.readAllBytes(path));
+      marks.assertRetained(true);
       assertRetainedSegments(unchecked ? Set.of(41L) : Set.of());
       assertEquals(unchecked, retention.hasRetainedContents(id));
       assertNull(cacheField("flushError"));
@@ -7117,8 +7278,13 @@ public class WOWCacheLoadOrAddTest {
       final var recoveryPath = standaloneIdentityPath(recoveryIdentity);
       final int count = files.openFilesCount() + 1;
       Files.write(recoveryPath, bytes);
+      final var marks = permission == RecoveryFilePermission.OPEN_ONLY
+          ? new TrackerMarks(recoveryId, List.of(7L)) : null;
       openThread.set(null);
       assertTrue(registerRecoveryMode(recoveryId, permission));
+      if (marks != null) {
+        marks.assertRetained(true);
+      }
       assertSame("Fresh file must open on the commitExecutor() thread", commitThread,
           openThread.get());
       assertTrue(files.get(recoveryId).isOpen());
@@ -11551,6 +11717,8 @@ public class WOWCacheLoadOrAddTest {
     final int internal = wowCache.internalFileId(id);
     final var path = pendingPath(id);
     final var oldState = wowCache.logicalFiles().live(internal);
+    final var marks = new TrackerMarks(id, List.of(2L, 7L));
+    marks.assertRetained(true);
     final var blank = new EnsurePageIsValidInFileTask(internal, 2, wowCache);
     final var submitted = witnessDeleteSubmission();
     final var beforeDelete = new ShrinkGate();
@@ -11576,6 +11744,7 @@ public class WOWCacheLoadOrAddTest {
       assertTrue(wowCache.logicalFiles().deleted(internal));
       assertFalse(Files.exists(path));
       assertNull(files.get(id));
+      marks.assertRetained(false);
 
       assertEquals(id, wowCache.addFile(PageFileNames.layout28(oldState.identity()), id));
       final var replacement = wowCache.logicalFiles().live(internal);
