@@ -123,6 +123,9 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.zip.CRC32;
 import javax.annotation.Nullable;
@@ -528,6 +531,7 @@ public final class WOWCache extends AbstractWriteCache
 
   private final @Nullable StorageFormat diskFormat;
   private LogicalPageFileTable logicalFiles;
+  private @Nullable BooleanSupplier requiredForceFailed;
   private final CachedPageCoverage cachedPageCoverage = new CachedPageCoverage();
   // Admission and close own these ids under filesLock, even if container insertion throws.
   private final IntOpenHashSet unpublishedFileIds = new IntOpenHashSet();
@@ -538,6 +542,12 @@ public final class WOWCache extends AbstractWriteCache
 
   /** Select the layout for a standalone cache fixture before loading registrations. */
   public void setStorageFormat(StorageFormat format) {
+    setStorageFormat(format, null);
+  }
+
+  /** Select the layout and release guard for a standalone cache fixture. */
+  public void setStorageFormat(StorageFormat format,
+      @Nullable BooleanSupplier requiredForceFailed) {
     filesLock.acquireWriteLock();
     try {
       if (diskFormat != null) {
@@ -546,15 +556,21 @@ public final class WOWCache extends AbstractWriteCache
       if (registrationLoadAttempted) {
         throw new IllegalStateException("The cache layout must be selected before loading files");
       }
-      initializeLogicalFiles(format);
+      initializeLogicalFiles(format, requiredForceFailed);
     } finally {
       filesLock.releaseWriteLock();
     }
   }
 
-  private void initializeLogicalFiles(@Nullable StorageFormat format) {
+  private void initializeLogicalFiles(@Nullable StorageFormat format,
+      @Nullable BooleanSupplier requiredForceFailed) {
     logicalFiles = format != null && format.usesLogicalPageFiles()
         ? new LogicalPageFileTable() : null;
+    this.requiredForceFailed = logicalFiles == null ? null : requiredForceFailed;
+  }
+
+  private boolean retainsRecoveryFiles() {
+    return requiredForceFailed != null && requiredForceFailed.getAsBoolean();
   }
 
   @Override
@@ -991,10 +1007,10 @@ public final class WOWCache extends AbstractWriteCache
     this(pageSize, logFileDeletion, bufferPool, writeAheadLog, doubleWriteLog, pagesFlushInterval,
         shutdownTimeout, exclusiveWriteCacheMaxSize, storagePath, storageName, files, id,
         doubleWriteLogFileName, checksumMode, iv, aesKey, callFsync, executor, changedPageTracker,
-        synchronizationLimit, null, null);
+        synchronizationLimit, null, null, null);
   }
 
-  /** Allows tests to observe the first background task before scheduling. */
+  /** Binds disk layout and recovery retention before publishing the first background task. */
   public WOWCache(
       final int pageSize,
       final boolean logFileDeletion,
@@ -1016,6 +1032,7 @@ public final class WOWCache extends AbstractWriteCache
       ChangedPageTracker changedPageTracker,
       final int synchronizationLimit,
       @Nullable StorageFormat diskFormat,
+      @Nullable BooleanSupplier requiredForceFailed,
       @Nullable java.util.function.Consumer<PeriodicFlushTask> beforeFirstSubmission) {
     // Reject invalid settings before this cache can schedule any periodic work.
     this.pageRetentionState = new PageRetentionState(
@@ -1070,7 +1087,7 @@ public final class WOWCache extends AbstractWriteCache
       this.doubleWriteLog = doubleWriteLog;
       this.diskFormat = diskFormat;
       // The first scheduled task must see the selected registration mode.
-      initializeLogicalFiles(diskFormat);
+      initializeLogicalFiles(diskFormat, requiredForceFailed);
 
       if (pagesFlushInterval > 0) {
         var task = new PeriodicFlushTask(this);
@@ -1951,6 +1968,171 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
+  /**
+   * Forces durable data files in an ordered checkpoint step of layout 31. The caller has fixed
+   * the write-ahead log (WAL) cut limit and confirmed the forced position.
+   *
+   * <p>Forces only when file synchronization is enabled. A new file without published disk
+   * presence keeps its creating transaction in the WAL. The writer forces a hidden file unless
+   * the confirmed position already covers its drop.
+   *
+   * <p>A file synchronization can throw {@link CheckpointDataForceException}. A cache or
+   * handle acquisition failure, rejected submission, or interrupted task wait does not use
+   * this wrapper.
+   *
+   * @param rotateDwl true to bracket a partial checkpoint or WAL cleanup with a double-write
+   *     log checkpoint. The full flush passes false.
+   * @param confirmedWalPosition forced WAL position confirmed by this checkpoint
+   * @param forceFailureRecorder records a failed required force before any guard unwinds
+   */
+  public void syncCheckpointDataFiles(final boolean rotateDwl,
+      final LogSequenceNumber confirmedWalPosition,
+      Consumer<Throwable> forceFailureRecorder) throws IOException {
+    filesLock.acquireReadLock();
+    try {
+      checkCheckpointCacheOpen();
+
+      if (rotateDwl) {
+        doubleWriteLog.startCheckpoint();
+      }
+      try {
+        if (callFsync) {
+          forceLiveCheckpointDataFiles(forceFailureRecorder);
+          // Hide callers hold the write lock until their task finishes. Under this read lock,
+          // the writer can only remove hidden IDs. An empty set stays empty for this pass.
+          if (!logicalFiles.hiddenIds().isEmpty()) {
+            forceHiddenCheckpointDataFiles(confirmedWalPosition, forceFailureRecorder);
+          }
+        }
+        checkCheckpointCacheOpen();
+        if (Thread.currentThread().isInterrupted()) {
+          throw new InterruptedException();
+        }
+      } finally {
+        if (rotateDwl) {
+          doubleWriteLog.endCheckpoint();
+        }
+      }
+    } catch (final java.lang.InterruptedException e) {
+      // No force failed. Restore the flag so that the caller of the step sees the interruption.
+      Thread.currentThread().interrupt();
+      throw BaseException.wrapException(
+          new ThreadInterruptedException("Checkpoint data pass was interrupted"), e, storageName);
+    } finally {
+      filesLock.releaseReadLock();
+    }
+  }
+
+  private void checkCheckpointCacheOpen() {
+    checkForClose();
+    if (stopFlush) {
+      throw new StorageException(storageName, "Write cache flush has stopped");
+    }
+    if (deferDwlCleanup) {
+      throw new StorageException(storageName, "Write cache close has begun");
+    }
+  }
+
+  // The caller holds filesLock. Keep the live file selection equal to syncDataFiles().
+  private void forceLiveCheckpointDataFiles(Consumer<Throwable> forceFailureRecorder)
+      throws IOException, InterruptedException {
+    for (final var intId : liveFileIds()) {
+      if (intId < 0 || !logicalFiles.live(intId).diskPresent()
+          || nonDurableFileIds.contains(intId)) {
+        continue;
+      }
+      final var entry = files.acquire(externalFileId(intId));
+      if (entry == null) {
+        // A published file without a handle is not forced. The step must not release WAL.
+        throw new StorageException(storageName,
+            "Published data file " + intId + " has no handle for the checkpoint data pass");
+      }
+      try {
+        forceCheckpointFile(intId, entry.get(), forceFailureRecorder);
+      } finally {
+        files.release(entry);
+      }
+    }
+  }
+
+  // The caller holds filesLock. Keep it until the writer finishes even if the wait is interrupted.
+  private void forceHiddenCheckpointDataFiles(LogSequenceNumber confirmedWalPosition,
+      Consumer<Throwable> forceFailureRecorder) throws IOException {
+    FileLifecycleStep.requireCaller(commitExecutor());
+    ExecutionException writerFailure = null;
+    try (var step = new FileLifecycleStep(storageName, "Checkpoint hidden data pass")) {
+      try {
+        step.awaitCompletion(commitExecutor().submit(() -> {
+          checkCheckpointCacheOpen();
+          forceHiddenCheckpointDataFilesOnWriter(confirmedWalPosition, forceFailureRecorder);
+          return null;
+        }));
+      } catch (ExecutionException failure) {
+        writerFailure = failure;
+      }
+    }
+    if (writerFailure != null) {
+      switch (writerFailure.getCause()) {
+        case IOException io -> throw io;
+        case RuntimeException runtime -> throw runtime;
+        case Error error -> throw error;
+        default -> throw FileLifecycleStep.fileWorkFailure(
+            storageName, "Checkpoint hidden data pass", writerFailure);
+      }
+    }
+  }
+
+  // The writer owns both the hidden inventory and deferred deletion.
+  private void forceHiddenCheckpointDataFilesOnWriter(LogSequenceNumber confirmedWalPosition,
+      Consumer<Throwable> forceFailureRecorder) throws IOException, InterruptedException {
+    for (var intId : logicalFiles.hiddenIds()) {
+      var hidden = logicalFiles.hidden(intId);
+      if (confirmedWalPosition.compareTo(hidden.dropEndLsn()) >= 0
+          || nonDurableFileIds.contains(intId)) {
+        continue;
+      }
+      var fileId = externalFileId(intId);
+      var entry = files.acquire(fileId);
+      if (entry == null) {
+        // A hidden entry no longer carries the live file's publication state. Skip only if
+        // there is no file to force. A pending-creation token can outlive the first page write.
+        var path = storagePath.resolve(PageFileNames.layout28DiskName(hidden.identity()));
+        if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
+          continue;
+        }
+        throw new StorageException(storageName,
+            "Hidden data file " + intId + " has no handle for the checkpoint data pass");
+      }
+      try {
+        pageRetentionState.synchronizeOnFlushExecutor(Set.of(fileId),
+            () -> forceCheckpointFile(intId, entry.get(), forceFailureRecorder));
+      } finally {
+        files.release(entry);
+      }
+    }
+  }
+
+  private static void forceCheckpointFile(int intId, File file,
+      Consumer<Throwable> forceFailureRecorder) throws IOException {
+    try {
+      file.synch(forceFailureRecorder);
+    } catch (RuntimeException forceFailure) {
+      throw new CheckpointDataForceException(intId, forceFailure);
+    }
+  }
+
+  /** A data file force failed in the ordered checkpoint data pass. */
+  public static final class CheckpointDataForceException extends IOException {
+
+    private CheckpointDataForceException(final int fileId, final RuntimeException cause) {
+      super("Cannot force data file " + fileId + " in the checkpoint data pass", cause);
+    }
+  }
+
+  public boolean callsFsync() {
+    return callFsync;
+  }
+
   @Override
   public void flushTillSegment(final long segmentId) {
     final var future = commitExecutor().submit(new FlushTillSegmentTask(this, segmentId));
@@ -2701,15 +2883,15 @@ public final class WOWCache extends AbstractWriteCache
 
   @Override
   public void flush() {
-    flushAll(false);
+    flushAll(FileFlushMode.EXPLICIT);
   }
 
-  private void flushAll(boolean terminalClose) {
+  private void flushAll(FileFlushMode mode) {
     final var future = logicalFiles == null
         ? commitExecutor().submit(new FileFlushTask(this, liveFileIds()))
         : commitExecutor().submit(() -> {
-          doExecuteFileFlush(new IntOpenHashSet(liveFileIds()), terminalClose);
-          if (!terminalClose) {
+          doExecuteFileFlush(new IntOpenHashSet(liveFileIds()), mode);
+          if (mode == FileFlushMode.EXPLICIT) {
             finishExplicitFlush();
           }
           return null;
@@ -2734,16 +2916,10 @@ public final class WOWCache extends AbstractWriteCache
     // executePeriodicFlush and exits without doing any I/O or re-arming.
     backgroundFlushPaused = true;
 
-    // Submit a no-op task to the single-threaded commitExecutor and wait for
-    // it. Because the executor is single-threaded, by the time our barrier
-    // task returns, any periodic flush that was already running has fully
-    // returned, including waiting on every in-flight AsynchronousFileChannel
-    // write: partitionAndFlushChunks calls IOResult.await() on every queued
-    // write before returning, so no async page write is outstanding once
-    // executePeriodicFlush has returned. Periodic tasks that were merely
-    // scheduled (not yet running) will see the flag at the entry guard and
-    // exit without doing work, so no work is queued behind the barrier
-    // either.
+    // The single writer finishes work in progress and work queued to run ahead of the barrier.
+    // A running periodic flush waits for its asynchronous page writes before returning.
+    // A periodic task that becomes due before cancellation sees the pause flag and exits
+    // without flushing or rearming. The barrier does not wait for tasks with later due times.
     final var barrier = submitPauseBarrier();
     try {
       barrier.get();
@@ -3603,15 +3779,109 @@ public final class WOWCache extends AbstractWriteCache
             + storageName;
   }
 
+  @FunctionalInterface
+  public interface CloseAction {
+    void run() throws IOException;
+  }
+
+  private enum ClosePolicy {
+    ORDINARY, KEEP_RECOVERY_FILES, STRICT
+  }
+
+  private record CloseResult(long[] closedIds, boolean recoveryReleaseAuthorized) {
+  }
+
+  /**
+   * Closes a cache with logical page files under storage lifecycle exclusion. This strict close
+   * is for layout 31 disk storage. Only disk storage shutdown calls it in production. Other
+   * layouts use {@link #close()}.
+   *
+   * @param drainReadCache drains read cache entries for this storage before the terminal page flush
+   * @param confirmWal confirms that the WAL's flushed position reaches the end sampled after the
+   *     second write freeze. With forces disabled, a flush can advance that position without
+   *     forcing files. A null callback or a failed confirmation prevents recovery file release.
+   * @param recordForceFailure records a required force failure
+   * @param forceWasInterrupted identifies interruptions in failures checked before resource close.
+   *     The force failure recorder does not record failures classified as interruptions.
+   * @param storageInError reports whether storage is in an error state at the release decision
+   * @return {@code true} only if this close authorized recovery file release. Disk storage
+   *     requires this result before it can publish the clean marker.
+   */
+  public boolean closeForShutdown(Runnable drainReadCache, @Nullable CloseAction confirmWal,
+      Consumer<Throwable> recordForceFailure, Predicate<Throwable> forceWasInterrupted,
+      BooleanSupplier storageInError) throws IOException {
+    if (closed || confirmWal == null) {
+      drainReadCache.run();
+      closeOrdinarily(ClosePolicy.KEEP_RECOVERY_FILES);
+      return false;
+    }
+
+    deferDwlCleanup = true;
+    Exception failure = null;
+    boolean drained = false;
+    try {
+      // Wait for queued initialization before setting the writer's stop flag.
+      pauseBackgroundFlush();
+      stopFlush();
+      if (Thread.currentThread().isInterrupted()) {
+        throw new InterruptedException();
+      }
+    } catch (Exception | Error e) {
+      failure = addCloseFailure(failure, e);
+    }
+    checkCloseInterrupted(failure, forceWasInterrupted);
+
+    if (failure == null) {
+      try {
+        confirmWal.run();
+      } catch (Exception | Error e) {
+        failure = addCloseFailure(failure, e);
+      }
+    }
+    try {
+      drainReadCache.run();
+      drained = true;
+    } catch (Exception | Error e) {
+      failure = addCloseFailure(failure, e);
+    }
+    checkCloseInterrupted(failure, forceWasInterrupted);
+
+    if (failure == null) {
+      try {
+        finishShutdownWrites(recordForceFailure);
+      } catch (WriteCacheException e) {
+        failure = e;
+      } catch (Exception | Error e) {
+        failure = addCloseFailure(failure, e);
+      }
+    }
+    checkCloseInterrupted(failure, forceWasInterrupted);
+
+    // A failed drain can leave a pinned frame. Discard would wait for it on the shared writer.
+    if (failure != null && drained) {
+      try {
+        discardShutdownPages();
+      } catch (Exception | Error e) {
+        failure = addCloseFailure(failure, e);
+      }
+      checkCloseInterrupted(failure, forceWasInterrupted);
+    }
+    return closeResources(ClosePolicy.STRICT, failure, storageInError).recoveryReleaseAuthorized();
+  }
+
   @Override
   public long[] close() throws IOException {
+    return closeOrdinarily(ClosePolicy.ORDINARY).closedIds();
+  }
+
+  private CloseResult closeOrdinarily(ClosePolicy policy) throws IOException {
     if (!closed) {
       deferDwlCleanup = true;
     }
     if (logicalFiles == null) {
       flush();
     } else {
-      flushAll(true);
+      flushAll(FileFlushMode.LEGACY_CLOSE);
     }
     stopFlush();
 
@@ -3654,6 +3924,12 @@ public final class WOWCache extends AbstractWriteCache
       }
     }
 
+    return closeResources(policy, null, null);
+  }
+
+  private CloseResult closeResources(ClosePolicy policy, @Nullable Exception failure,
+      @Nullable BooleanSupplier storageInError) throws IOException {
+    final boolean strict = policy == ClosePolicy.STRICT;
     filesLock.acquireWriteLock();
     try {
       if (closed) {
@@ -3677,15 +3953,15 @@ public final class WOWCache extends AbstractWriteCache
           doubleWriteLog.closeAfterFailedOpen();
           doubleWriteLogOpenAttempted = false;
         }
-        return new long[0];
+        return new CloseResult(new long[0], false);
       }
 
-      final var fileIds = fileIdsIncludingHidden();
+      final var fileIds = shutdownFileIds(strict);
 
       final var closedIds = new LongArrayList(1_000);
       final var idFileNameMap = new Int2ObjectOpenHashMap<String>(1_000);
 
-      if (logicalFiles != null && !unpublishedFileIds.isEmpty()) {
+      if (!strict && logicalFiles != null && !unpublishedFileIds.isEmpty()) {
         final var iterator = unpublishedFileIds.intIterator();
         while (iterator.hasNext()) {
           final var fileId = externalFileId(iterator.nextInt());
@@ -3704,22 +3980,42 @@ public final class WOWCache extends AbstractWriteCache
         }
       }
 
-      for (final var intId : fileIds) {
-        if (intId >= 0) {
-          final var extId = composeFileId(id, intId);
-          final var fileClassic = files.get(extId);
-          if (logicalFiles != null && fileClassic == null) {
-            continue;
-          }
+      // A failed terminal task may have released a hidden handle before reporting failure.
+      boolean keepOwnership = strict && failure != null;
+      for (final var intFileId : fileIds) {
+        if (intFileId < 0) {
+          continue;
+        }
+        final var extId = composeFileId(id, intFileId);
+        final var file = files.get(extId);
+        if (logicalFiles != null && file == null) {
+          continue;
+        }
 
-          idFileNameMap.put(intId.intValue(), fileClassic.getName());
-          // Transition the container entry as well as its channel. Closed entries remain
-          // registered until the registry and DWL close, so any failure can be retried.
+        if (strict) {
+          try {
+            closeShutdownHandle(extId);
+          } catch (Exception | Error e) {
+            failure = addCloseFailure(failure, e);
+            keepOwnership = true;
+            try {
+              // The channel release may have succeeded on retry without closing the entry.
+              if (file.isOpen()) {
+                continue;
+              }
+              closeShutdownHandle(extId);
+            } catch (Exception | Error reconcileFailure) {
+              failure = addCloseFailure(failure, reconcileFailure);
+              continue;
+            }
+          }
+        } else {
+          idFileNameMap.put(intFileId.intValue(), file.getName());
           if (!files.close(extId)) {
             throw new StorageException(storageName, "File is still in use: " + extId);
           }
-          closedIds.add(extId);
         }
+        closedIds.add(extId);
       }
 
       if (logicalFiles == null) {
@@ -3763,11 +4059,24 @@ public final class WOWCache extends AbstractWriteCache
         }
       }
 
-      doubleWriteLog.close();
-      doubleWriteLogOpenAttempted = false;
+      boolean keepRecoveryFiles = false;
+      if (!strict) {
+        keepRecoveryFiles = retainsRecoveryFiles() || policy == ClosePolicy.KEEP_RECOVERY_FILES;
+        closeDwl(keepRecoveryFiles);
+      }
 
       for (final var closedId : closedIds) {
-        files.remove(closedId);
+        if (strict) {
+          try {
+            files.remove(closedId);
+          } catch (Exception | Error e) {
+            failure = addCloseFailure(failure, e);
+            // Keep ownership evidence even if removal already detached the handle.
+            keepOwnership = true;
+          }
+        } else {
+          files.remove(closedId);
+        }
       }
 
       // Non-durable side files are intentionally preserved on clean shutdown so that
@@ -3783,21 +4092,155 @@ public final class WOWCache extends AbstractWriteCache
         writeNonDurableRegistry();
       } catch (final IOException e) {
         logger.warn("Failed to write non-durable registry during close", e);
+      } catch (RuntimeException | Error e) {
+        if (!strict) {
+          throw e;
+        }
+        failure = addCloseFailure(failure, e);
+      }
+
+      if (strict) {
+        // Release can fail after the handle has closed or detached. Sample after unregister.
+        keepRecoveryFiles = failure != null || retainsRecoveryFiles()
+            || storageInError.getAsBoolean();
+        failure = closeShutdownDwl(keepRecoveryFiles, failure);
       }
 
       if (logicalFiles == null) {
         nameIdMap.clear();
         idNameMap.clear();
-      } else {
+      } else if (!keepOwnership) {
         pendingCreationHandles.clear();
+        unpublishedFileIds.clear();
         logicalFiles.clear();
       }
       nonDurableFileIds = new IntOpenHashSet();
       closed = true;
 
-      return closedIds.toLongArray();
+      if (failure instanceof RuntimeException runtimeFailure) {
+        throw runtimeFailure;
+      }
+      if (failure != null) {
+        throw (IOException) failure;
+      }
+      return new CloseResult(closedIds.toLongArray(), !keepRecoveryFiles);
     } finally {
       filesLock.releaseWriteLock();
+    }
+  }
+
+  private void closeDwl(boolean keepRecoveryFiles) throws IOException {
+    if (keepRecoveryFiles) {
+      doubleWriteLog.closeKeepingSegments();
+    } else {
+      doubleWriteLog.close();
+    }
+    doubleWriteLogOpenAttempted = false;
+  }
+
+  private @Nullable Exception closeShutdownDwl(boolean keepRecoveryFiles,
+      @Nullable Exception failure) {
+    try {
+      closeDwl(keepRecoveryFiles);
+    } catch (Exception | Error e) {
+      failure = addCloseFailure(failure, e);
+      if (keepRecoveryFiles) {
+        try {
+          // Retry only the non-deleting close after a channel release failure.
+          closeDwl(true);
+        } catch (Exception | Error retryFailure) {
+          failure = addCloseFailure(failure, retryFailure);
+        }
+      }
+    }
+    return failure;
+  }
+
+  private void finishShutdownWrites(Consumer<Throwable> recordForceFailure) throws IOException {
+    final var terminal = commitExecutor().submit(() -> {
+      doExecuteFileFlush(new IntOpenHashSet(liveFileIds()), FileFlushMode.CONFIRMED_CLOSE);
+      deleteCoveredHiddenFiles(true);
+      synchronizeDataFilesForClose(recordForceFailure);
+      if (!writeCachePages.isEmpty() || earliestNotWrittenSegment() != null
+          || pageRetentionState.hasUnresolvedPages()
+          || pageRetentionState.hasPendingSynchronization()
+          || !pageRetentionState.retainedSegments().isEmpty()) {
+        throw new IOException("Cannot close write cache with unwritten or unsynchronized pages");
+      }
+      return null;
+    });
+    try {
+      terminal.get();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("Write-cache close was interrupted", e);
+    } catch (ExecutionException e) {
+      throw BaseException.wrapException(
+          new WriteCacheException(storageName, "File flush was abnormally terminated"), e,
+          storageName);
+    }
+    if (callFsync) {
+      ChangedPageTrackerFile.forceDirectoryForClose(storagePath, recordForceFailure);
+    }
+  }
+
+  private void discardShutdownPages() throws IOException, InterruptedException, ExecutionException {
+    var discard = commitExecutor().submit(() -> {
+      Exception failure = null;
+      var fileIds = new IntOpenHashSet();
+      writeCachePages.keySet().forEach(key -> fileIds.add(key.fileId));
+      for (int fileId : fileIds) {
+        try {
+          doRemoveCachePages(fileId, 0);
+        } catch (Exception | Error e) {
+          failure = addCloseFailure(failure, e);
+        }
+      }
+      return failure;
+    });
+    final Exception failure;
+    try {
+      failure = discard.get();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw e;
+    }
+    if (failure != null) {
+      throw (IOException) failure;
+    }
+  }
+
+  private static void checkCloseInterrupted(@Nullable Exception failure,
+      Predicate<Throwable> forceWasInterrupted) throws IOException {
+    if (Thread.currentThread().isInterrupted()
+        || (failure != null && forceWasInterrupted.test(failure))) {
+      throw new IOException("Write-cache close was interrupted", failure);
+    }
+  }
+
+  private static Exception addCloseFailure(@Nullable Exception first, Throwable later) {
+    if (first == null) {
+      return new IOException("Write-cache close safety check failed", later);
+    }
+    if (first != later && first.getCause() != later) {
+      first.addSuppressed(later);
+    }
+    return first;
+  }
+
+  private void closeShutdownHandle(long fileId) {
+    if (!files.close(fileId, this::closeWithoutSynchronization)) {
+      throw new StorageException(storageName, "File is still in use: " + fileId);
+    }
+  }
+
+  private void closeWithoutSynchronization(File file) {
+    try {
+      ((AsyncFile) file).closeWithoutSynchronization();
+    } catch (IOException e) {
+      throw BaseException.wrapException(
+          new WriteCacheException(storageName, "Cannot release data file " + file.getName()),
+          e, storageName);
     }
   }
 
@@ -5564,23 +6007,46 @@ public final class WOWCache extends AbstractWriteCache
     LogManager.instance().error(this, stringWriter.toString(), null);
   }
 
+  private java.util.Collection<Integer> shutdownFileIds(boolean strict) {
+    final var fileIds = fileIdsIncludingHidden();
+    if (!strict || unpublishedFileIds.isEmpty()) {
+      return fileIds;
+    }
+    // Include owned handles without admitting them as live files.
+    final var owned = new IntOpenHashSet(fileIds);
+    owned.addAll(unpublishedFileIds);
+    return owned;
+  }
+
   private void synchronizeDataFilesForClose() throws InterruptedException, IOException {
-    if (!callFsync) {
+    synchronizeDataFilesForClose(null);
+  }
+
+  private void synchronizeDataFilesForClose(@Nullable Consumer<Throwable> recorder)
+      throws InterruptedException, IOException {
+    if (!callFsync && recorder == null) {
       return;
     }
-    for (int fileId : logicalFiles == null ? idNameMap.keySet() : fileIdsIncludingHidden()) {
-      if (fileId < 0 || nonDurableFileIds.contains(fileId)
+    for (int fileId : logicalFiles == null ? idNameMap.keySet()
+        : shutdownFileIds(recorder != null)) {
+      if (fileId < 0 || (recorder == null && (nonDurableFileIds.contains(fileId)
           || (logicalFiles != null && !isHiddenFile(fileId)
-              && !logicalFiles.live(fileId).diskPresent())) {
+              && !logicalFiles.live(fileId).diskPresent())))) {
         continue;
       }
       final var entry = files.acquire(externalFileId(fileId));
       if (entry == null) {
+        final var live = logicalFiles == null ? null : logicalFiles.live(fileId);
+        if (recorder != null && ((live != null && live.diskPresent()) || isHiddenFile(fileId)
+            || unpublishedFileIds.contains(fileId) || pendingCreationHandles.containsKey(fileId))) {
+          throw new IOException("Missing materialized page file " + fileId);
+        }
         continue;
       }
       try {
+        var file = entry.get();
         pageRetentionState.synchronizeOnFlushExecutor(Set.of(externalFileId(fileId)),
-            () -> entry.get().synch());
+            recorder == null ? file::synch : () -> file.synch(recorder));
       } finally {
         files.release(entry);
       }
@@ -5615,9 +6081,14 @@ public final class WOWCache extends AbstractWriteCache
       }
     }
 
-    // Close can start while a data-file force is in progress. Keep the token unacknowledged
-    // when cleanup is deferred so the DWL files remain available after a rejected close.
+    // Sample after the data-file forces. If a failure is recorded during truncation,
+    // the writer has already synchronized the pages covered by this token.
+    // Close can also start during a force and defer log cleanup.
     if (deferDwlCleanup) {
+      return;
+    }
+    if (retainsRecoveryFiles()) {
+      doubleWriteLog.completeSyncKeepingSegments(syncToken);
       return;
     }
     // Truncate even without fsync so that the double-write log does not grow without bound.
@@ -7510,16 +7981,20 @@ public final class WOWCache extends AbstractWriteCache
     }
   }
 
-  public Void executeFileFlush(IntOpenHashSet fileIdSet)
-      throws java.lang.InterruptedException, IOException {
-    return doExecuteFileFlush(fileIdSet, false);
+  private enum FileFlushMode {
+    EXPLICIT, LEGACY_CLOSE, CONFIRMED_CLOSE
   }
 
   Future<?> schedulePeriodicFlush(PeriodicFlushTask task, long interval) {
     return commitExecutor().schedule(task, interval, TimeUnit.MILLISECONDS);
   }
 
-  private Void doExecuteFileFlush(IntOpenHashSet fileIdSet, boolean terminalClose)
+  public Void executeFileFlush(IntOpenHashSet fileIdSet)
+      throws java.lang.InterruptedException, IOException {
+    return doExecuteFileFlush(fileIdSet, FileFlushMode.EXPLICIT);
+  }
+
+  private Void doExecuteFileFlush(IntOpenHashSet fileIdSet, FileFlushMode mode)
       throws java.lang.InterruptedException, IOException {
     if (flushError != null) {
       // A file flush is the synchronization barrier before a full checkpoint cuts WAL.
@@ -7553,6 +8028,10 @@ public final class WOWCache extends AbstractWriteCache
         }
         if (state.kind() != LogicalPageFileTable.Kind.LIVE) {
           iterator.remove();
+        } else if (mode == FileFlushMode.CONFIRMED_CLOSE && state.diskPresent()
+            && files.get(externalFileId(internalId)) == null) {
+          // Do not send a dirty page into the slot-retry loop without a registered handle.
+          throw new IOException("Missing materialized page file " + internalId);
         }
       }
       if (selectedIds.isEmpty()) {
@@ -7564,10 +8043,10 @@ public final class WOWCache extends AbstractWriteCache
     // Only flush WAL if at least one file in the set is durable. Non-durable
     // files never produce WAL records, so flushing is unnecessary overhead.
     final var localNonDurableFileIds = nonDurableFileIds;
-    if (localNonDurableFileIds.isEmpty()) {
+    if (mode != FileFlushMode.CONFIRMED_CLOSE && localNonDurableFileIds.isEmpty()) {
       // Common case: no non-durable files exist — all files are durable.
       writeAheadLog.flush();
-    } else {
+    } else if (mode != FileFlushMode.CONFIRMED_CLOSE) {
       boolean hasDurableFile = false;
       var idIterator = fileIdSet.intIterator();
       while (idIterator.hasNext()) {
@@ -7647,7 +8126,11 @@ public final class WOWCache extends AbstractWriteCache
       throw new IOException("Page flush failed", flushError);
     }
 
-    if (callFsync || (!terminalClose && logicalFiles != null)) {
+    // Terminal close allows an unmaterialized row to have no handle. It rejects a missing
+    // handle for a materialized row above and checks for unwritten or retained pages at its
+    // final barrier.
+    if (mode != FileFlushMode.CONFIRMED_CLOSE
+        && (callFsync || (mode == FileFlushMode.EXPLICIT && logicalFiles != null))) {
       var fileIdIterator = fileIdSet.intIterator();
       while (fileIdIterator.hasNext()) {
         final var intFileId = fileIdIterator.nextInt();
@@ -7660,7 +8143,8 @@ public final class WOWCache extends AbstractWriteCache
         // Non-durable files do not need fsync, but an explicit logical flush
         // still accounts for their materialized handles.
         if (!callFsync || localNonDurableFileIds.contains(intFileId)) {
-          if (logicalFiles != null && !terminalClose && files.get(finalId) == null) {
+          if (logicalFiles != null && mode == FileFlushMode.EXPLICIT
+              && files.get(finalId) == null) {
             throw logicalPageFileFailure("Missing materialized page file " + intFileId);
           }
           continue;
@@ -7668,7 +8152,7 @@ public final class WOWCache extends AbstractWriteCache
 
         final var entry = files.acquire(finalId);
         if (entry == null) {
-          if (logicalFiles != null && !terminalClose) {
+          if (logicalFiles != null && mode == FileFlushMode.EXPLICIT) {
             throw logicalPageFileFailure("Missing materialized page file " + intFileId);
           }
           continue;
@@ -7726,6 +8210,11 @@ public final class WOWCache extends AbstractWriteCache
 
   // Writer only. A foreground caller can hold filesLock while waiting for this work.
   private void deleteCoveredHiddenFiles() throws IOException, InterruptedException {
+    deleteCoveredHiddenFiles(false);
+  }
+
+  private void deleteCoveredHiddenFiles(boolean terminalClose)
+      throws IOException, InterruptedException {
     if (logicalFiles == null) {
       return;
     }
@@ -7737,7 +8226,12 @@ public final class WOWCache extends AbstractWriteCache
         for (int internalId : hiddenIds) {
           final var hidden = logicalFiles.hidden(internalId);
           if (flushed.compareTo(hidden.dropEndLsn()) >= 0) {
-            deleteHiddenFile(internalId, hidden);
+            // Sample the force record after the WAL position. If a failure is recorded
+            // during this deletion, the drop was already covered by the earlier sample.
+            if (retainsRecoveryFiles()) {
+              break;
+            }
+            deleteHiddenFile(internalId, hidden, terminalClose);
           }
         }
       }
@@ -7746,14 +8240,17 @@ public final class WOWCache extends AbstractWriteCache
     checkDeferredDeleteInterruption();
   }
 
-  private void deleteHiddenFile(int internalId, LogicalPageFileTable.State hidden)
-      throws IOException, InterruptedException {
+  private void deleteHiddenFile(int internalId, LogicalPageFileTable.State hidden,
+      boolean terminalClose) throws IOException, InterruptedException {
     checkDeferredDeleteInterruption();
     final long fileId = externalFileId(internalId);
     final var path = storagePath.resolve(PageFileNames.layout28DiskName(hidden.identity()));
     if (files.get(fileId) != null) {
       // Propagate close failures even if the handle also restored the interrupt flag.
-      if (callFsync) {
+      if (terminalClose) {
+        // The directory force covers the unlink. Do not reopen or force the dropped file.
+        closeShutdownHandle(fileId);
+      } else if (callFsync) {
         // Explicit container close also retries a force missed by eviction. Only acknowledge
         // successfully synchronized writes. Retention for unresolved writes stays in place.
         pageRetentionState.synchronizeOnFlushExecutor(Set.of(fileId),
@@ -7973,10 +8470,9 @@ public final class WOWCache extends AbstractWriteCache
   }
 
   public void executePeriodicFlush(PeriodicFlushTask task) {
-    // backgroundFlushPaused is the test-only gate that lets WalTestUtils
-    // freeze background page flushes while a raw-file copy runs; the entry
-    // check here is what makes the barrier-submit in pauseBackgroundFlush
-    // safe (no work happens after pause returns until resume is called).
+    // Gate periodic work and rearming for raw-file test snapshots and strict disk shutdown.
+    // The pause barrier waits for work queued to run ahead of it on the single writer.
+    // The pause cancels a periodic task with a later due time.
     if (stopFlush || backgroundFlushPaused) {
       return;
     }

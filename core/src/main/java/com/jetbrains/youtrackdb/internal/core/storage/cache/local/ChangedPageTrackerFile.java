@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.zip.CRC32C;
 import java.util.zip.CheckedInputStream;
 import java.util.zip.CheckedOutputStream;
@@ -65,6 +66,11 @@ public final class ChangedPageTrackerFile {
 
   static SaveResult save(Path sideFile, ChangedPageTracker tracker, LogSequenceNumber coverage,
       FileOperations files) {
+    return save(sideFile, tracker, coverage, files, null);
+  }
+
+  static SaveResult save(Path sideFile, ChangedPageTracker tracker, LogSequenceNumber coverage,
+      FileOperations files, @Nullable Consumer<Throwable> forceFailureRecorder) {
     var target = sideFile.toAbsolutePath();
     var temporary = temporaryFile(target);
     tracker.saveOrderLock().lock();
@@ -89,7 +95,7 @@ public final class ChangedPageTrackerFile {
           files.windowsMove(temporary, target);
         } else {
           files.move(temporary, target);
-          files.forceFolder(target.getParent());
+          files.forceFolder(target.getParent(), forceFailureRecorder);
         }
         // A mark can fail during either force or rename. A published file must not certify that
         // capture. Invalidate its name durably before allowing a cut instead.
@@ -277,6 +283,14 @@ public final class ChangedPageTrackerFile {
     }
   }
 
+  static void forceDirectoryForClose(Path directory, Consumer<Throwable> forceFailureRecorder)
+      throws IOException {
+    var files = new FileOperations();
+    if (!files.windows()) {
+      files.forceFolder(directory, forceFailureRecorder);
+    }
+  }
+
   /** Package-private fault seam. Production uses NIO or a strict Windows native replacement. */
   static class FileOperations {
     void write(FileChannel channel, ChangedPageTracker.SaveState state, LogSequenceNumber coverage)
@@ -299,6 +313,22 @@ public final class ChangedPageTrackerFile {
     void forceFolder(Path folder) throws IOException {
       try (var channel = openFolder(folder)) {
         channel.force(true);
+      }
+    }
+
+    void forceFolder(Path folder, @Nullable Consumer<Throwable> forceFailureRecorder)
+        throws IOException {
+      if (forceFailureRecorder == null) {
+        forceFolder(folder);
+        return;
+      }
+      try (var channel = openFolder(folder)) {
+        try {
+          channel.force(true);
+        } catch (IOException | RuntimeException | Error failure) {
+          forceFailureRecorder.accept(failure);
+          throw failure;
+        }
       }
     }
 

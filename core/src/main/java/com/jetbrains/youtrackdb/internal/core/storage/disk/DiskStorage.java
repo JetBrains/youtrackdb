@@ -52,6 +52,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerBackup;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
@@ -96,6 +97,7 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.Charset;
@@ -129,6 +131,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -174,6 +177,8 @@ public class DiskStorage extends AbstractStorage {
   private final AtomicReference<IOException> indicationFailureForTesting = new AtomicReference<>();
   private final AtomicReference<Runnable> beforeIndicationTestAction = new AtomicReference<>();
   private final AtomicReference<Runnable> beforeFinalFloorTestAction = new AtomicReference<>();
+
+  private static final int REQUIRED_FORCE_CAUSE_LIMIT = 64;
 
   private static final String BACKUP_LOCK = "backup.ibl";
 
@@ -350,13 +355,13 @@ public class DiskStorage extends AbstractStorage {
   @Nullable Consumer<PeriodicFlushTask> beforeFirstCacheSubmissionForTesting;
 
   private volatile ChangedPageTracker changedPageTracker;
+  private final ReentrantLock orderedCheckpointLock = new ReentrantLock();
 
   /**
    * Backup completion bridge. The caller holds storage state exclusion across completion, samples
    * outside tracker save order, and preflights inside it. Sibling sampling places in AbstractStorage
-   * are fuzzy checkpoint, full flush and WAL vacuum. Fuzzy checkpoint syncs data files before
-   * checkpointChangedPages. Full flush flushes WAL, appends a new segment and flushes the cache.
-   * WAL vacuum runs a flushTillSegment loop. A shared helper would couple these distinct protocols.
+   * are fuzzy checkpoint, full flush and WAL vacuum. Those paths synchronize data and can cut
+   * WAL. Backup completion only publishes tracker coverage.
    */
   class DiskBackupCoverageSource implements ChangedPageTrackerBackup.CoverageSource {
 
@@ -1034,6 +1039,21 @@ public class DiskStorage extends AbstractStorage {
   @Override
   protected void postCloseSteps(
       final boolean onDelete, final boolean internalError, final long lastTxId) throws IOException {
+    finishClose(onDelete, internalError, lastTxId, true, false);
+  }
+
+  @Override
+  protected void postShutdownSteps(boolean internalError, long lastTxId, boolean clean)
+      throws IOException {
+    if (usesOrderedCheckpoint()) {
+      finishClose(false, internalError, lastTxId, clean, true);
+    } else {
+      super.postShutdownSteps(internalError, lastTxId, clean);
+    }
+  }
+
+  private void finishClose(boolean onDelete, boolean internalError, long lastTxId, boolean clean,
+      boolean checkCurrentError) throws IOException {
     if (onDelete) {
       startupMetadata.delete();
     } else {
@@ -1043,7 +1063,9 @@ public class DiskStorage extends AbstractStorage {
           beforeFinalFloor.run();
         }
         startupMetadata.publishLastTxIdFloor(lastTxId);
-        startupMetadata.clearDirty();
+        if (clean && (!checkCurrentError || !isInError())) {
+          startupMetadata.clearDirty();
+        }
       }
       startupMetadata.close();
     }
@@ -1288,6 +1310,100 @@ public class DiskStorage extends AbstractStorage {
     startupHistoryBarrier();
     return changedPageTracker.checkpoint(
         storagePath.resolve(ChangedPageTrackerFile.FILE_NAME), writeAheadLog, fixedBoundary);
+  }
+
+  @Override
+  protected boolean usesOrderedCheckpoint() {
+    return getStorageFormat().usesLogicalPageFiles();
+  }
+
+  @Override
+  protected boolean closeCacheForShutdown(boolean writesFrozen) throws IOException {
+    if (!usesOrderedCheckpoint() || readCache == null || hasRecordedForceFailure()) {
+      return super.closeCacheForShutdown(writesFrozen);
+    }
+    var cache = (WOWCache) writeCache;
+    return cache.closeForShutdown(() -> ((LockFreeReadCache) readCache).drainAllEntries(cache),
+        writesFrozen && !isInError() ? () -> confirmWalForce("close") : null,
+        this::recordCheckpointForceFailure, DiskStorage::forceWasInterrupted, this::isInError);
+  }
+
+  @Override
+  protected void checkpointOrdered(long boundary, boolean full, boolean clean) throws IOException {
+    orderedCheckpointLock.lock();
+    try {
+      rejectRecordedForceFailure();
+      startupHistoryBarrier();
+      var preflight = ChangedPageTracker.preflightForCheckpoint(writeAheadLog, boundary);
+      var writeCleanMarker = clean && !isInError();
+      if (preflight == null || (!preflight.removesSegments() && !(writeCleanMarker && isDirty()))) {
+        return;
+      }
+      // Persist the recovery indication before a required force can fail. Marker write failures
+      // leave the release retryable and must not enter a required-force failure handler.
+      startupMetadata.makeDirtyForCheckpoint(YouTrackDBConstants::getRawVersion);
+
+      var cache = (WOWCache) writeCache;
+      var flushed = confirmWalForce("checkpoint");
+      // The data pass follows the WAL confirmation. The full flush repeats the file pass of its
+      // preparation here, because a write can complete between that pass and the fixed limit.
+      try {
+        cache.syncCheckpointDataFiles(!full, flushed, this::recordCheckpointForceFailure);
+      } catch (WOWCache.CheckpointDataForceException failure) {
+        throw new OrderedCheckpointForceException(failure);
+      }
+      changedPageTracker.checkpointOrdered(changedPageSideFile(), writeAheadLog, preflight,
+          cache.callsFsync(), this::recordCheckpointForceFailure);
+      if (writeCleanMarker) {
+        clearStorageDirty();
+      }
+    } finally {
+      orderedCheckpointLock.unlock();
+    }
+  }
+
+  private LogSequenceNumber confirmWalForce(String phase) throws IOException {
+    var end = writeAheadLog.end();
+    try {
+      writeAheadLog.flush();
+    } catch (RuntimeException failure) {
+      if (failure.getCause() instanceof java.lang.InterruptedException) {
+        // The wait for the WAL writer was interrupted. No force is known to have failed.
+        Thread.currentThread().interrupt();
+        throw failure;
+      }
+      throw recordCheckpointForceFailure(failure);
+    } catch (Error failure) {
+      recordCheckpointForceFailure(failure);
+      throw failure;
+    }
+    var flushed = writeAheadLog.getFlushedLsn();
+    if (end == null || flushed == null || flushed.compareTo(end) < 0) {
+      throw recordCheckpointForceFailure(
+          new IOException("WAL flush did not reach " + phase + " end " + end + ": " + flushed));
+    }
+    return flushed;
+  }
+
+  private static boolean forceWasInterrupted(Throwable failure) {
+    var cause = failure;
+    // A cycle or a deeper chain is not evidence of interruption.
+    for (var depth = 0; depth < REQUIRED_FORCE_CAUSE_LIMIT && cause != null; depth++) {
+      if (cause instanceof java.lang.InterruptedException
+          || cause instanceof ClosedByInterruptException) {
+        return true;
+      }
+      cause = cause.getCause();
+    }
+    return false;
+  }
+
+  private OrderedCheckpointForceException recordCheckpointForceFailure(Throwable cause) {
+    var failure = new OrderedCheckpointForceException(cause);
+    if (!forceWasInterrupted(cause)) {
+      recordRequiredForceFailure(failure);
+    }
+    return failure;
   }
 
   @Override
@@ -1547,6 +1663,7 @@ public class DiskStorage extends AbstractStorage {
             contextConfiguration.getValueAsInteger(
                 GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT),
             getStorageFormat(),
+            this::hasRecordedForceFailure,
             beforeFirstCacheSubmissionForTesting);
 
     // Failure cleanup must see the constructed cache even when registry loading fails.
