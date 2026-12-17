@@ -4,10 +4,14 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.jetbrains.youtrackdb.api.exception.RecordDuplicatedException;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
+import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.Direction;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Entity;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag;
@@ -32,6 +36,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.Spliterator;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.junit.Before;
 import org.junit.Test;
@@ -253,6 +258,168 @@ public class ClassIndexManagerTest extends DbTestBase {
     assertEquals(1, composite.size(session));
     assertKeyCount(session.getSharedContext().getIndexManager().getIndex("edgeTargets"), toRid, 1);
     session.rollback();
+  }
+
+  @Test
+  public void uniqueCompositeTargetIndexAddsSecondRelationship() {
+    withUniqueTargetIndexes(fixture -> {
+      session.begin();
+      session.loadVertex(fixture.source()).addEdge(session.loadVertex(fixture.secondTarget()),
+          "ReportedBy");
+      session.commit();
+
+      assertCommittedTargetKeys(fixture, fixture.firstTarget(), fixture.secondTarget());
+    });
+  }
+
+  @Test
+  public void uniqueCompositeTargetIndexRemovesKeyForSoleRelationship() {
+    withUniqueTargetIndexes(fixture -> {
+      session.begin();
+      session.loadEdge(fixture.originalEdge()).delete();
+      session.commit();
+
+      assertCommittedTargetKeys(fixture);
+    });
+  }
+
+  @Test
+  public void uniqueCompositeTargetIndexReplacesSoleRelationshipKey() {
+    withUniqueTargetIndexes(fixture -> {
+      session.begin();
+      replaceReportedByEdge(fixture);
+      session.commit();
+
+      assertCommittedTargetKeys(fixture, fixture.secondTarget());
+    });
+  }
+
+  @Test
+  public void uniqueCompositeTargetIndexRestoresOriginalRelationshipAndKeyOnRollback() {
+    withUniqueTargetIndexes(fixture -> {
+      session.begin();
+      replaceReportedByEdge(fixture);
+      // Flush the callbacks so rollback must discard actual index changes.
+      session.getActiveTransaction().preProcessRecordsAndExecuteCallCallbacks();
+      assertTargetOwners(fixture, fixture.firstTarget(), List.of());
+      assertTargetOwners(fixture, fixture.secondTarget(), List.of(fixture.source()));
+      session.rollback();
+
+      assertCommittedTargetKeys(fixture, fixture.firstTarget());
+      session.begin();
+      assertEquals(List.of(fixture.originalEdge()), outgoingReportedEdges(fixture.source()));
+      session.rollback();
+    });
+  }
+
+  @Test
+  public void uniqueCompositeTargetIndexRejectsExistingSourceClaimingOccupiedKey() {
+    withUniqueTargetIndexes(fixture -> {
+      session.begin();
+      var contender = session.newVertex(fixture.sourceClass());
+      contender.setProperty("project", "p");
+      var contenderRid = contender.getIdentity();
+      session.commit();
+
+      assertCommittedTargetKeys(fixture, fixture.firstTarget());
+
+      session.begin();
+      session.loadVertex(contenderRid).addEdge(session.loadVertex(fixture.firstTarget()),
+          "ReportedBy");
+      var failure = assertThrows(RecordDuplicatedException.class, session::commit);
+      assertEquals(fixture.index().getName(), failure.getIndexName());
+      assertEquals(fixture.key(fixture.firstTarget()), failure.getKey());
+
+      assertCommittedTargetKeys(fixture, fixture.firstTarget());
+      session.begin();
+      assertEquals(List.of(fixture.originalEdge()), outgoingReportedEdges(fixture.source()));
+      assertEquals(List.of(), outgoingReportedEdges(contenderRid));
+      session.rollback();
+    });
+  }
+
+  private record UniqueTargetFixture(
+      Index index, boolean targetFirst, SchemaClass sourceClass, RID source, RID firstTarget,
+      RID secondTarget, RID originalEdge) {
+
+    CompositeKey key(RID target) {
+      return targetFirst ? new CompositeKey(target, "p") : new CompositeKey("p", target);
+    }
+  }
+
+  private void withUniqueTargetIndexes(Consumer<UniqueTargetFixture> scenario) {
+    session.createEdgeClass("ReportedBy");
+    for (boolean targetFirst : List.of(false, true)) {
+      for (boolean transactional : List.of(false, true)) {
+        var name = "ReportedIssue" + targetFirst + transactional;
+        var cls = session.createVertexClass(name);
+        cls.createProperty("project", PropertyType.STRING);
+        cls.createProperty("out_ReportedBy", PropertyType.LINKBAG);
+        var fields = targetFirst ? new String[] {"out_ReportedBy by value", "project"}
+            : new String[] {"project", "out_ReportedBy by value"};
+        if (transactional) {
+          session.begin();
+          cls.createIndex(name, SchemaClass.INDEX_TYPE.UNIQUE, fields);
+          session.commit();
+        } else {
+          cls.createIndex(name, SchemaClass.INDEX_TYPE.UNIQUE, fields);
+        }
+        var index = session.getSharedContext().getIndexManager().getIndex(name);
+
+        session.begin();
+        var source = session.newVertex(cls);
+        source.setProperty("project", "p");
+        var first = session.newVertex();
+        var second = session.newVertex();
+        var edge = source.addEdge(first, "ReportedBy");
+        var fixture = new UniqueTargetFixture(index, targetFirst, cls, source.getIdentity(),
+            first.getIdentity(), second.getIdentity(), edge.getIdentity());
+        session.commit();
+
+        assertCommittedTargetKeys(fixture, fixture.firstTarget());
+        scenario.accept(fixture);
+      }
+    }
+  }
+
+  private void replaceReportedByEdge(UniqueTargetFixture fixture) {
+    session.loadEdge(fixture.originalEdge()).delete();
+    session.loadVertex(fixture.source()).addEdge(session.loadVertex(fixture.secondTarget()),
+        "ReportedBy");
+  }
+
+  private List<RID> outgoingReportedEdges(RID source) {
+    var edges = new ArrayList<RID>();
+    session.loadVertex(source).getEdges(Direction.OUT, "ReportedBy")
+        .forEach(edge -> edges.add(edge.getIdentity()));
+    return edges;
+  }
+
+  private void assertCommittedTargetKeys(UniqueTargetFixture fixture, RID... targets) {
+    session.begin();
+    var expected = Arrays.stream(targets)
+        .map(target -> new RawPair<Object, RID>(fixture.key(target), fixture.source()))
+        .collect(Collectors.toSet());
+    var targetPosition = fixture.targetFirst() ? 0 : 1;
+    try (var entries = fixture.index().stream(session)) {
+      // Skip only the empty-target keys. Stale targets and edge RIDs must still fail comparison.
+      var actual = entries.filter(entry -> !(entry.first() instanceof CompositeKey key)
+          || key.getKeys().size() != 2 || key.getKeys().get(targetPosition) != null).toList();
+      assertEquals(fixture.index().getName(), expected, Set.copyOf(actual));
+      assertEquals(fixture.index().getName(), expected.size(), actual.size());
+    }
+    for (var target : List.of(fixture.firstTarget(), fixture.secondTarget())) {
+      if (!List.of(targets).contains(target)) {
+        assertTargetOwners(fixture, target, List.of());
+      }
+    }
+    session.rollback();
+  }
+
+  private void assertTargetOwners(UniqueTargetFixture fixture, RID target, List<RID> owners) {
+    try (var actual = fixture.index().getRids(session, fixture.key(target))) {
+      assertEquals(fixture.index().getName() + " target " + target, owners, actual.toList());
+    }
   }
 
   /** Composite empty collections contribute null, including after several item events. */
