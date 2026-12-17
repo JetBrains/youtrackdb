@@ -3960,8 +3960,6 @@ public final class WOWCache extends AbstractWriteCache
 
       final var closedIds = new LongArrayList(1_000);
       final var idFileNameMap = new Int2ObjectOpenHashMap<String>(1_000);
-      // A failed terminal task may have released a hidden handle before reporting failure.
-      boolean keepOwnership = strict && failure != null;
 
       if (!strict && logicalFiles != null && !unpublishedFileIds.isEmpty()) {
         final var iterator = unpublishedFileIds.intIterator();
@@ -3982,6 +3980,8 @@ public final class WOWCache extends AbstractWriteCache
         }
       }
 
+      // A failed terminal task may have released a hidden handle before reporting failure.
+      boolean keepOwnership = strict && failure != null;
       for (final var intFileId : fileIds) {
         if (intFileId < 0) {
           continue;
