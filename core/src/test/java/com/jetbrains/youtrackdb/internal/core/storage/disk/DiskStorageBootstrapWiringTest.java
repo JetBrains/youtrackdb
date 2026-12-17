@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.disk;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -9,11 +10,14 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeFalse;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
@@ -21,6 +25,8 @@ import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
+import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
+import com.jetbrains.youtrackdb.internal.common.util.RawPairLongObject;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBConstants;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
@@ -28,15 +34,18 @@ import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
+import com.jetbrains.youtrackdb.internal.core.engine.local.EngineLocalPaginated;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.index.Index;
 import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexBuildState;
 import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexLifecycle;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerCheckpointTest;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.PeriodicFlushTask;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionV2;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
@@ -48,24 +57,36 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageLineageIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageStartupMetadata;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.WALFile;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
+import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.logging.Handler;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import org.apache.commons.configuration2.BaseConfiguration;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -82,6 +103,7 @@ public class DiskStorageBootstrapWiringTest {
   private static final String DIRTY_CHILD_ARGUMENT = "commit-and-halt";
   private static final String COMMIT_RACE_CHILD_ARGUMENT = "commit-race-and-halt";
   private static final String DIRTY_CLASS = "DirtyWork";
+  private static final String RECOVERY_CHILD_ARGUMENT = "recovery-commit-and-halt";
 
   /**
    * Commit count before the child reports its high-water mark. The count keeps that mark far above
@@ -490,6 +512,360 @@ public class DiskStorageBootstrapWiringTest {
       assertTrue(hasCauseMessage(failure, "INTERRUPTED_BIRTH"));
     }
     assertFilesEqual(before, storageFiles(DATABASE));
+  }
+
+  @Test
+  public void cleanMarkerDoesNotAdmitPendingBirth() throws Exception {
+    createDiskImage(StorageFormat.LAYOUT_31);
+    var active = authority().readRequired();
+    deleteAuthorityFiles();
+    authority().createBirth(active.storageIdentity(), active.lineageIdentity(),
+        StorageFormat.LAYOUT_31);
+    var pending = authority().readRequired();
+    assertEquals(StorageBootstrapMetadata.State.BIRTH_IN_PROGRESS, pending.state());
+    assertEquals(StorageFormat.LAYOUT_31, pending.storageFormat());
+    assertEquals("The pending image must carry a clean marker", 0,
+        Files.readAllBytes(directory.resolve(DATABASE).resolve("dirty.fl"))[12]);
+
+    try (var manager = openManager()) {
+      var storage = spy(coldDiskStorage(manager));
+      try (var cleanup = cleanupColdStorage(storage)) {
+        var failure = assertThrows(StorageException.class, () -> storage.open(recoveryConfig()));
+        assertTrue(failure.toString(), hasCauseMessage(failure, "INTERRUPTED_BIRTH"));
+        verify(storage, never()).checkIfStorageDirty();
+      }
+    }
+  }
+
+  @Test
+  public void birthStaysPendingThroughFullSynchronization() throws Exception {
+    var states = new ArrayList<StorageBootstrapMetadata.State>();
+    var walForced = new AtomicBoolean();
+    Consumer<AbstractStorage> inspect = storage -> {
+      try {
+        states.add(readBirthStateFromCopiedRecords());
+      } catch (IOException failure) {
+        throw new UncheckedIOException(failure);
+      }
+    };
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString(), forceConfig());
+        var layout = StorageBirthTestSupport.selectBirthFormat(manager, DATABASE,
+            StorageFormat.LAYOUT_31);
+        var observer = StorageBirthTestSupport.observeBirthCompletion(storage -> {
+          inspect.accept(storage);
+          assertTrue("Genesis has not cleared the recovery marker",
+              durableDirty((DiskStorage) storage));
+          storage.setCheckpointFloorActionForTesting(
+              target -> observeWalForce(target.getWALInstance(), () -> walForced.set(true)));
+        }, storage -> {
+          inspect.accept(storage);
+          assertTrue("Full synchronization forced the open WAL channel", walForced.get());
+          assertFalse("Full synchronization has cleared the marker",
+              durableDirty((DiskStorage) storage));
+        })) {
+      manager.create(DATABASE, DatabaseType.DISK, ADMIN, ADMIN, ADMIN);
+      states.add(readBirthStateFromCopiedRecords());
+    }
+    assertEquals("Before synchronization, after synchronization, and after create",
+        List.of(StorageBootstrapMetadata.State.BIRTH_IN_PROGRESS,
+            StorageBootstrapMetadata.State.BIRTH_IN_PROGRESS,
+            StorageBootstrapMetadata.State.ACTIVE),
+        states);
+  }
+
+  private StorageBootstrapMetadata.State readBirthStateFromCopiedRecords() throws IOException {
+    var copy = Files.createTempDirectory(directory, "birth-state-");
+    try (var files = Files.list(directory.resolve(DATABASE))) {
+      for (var file : files.filter(path -> path.toString().endsWith(".bsm")).toList()) {
+        Files.copy(file, copy.resolve(file.getFileName()));
+      }
+    }
+    var snapshot = new StorageBootstrapMetadata(copy, new FeatureFormatIdentity(1)).readRequired();
+    assertEquals(StorageFormat.LAYOUT_31, snapshot.storageFormat());
+    return snapshot.state();
+  }
+
+  @Test
+  public void recoveryFlushForcesWalThenDataThenStorageDirectory() throws Exception {
+    // Windows publishes through a write-through move rather than forcing a directory channel.
+    assumeFalse(IOUtils.isOsWindows());
+    var image = crashImage();
+    try (var manager = openManager()) {
+      var storage = new RecoveryProbe(manager, image.replay(), null);
+      try (var cleanup = cleanupColdStorage(storage);
+          var directoryProbe = ChangedPageTrackerCheckpointTest.observeFilesystem(call -> {
+            var result = call.callRealMethod();
+            if (storage.ordered && call.getMethod().getName().equals("forceFolder")
+                && call.getArguments().length == 2) {
+              assertEquals(storage.getStoragePath(), call.getArgument(0));
+              storage.events.add("directory");
+            }
+            return result;
+          })) {
+        storage.open(recoveryConfig());
+        image.assertReplayed(storage);
+        assertEquals("Preparation force must not satisfy the ordered pass",
+            List.of("preparation data", "WAL", "ordered data", "directory"), storage.events);
+      }
+    }
+  }
+
+  @Test
+  public void firstReleaseAfterRecoveryForcesFileShortenedOnlyByOrphanRemoval() throws Exception {
+    var image = crashImage();
+    var path = image.orphan().path();
+    var original = Files.readAllBytes(path);
+    try (var file = FileChannel.open(path, StandardOpenOption.APPEND)) {
+      var tail = ByteBuffer.allocate(image.pageSize());
+      while (tail.hasRemaining()) {
+        file.write(tail);
+      }
+      file.force(true);
+    }
+    assertEquals(original.length + image.pageSize(), Files.size(path));
+
+    try (var manager = openManager()) {
+      var storage = new RecoveryProbe(manager, null, image.orphan());
+      try (var cleanup = cleanupColdStorage(storage);
+          AutoCloseable cutProbe = () -> {
+            var wal = storage.getWALInstance();
+            if (wal != null) {
+              wal.setSegmentRemovalListener(null);
+            }
+          }) {
+        storage.open(recoveryConfig());
+        image.assertReplayed(storage);
+        assertArrayEquals("Orphan removal must keep the original pages", original,
+            Files.readAllBytes(path));
+        assertEquals(List.of("dirty", "truncate"), storage.events);
+        storage.synch();
+        assertFalse("Synchronization wrote a clean marker", durableDirty(storage));
+        assertEquals("The first WAL deletion after the shrink must follow a real file force",
+            List.of("dirty", "truncate", "shortened data", "cut", "clean"), storage.events);
+      }
+    }
+  }
+
+  private CrashImage crashImage() throws Exception {
+    PageFile replay;
+    PageFile orphan;
+    int pageSize;
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString(), forceConfig());
+        var layout = StorageBirthTestSupport.selectBirthFormat(manager, DATABASE,
+            StorageFormat.LAYOUT_31)) {
+      manager.create(DATABASE, DatabaseType.DISK, ADMIN, ADMIN, ADMIN);
+      try (var session = manager.open(DATABASE, ADMIN, ADMIN)) {
+        session.getMetadata().getSchema().createClass("Replay");
+        session.getMetadata().getSchema().createClass("Orphan");
+        session.executeInTx(tx -> {
+          session.newEntity("Replay").setProperty("value", "before");
+          session.newEntity("Orphan").setProperty("value", "keep");
+        });
+        var storage = (DiskStorage) session.getStorage();
+        var cache = (WOWCache) storage.getWriteCache();
+        replay = pageFile(session, storage, cache, "Replay");
+        orphan = pageFile(session, storage, cache, "Orphan");
+        pageSize = cache.pageSize();
+      }
+    }
+    var before = Files.readAllBytes(replay.path());
+    runCrashChild(RECOVERY_CHILD_ARGUMENT, directory.resolve("unused-handshake"));
+    assertArrayEquals("The child's commit must still need replay", before,
+        Files.readAllBytes(replay.path()));
+    return new CrashImage(replay, orphan, pageSize, before);
+  }
+
+  private static PageFile pageFile(DatabaseSessionEmbedded session, DiskStorage storage,
+      WOWCache cache, String className) {
+    var collectionId = session.getMetadata().getSchema().getClass(className).getCollectionIds()[0];
+    var collection = (PaginatedCollectionV2) storage.getCollectionInstances().stream()
+        .filter(candidate -> candidate.getId() == collectionId).findFirst().orElseThrow();
+    var id = collection.getFileId();
+    var nativeName = cache.nativeFileNameById(id);
+    assertNotNull("The fixture must have a physical file for " + className, nativeName);
+    return new PageFile(cache.internalFileId(id), storage.getStoragePath().resolve(nativeName));
+  }
+
+  private record PageFile(int id, Path path) {
+  }
+
+  private record CrashImage(PageFile replay, PageFile orphan, int pageSize, byte[] before) {
+    void assertReplayed(DiskStorage storage) throws IOException {
+      assertEquals(StorageFormat.LAYOUT_31, storage.getStorageFormat());
+      assertTrue("Physical open must take the recovery path", storage.wereDataRestoredAfterOpen());
+      assertFalse("Recovery must apply the child's committed page changes",
+          Arrays.equals(before, Files.readAllBytes(replay.path())));
+    }
+  }
+
+  private static BaseConfiguration forceConfig() {
+    var config = new BaseConfiguration();
+    config.setProperty(GlobalConfiguration.STORAGE_CALL_FSYNC.getKey(), true);
+    config.setProperty(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT.getKey(), false);
+    config.setProperty(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL.getKey(), 3600);
+    config.setProperty(GlobalConfiguration.WAL_COMMIT_TIMEOUT.getKey(), 3_600_000);
+    config.setProperty(GlobalConfiguration.DISK_WRITE_CACHE_PAGE_FLUSH_INTERVAL.getKey(),
+        3_600_000);
+    return config;
+  }
+
+  private static ContextConfiguration recoveryConfig() {
+    return YouTrackDBConfig.builder().fromApacheConfiguration(forceConfig()).build()
+        .getConfiguration();
+  }
+
+  private final class RecoveryProbe extends DiskStorage {
+
+    private final PageFile replay;
+    private final PageFile orphan;
+    private final List<String> events = new CopyOnWriteArrayList<>();
+    private boolean recoveryFlush;
+    private volatile boolean ordered;
+
+    RecoveryProbe(YouTrackDBImpl manager, PageFile replay, PageFile orphan) {
+      super(DATABASE, directory.resolve(DATABASE).toString(), Integer.MAX_VALUE,
+          diskEngine().getReadCache(), engineFiles(), 64L << 20, 64L << 20,
+          (YouTrackDBInternalEmbedded) manager.internal);
+      this.replay = replay;
+      this.orphan = orphan;
+    }
+
+    @Override
+    protected void flushAllData() {
+      recoveryFlush = replay != null && wereDataRestoredAfterOpen() && events.isEmpty();
+      if (recoveryFlush) {
+        var file = observePageFile(replay);
+        setCheckpointFloorActionForTesting(storage -> {
+          try {
+            // The preparation already forced this file. Rewriting a page without changing its
+            // contents gives the ordered pass an independent force to perform.
+            assertFalse(file.needsSynchronizationOnClose());
+            var bytes = ByteBuffer.allocate(((WOWCache) getWriteCache()).pageSize());
+            file.read(0, bytes, true);
+            file.write(List.of(new RawPairLongObject<>(0, bytes))).await();
+          } catch (Exception failure) {
+            throw new AssertionError(failure);
+          }
+        });
+      }
+      try {
+        super.flushAllData();
+      } finally {
+        recoveryFlush = false;
+      }
+    }
+
+    @Override
+    protected void checkpointOrdered(long boundary, boolean full, boolean clean)
+        throws IOException {
+      if (!recoveryFlush) {
+        super.checkpointOrdered(boundary, full, clean);
+        return;
+      }
+      observeWalForce(getWALInstance(), () -> {
+        if (ordered) {
+          events.add("WAL");
+        }
+      });
+      ordered = true;
+      try {
+        super.checkpointOrdered(boundary, full, clean);
+      } finally {
+        ordered = false;
+      }
+    }
+
+    @Override
+    protected void truncateOrphansAfterRecovery(AtomicOperation operation) throws IOException {
+      if (orphan != null) {
+        observePageFile(orphan);
+        getWALInstance().setSegmentRemovalListener(() -> {
+          if (events.contains("truncate") && !events.contains("cut")) {
+            events.add("cut");
+          }
+        });
+      }
+      super.truncateOrphansAfterRecovery(operation);
+    }
+
+    @Override
+    protected void clearStorageDirty() throws IOException {
+      super.clearStorageDirty();
+      if (orphan != null && events.contains("truncate")) {
+        assertFalse(durableDirty(this));
+        events.add("clean");
+      }
+    }
+
+    private AsyncFile observePageFile(PageFile target) {
+      var cache = (WOWCache) getWriteCache();
+      var file = (AsyncFile) engineFiles().get(cache.externalFileId(target.id()));
+      assertNotNull(target.toString(), file);
+      var channel = field(AsyncFile.class, "fileChannel");
+      try {
+        var real = (AsynchronousFileChannel) channel.get(file);
+        assertNotNull(target.toString(), real);
+        if (orphan != null) {
+          assertFalse("The orphan file must start without pending writes",
+              file.needsSynchronizationOnClose());
+        }
+        channel.set(file, mock(AsynchronousFileChannel.class, call -> {
+          var method = call.getMethod().getName();
+          if (orphan != null && method.equals("truncate")) {
+            var metadata = (StorageStartupMetadata) field(DiskStorage.class, "startupMetadata")
+                .get(this);
+            assertTrue("The dirty marker must already be durable",
+                metadata.isDurablyDirty() && durableDirty(this));
+            events.add("dirty");
+          }
+          if (orphan != null && method.equals("write")) {
+            throw new AssertionError("The orphan file must change only by truncation");
+          }
+          var result = delegatesTo(real).answer(call);
+          if (method.equals("truncate")) {
+            events.add("truncate");
+          } else if (method.equals("force")) {
+            events.add(
+                orphan != null ? "shortened data" : ordered ? "ordered data" : "preparation data");
+          }
+          return result;
+        }));
+        return file;
+      } catch (IllegalAccessException failure) {
+        throw new AssertionError(failure);
+      }
+    }
+  }
+
+  private static void observeWalForce(WriteAheadLog wal, Runnable onForce) {
+    var current = field(CASDiskWriteAheadLog.class, "walFile");
+    try {
+      var original = (WALFile) current.get(wal);
+      assertNotNull("Preparation must have opened a real WAL channel", original);
+      current.set(wal, mock(WALFile.class, call -> {
+        var result = delegatesTo(original).answer(call);
+        if (call.getMethod().getName().equals("force")) {
+          onForce.run();
+        }
+        return result;
+      }));
+    } catch (IllegalAccessException failure) {
+      throw new AssertionError(failure);
+    }
+  }
+
+  private static EngineLocalPaginated diskEngine() {
+    return (EngineLocalPaginated) YouTrackDBEnginesManager.instance().getEngine("disk");
+  }
+
+  @SuppressWarnings("unchecked")
+  private static ClosableLinkedContainer<Long, File> engineFiles() {
+    try {
+      return (ClosableLinkedContainer<Long, File>) field(EngineLocalPaginated.class, "files")
+          .get(diskEngine());
+    } catch (IllegalAccessException failure) {
+      throw new AssertionError(failure);
+    }
   }
 
   /** Open rejects a disk storage carrying an interrupted birth record. */
@@ -1411,6 +1787,7 @@ public class DiskStorageBootstrapWiringTest {
       case BIRTH_CHILD_ARGUMENT -> birthAndHalt(root, handshake);
       case DIRTY_CHILD_ARGUMENT -> commitAndHalt(root, handshake);
       case COMMIT_RACE_CHILD_ARGUMENT -> commitRaceAndHalt(root, handshake);
+      case RECOVERY_CHILD_ARGUMENT -> commitForRecoveryAndHalt(root);
       default -> throw new IllegalArgumentException("Unknown child mode " + arguments[0]);
     }
   }
@@ -1465,6 +1842,16 @@ public class DiskStorageBootstrapWiringTest {
     storage.getWALInstance().flush();
 
     reportMark(handshake, reportedMark);
+    Runtime.getRuntime().halt(0);
+  }
+
+  private static void commitForRecoveryAndHalt(Path root) {
+    var manager = (YouTrackDBImpl) YourTracks.instance(root.toString(), forceConfig());
+    var session = manager.open(DATABASE, ADMIN, ADMIN);
+    var storage = (DiskStorage) session.getStorage();
+    storage.getWriteCache().pauseBackgroundFlush();
+    session.executeInTx(tx -> session.newEntity("Replay").setProperty("value", "redo"));
+    storage.getWALInstance().flush();
     Runtime.getRuntime().halt(0);
   }
 
