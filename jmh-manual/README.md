@@ -449,9 +449,10 @@ java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.steadyLateNameRead$" "${short[@]}" \
 
 ### Recorded run and noise
 
-These commands record the current engine on a dedicated server.
+Run on a dedicated server.
 Set `BENCH` and `EXECUTOR` as in the working check.
-Run in a fresh results directory. Use an absolute `JAR` path if you change directories.
+Run in a fresh results directory.
+Use an absolute `JAR` path if you change directories.
 
 ```bash
 record=(-f 5 -wi 5 -w 3s -i 10 -r 3s -foe true -rf json)
@@ -471,168 +472,15 @@ java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.(oneReadPerTransaction|transactionCon
   "${record[@]}" -t 1 -p size=1 -prof gc -rff element-allocation.json
 ```
 
-For a descriptive measure of spread, average the measurement iteration scores of each fork.
-These scores are in `primaryMetric.rawData` in the JSON file.
-Divide the range of the five fork means by their average.
-The next step is to make the checks on each read cheaper.
-Use the paired comparison below to decide whether to proceed.
+Report the spread of scores across the five forks for each state.
+To get a fork mean, average its iteration scores in `primaryMetric.rawData`.
+Subtract the lowest fork mean from the highest.
+Divide the result by the mean of the five fork means.
 
-### Part 2 comparison: launcher schedule
-
-Use one dedicated server and the same Java runtime, JVM settings and benchmark settings for both
-engine archives. Prepare the two archives with only their engine versions changed.
-Set `CURRENT_JAR` and `CHANGED_JAR` to their absolute paths.
-Set `JAVA_OPTS` as in [Run](#run) and `BENCH` and `EXECUTOR` as in the working check.
-
-A timing state fixes the method, kind, size, reader count, executor and any method-specific
-parameters. The two primary states are `steadyRead` with `path=VALID_HOLDER`, `size=96`,
-119 readers and the ordinary JMH executor. One state uses `kind=VERTEX` and one uses `kind=EDGE`.
-Do not substitute the colliding executor.
-
-Generate and keep the schedule before any fork runs.
-It lists the timing states and the separate allocation states.
-Each state has ten pairs of fresh benchmark JVMs, called forks.
-Five pairs start with the current engine and five start with the changed engine.
-The script randomizes that order for each state before the run.
-
-```bash
-set -euo pipefail
-: "${CURRENT_JAR:?Set the absolute path to the current engine archive}"
-: "${CHANGED_JAR:?Set the absolute path to the changed engine archive}"
-RESULTS=$(mktemp -d "$PWD/element-comparison.XXXXXXXX")
-
-states() {
-  for kind in VERTEX EDGE; do
-    printf '%s\n' "steadyRead $kind 96 119 VALID_HOLDER ordinary timing"
-  done
-  for kind in VERTEX EDGE; do
-    printf '%s\n' "steadyRead $kind 96 119 RID_BUILT ordinary timing"
-    for path in VALID_HOLDER RID_BUILT; do
-      printf '%s\n' "steadyRead $kind 96 119 $path colliding timing"
-    done
-    for size in 1 96 262144; do
-      for path in DIRECT VALID_HOLDER RID_BUILT; do
-        printf '%s\n' "steadyRead $kind $size 1 $path ordinary timing"
-      done
-      for method in scanNewElements scanControl; do
-        printf '%s\n' "$method $kind $size 1 - ordinary timing"
-      done
-    done
-    for method in firstReadInTransaction firstReadControl oneReadPerTransaction transactionControl \
-        firstReadOnNewThread newThreadControl burstCleanup burstCleanupControl; do
-      printf '%s\n' "$method $kind 1 1 - ordinary timing"
-    done
-    for method in oneReadPerTransaction transactionControl; do
-      printf '%s\n' "$method $kind 1 1 - ordinary allocation"
-    done
-  done
-}
-
-states > "$RESULTS/states.txt"
-while IFS= read -r state; do
-  pair=0
-  order=$(printf '%s\n' current changed current changed current changed current changed \
-    current changed | shuf)
-  for first in $order; do
-    pair=$((pair + 1))
-    printf '%s %02d %s\n' "$state" "$pair" "$first"
-  done
-done < "$RESULTS/states.txt" > "$RESULTS/schedule.txt"
-```
-
-Keep the schedule with the results. Run each pair back to back without other benchmark work between
-its forks. Each launcher selects one state and uses `-f 1`.
-The names below include the state, pair and engine so no two forks share a result file.
-
-```bash
-run_fork() {
-  local engine=$1 jar=$CURRENT_JAR
-  local stem="$RESULTS/$method-$kind-$size-$threads-$path-$executor-$metric-$pair-$engine"
-  local -a args=(-p "kind=$kind" -p "size=$size" -t "$threads")
-  if [[ $engine == changed ]]; then
-    jar=$CHANGED_JAR
-  fi
-  if [[ $path != - ]]; then
-    args+=(-p "path=$path")
-  fi
-  if [[ $method == burstCleanup* ]]; then
-    args+=(-p burstThreads=119)
-  fi
-  if [[ $executor == colliding ]]; then
-    args+=(-jvmArgsAppend "-Djmh.executor=CUSTOM -Djmh.executor.class=$EXECUTOR")
-  fi
-  if [[ $metric == allocation ]]; then
-    args+=(-prof gc)
-  fi
-  [[ ! -e "$stem.json" && ! -e "$stem.log" ]] || return 1
-  java "${JAVA_OPTS[@]}" -jar "$jar" "^.*${BENCH}\.${method}$" "${args[@]}" \
-    -f 1 -wi 5 -w 3s -i 10 -r 3s -foe true -rf json -rff "$stem.json" > "$stem.log" 2>&1
-}
-
-while read -r method kind size threads path executor metric pair first; do
-  if [[ $first == current ]]; then
-    run_fork current && run_fork changed || exit 1
-  else
-    run_fork changed && run_fork current || exit 1
-  fi
-done < "$RESULTS/schedule.txt"
-```
-
-Do not add forks after seeing the results. A missing pair goes to the user for a decision.
-
-### Part 2 comparison: analysis
-
-The timing scores measure elapsed time, not CPU time.
-For steady reads with one reader on the dedicated server, the reader has a CPU available.
-Elapsed time then follows CPU time closely.
-With 119 readers, the server has fewer CPUs than readers.
-Elapsed time also includes time spent waiting for a CPU.
-Neither engine blocks on a steady read through a valid holder when there is no queued cleanup.
-Both engines face the same kind of CPU scheduling wait in that test.
-The comparison in the Hub product measures CPU time from profiles.
-
-For each fork, average the measurement iteration scores in `primaryMetric.rawData`.
-This is the fork mean. Use one difference per pair, not one difference per iteration.
-Use a paired Student t analysis on the ten differences for each timing state.
-For ten paired differences, the one-sided 97.5 percent upper bound is the mean difference
-plus the 97.5th percentile of Student's t with nine degrees of freedom times its standard error.
-The standard error is the sample standard deviation divided by the square root of ten.
-
-1. For each primary state, subtract the current fork mean from the changed fork mean.
-   The one-sided 97.5 percent upper bound must be below zero in both states.
-2. For each of the six direct-path states, subtract 1.02 times the current fork mean from the
-   changed fork mean. The same upper bound must be below zero in all six states.
-   This tests the fixed 2 percent margin.
-3. Freeze the remaining timing states as one family before the run.
-   Test changed minus current for a positive difference with one-sided paired t tests.
-   Apply the Holm adjustment to the resulting p-values at a family-wide level of 5 percent.
-   Compare the smallest p-value to 0.05 divided by the family size.
-   Continue in ascending order, decreasing the divisor by one after each rejection.
-   Stop at the first non-rejection. Each rejection indicates a slowdown.
-   No state in this family has a separate fixed margin.
-
-Keep all ten pairs in the main analysis. For each check, leave out each pair in turn,
-one pair in one state at a time. For that state, use nine differences and Student's t
-with eight degrees of freedom. Keep all ten pairs for the other states.
-For the third check, reapply the Holm adjustment to the same family each time.
-Report any repeat that changes the outcome of a check. For the third check, report any change
-in which states show a slowdown. Refer any such change to the user for a decision.
-Do not drop any pair from the main analysis or add a fork.
-
-Report results separately for vertices and edges.
-For each one-reader `steadyRead` state with `path=VALID_HOLDER` or `path=RID_BUILT`,
-compute the same one-sided 97.5 percent upper bound for changed minus current.
-Report "improvement shown" if the bound is below zero and "improvement not shown" otherwise.
-Report this for every kind and size. This report does not change the rule for continuing.
-
-Report memory separately from timing. For each engine and kind, report
-`gc.alloc.rate.norm` for both profiled methods in bytes per transaction.
-One operation is one transaction in these methods. Subtract the control from
-`oneReadPerTransaction` to estimate allocation for the read.
-Report retained bytes and holder counts as described below.
-
-Proceed with making the checks on each read cheaper only when all three timing checks pass
-and no memory increase needs a decision. Refer any other outcome to the user.
+Use the profiler (`-prof gc`) to measure allocation in bytes per operation (`gc.alloc.rate.norm`).
+One operation is one transaction in each of the two profiled methods.
+Report both values.
+Subtract the control value to estimate how many bytes a read allocates per transaction.
 
 ### Retained heap per element
 
@@ -646,13 +494,12 @@ java "${JAVA_OPTS[@]}" -jar "$JAR" "$BENCH.burstCleanup$" -p kind=VERTEX -p size
   -jvmArgsAppend "-DpropertyRead.heapDump=$DUMP_DIR/vertex-119.hprof"
 ```
 
-Setup takes the dump after joining T reader threads and before dropping references to them.
+Setup takes the dump after the reader threads finish and while it still holds references to them.
 This keeps their holders live without counting the thread objects as retained by the element.
 In Eclipse Memory Analyzer, find the `ElementPropertyReadBenchmark$Burst` instance.
 Compute the precise retained heap of its `afterBurst` and `baseline` fields separately.
 Both wrappers refer to the same record. Only `afterBurst` has had readers at dump time.
 
-Report retained bytes and holder counts for both wrappers, plus the difference in retained bytes.
-Use the same reader count for both engines. Repeat with `kind=EDGE` and a separate dump for each
-engine and kind. Do not compute a timing statistic from a heap dump.
-Remove the dump files when finished.
+Report the retained bytes of each wrapper and the difference between them.
+Also report how many holders each wrapper owns.
+Repeat with `kind=EDGE` and a separate dump. Remove the dump files when finished.
