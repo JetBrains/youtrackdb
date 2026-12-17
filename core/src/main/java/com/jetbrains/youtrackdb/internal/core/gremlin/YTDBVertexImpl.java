@@ -5,6 +5,7 @@ import static com.google.common.base.Strings.isNullOrEmpty;
 
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBEdge;
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBVertexProperty;
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import java.util.Iterator;
 import java.util.stream.Collectors;
@@ -163,5 +164,11 @@ public final class YTDBVertexImpl extends YTDBElementImpl implements YTDBVertexI
   @Override
   public com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex getRawEntity() {
     return super.getRawEntity().asVertex();
+  }
+
+  @Override
+  com.jetbrains.youtrackdb.internal.core.db.record.record.Vertex
+      getRawEntity(DatabaseSessionEmbedded session) {
+    return super.getRawEntity(session).asVertex();
   }
 }

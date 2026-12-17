@@ -2,6 +2,7 @@ package com.jetbrains.youtrackdb.internal.core.gremlin;
 
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBEdge;
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBProperty;
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import java.util.Iterator;
@@ -61,5 +62,10 @@ public final class YTDBEdgeImpl extends YTDBElementImpl implements YTDBEdgeInter
   @Override
   public Edge getRawEntity() {
     return super.getRawEntity().asEdge();
+  }
+
+  @Override
+  Edge getRawEntity(DatabaseSessionEmbedded session) {
+    return super.getRawEntity(session).asEdge();
   }
 }
