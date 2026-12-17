@@ -39,7 +39,6 @@ import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy;
-import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.step.branch.UnionStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.EmptyStep;
@@ -524,26 +523,15 @@ public final class GremlinToMatchStrategy
 
   /**
    * The partial preparation loop is only needed when a prefix may be cut. Ineligible tails use
-   * the ordinary strategy loop. The strategy itself still encodes a fully recognised shape on
-   * the ordinary path until a full translation declines.
+   * the ordinary strategy loop. An eligible root still encodes on the ordered route: that
+   * encoding is the cache key, including for a shape the ordinary encoder would also accept.
    */
   static boolean needsOrderedPreparation(Traversal.Admin<?, ?> traversal) {
     try {
       if (!orderedShape(traversal)) {
         return false;
       }
-      var session = YTDBStrategyUtil.resolveYtdbSession(traversal);
-      if (session == null) {
-        return false;
-      }
-      if (partialEnabled(session)) {
-        return true;
-      }
-      // Partial is off. The ordered callback is still required so an unrecognised tail
-      // returns before the ordinary encoder. A fully recognised shape does not need it.
-      return earlyGate(traversal, session, false) == EarlyGate.UNSUPPORTED
-          || unsupportedAnywhere(traversal)
-          || PlanlessNativeDecisions.needsOrdered(session, traversal);
+      return YTDBStrategyUtil.resolveYtdbSession(traversal) != null;
     } catch (RuntimeException failure) {
       return false;
     }
@@ -562,28 +550,6 @@ public final class GremlinToMatchStrategy
       return false;
     }
     return !PartialSourceState.repeat(traversal) && !PartialSourceState.configured(traversal);
-  }
-
-  /** True when this traversal or one of its children has a step the full translator cannot accept. */
-  private static boolean unsupportedAnywhere(Traversal.Admin<?, ?> traversal) {
-    for (var step : traversal.getSteps()) {
-      if (!RootStepAdmission.admits(step)) {
-        return true;
-      }
-      if (step instanceof TraversalParent parent) {
-        for (var child : parent.getLocalChildren()) {
-          if (unsupportedAnywhere(child)) {
-            return true;
-          }
-        }
-        for (var child : parent.getGlobalChildren()) {
-          if (unsupportedAnywhere(child)) {
-            return true;
-          }
-        }
-      }
-    }
-    return false;
   }
 
   @Nullable private static PrivateCandidatePreparation.Prepared prepareOrdered(
@@ -666,19 +632,12 @@ public final class GremlinToMatchStrategy
     if (gate == EarlyGate.REFUSED) {
       return null;
     }
-    // A shape every recogniser accepts uses the ordinary encoding until a full translation
-    // declines. A previous decline, or a tail the full translator cannot accept, keeps the
-    // ordered snapshot so a prefix can still be cut.
+    // The ordered encoding is the cache key for every eligible root. The ordinary encoder
+    // is a different key and drops translations this route still installs.
     boolean orderedEligible = orderedRoot && orderedShape(traversal)
         && !QuerySafetyAdmission.stored(traversal).oneBulk();
     boolean partialOn = partialEnabled(session);
-    // A root can pass while a child, such as optional inside where(), cannot. That child
-    // is still a prefix cut, so it takes the ordered route on the first call.
-    boolean childGap = orderedEligible && gate == EarlyGate.PASS
-        && unsupportedAnywhere(traversal);
-    boolean wantsOrdered = orderedEligible && (gate == EarlyGate.UNSUPPORTED || childGap
-        || PlanlessNativeDecisions.needsOrdered(session, traversal));
-    boolean orderedRoute = wantsOrdered && partialOn;
+    boolean orderedRoute = orderedEligible;
     @Nullable ChildrenExclusion exclusion = null;
     if (gate == EarlyGate.UNSUPPORTED) {
       // Explicit instructions are validated before a children-exclusion motif is recognised.
@@ -701,14 +660,6 @@ public final class GremlinToMatchStrategy
       } else if (!orderedRoute) {
         return null;
       }
-    }
-    if (wantsOrdered && !partialOn && exclusion == null) {
-      // Partial is off. The ordinary encoder is a different key and would walk a shape
-      // that only the ordered route can cut. Stay native before that encoding.
-      if (gate != EarlyGate.UNSUPPORTED) {
-        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
-      }
-      return null;
     }
     if (orderedRoute && PlanlessNativeDecisions.alreadyNative(session, traversal)) {
       // The previous call published a planless native resident. Re-encoding would only
@@ -904,19 +855,6 @@ public final class GremlinToMatchStrategy
                   : translator.translate(traversal, orderIncludesMissingKey, orderByNullsPlacements,
                       polymorphic, environment, runtimeStart, extraction.encoder().linkTarget());
       if (translation == null) {
-        if (!orderedRoute && orderedEligible && partialOn && gate == EarlyGate.PASS
-            && exclusion == null) {
-          // Ordinary translation declined. Later calls skip that attempt and cut a prefix.
-          PlanlessNativeDecisions.rememberOrdered(session, traversal);
-          metrics.recordDeclineTraversal(traversal);
-          var orderedInputs = GremlinStepWalker.WalkInputs.resolved(settings, environment,
-              session.getMetadata().getImmutableSchemaSnapshot(),
-              PropertyMapBulkingAdmission.permitsGrouping(traversal), commandTimeout);
-          var ordered = GremlinShapeExtractor.emitOrdered(traversal, orderedInputs, environment,
-              orderedEncoder(orderedInputs, lease, runtimeStart, eligible));
-          return prepareOrdered(traversal, session, generation, orderedInputs,
-              ordered.extraction(), eligible && ordered.complete(), null, null, false);
-        }
         if (orderedRoute && exclusion == null
             && (rejected != null || partialOn)) {
           if (gate == EarlyGate.PASS) {

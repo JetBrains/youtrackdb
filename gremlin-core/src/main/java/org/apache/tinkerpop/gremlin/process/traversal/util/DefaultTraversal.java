@@ -568,7 +568,7 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
     public void applyStrategies() throws IllegalStateException {
         final PartialPreparation partial = this.partialPreparation;
         // An installed boundary and an armed terminal still need the preparation state machine.
-        // A fresh root whose tail the full translator accepts does not.
+        // A root that cannot host a prefix uses the ordinary strategy loop.
         if (partial == null || (partial.needsOrderedPreparation != null && partial.terminal == null
                 && !partial.installed && !partial.needsOrderedPreparation.test(this))) {
             this.applyStrategiesInternal(null);

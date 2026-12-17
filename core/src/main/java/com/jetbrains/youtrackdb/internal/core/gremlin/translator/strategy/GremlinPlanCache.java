@@ -203,6 +203,19 @@ public final class GremlinPlanCache
     return peekStored(fingerprint) != null;
   }
 
+  /**
+   * Reads the resident without counting a hit or a miss. Publication uses this to see whether
+   * the planless candidate it just wrote is the one that stayed.
+   */
+  @Nullable GremlinTranslationTemplate peekTranslation(Object shapeKey) {
+    var entry = translationCache == null || shapeKey == null
+        ? null : translationCache.getIfPresent(shapeKey);
+    if (entry == null || entry.generation != getInvalidationCounter()) {
+      return null;
+    }
+    return entry.value;
+  }
+
   /** Checks the translation map's generation without a session view. */
   public boolean containsTranslation(Object shapeKey) {
     var entry = translationCache == null ? null : translationCache.getIfPresent(shapeKey);

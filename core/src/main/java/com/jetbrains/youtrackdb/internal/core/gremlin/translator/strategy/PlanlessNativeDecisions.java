@@ -25,8 +25,6 @@ final class PlanlessNativeDecisions {
 
   private static final ConcurrentHashMap<String, Boolean> NATIVE = new ConcurrentHashMap<>();
 
-  private static final ConcurrentHashMap<String, Boolean> ORDERED = new ConcurrentHashMap<>();
-
   private PlanlessNativeDecisions() {
   }
 
@@ -35,23 +33,10 @@ final class PlanlessNativeDecisions {
   }
 
   static void remember(DatabaseSessionEmbedded session, Traversal.Admin<?, ?> traversal) {
-    remember(NATIVE, key(session, traversal));
-  }
-
-  /** Ordinary full translation declined, so the next call starts on the ordered route. */
-  static boolean needsOrdered(DatabaseSessionEmbedded session, Traversal.Admin<?, ?> traversal) {
-    return ORDERED.containsKey(key(session, traversal));
-  }
-
-  static void rememberOrdered(DatabaseSessionEmbedded session, Traversal.Admin<?, ?> traversal) {
-    remember(ORDERED, key(session, traversal));
-  }
-
-  private static void remember(ConcurrentHashMap<String, Boolean> decisions, String key) {
-    if (decisions.size() > LIMIT) {
-      decisions.clear();
+    if (NATIVE.size() > LIMIT) {
+      NATIVE.clear();
     }
-    decisions.put(key, Boolean.TRUE);
+    NATIVE.put(key(session, traversal), Boolean.TRUE);
   }
 
   private static String key(DatabaseSessionEmbedded session, Traversal.Admin<?, ?> traversal) {
@@ -71,10 +56,12 @@ final class PlanlessNativeDecisions {
         body.append("#ids=").append(graph.getIds().length);
       } else if (step instanceof HasStep<?> has) {
         for (HasContainer container : has.getHasContainers()) {
-          // Literal values stay out of the key. Rank 1 and rank 2 are one structural decision,
-          // matching the translation cache, which binds those values as parameters.
+          // Each literal is its own decision. A blank-label decline for one record id must
+          // not suppress the lookup of another target.
           body.append('|').append(container.getKey()).append(':');
-          body.append(container.getPredicate().getBiPredicate());
+          var predicate = container.getPredicate();
+          body.append(predicate.getBiPredicate()).append(':');
+          appendValue(body, predicate.getValue());
         }
       } else if (step instanceof VertexStep<?> vertex) {
         body.append(vertex.getDirection());
@@ -82,6 +69,7 @@ final class PlanlessNativeDecisions {
           body.append('|').append(label);
         }
       } else if (step instanceof PropertiesStep<?> properties) {
+        body.append(properties.getReturnType());
         for (var key : properties.getPropertyKeys()) {
           body.append('|').append(key);
         }
@@ -104,5 +92,28 @@ final class PlanlessNativeDecisions {
       }
       body.append('}');
     }
+  }
+
+  private static void appendValue(StringBuilder body, Object value) {
+    if (value == null) {
+      body.append("null");
+      return;
+    }
+    if (value instanceof Object[] array) {
+      body.append('[');
+      for (var item : array) {
+        appendValue(body, item);
+        body.append(',');
+      }
+      body.append(']');
+      return;
+    }
+    // An identity hash would make the same query miss every call. Keep the class instead.
+    var text = String.valueOf(value);
+    if (text.indexOf('@') >= 0) {
+      body.append(value.getClass().getName());
+      return;
+    }
+    body.append(text.length() > 200 ? text.substring(0, 200) : text);
   }
 }

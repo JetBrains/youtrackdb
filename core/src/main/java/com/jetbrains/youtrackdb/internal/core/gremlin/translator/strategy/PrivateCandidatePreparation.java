@@ -307,9 +307,9 @@ final class PrivateCandidatePreparation {
         GremlinPlanCache.putTranslation(key,
             new GremlinTranslationTemplate.Candidate(-1, outcome.reason(), null),
             session, generation, rejected);
-        var stored = GremlinPlanCache.getTranslation(key, session);
+        var stored = GremlinPlanCache.instance(session).peekTranslation(key);
         // Remember only a resident that actually stayed planless. A concurrent plan
-        // must still be found by the ordinary encoding on the next call.
+        // must still be found by the ordered encoding on the next call.
         if (stored instanceof GremlinTranslationTemplate.Candidate resident
             && resident.translation() == null
             && GremlinPlanCache.instance(session).getGeneration() == generation) {
