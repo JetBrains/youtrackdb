@@ -87,6 +87,7 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
@@ -1622,6 +1623,122 @@ public class RestoreLifecycleTest {
   }
 
   @Test(timeout = 120_000)
+  public void restoreForcesBothFilesShortenedByOrphanRemovalBeforeActivation() throws Exception {
+    var config = new BaseConfiguration();
+    config.setProperty(GlobalConfiguration.STORAGE_CALL_FSYNC.getKey(), true);
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(databasesPath, config)) {
+      try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+          StorageFormat.LAYOUT_31)) {
+        createSourceDatabase(manager);
+      }
+      var siblingClass = "SecondRestoredClass";
+      var source = (DiskStorage) storageOf(manager, SOURCE);
+      var cache = (WOWCache) source.getWriteCache();
+      var orphans = new HashMap<PageFileIdentity, Long>();
+      try (var session = (DatabaseSessionEmbedded) manager.open(SOURCE, ADMIN, PASSWORD)) {
+        var schema = session.getMetadata().getSchema();
+        schema.createClass(siblingClass, 1);
+        session.executeInTx(tx -> tx.newEntity(siblingClass).setProperty("value", "sibling"));
+
+        for (var className : List.of(RECORD_CLASS, siblingClass)) {
+          int collection = schema.getClass(className).getCollectionIds()[0];
+          var identity = source.getAtomicOperationsManager()
+              .calculateInsideAtomicOperation(op -> new PageFileIdentity(PageFileRole.RECORD_DATA,
+                  source.captureCollectionOwner(collection, op).componentId()));
+          var id = cache.fileIdByName(PageFileNames.layout28(identity));
+          cache.flush(id);
+          long extent = cache.getFilledUpTo(id);
+          var path = source.getStoragePath().resolve(PageFileNames.layout28DiskName(identity));
+          var originalSize = extent * cache.pageSize();
+          assertEquals(originalSize, Files.size(path));
+          // The page exists in the backup, but the owning component does not count it.
+          WalTestUtils.commitFixtureChange(manager, source, op -> {
+            var entry = op.allocatePageForWrite(id, extent);
+            try {
+              new PaginatedCollectionStateV2(entry).setFileSize(42);
+            } finally {
+              op.releasePageFromWrite(entry);
+            }
+            return null;
+          });
+          cache.flush(id);
+          assertEquals(originalSize + cache.pageSize(), Files.size(path));
+          orphans.put(identity, originalSize);
+        }
+      }
+      assertEquals(2, orphans.size());
+      assertNotNull(source.fullBackup(backupPath));
+
+      var channelField = AsyncFile.class.getDeclaredField("fileChannel");
+      channelField.setAccessible(true);
+      var originalChannels = new HashMap<AsyncFile, AsynchronousFileChannel>();
+      var truncated = ConcurrentHashMap.<PageFileIdentity>newKeySet();
+      var forced = ConcurrentHashMap.<PageFileIdentity>newKeySet();
+      var targetPath = databasesPath.resolve(target);
+      // Replay has finished. Observe the real channels before orphan removal and the barrier.
+      AbstractStorage.BEFORE_COMPONENT_ID_SEEDING.set(storage -> {
+        assertEquals(target, storage.getName());
+        var restored = (WOWCache) storage.getWriteCache();
+        // Target creation also seeds IDs. The backed-up files only exist after replay.
+        if (orphans.keySet().stream().noneMatch(identity -> restored.exists(
+            PageFileNames.layout28(identity)))) {
+          return;
+        }
+        try {
+          var bootstrap = new StorageBootstrapMetadata(targetPath, FEATURE_FORMAT);
+          for (var orphan : orphans.entrySet()) {
+            var identity = orphan.getKey();
+            var id = restored.fileIdByName(PageFileNames.layout28(identity));
+            restored.flush(id);
+            var handle = (AsyncFile) replayFiles(restored).get(id);
+            assertNotNull(handle);
+            assertEquals(orphan.getValue() + restored.pageSize(), handle.getUnderlyingFileSize());
+            var channel = (AsynchronousFileChannel) channelField.get(handle);
+            assertNotNull(channel);
+            originalChannels.put(handle, channel);
+            channelField.set(handle, mock(AsynchronousFileChannel.class, call -> {
+              var result = delegatesTo(channel).answer(call);
+              switch (call.getMethod().getName()) {
+                case "truncate" -> {
+                  assertEquals(orphan.getValue().longValue(), channel.size());
+                  truncated.add(identity);
+                }
+                case "force" -> {
+                  if (truncated.contains(identity) && forced.add(identity)) {
+                    assertEquals(StorageBootstrapMetadata.State.RESTORE_IN_PROGRESS,
+                        bootstrap.readRequired().state());
+                  }
+                }
+                default -> {
+                }
+              }
+              return result;
+            }));
+          }
+        } catch (IOException failure) {
+          throw new UncheckedIOException(failure);
+        } catch (ReflectiveOperationException failure) {
+          throw new AssertionError(failure);
+        }
+      });
+      try {
+        internalOf(manager).restore(target, backupPath.toString(), null, null);
+        assertEquals(orphans.keySet(), truncated);
+        assertEquals("Every orphan truncation must be forced before activation",
+            truncated, forced);
+        new StorageBootstrapMetadata(targetPath, FEATURE_FORMAT).readActiveRequired();
+      } finally {
+        AbstractStorage.BEFORE_COMPONENT_ID_SEEDING.remove();
+        for (var entry : originalChannels.entrySet()) {
+          if (entry.getKey().isOpen()) {
+            channelField.set(entry.getKey(), entry.getValue());
+          }
+        }
+      }
+    }
+  }
+
+  @Test(timeout = 120_000)
   public void inPlaceRestoreUnlinksCoveredDropBeforeRestoringContents() throws Exception {
     assertInPlaceRestoreDeferredDrop(true, false);
   }
@@ -2706,7 +2823,8 @@ public class RestoreLifecycleTest {
   }
 
   @SuppressWarnings("unchecked")
-  private static ClosableLinkedContainer<Long, File> replayFiles(WOWCache cache) throws Exception {
+  private static ClosableLinkedContainer<Long, File> replayFiles(WOWCache cache)
+      throws ReflectiveOperationException {
     var field = WOWCache.class.getDeclaredField("files");
     field.setAccessible(true);
     return (ClosableLinkedContainer<Long, File>) field.get(cache);

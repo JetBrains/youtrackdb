@@ -5134,6 +5134,7 @@ public final class WOWCache extends AbstractWriteCache
 
   private AsyncFile createFileInstance(final String fileName, final int fileId) {
     final var internalFileName = createInternalFileName(fileName, fileId);
+    final var logicalPageFiles = usesLogicalPageFiles();
     return new AsyncFile(
         storagePath.resolve(internalFileName),
         pageSize,
@@ -5142,7 +5143,8 @@ public final class WOWCache extends AbstractWriteCache
         storageName,
         callFsync,
         () -> physicalFileCreated(fileId),
-        logicalFiles != null);
+        logicalPageFiles,
+        logicalPageFiles);
   }
 
   private static String createInternalFileName(final String fileName, final int fileId) {

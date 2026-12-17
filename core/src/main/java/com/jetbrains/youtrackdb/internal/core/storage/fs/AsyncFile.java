@@ -53,6 +53,7 @@ public final class AsyncFile implements File {
   private final boolean callFsync;
   private final Runnable creationNotification;
   private final boolean drainInterruptedReads;
+  private final boolean trackTruncations;
 
   private final Counter dataFileFsyncCount;
   private final TimeRate diskReadMeter;
@@ -92,6 +93,15 @@ public final class AsyncFile implements File {
       Path osFile, int pageSize, boolean logFileDeletion, ExecutorService executor,
       String dbName, boolean callFsync, Runnable creationNotification,
       boolean drainInterruptedReads) {
+    this(osFile, pageSize, logFileDeletion, executor, dbName, callFsync, creationNotification,
+        drainInterruptedReads, false);
+  }
+
+  public AsyncFile(
+      Path osFile, int pageSize, boolean logFileDeletion, ExecutorService executor,
+      String dbName, boolean callFsync, Runnable creationNotification,
+      boolean drainInterruptedReads, boolean trackTruncations) {
+    this.trackTruncations = trackTruncations;
     this.drainInterruptedReads = drainInterruptedReads;
     this.creationNotification = creationNotification;
     this.osFile = osFile;
@@ -137,6 +147,9 @@ public final class AsyncFile implements File {
 
       currentSize = (currentSize / pageSize) * pageSize;
       fileChannel.truncate(currentSize);
+      if (trackTruncations) {
+        markForSynchronization();
+      }
 
       LogManager.instance()
           .warn(
@@ -443,6 +456,11 @@ public final class AsyncFile implements File {
       // the size for subsequent allocateSpace calls.
       this.size.set(size);
       fileChannel.truncate(size);
+      if (trackTruncations) {
+        // Count conservatively. A shrink that only lowers the reserved size also counts.
+        // This can only add one extra force.
+        markForSynchronization();
+      }
     } finally {
       lock.exclusiveUnlock();
     }
