@@ -421,13 +421,15 @@ modules. Select them from the changed-file paths.
 
 ### Workflow job time limits
 
-Jobs on Hetzner servers in the pull request workflow have a limit of at most 480 minutes.
-Other jobs covered by the runner migration contract test have a limit of at most 360 minutes.
+The Linux x86 test job on a Hetzner server allows 540 minutes on a push and 360 minutes
+on other events. Every other Hetzner job in the pull request workflow has a limit of at
+most 480 minutes. Other jobs covered by the runner migration contract test have a limit
+of at most 360 minutes.
 The contract test accepts a positive integer or the form
 `${{ github.event_name == 'push' && N || M }}` with positive integers for `N` and `M`.
 It checks both branches against the job limit.
-Each Linux x86 test job on a `develop` push has 480 minutes. Its unit and integration steps
-have 160 and 290 minutes, respectively. The other steps share the remaining job time.
+Each Linux x86 test job on a `develop` push has 540 minutes. Its unit and integration steps
+have 220 and 290 minutes, respectively. The other steps share the remaining job time.
 On other events, the job and the unit step each have a 360-minute limit.
 
 ### End-of-track gate
