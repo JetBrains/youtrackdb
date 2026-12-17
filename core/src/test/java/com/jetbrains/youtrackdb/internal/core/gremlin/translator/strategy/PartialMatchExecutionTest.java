@@ -684,8 +684,10 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       var previousPartial = settings.setValue(partialFlag, false);
       try {
         long hits = cache.getTranslationHits();
-        assertGeneratedNativeCanReset("retained-partial-off", true);
-        assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+        // Partial is off, so the unsupported tail returns before encoding. The published
+        // prefix stays in the cache for the re-enabled call and is not consulted here.
+        assertGeneratedNativeCanReset("retained-partial-off", false);
+        assertThat(cache.getTranslationHits()).isEqualTo(hits);
       } finally {
         settings.setValue(partialFlag, previousPartial);
       }
@@ -1363,9 +1365,9 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
           tracePreparation(suffixType.getSimpleName() + "-off",
               nativeQuery.asAdmin()::applyStrategies);
         }
-        assertThat(work).containsExactly(GremlinTranslationMetrics.Work.EXTRACT,
-            GremlinTranslationMetrics.Work.LOOKUP);
-        assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+        // The unsupported tail is refused before encoding while partial is off.
+        assertThat(work).isEmpty();
+        assertThat(cache.getTranslationHits()).isEqualTo(hits);
         assertThat(TranslatorEquivalenceSupport.countBoundarySteps(nativeQuery.asAdmin())).isZero();
         assertThat(tracePlanStarts(suffixType.getSimpleName() + "-off-pull", 0, true,
             nativeQuery::toList)).containsExactly(first, first);
@@ -1403,23 +1405,20 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
       try {
         long misses = cache.getTranslationMisses();
         long hits = cache.getTranslationHits();
-        assertGeneratedNativeCanReset("disabled-first-miss", true);
-        assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
-        // The full-translation decline is cached while partial is off. The next call
-        // stops on that resident and does not walk the shape again.
-        assertGeneratedNativeCanReset("disabled-cached-decline", true);
-        assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
-        assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+        // An unsupported tail with partial off returns at the gate. Nothing is published
+        // that could keep a later enabled call native.
+        assertGeneratedNativeCanReset("disabled-first", false);
+        assertGeneratedNativeCanReset("disabled-second", false);
+        assertThat(cache.getTranslationMisses()).isEqualTo(misses);
+        assertThat(cache.getTranslationHits()).isEqualTo(hits);
       } finally {
         settings.setValue(flag, raw);
       }
       long misses = cache.getTranslationMisses();
       long hits = cache.getTranslationHits();
-      // The stored decline is a hit, then prefix discovery replaces it. It does not
-      // count as another shape miss, and it does not keep the traversal native.
       runGeneratedMixed(query, session, false, 1, "visited", "visited");
-      assertThat(cache.getTranslationMisses()).isEqualTo(misses);
-      assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+      assertThat(cache.getTranslationHits()).isEqualTo(hits);
     } finally {
       if (force != null) {
         GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.set(force);

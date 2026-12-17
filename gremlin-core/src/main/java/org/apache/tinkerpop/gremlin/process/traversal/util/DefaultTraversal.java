@@ -51,6 +51,7 @@ import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 /**
@@ -113,6 +114,7 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
         private final TraversalStrategy<?> provider;
         private final Consumer<Traversal.Admin<?, ?>> orderedApply;
         private final Runnable checkResetSettings;
+        private final Predicate<DefaultTraversal<?, ?>> needsOrderedPreparation;
         private volatile Thread owner;
         private boolean watchChildRefusal;
         private boolean retired;
@@ -128,16 +130,18 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
         private volatile Throwable failure;
 
         PartialPreparation(final boolean adoptable) {
-            this(adoptable, null, null, null);
+            this(adoptable, null, null, null, null);
         }
 
         private PartialPreparation(final boolean adoptable, final TraversalStrategy<?> provider,
                                    final Consumer<Traversal.Admin<?, ?>> orderedApply,
-                                   final Runnable checkResetSettings) {
+                                   final Runnable checkResetSettings,
+                                   final Predicate<DefaultTraversal<?, ?>> needsOrderedPreparation) {
             this.adoptable = adoptable;
             this.provider = provider;
             this.orderedApply = orderedApply;
             this.checkResetSettings = checkResetSettings;
+            this.needsOrderedPreparation = needsOrderedPreparation;
         }
 
         void enter() {
@@ -395,7 +399,7 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
         public static void enablePartialPreparation(final DefaultTraversal<?, ?> root,
                                                     final TraversalStrategy<?> provider,
                                                     final Consumer<Traversal.Admin<?, ?>> orderedApply) {
-            bind(root, new PartialPreparation(false, provider, orderedApply, null));
+            bind(root, new PartialPreparation(false, provider, orderedApply, null, null));
         }
 
         /** Bind generated provenance with a live reset check, without running that check. */
@@ -403,7 +407,20 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
                                              final TraversalStrategy<?> provider,
                                              final Consumer<Traversal.Admin<?, ?>> orderedApply,
                                              final Runnable checkResetSettings) {
-            bind(root, new PartialPreparation(true, provider, orderedApply, checkResetSettings));
+            bindGeneratedRoot(root, provider, orderedApply, checkResetSettings, null);
+        }
+
+        /**
+         * Same binding, plus a predicate that keeps a fully recognised root on the ordinary
+         * strategy loop. A null predicate always uses partial preparation.
+         */
+        public static void bindGeneratedRoot(final DefaultTraversal<?, ?> root,
+                                             final TraversalStrategy<?> provider,
+                                             final Consumer<Traversal.Admin<?, ?>> orderedApply,
+                                             final Runnable checkResetSettings,
+                                             final Predicate<DefaultTraversal<?, ?>> needsOrderedPreparation) {
+            bind(root, new PartialPreparation(true, provider, orderedApply, checkResetSettings,
+                    needsOrderedPreparation));
         }
 
         // Adoption fixture seam without a provider or live reset settings.
@@ -550,7 +567,10 @@ public class DefaultTraversal<S, E> implements Traversal.Admin<S, E> {
     @Override
     public void applyStrategies() throws IllegalStateException {
         final PartialPreparation partial = this.partialPreparation;
-        if (partial == null) {
+        // An installed boundary and an armed terminal still need the preparation state machine.
+        // A fresh root whose tail the full translator accepts does not.
+        if (partial == null || (partial.needsOrderedPreparation != null && partial.terminal == null
+                && !partial.installed && !partial.needsOrderedPreparation.test(this))) {
             this.applyStrategiesInternal(null);
         } else {
             if (partial.owner == Thread.currentThread()

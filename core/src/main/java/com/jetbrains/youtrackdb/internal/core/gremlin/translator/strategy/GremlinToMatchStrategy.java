@@ -39,6 +39,7 @@ import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.step.branch.UnionStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.EmptyStep;
@@ -424,7 +425,8 @@ public final class GremlinToMatchStrategy
   /** Bind only before the fresh generated start escapes. */
   public static void bindGeneratedVertexRoot(DefaultTraversal<?, ?> root, YTDBGraphEmbedded graph) {
     PartialAccess.bindGeneratedRoot(root, INSTANCE,
-        traversal -> INSTANCE.apply(traversal, null, true), graph::checkVertexResetSettings);
+        traversal -> INSTANCE.apply(traversal, null, true), graph::checkVertexResetSettings,
+        traversal -> needsOrderedPreparation(traversal));
   }
 
   @Override
@@ -520,6 +522,70 @@ public final class GremlinToMatchStrategy
         GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED);
   }
 
+  /**
+   * The partial preparation loop is only needed when a prefix may be cut. Ineligible tails use
+   * the ordinary strategy loop. The strategy itself still encodes a fully recognised shape on
+   * the ordinary path until a full translation declines.
+   */
+  static boolean needsOrderedPreparation(Traversal.Admin<?, ?> traversal) {
+    try {
+      if (!orderedShape(traversal)) {
+        return false;
+      }
+      var session = YTDBStrategyUtil.resolveYtdbSession(traversal);
+      if (session == null) {
+        return false;
+      }
+      if (partialEnabled(session)) {
+        return true;
+      }
+      // Partial is off. The ordered callback is still required so an unrecognised tail
+      // returns before the ordinary encoder. A fully recognised shape does not need it.
+      return earlyGate(traversal, session, false) == EarlyGate.UNSUPPORTED
+          || unsupportedAnywhere(traversal)
+          || PlanlessNativeDecisions.needsOrdered(session, traversal);
+    } catch (RuntimeException failure) {
+      return false;
+    }
+  }
+
+  /** Structural eligibility for one ordered cut. Safety bulk is checked after admission. */
+  private static boolean orderedShape(Traversal.Admin<?, ?> traversal) {
+    if (!traversal.isRoot() || traversal.getSteps().size() <= 1) {
+      return false;
+    }
+    if (!(traversal.getStartStep() instanceof GraphStep<?, ?> start)
+        || start.getIds().length != 0) {
+      return false;
+    }
+    if (!SuffixAdmission.KINDS.containsKey(traversal.getSteps().getLast().getClass())) {
+      return false;
+    }
+    return !PartialSourceState.repeat(traversal) && !PartialSourceState.configured(traversal);
+  }
+
+  /** True when this traversal or one of its children has a step the full translator cannot accept. */
+  private static boolean unsupportedAnywhere(Traversal.Admin<?, ?> traversal) {
+    for (var step : traversal.getSteps()) {
+      if (!RootStepAdmission.admits(step)) {
+        return true;
+      }
+      if (step instanceof TraversalParent parent) {
+        for (var child : parent.getLocalChildren()) {
+          if (unsupportedAnywhere(child)) {
+            return true;
+          }
+        }
+        for (var child : parent.getGlobalChildren()) {
+          if (unsupportedAnywhere(child)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
   @Nullable private static PrivateCandidatePreparation.Prepared prepareOrdered(
       Traversal.Admin<?, ?> traversal, DatabaseSessionEmbedded session, long generation,
       GremlinStepWalker.WalkInputs inputs, GremlinShapeExtractor.Extraction extraction,
@@ -600,14 +666,19 @@ public final class GremlinToMatchStrategy
     if (gate == EarlyGate.REFUSED) {
       return null;
     }
-    var steps = traversal.getSteps();
-    // Every proper cut retains the last step. A terminal suffix refusal makes any
-    // full capability decline switch-independent, without scanning cut admission.
-    boolean orderedRoute = orderedRoot && traversal.isRoot() && steps.size() > 1
-        && SuffixAdmission.KINDS.containsKey(steps.getLast().getClass())
-        && !PartialSourceState.repeat(traversal) && !PartialSourceState.configured(traversal)
-        && !QuerySafetyAdmission.stored(traversal).oneBulk()
-        && ((GraphStep<?, ?>) traversal.getStartStep()).getIds().length == 0;
+    // A shape every recogniser accepts uses the ordinary encoding until a full translation
+    // declines. A previous decline, or a tail the full translator cannot accept, keeps the
+    // ordered snapshot so a prefix can still be cut.
+    boolean orderedEligible = orderedRoot && orderedShape(traversal)
+        && !QuerySafetyAdmission.stored(traversal).oneBulk();
+    boolean partialOn = partialEnabled(session);
+    // A root can pass while a child, such as optional inside where(), cannot. That child
+    // is still a prefix cut, so it takes the ordered route on the first call.
+    boolean childGap = orderedEligible && gate == EarlyGate.PASS
+        && unsupportedAnywhere(traversal);
+    boolean wantsOrdered = orderedEligible && (gate == EarlyGate.UNSUPPORTED || childGap
+        || PlanlessNativeDecisions.needsOrdered(session, traversal));
+    boolean orderedRoute = wantsOrdered && partialOn;
     @Nullable ChildrenExclusion exclusion = null;
     if (gate == EarlyGate.UNSUPPORTED) {
       // Explicit instructions are validated before a children-exclusion motif is recognised.
@@ -630,6 +701,22 @@ public final class GremlinToMatchStrategy
       } else if (!orderedRoute) {
         return null;
       }
+    }
+    if (wantsOrdered && !partialOn && exclusion == null) {
+      // Partial is off. The ordinary encoder is a different key and would walk a shape
+      // that only the ordered route can cut. Stay native before that encoding.
+      if (gate != EarlyGate.UNSUPPORTED) {
+        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+      }
+      return null;
+    }
+    if (orderedRoute && PlanlessNativeDecisions.alreadyNative(session, traversal)) {
+      // The previous call published a planless native resident. Re-encoding would only
+      // find that same refusal. The unsupported gate already counted this call.
+      if (gate != EarlyGate.UNSUPPORTED) {
+        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+      }
+      return null;
     }
     // One snapshot for the encoding and the walk. A later read would let the two disagree.
     var inputs = orderedRoute ? GremlinStepWalker.WalkInputs.resolved(settings, environment,
@@ -817,8 +904,21 @@ public final class GremlinToMatchStrategy
                   : translator.translate(traversal, orderIncludesMissingKey, orderByNullsPlacements,
                       polymorphic, environment, runtimeStart, extraction.encoder().linkTarget());
       if (translation == null) {
+        if (!orderedRoute && orderedEligible && partialOn && gate == EarlyGate.PASS
+            && exclusion == null) {
+          // Ordinary translation declined. Later calls skip that attempt and cut a prefix.
+          PlanlessNativeDecisions.rememberOrdered(session, traversal);
+          metrics.recordDeclineTraversal(traversal);
+          var orderedInputs = GremlinStepWalker.WalkInputs.resolved(settings, environment,
+              session.getMetadata().getImmutableSchemaSnapshot(),
+              PropertyMapBulkingAdmission.permitsGrouping(traversal), commandTimeout);
+          var ordered = GremlinShapeExtractor.emitOrdered(traversal, orderedInputs, environment,
+              orderedEncoder(orderedInputs, lease, runtimeStart, eligible));
+          return prepareOrdered(traversal, session, generation, orderedInputs,
+              ordered.extraction(), eligible && ordered.complete(), null, null, false);
+        }
         if (orderedRoute && exclusion == null
-            && (rejected != null || partialEnabled(session))) {
+            && (rejected != null || partialOn)) {
           if (gate == EarlyGate.PASS) {
             metrics.recordDeclineTraversal(traversal);
           }
@@ -891,6 +991,12 @@ public final class GremlinToMatchStrategy
   /** Parent gates run after root admission, but before settings on prepared children. */
   private static EarlyGate earlyGate(Traversal.Admin<?, ?> traversal,
       DatabaseSessionEmbedded session) {
+    return earlyGate(traversal, session, true);
+  }
+
+  /** {@code record} is false when the caller only needs the classification. */
+  private static EarlyGate earlyGate(Traversal.Admin<?, ?> traversal,
+      DatabaseSessionEmbedded session, boolean record) {
     // Start-shape gate is O(1). Already-translated traversals also fail hasVertexGraphStart
     // (start is a boundary, not a GraphStep), so check containsBoundaryStep before counting a
     // decline — re-applies must stay outside attempts. Fresh edge / non-vertex starts are product
@@ -899,11 +1005,15 @@ public final class GremlinToMatchStrategy
       if (containsBoundaryStep(traversal)) {
         return EarlyGate.REFUSED;
       }
-      GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+      if (record) {
+        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+      }
       return EarlyGate.REFUSED;
     }
     if (RepeatDeclineStrategy.isVetoed(traversal)) {
-      GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+      if (record) {
+        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+      }
       return EarlyGate.REFUSED;
     }
     if (containsBoundaryStep(traversal)) {
@@ -911,7 +1021,9 @@ public final class GremlinToMatchStrategy
     }
     if (GremlinStepWalker.hasDuplicateStepLabels(traversal)
         || GremlinStepWalker.selectCollidesWithSideEffect(traversal)) {
-      GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+      if (record) {
+        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
+      }
       return EarlyGate.REFUSED;
     }
     for (Step<?, ?> step : traversal.getSteps()) {
@@ -919,7 +1031,7 @@ public final class GremlinToMatchStrategy
         GremlinStepWalker.rejectReservedPrefixLabels(traversal.getSteps());
         // Recognition still accepts this motif. A decline here would count a plan
         // that becomes a fixed-end match, and a second decline when recognition fails.
-        if (!ChildrenExclusion.couldMatch(traversal)) {
+        if (record && !ChildrenExclusion.couldMatch(traversal)) {
           GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
         }
         return EarlyGate.UNSUPPORTED;

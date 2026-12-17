@@ -307,6 +307,14 @@ final class PrivateCandidatePreparation {
         GremlinPlanCache.putTranslation(key,
             new GremlinTranslationTemplate.Candidate(-1, outcome.reason(), null),
             session, generation, rejected);
+        var stored = GremlinPlanCache.getTranslation(key, session);
+        // Remember only a resident that actually stayed planless. A concurrent plan
+        // must still be found by the ordinary encoding on the next call.
+        if (stored instanceof GremlinTranslationTemplate.Candidate resident
+            && resident.translation() == null
+            && GremlinPlanCache.instance(session).getGeneration() == generation) {
+          PlanlessNativeDecisions.remember(session, traversal);
+        }
       }
       return refusal(outcome.reason(), false, admission.visits());
     }
