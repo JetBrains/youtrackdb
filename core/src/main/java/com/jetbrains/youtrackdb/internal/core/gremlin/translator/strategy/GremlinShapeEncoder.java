@@ -227,40 +227,43 @@ class GremlinShapeEncoder {
   }
 
   boolean admitLinkTarget;
-  private boolean sawId;
-  private boolean anotherId;
-  @Nullable private LinkTarget linkTarget;
-  private int linkTargetToken;
+  // One refused id withdraws every slot. A list in one filter, a hasId outside a link
+  // filter, or a start that already names records keeps the whole query on literal values.
+  private boolean unboundId;
+  private final List<LinkTarget> linkTargets = new ArrayList<>();
+  private final List<Integer> linkTargetTokens = new ArrayList<>();
 
-  void noteId() {
-    anotherId |= sawId;
-    sawId = true;
+  void refuseLinkTargets() {
+    unboundId = true;
   }
 
   /** Inspects a candidate only at its ID container during the existing emission pass. */
   boolean appendLinkTarget(HasStep<?> step, HasContainer container, int containerCount) {
-    if (!admitLinkTarget) {
+    if (!admitLinkTarget || unboundId) {
       return false;
     }
-    noteId();
     var child = step.getTraversal();
-    if (anotherId || runtimeRidStart != null || containerCount != 1
+    if (runtimeRidStart != null || containerCount != 1
         || !(child.getParent() instanceof TraversalFilterStep<?> filter)
         || !filter.getTraversal().isRoot() || !isLinkTargetPath(step)) {
+      unboundId = true;
       return false;
     }
     var predicate = container.getPredicate();
     if (container.getClass() != HasContainer.class || predicate == null
         || predicate.getClass() != P.class || predicate.getBiPredicate() != Compare.eq
         || !(predicate.getValue() instanceof RecordIdInternal rid)) {
+      unboundId = true;
       return false;
     }
     var snapshot = new RecordId(rid instanceof ChangeableRecordId ? rid.copy() : rid);
     if (!snapshot.isPersistent()) {
+      unboundId = true;
       return false;
     }
-    linkTarget = new LinkTarget(container, snapshot);
-    linkTargetToken = tokens.size();
+    // One slot per filter, even when two filters carry the same RID value.
+    linkTargets.add(new LinkTarget(container, snapshot));
+    linkTargetTokens.add(tokens.size());
     appendRaw("boundLinkTarget");
     return true;
   }
@@ -306,24 +309,44 @@ class GremlinShapeEncoder {
   }
 
   void finishLinkTarget() {
-    if (linkTarget != null && anotherId) {
-      // Recover the exact literal key without revisiting the traversal or replaying its harvest.
-      var literal = new GremlinShapeEncoder(null);
-      literal.appendPredicate(linkTarget.container().getPredicate(), true);
-      tokens.remove(linkTargetToken);
-      tokens.addAll(linkTargetToken, literal.tokens);
-      linkTarget = null;
+    if (!unboundId || linkTargets.isEmpty()) {
+      return;
     }
+    // Recover the exact literal key without revisiting the traversal or replaying its harvest.
+    // Restore from the last placeholder so earlier token indexes stay valid.
+    for (int i = linkTargets.size() - 1; i >= 0; i--) {
+      var literal = new GremlinShapeEncoder(null);
+      literal.appendPredicate(linkTargets.get(i).container().getPredicate(), true);
+      int at = linkTargetTokens.get(i);
+      tokens.remove(at);
+      tokens.addAll(at, literal.tokens);
+    }
+    linkTargets.clear();
+    linkTargetTokens.clear();
   }
 
+  /** The only admitted filter, or null when the query bound none or more than one. */
   @Nullable LinkTarget linkTarget() {
-    return linkTarget;
+    return linkTargets.size() == 1 ? linkTargets.get(0) : null;
   }
 
-  void bindLinkTarget(int containerIndex) {
+  List<LinkTarget> linkTargets() {
+    return List.copyOf(linkTargets);
+  }
+
+  @Nullable LinkTarget linkTargetFor(HasContainer container) {
+    for (var target : linkTargets) {
+      if (target.container() == container) {
+        return target;
+      }
+    }
+    return null;
+  }
+
+  void bindLinkTarget(int containerIndex, LinkTarget target) {
     recordHasSlot(new HasBindingContext.Slot(containerIndex,
         GremlinPredicateAdapter.SlotRole.LINK_TARGET));
-    bindParam(linkTarget.rid());
+    bindParam(target.rid());
   }
 
   @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart() {

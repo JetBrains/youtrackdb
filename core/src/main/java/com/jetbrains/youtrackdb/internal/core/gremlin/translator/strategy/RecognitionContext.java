@@ -19,6 +19,7 @@ import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
+import org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer;
 import org.apache.tinkerpop.gremlin.structure.Element;
 
 /**
@@ -373,13 +374,23 @@ interface RecognitionContext extends ParamSink, HasBindingContext.VertexClassFac
    * Marks this walk as non-cacheable for literal RIDs or unsafe deferred has operands.
    * Those values are not rebound into cached templates.
    * An eligible root walk instead binds its RID as parameter slot zero. It adds no {@code @rid IN}
-   * filter and does not call this method. An eligible link filter binds its target in
+   * filter and does not call this method. Each eligible link filter binds its own target in
    * {@code @rid IN [?]} and does not call this method either.
    */
   void markRidBearing();
 
-  /** Invocation-local binding for the admitted link filter's ID container. */
-  @Nullable default GremlinShapeEncoder.LinkTarget linkTarget() {
+  /** Admitted link-target filters in emission order. Empty when this walk bound none. */
+  default List<GremlinShapeEncoder.LinkTarget> linkTargets() {
+    return List.of();
+  }
+
+  /** The binding for this ID container, or null when the container stays a literal. */
+  @Nullable default GremlinShapeEncoder.LinkTarget linkTargetFor(HasContainer container) {
+    for (var target : linkTargets()) {
+      if (target.container() == container) {
+        return target;
+      }
+    }
     return null;
   }
 
