@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.tx;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -37,6 +38,41 @@ public class SnapshotIsolationIndexesConcurrentDeleteTest
   public void tearDown() {
     db.activateOnCurrentThread();
     super.tearDown();
+  }
+
+  @Test
+  public void staleDeleteKeepsTheReplacementInTheUniqueIndex() {
+    var clazz = db.createClass("Replacement");
+    clazz.createProperty("val", PropertyType.INTEGER);
+    clazz.createIndex("ReplacementIdx", INDEX_TYPE.UNIQUE, "val");
+    var index = db.getSharedContext().getIndexManager().getIndex("ReplacementIdx");
+
+    db.begin();
+    db.newEntity("Replacement").setProperty("val", 1);
+    db.commit();
+
+    db.begin();
+    db.command("DELETE FROM Replacement WHERE val = 1");
+    try (var other = youTrackDB.open("test", "admin", DbTestBase.ADMIN_PASSWORD)) {
+      other.begin();
+      try (var result = other.execute("DELETE FROM Replacement WHERE val = 1")) {
+        assertEquals("stale transaction must delete the original holder", 1L,
+            (long) result.next().getProperty("count"));
+      }
+
+      db.activateOnCurrentThread();
+      db.commit();
+      db.begin();
+      var replacement = db.newEntity("Replacement");
+      replacement.setProperty("val", 1);
+      db.commit();
+
+      other.activateOnCurrentThread();
+      other.commit();
+      other.begin();
+      assertEquals(replacement.getIdentity(), index.get(other, 1));
+      other.rollback();
+    }
   }
 
   /**

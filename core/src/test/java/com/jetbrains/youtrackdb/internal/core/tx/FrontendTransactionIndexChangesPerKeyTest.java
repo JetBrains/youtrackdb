@@ -6,6 +6,8 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionIndexChangesPerKey.Interpretation;
+import java.util.List;
 import org.junit.Test;
 
 public class FrontendTransactionIndexChangesPerKeyTest {
@@ -105,6 +107,19 @@ public class FrontendTransactionIndexChangesPerKeyTest {
     assertEquals(2, changes.getEntriesAsList().size());
     assertEntry(0, null, REMOVE);
     assertEntry(1, r, PUT);
+  }
+
+  @Test
+  public void uniqueReductionKeepsConflictingPutsInRequestOrder() {
+    // Issue the RIDs in the opposite order to their HashSet buckets.
+    var first = new RecordId(20, 2);
+    var second = new RecordId(20, 1);
+    changes.add(first, PUT);
+    changes.add(second, PUT);
+
+    var reduced = changes.interpret(Interpretation.Unique).iterator();
+    assertEquals(List.of(first, second),
+        List.of(reduced.next().getValue(), reduced.next().getValue()));
   }
 
   private void assertPrefixBeforeBarrier() {

@@ -147,7 +147,7 @@ public abstract class IndexOneValue extends IndexAbstract {
       rid = null;
     }
 
-    final var txIndexEntry = calculateTxIndexEntry(key, rid, indexChanges);
+    final var txIndexEntry = calculateTxIndexEntryCollated(key, rid, indexChanges);
     if (txIndexEntry == null) {
       return Stream.empty();
     }
@@ -569,29 +569,40 @@ public abstract class IndexOneValue extends IndexAbstract {
 
   @Nullable private RawPair<Object, RID> calculateTxIndexEntryCollated(
       Object key, final RID backendValue, FrontendTransactionIndexChanges indexChanges) {
-    var result = backendValue;
-    final var changesPerKey = indexChanges.getChangesPerKey(key);
-    if (changesPerKey.isEmpty()) {
-      if (backendValue == null) {
-        return null;
+    return calculateTxIndexEntryCollated(key, backendValue, indexChanges, true);
+  }
+
+  @Nullable private RawPair<Object, RID> calculateTxIndexEntryCollated(
+      Object key, RID backendValue, FrontendTransactionIndexChanges indexChanges,
+      boolean includePendingInsertion) {
+    var holder = backendValue;
+    RID insertion = null;
+    final var changesPerKey = key == null ? indexChanges.nullKeyChanges
+        : indexChanges.changesPerKey.get(key);
+    if (changesPerKey != null) {
+      for (var entry : changesPerKey.getEntriesAsList()) {
+        var value = entry.getValue();
+        if (entry.getOperation() == OPERATION.PUT) {
+          insertion = value.getIdentity();
+        } else if (value == null) {
+          holder = null;
+          insertion = null;
+        } else if (value.getIdentity().equals(holder)) {
+          holder = null;
+        }
+      }
+    }
+
+    RID result = holder;
+    if (insertion != null) {
+      // When merging, suppress pending insertions owned by the other stream.
+      if (includePendingInsertion) {
+        result = insertion;
       } else {
-        return new RawPair<>(key, backendValue);
-      }
-    }
-
-    for (var entry : changesPerKey.getEntriesAsList()) {
-      if (entry.getOperation() == OPERATION.REMOVE) {
         result = null;
-      } else if (entry.getOperation() == OPERATION.PUT) {
-        result = entry.getValue().getIdentity();
       }
     }
-
-    if (result == null) {
-      return null;
-    }
-
-    return new RawPair<>(key, result);
+    return result == null ? null : new RawPair<>(key, result);
   }
 
   private Stream<RawPair<Object, RID>> mergeTxAndBackedStreams(
@@ -606,7 +617,7 @@ public abstract class IndexOneValue extends IndexAbstract {
       FrontendTransactionIndexChanges indexChanges,
       Stream<RawPair<Object, RID>> txStream,
       Stream<RawPair<Object, RID>> backedStream,
-      boolean ascSortOrder, boolean keysCollated) {
+      boolean ascSortOrder, boolean requestedKeys) {
     Comparator<RawPair<Object, RID>> comparator;
     if (ascSortOrder) {
       comparator = AscComparator.INSTANCE;
@@ -618,10 +629,15 @@ public abstract class IndexOneValue extends IndexAbstract {
         txStream,
         backedStream
             .map(
-                (entry) -> keysCollated
-                    ? calculateTxIndexEntryCollated(entry.first(), entry.second(), indexChanges)
-                    : calculateTxIndexEntry(
-                        getCollatingValue(entry.first()), entry.second(), indexChanges))
+                (entry) -> {
+                  // Range iterators walk only ordinary changes. A stored null row
+                  // owns the null-key result unless this is a requested-key scan.
+                  var backedRowOwnsNullKeyResult = !requestedKeys && entry.first() == null;
+                  var collatedKey =
+                      requestedKeys ? entry.first() : getCollatingValue(entry.first());
+                  return calculateTxIndexEntryCollated(
+                      collatedKey, entry.second(), indexChanges, backedRowOwnsNullKeyResult);
+                })
             .filter(Objects::nonNull),
         comparator);
   }

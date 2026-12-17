@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -36,6 +37,7 @@ import java.util.Set;
 public class FrontendTransactionIndexChangesPerKey {
 
   /* internal */ static final int SET_ADD_THRESHOLD = 8;
+  private static final int DISTINCT_INSERTIONS_TO_REJECT_COMMIT = 2;
 
   public final Object key;
   private final FrontendTransactionIndexChangesList entries;
@@ -182,103 +184,41 @@ public class FrontendTransactionIndexChangesPerKey {
   }
 
   private Iterable<TransactionIndexEntry> interpretAsUnique() {
-    // 1. Handle common fast paths.
-
-    if (entries.size() < 2) {
-      return new ArrayList<TransactionIndexEntry>(entries);
+    // Zero or one request is already reduced.
+    if (entries.size() <= 1) {
+      return new ArrayList<>(entries);
     }
 
-    if (entries.size() == 2) {
-      final var entryA = entries.get(0);
-      final var entryB = entries.get(1);
-
-      if (entryA.operation == OPERATION.REMOVE && entryB.operation == OPERATION.REMOVE) {
-        return Collections.singletonList(entryA); // only one removal is observed anyway
-      }
-
-      final var ridA = entryA.value == null ? null : entryA.value.getIdentity();
-      final var ridB = entryB.value == null ? null : entryB.value.getIdentity();
-
-      if (ridA != null && ridA.equals(ridB)) {
-        if (entryA.operation == entryB.operation) // both operations do the same on the same RID
-        {
-          return Collections.singletonList(entryA);
-        }
-
-        return new ArrayList<TransactionIndexEntry>(
-            entries); // don't optimize remove-put on the same RID for safety
-      }
-
-      /* latest key removal wins */
-      /* reorder to remove-put */
-      if (entryB.operation == OPERATION.REMOVE) {
-        if (entryB.value == null) {
-          return Collections.singletonList(entryB);
-        } else {
-          return swap(entries);
-        }
-      }
-
-      return new ArrayList<TransactionIndexEntry>(entries); // it's either remove-put or put-put
-    }
-
-    // 2. Calculate observable changes to index.
-
-    final Set<TransactionIndexEntry> interpretation =
-        new HashSet<TransactionIndexEntry>(entries.size());
-    TransactionIndexEntry firstExternalRemove = null;
+    // Recording has already applied cancellation. Only a whole-key removal can
+    // discard remaining insertions. Named removals target the starting holder.
+    final var removals = new LinkedHashSet<TransactionIndexEntry>();
+    final var insertions = new LinkedHashSet<TransactionIndexEntry>();
+    TransactionIndexEntry wholeKeyRemoval = null;
     for (var entry : entries) {
-      final var value = entry.value;
-
-      switch (entry.operation) {
-        case PUT :
-          assert value != null;
-          interpretation.add(entry);
-          break;
-        case REMOVE :
-          if (!interpretation.remove(entry)) {
-            if (firstExternalRemove == null) {
-              firstExternalRemove =
-                  entry; // record only first external removal, it makes key ready for any put
-            }
-            // anyway
-            if (value == null) {
-              interpretation.clear();
-            }
-          }
-          break;
-        case CLEAR :
-        default :
-          assert false;
-          break;
+      if (entry.operation == OPERATION.PUT) {
+        insertions.add(entry);
+      } else if (entry.value == null) {
+        wholeKeyRemoval = entry;
+        removals.clear();
+        insertions.clear();
+      } else if (wholeKeyRemoval == null) {
+        removals.add(entry);
       }
     }
 
-    // 3. Build resulting equivalent operation sequence.
-
-    if (interpretation.isEmpty()) { // no observable changes except maybe some removal
-      if (firstExternalRemove != null) {
-        return Collections.singletonList(firstExternalRemove);
-      }
-
-      return Collections.emptyList();
+    final var changes = new ArrayList<TransactionIndexEntry>();
+    if (wholeKeyRemoval == null) {
+      changes.addAll(removals);
+    } else {
+      changes.add(wholeKeyRemoval);
     }
-
-    final List<TransactionIndexEntry> changes =
-        new ArrayList<TransactionIndexEntry>(1 /* for removal, if any */ + 2 /* for puts */);
-    if (firstExternalRemove != null) {
-      changes.add(firstExternalRemove);
-    }
-
-    var counter = 0;
-    for (var entry : interpretation) {
+    var insertionCount = 0;
+    for (var entry : insertions) {
       changes.add(entry);
-
-      if (++counter == 2) {
-        break; // unique constraint already violated, stop
+      if (++insertionCount == DISTINCT_INSERTIONS_TO_REJECT_COMMIT) {
+        break;
       }
     }
-
     return changes;
   }
 
@@ -502,14 +442,6 @@ public class FrontendTransactionIndexChangesPerKey {
       result.add(interpretation);
       return result;
     }
-  }
-
-  private static Iterable<TransactionIndexEntry> swap(List<TransactionIndexEntry> list) {
-    assert list.size() == 2;
-    final List<TransactionIndexEntry> result = new ArrayList<TransactionIndexEntry>(2);
-    result.add(list.get(1));
-    result.add(list.get(0));
-    return result;
   }
 
   /**
