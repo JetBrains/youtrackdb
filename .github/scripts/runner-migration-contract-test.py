@@ -25,7 +25,7 @@ ALLOWED_RUNNERS = {X64, ARM, WINDOWS}
 PIPELINE = "maven-pipeline.yml"
 NIGHTLY = "maven-integration-tests-pipeline.yml"
 PUSH_EVENT = "github.event_name == 'push'"
-PUSH_TIMEOUT = "${{ " + PUSH_EVENT + " && 480 || 360 }}"
+PUSH_TIMEOUT = "${{ " + PUSH_EVENT + " && 540 || 360 }}"
 PUSH_LIMIT = re.compile(
     r"\$\{\{\s*" + re.escape(PUSH_EVENT) + r"\s*&&\s*([1-9][0-9]*)"
     r"\s*\|\|\s*([1-9][0-9]*)\s*\}\}",
@@ -513,7 +513,7 @@ def check_unit_pipeline(pipeline):
 
 def check_push_integration(linux, unit, unit_gate):
     assert_true(linux.get("timeout-minutes") == PUSH_TIMEOUT,
-                "test-linux must allow 480 minutes on pushes and 360 on other events")
+                "test-linux must allow 540 minutes on pushes and 360 on other events")
     test = named_step(linux, PUSH_IT)
     gate = named_step(linux, PUSH_GATE)
     assert_true(test.get("if") == PUSH_IT_GUARD and not test.get("continue-on-error")
@@ -874,7 +874,13 @@ def check_normal(root=ROOT):
                                 f"unapproved runner in {name}:{job_name}: {runner}")
                     assert_true(name != PIPELINE or runner == X64,
                                 f"{name}:{job_name} must use the hosted Linux x64 runner")
-            check_job_timeout(job, 480 if required_runner else 360, f"{name}:{job_name}")
+            if name == PIPELINE and job_name == "test-linux":
+                timeout_cap = 540
+            elif required_runner:
+                timeout_cap = 480
+            else:
+                timeout_cap = 360
+            check_job_timeout(job, timeout_cap, f"{name}:{job_name}")
 
     pipeline = load_workflow(root, PIPELINE)
     check_unit_pipeline(pipeline)
@@ -1982,7 +1988,7 @@ def check_review_negative_controls():
     check("Maven limits leave less than 30 minutes", "push Maven limits must leave at least 30 minutes",
           linux_step(PUSH_IT, lambda step: step.update({"timeout-minutes": 291})))
 
-    for job, cap in (("test-linux", 480), ("detect-changes", 360)):
+    for job, cap in (("test-linux", 540), ("detect-changes", 360)):
         first = "${{ " + PUSH_EVENT + f" && {cap + 1} || {cap} }}}}"
         second = "${{ " + PUSH_EVENT + f" && {cap} || {cap + 1} }}}}"
         for timeout in (cap + 1, first, second):
@@ -1990,8 +1996,8 @@ def check_review_negative_controls():
                   lambda jobs: jobs[job].update({"timeout-minutes": timeout}))
     check("unknown job timeout expression", "unsupported job timeout expression",
           lambda jobs: jobs["detect-changes"].update({"timeout-minutes": "${{ vars.TIMEOUT }}"}))
-    check("non-push test-linux timeout extended", "test-linux must allow 480 minutes on pushes",
-          lambda jobs: jobs["test-linux"].update({"timeout-minutes": 480}))
+    check("non-push test-linux timeout extended", "test-linux must allow 540 minutes on pushes",
+          lambda jobs: jobs["test-linux"].update({"timeout-minutes": 540}))
 
     for result, binding, source in (
         ("COVERAGE_RESULT", "success", "coverage-gate"),
