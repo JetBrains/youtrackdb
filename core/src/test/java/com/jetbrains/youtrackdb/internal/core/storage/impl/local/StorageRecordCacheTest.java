@@ -618,11 +618,13 @@ public class StorageRecordCacheTest {
       throws Exception {
     var inside = new CountDownLatch(1);
     var proceed = new CountDownLatch(1);
+    var waitingThread = new AtomicReference<Thread>();
     var block = new AtomicBoolean();
     var target = new StorageRecordCache(256, Duration.ofSeconds(10), () -> {
       if (block.compareAndSet(true, false)) {
+        waitingThread.set(Thread.currentThread());
         inside.countDown();
-        await(proceed);
+        assertTrue(awaitWorkerRelease(proceed, "replacement in the old generation"));
       }
       return 0;
     }, Runnable::run, Scheduler.disabledScheduler());
@@ -632,11 +634,19 @@ public class StorageRecordCacheTest {
       var store = worker.submit(() -> target.store(ID, marker, entry(5, 1)));
       try {
         await(inside);
+        long start = System.nanoTime();
+        while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(10)
+            && waitingThread.get().getState() != Thread.State.TIMED_WAITING
+            && !store.isDone()) {
+          Thread.yield();
+        }
+        assertEquals(Thread.State.TIMED_WAITING, waitingThread.get().getState());
+        assertFalse(store.isDone());
         target.retire();
       } finally {
         proceed.countDown();
       }
-      assertTrue(store.get(10, TimeUnit.SECONDS));
+      assertFalse(store.get(10, TimeUnit.SECONDS));
       assertNull(target.lookup(ID, VISIBLE));
       seed(target, entry(6, 1));
     }
@@ -1546,7 +1556,7 @@ public class StorageRecordCacheTest {
   }
 
   @Test
-  public void failedWeightWriteDoesNotPublishAndRetiresCurrentGeneration() {
+  public void failedWeightWriteDoesNotPublishAndRetiresCurrentGeneration() throws Exception {
     var ticker = mock(Ticker.class);
     var target = cacheWithTicker(ticker);
     var original = entry(4, EMPTY_ENTRY_WEIGHT);
@@ -1555,6 +1565,7 @@ public class StorageRecordCacheTest {
     var otherEntry = entry(5, EMPTY_ENTRY_WEIGHT);
     assertTrue(target.store(otherId, target.placeMarker(otherId), otherEntry));
     assertSame(otherEntry, target.lookup(otherId, VISIBLE));
+    var failedGeneration = backingCache(target);
     var failure = new IllegalStateException("ticker failure");
     var log = mock(LogManager.class);
     try (var logging = mockStatic(LogManager.class)) {
@@ -1563,6 +1574,8 @@ public class StorageRecordCacheTest {
       target.addSharedValue(ID, original.sharedValues(), text("large", 140));
       verify(log).error(target, "Retired storage record cache after failure", failure);
     }
+    assertNotSame(failedGeneration, backingCache(target));
+    assertTrue(backingMap(target).isEmpty());
     assertNull(original.sharedValues().get("large"));
     assertNull(target.lookup(ID, VISIBLE));
     assertNull(target.lookup(otherId, VISIBLE));

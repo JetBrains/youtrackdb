@@ -21,6 +21,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
 /** Storage-local cache of shared values. Callers supply immutable record IDs. */
@@ -91,6 +92,7 @@ public final class StorageRecordCache {
   private final Ticker ticker;
   private final Executor executor;
   private final Scheduler scheduler;
+  private volatile UnaryOperator<Cache<?, ?>> generationTestHook;
 
   StorageRecordCache(long maxWeight, Duration expiry, Ticker ticker, Executor executor,
       Scheduler scheduler) {
@@ -131,8 +133,15 @@ public final class StorageRecordCache {
     return value != null ? value : context.getValueAsString(key);
   }
 
+  /** Only tests set this hook. It receives each new backing cache. */
+  void setGenerationTestHook(@Nullable UnaryOperator<Cache<?, ?>> hook) {
+    generationTestHook = hook;
+  }
+
+  @SuppressWarnings("unchecked")
   private Generation newGeneration() {
-    return new Generation(new Object(), Caffeine.newBuilder()
+    var epoch = new Object();
+    var cache = Caffeine.newBuilder()
         .maximumWeight(maxWeight)
         .weigher((CacheKey key, Item item) -> item.weight())
         // Caffeine can retain the prior write time, so rapid replacements can expire up to 1s early.
@@ -140,7 +149,9 @@ public final class StorageRecordCache {
         .ticker(ticker)
         .executor(executor)
         .scheduler(scheduler)
-        .build());
+        .build();
+    var hook = generationTestHook;
+    return new Generation(epoch, hook == null ? cache : (Cache<CacheKey, Item>) hook.apply(cache));
   }
 
   /** Looks up a load or reserves its vacant slot with a caller-owned marker. */
@@ -199,8 +210,10 @@ public final class StorageRecordCache {
 
   public boolean store(RecordId id, Marker marker, StorageRecordCacheEntry entry) {
     try {
+      // A replacement in a detached map does not install an entry in the active cache.
       return Boolean.TRUE.equals(modify(generation -> marker.epoch == generation.epoch
-          && generation.cache.asMap().replace(new CacheKey(id), marker, entry)));
+          && generation.cache.asMap().replace(new CacheKey(id), marker, entry)
+          && generation == current.get()));
     } catch (Throwable failure) {
       recover(failure);
       return false;

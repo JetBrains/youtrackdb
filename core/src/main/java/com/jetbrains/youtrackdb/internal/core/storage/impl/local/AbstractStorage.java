@@ -105,6 +105,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.MetadataDefault;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.TxSchemaState;
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityHelper;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.impl.index.CompositeKeySerializer;
@@ -3056,6 +3057,48 @@ public abstract class AbstractStorage
     }
   }
 
+  /**
+   * A hit contains only the cached entry. A miss or bypass contains the storage read result and
+   * contains an entry only if this load installed it.
+   */
+  public record RecordLoadResult(@Nullable StorageReadResult readResult,
+      @Nullable StorageRecordCacheEntry entry) {
+  }
+
+  /**
+   * Loads a record through the cache when eligible. Only storage can use the placement marker.
+   */
+  public final @Nonnull RecordLoadResult loadRecord(RecordIdInternal rid,
+      AtomicOperation operation) {
+    var cache = recordCache;
+    if (cache == null) {
+      return new RecordLoadResult(readRecord(rid, operation), null);
+    }
+
+    PendingRecordCacheStore pending = null;
+    try {
+      if (operation.getCommitTsUnsafe() == -1) {
+        var id = new RecordId(rid);
+        var lookup = cache.lookupOrPlaceMarker(id, operation.getAtomicOperationsSnapshot());
+        if (lookup instanceof StorageRecordCache.Hit hit) {
+          return new RecordLoadResult(null, hit.entry());
+        }
+        if (lookup instanceof StorageRecordCache.Marker marker) {
+          pending = prepareRecordCacheStore(id, marker);
+        }
+      }
+    } catch (Throwable failure) {
+      cache.recover(failure);
+    }
+
+    if (pending == null) {
+      return new RecordLoadResult(readRecord(rid, operation), null);
+    }
+    var result = readWithRecordCacheMarker(rid, operation, cache, pending);
+    var entry = finishRecordCacheStore(cache, pending, operation, result, true);
+    return new RecordLoadResult(result, entry);
+  }
+
   private record PendingRecordCacheStore(RecordId id, StorageRecordCache.Marker marker,
       StorageCollection.ReadHead head) {
   }
@@ -3068,14 +3111,24 @@ public abstract class AbstractStorage
       AtomicOperation operation) {
     var cache = recordCache;
     var pending = cache == null ? null : prepareRecordCacheStore(cache, rid, operation);
-    final StorageReadResult result;
+    var result = readWithRecordCacheMarker(rid, operation, cache, pending);
+    if (pending != null) {
+      finishRecordCacheStore(cache, pending, operation, result, false);
+    }
+    return result;
+  }
+
+  private StorageReadResult readWithRecordCacheMarker(RecordIdInternal rid,
+      AtomicOperation operation, @Nullable StorageRecordCache cache,
+      @Nullable PendingRecordCacheStore pending) {
     // Preserve the normal read failure and only clean up the cache state on an exceptional exit.
     boolean readCompleted = false;
     try {
       // A pending store must read the same immutable key that owns the marker.
-      result = pending == null ? readRecordForCache(rid, operation, null)
+      var result = pending == null ? readRecordForCache(rid, operation, null)
           : readRecordForCache(pending.id(), operation, pending.head());
       readCompleted = true;
+      return result;
     } catch (RuntimeException failure) {
       throw logAndPrepareForRethrow(failure);
     } catch (Error failure) {
@@ -3085,10 +3138,6 @@ public abstract class AbstractStorage
         cache.removeMarker(pending.id(), pending.marker());
       }
     }
-    if (pending != null) {
-      finishRecordCacheStore(cache, pending, operation, result);
-    }
-    return result;
   }
 
   private @Nullable PendingRecordCacheStore prepareRecordCacheStore(StorageRecordCache cache,
@@ -3103,33 +3152,41 @@ public abstract class AbstractStorage
       if (marker == null) {
         return null;
       }
-      var pending = new PendingRecordCacheStore(id, marker, new StorageCollection.ReadHead());
-      var hook = afterRecordCacheMarkerTestHook;
-      if (hook != null) {
-        hook.accept(id);
-      }
-      return pending;
+      return prepareRecordCacheStore(id, marker);
     } catch (Throwable failure) {
       cache.recover(failure);
       return null;
     }
   }
 
-  private void finishRecordCacheStore(StorageRecordCache cache, PendingRecordCacheStore pending,
-      AtomicOperation operation, StorageReadResult result) {
+  private PendingRecordCacheStore prepareRecordCacheStore(RecordId id,
+      StorageRecordCache.Marker marker) {
+    var pending = new PendingRecordCacheStore(id, marker, new StorageCollection.ReadHead());
+    var hook = afterRecordCacheMarkerTestHook;
+    if (hook != null) {
+      hook.accept(id);
+    }
+    return pending;
+  }
+
+  private @Nullable StorageRecordCacheEntry finishRecordCacheStore(StorageRecordCache cache,
+      PendingRecordCacheStore pending, AtomicOperation operation, StorageReadResult result,
+      boolean entitiesOnly) {
     try {
       // Visibility alone can accept a version above the snapshot timestamp.
       if (!pending.head().current
-          || result.recordVersion() > operation.getAtomicOperationsSnapshot().snapshotTs()) {
+          || result.recordVersion() > operation.getAtomicOperationsSnapshot().snapshotTs()
+          || (entitiesOnly && !EntityHelper.isEntity(result.recordType()))) {
         cache.removeMarker(pending.id(), pending.marker());
-        return;
+        return null;
       }
       var entry = new StorageRecordCacheEntry(result.recordVersion(), result.recordType(),
           newRecordCacheSharedValues(pending.id()), StorageRecordCache.EMPTY_ENTRY_WEIGHT);
       // A failed replacement means the marker is gone or its generation has been detached.
-      cache.store(pending.id(), pending.marker(), entry);
+      return cache.store(pending.id(), pending.marker(), entry) ? entry : null;
     } catch (Throwable failure) {
       cache.recover(failure);
+      return null;
     }
   }
 
