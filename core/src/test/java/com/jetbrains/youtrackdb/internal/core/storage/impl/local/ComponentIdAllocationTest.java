@@ -58,6 +58,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCol
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionV2;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileKind;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
@@ -92,7 +93,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntConsumer;
 import org.apache.commons.configuration2.BaseConfiguration;
 import org.apache.commons.io.FileUtils;
@@ -2179,18 +2179,17 @@ public class ComponentIdAllocationTest {
       }
       return dwl.write(call.getArgument(0), call.getArgument(1), call.getArgument(2));
     }).when(observedDwl).write(any(), any(), any());
-    var realHandle = new AtomicReference<com.jetbrains.youtrackdb.internal.core.storage.fs.File>();
     var observedHandles = mock(ClosableLinkedContainer.class, delegatesTo(handles));
     doAnswer(call -> {
-      com.jetbrains.youtrackdb.internal.core.storage.fs.File file = call.getArgument(1);
-      var observed = mock(com.jetbrains.youtrackdb.internal.core.storage.fs.File.class,
-          delegatesTo(file));
+      AsyncFile file = call.getArgument(1);
+      // Delegate to the already opened file so writes and strict shutdown share one channel.
+      // The writer can outlive an interrupted waiter, so leave its AsyncFile entry in place.
+      var observed = mock(AsyncFile.class, delegatesTo(file));
       doAnswer(write -> {
         assertWalCovers(wal, end, "page write");
         events.add("write");
         return file.write(write.getArgument(0));
       }).when(observed).write(anyList());
-      realHandle.set(file);
       handles.add(id, observed);
       return null;
     }).when(observedHandles).add(eq(id), any());
@@ -2231,11 +2230,6 @@ public class ComponentIdAllocationTest {
       handlesField.set(cache, handles);
       dwlField.set(cache, dwl);
       walField.set(cache, wal);
-      // Shutdown releases the concrete AsyncFile. Keep the forwarding mock only for the write.
-      var file = realHandle.get();
-      if (file != null && handles.remove(id) != null) {
-        handles.add(id, file);
-      }
     }
     assertEquals(cache.pageSize(), Files.size(path));
   }
