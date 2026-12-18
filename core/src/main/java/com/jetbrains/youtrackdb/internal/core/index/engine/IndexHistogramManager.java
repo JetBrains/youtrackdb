@@ -43,6 +43,8 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.CellBTreeSingleValue;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.HistogramScan;
 import java.io.IOException;
 import java.util.Arrays;
@@ -592,6 +594,29 @@ public class IndexHistogramManager extends StorageComponent {
   // ---- Incremental updates ----
 
   /**
+   * Returns the rebuild that has reached this changed entry's position, if any.
+   * The caller still holds the exclusive lock of the tree from the index write.
+   * The physical key already contains the RID for multi-value entries.
+   */
+  public @Nullable HistogramScan classifyChange(@Nullable Object key,
+      @Nullable CompositeKey physicalKey, @Nullable CellBTreeSingleValue<CompositeKey> tree) {
+    var scan = activeHistogramScan;
+    if (scan == null || physicalKey == null || bulkLoading || extractLeadingField(key) == null) {
+      return null;
+    }
+    var position = scan.position();
+    if (position.finished()) {
+      return scan;
+    }
+    if (!position.positioned()) {
+      return null;
+    }
+    // Only the versioned B-tree supplies physical identities and scan positions.
+    var writeKey = ((BTree<CompositeKey>) tree).preprocessHistogramKey(physicalKey);
+    return position.includes(writeKey) ? scan : null;
+  }
+
+  /**
    * Accumulates a put delta in the transaction-local {@link HistogramDelta}.
    *
    * @param op           current atomic operation
@@ -601,21 +626,22 @@ public class IndexHistogramManager extends StorageComponent {
    */
   public void onPut(AtomicOperation op, @Nullable Object key,
       boolean isSingleVal, boolean addedEntry) {
+    onPut(op, key, isSingleVal, addedEntry, null, null);
+  }
+
+  /** Classifies a live addition under the caller's tree lock and accumulates its stats delta. */
+  public void onPut(AtomicOperation op, @Nullable Object key, boolean isSingleVal,
+      boolean addedEntry, @Nullable CompositeKey physicalKey,
+      @Nullable CellBTreeSingleValue<CompositeKey> tree) {
     if (!addedEntry || bulkLoading) {
       return;
     }
+    classifyChange(key, physicalKey, tree);
 
     var delta = op.getOrCreateHistogramDeltas().getOrCreate(engineId);
     delta.mutationCount++;
     delta.totalCountDelta++;
-    if (key == null) {
-      delta.nullCountDelta++;
-      return;
-    }
-
-    // For composite indexes, extract the leading field. If the leading
-    // field is null (e.g., CompositeKey(null, "Smith")), treat as null
-    // for histogram purposes — findBucket requires a non-null key.
+    // The histogram contains only entries with a non-null leading field.
     Object effectiveKey = extractLeadingField(key);
     if (effectiveKey == null) {
       delta.nullCountDelta++;
@@ -656,21 +682,21 @@ public class IndexHistogramManager extends StorageComponent {
    */
   public void onRemove(AtomicOperation op, @Nullable Object key,
       boolean isSingleVal) {
+    onRemove(op, key, isSingleVal, null, null);
+  }
+
+  /** Classifies a live removal under the caller's tree lock and accumulates its stats delta. */
+  public void onRemove(AtomicOperation op, @Nullable Object key, boolean isSingleVal,
+      @Nullable CompositeKey physicalKey, @Nullable CellBTreeSingleValue<CompositeKey> tree) {
     if (bulkLoading) {
       return;
     }
+    classifyChange(key, physicalKey, tree);
 
     var delta = op.getOrCreateHistogramDeltas().getOrCreate(engineId);
     delta.mutationCount++;
     delta.totalCountDelta--;
 
-    if (key == null) {
-      delta.nullCountDelta--;
-      return;
-    }
-
-    // For composite indexes, extract the leading field. If the leading
-    // field is null, treat as null — same as onPut.
     Object effectiveKey = extractLeadingField(key);
     if (effectiveKey == null) {
       delta.nullCountDelta--;
@@ -2339,12 +2365,9 @@ public class IndexHistogramManager extends StorageComponent {
 
   // ---- Internal: key utilities ----
 
-  /**
-   * Extracts the leading (first) field from a key. Identity for single-field
-   * indexes; first component for composite indexes.
-   */
-  private Object extractLeadingField(Object key) {
-    if (keyFieldCount > 1 && key instanceof CompositeKey compositeKey) {
+  /** Returns the first user field, including for a key wrapped by a single-field index. */
+  private static Object extractLeadingField(@Nullable Object key) {
+    if (key instanceof CompositeKey compositeKey) {
       return compositeKey.getKeys().getFirst();
     }
     return key;

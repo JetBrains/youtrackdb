@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3;
 
+import com.jetbrains.youtrackdb.internal.common.comparator.DefaultComparator;
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
 import javax.annotation.Nullable;
 
@@ -13,6 +14,20 @@ public final class HistogramScan {
     @Override
     public @Nullable CompositeKey identity() {
       return identity == null ? null : new CompositeKey(identity.getKeys());
+    }
+
+    public boolean positioned() {
+      return identity != null;
+    }
+
+    /**
+     * Compares the preprocessed write key to the version-free position in tree order.
+     * CompositeKey compares only the common prefix, so a trailing version does not affect
+     * the result.
+     */
+    public boolean includes(CompositeKey writeKey) {
+      assert identity != null : "Only a positioned scan compares identities";
+      return DefaultComparator.INSTANCE.compare(writeKey, identity) <= 0;
     }
   }
 

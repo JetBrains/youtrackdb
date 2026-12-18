@@ -293,7 +293,7 @@ public final class BTreeSingleValueIndexEngine
       if (removed) {
         var mgr = histogramManager;
         if (mgr != null) {
-          mgr.onRemove(atomicOperation, key, true);
+          mgr.onRemove(atomicOperation, key, true, compositeKey, sbTree);
         }
       }
       return removed;
@@ -519,7 +519,8 @@ public final class BTreeSingleValueIndexEngine
 
       var mgr = histogramManager;
       if (mgr != null) {
-        mgr.onPut(atomicOperation, key, true, result == VersionedIndexOps.PutResult.ADDED);
+        mgr.onPut(atomicOperation, key, true, result == VersionedIndexOps.PutResult.ADDED,
+            compositeKey, sbTree);
       }
       return result.wroteEntry();
     } catch (IOException e) {

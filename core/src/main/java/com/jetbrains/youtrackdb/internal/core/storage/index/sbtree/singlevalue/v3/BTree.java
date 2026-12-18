@@ -814,6 +814,15 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     return true;
   }
 
+  /** Applies the tree's write-key preprocessing before comparison with a histogram cursor. */
+  public K preprocessHistogramKey(K physicalKey) {
+    return preprocessWriteKey(physicalKey);
+  }
+
+  private K preprocessWriteKey(K key) {
+    return keySerializer.preprocess(serializerFactory, key, (Object[]) keyTypes);
+  }
+
   @Override
   public boolean put(@Nonnull final AtomicOperation atomicOperation,
       final K key, final RID value) {
@@ -843,7 +852,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
             var value = rid;
 
             if (key != null) {
-              key = keySerializer.preprocess(serializerFactory, key, (Object[]) keyTypes);
+              key = preprocessWriteKey(key);
               final var serializedKey =
                   keySerializer.serializeNativeAsWhole(serializerFactory, key, (Object[]) keyTypes);
               // The RID allowance belongs only to the active prefix rule. Read the recorded

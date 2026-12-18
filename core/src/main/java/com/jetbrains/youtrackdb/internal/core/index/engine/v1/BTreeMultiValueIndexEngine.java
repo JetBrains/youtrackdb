@@ -333,19 +333,26 @@ public final class BTreeMultiValueIndexEngine
   @Override
   public boolean remove(final @Nonnull AtomicOperation atomicOperation, Object key, RID value) {
     try {
-      boolean removed;
-      if (key != null) {
-        removed = VersionedIndexOps.doVersionedRemove(svTree, indexesSnapshot,
-            atomicOperation, createCompositeKey(key, value), id, false);
+      var isNullKey = key == null;
+      CellBTreeSingleValue<CompositeKey> tree;
+      IndexesSnapshot snapshot;
+      CompositeKey physicalKey;
+      if (isNullKey) {
+        tree = nullTree;
+        snapshot = nullIndexesSnapshot;
+        physicalKey = new CompositeKey(value);
       } else {
-        removed = VersionedIndexOps.doVersionedRemove(nullTree, nullIndexesSnapshot,
-            atomicOperation, new CompositeKey(value), id, true);
+        tree = svTree;
+        snapshot = indexesSnapshot;
+        physicalKey = createCompositeKey(key, value);
       }
+      boolean removed = VersionedIndexOps.doVersionedRemove(tree, snapshot,
+          atomicOperation, physicalKey, id, isNullKey);
 
       if (removed) {
         var mgr = histogramManager;
         if (mgr != null) {
-          mgr.onRemove(atomicOperation, key, false);
+          mgr.onRemove(atomicOperation, key, false, physicalKey, tree);
         }
       }
       return removed;
@@ -552,18 +559,25 @@ public final class BTreeMultiValueIndexEngine
   @Override
   public boolean put(@Nonnull AtomicOperation atomicOperation, Object key, RID value) {
     try {
-      VersionedIndexOps.PutResult result;
-      if (key != null) {
-        result = doPut(svTree, indexesSnapshot, atomicOperation,
-            createCompositeKey(key, value), value, false);
+      var isNullKey = key == null;
+      CellBTreeSingleValue<CompositeKey> tree;
+      IndexesSnapshot snapshot;
+      CompositeKey physicalKey;
+      if (isNullKey) {
+        tree = nullTree;
+        snapshot = nullIndexesSnapshot;
+        physicalKey = new CompositeKey(value);
       } else {
-        result = doPut(nullTree, nullIndexesSnapshot, atomicOperation,
-            new CompositeKey(value), value, true);
+        tree = svTree;
+        snapshot = indexesSnapshot;
+        physicalKey = createCompositeKey(key, value);
       }
+      var result = doPut(tree, snapshot, atomicOperation, physicalKey, value, isNullKey);
 
       var mgr = histogramManager;
       if (mgr != null) {
-        mgr.onPut(atomicOperation, key, false, result == VersionedIndexOps.PutResult.ADDED);
+        mgr.onPut(atomicOperation, key, false, result == VersionedIndexOps.PutResult.ADDED,
+            physicalKey, tree);
       }
       return result.wroteEntry();
     } catch (IOException e) {

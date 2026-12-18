@@ -68,7 +68,37 @@ public class BTreeEngineHistogramWiringTest {
 
     // Then it returns true and calls onPut with wasInsert=true
     assertTrue(result);
-    verify(fixture.manager).onPut(fixture.op, "key1", true, true);
+    verify(fixture.manager).onPut(fixture.op, "key1", true, true, new CompositeKey("key1", 1L),
+        fixture.sbTree);
+  }
+
+  @Test
+  public void changedEntriesPassThePhysicalKeyToHistogramClassification() throws IOException {
+    var single = new SingleValueFixture();
+    var multi = new MultiValueFixture();
+    var rid = new RecordId(1, 2);
+    var singleKey = new CompositeKey("key1", 1L);
+    var multiKey = new CompositeKey("key1", rid, 1L);
+    when(single.sbTree.put(any(), any(), any())).thenReturn(true);
+    when(multi.svTree.put(any(), any(), any())).thenReturn(true);
+    when(single.sbTree.iterateEntriesBetween(any(), eq(true), any(), eq(true), eq(true), any()))
+        .thenAnswer(inv -> Stream.empty())
+        .thenAnswer(inv -> Stream.of(new RawPair<>(singleKey, rid)));
+    when(multi.svTree.iterateEntriesBetween(any(), eq(true), any(), eq(true), eq(true), any()))
+        .thenAnswer(inv -> Stream.empty())
+        .thenAnswer(inv -> Stream.of(new RawPair<>(multiKey, rid)));
+
+    assertTrue(single.engine.put(single.op, "key1", rid));
+    assertTrue(single.engine.remove(single.op, "key1"));
+    assertTrue(multi.engine.put(multi.op, "key1", rid));
+    assertTrue(multi.engine.remove(multi.op, "key1", rid));
+
+    verify(single.manager).onPut(single.op, "key1", true, true, singleKey, single.sbTree);
+    verify(single.manager).onRemove(single.op, "key1", true, new CompositeKey("key1"),
+        single.sbTree);
+    verify(multi.manager).onPut(multi.op, "key1", false, true, multiKey, multi.svTree);
+    verify(multi.manager).onRemove(multi.op, "key1", false, new CompositeKey("key1", rid),
+        multi.svTree);
   }
 
   @Test
@@ -83,7 +113,8 @@ public class BTreeEngineHistogramWiringTest {
 
     // Then it returns false and calls onPut with wasInsert=false
     assertFalse(result);
-    verify(fixture.manager).onPut(fixture.op, "key1", true, false);
+    verify(fixture.manager).onPut(fixture.op, "key1", true, false, new CompositeKey("key1", 1L),
+        fixture.sbTree);
   }
 
   @Test
@@ -94,7 +125,7 @@ public class BTreeEngineHistogramWiringTest {
         .thenAnswer(inv -> Stream.of(new RawPair<>(new CompositeKey(42, 0L), oldRid)));
     var holder = new HistogramDeltaHolder();
     when(fixture.op.getOrCreateHistogramDeltas()).thenReturn(holder);
-    var manager = statisticsManager(fixture.storage, fixture.engine.getId(), true);
+    var manager = spy(statisticsManager(fixture.storage, fixture.engine.getId(), true));
     fixture.engine.setHistogramManager(manager);
 
     assertTrue(fixture.engine.put(fixture.op, 42, new RecordId(1, 2)));
@@ -102,6 +133,7 @@ public class BTreeEngineHistogramWiringTest {
         eq(true), eq(fixture.op));
     holder.getDeltas().values().forEach(manager::applyDelta);
     assertUnchangedStatistics(manager);
+    verify(manager, never()).classifyChange(any(), any(), any());
   }
 
   @Test
@@ -118,7 +150,8 @@ public class BTreeEngineHistogramWiringTest {
     fixture.engine.put(fixture.op, null, new RecordId(1, 1));
 
     // Then onPut is called with the null key
-    verify(fixture.manager).onPut(fixture.op, null, true, true);
+    verify(fixture.manager).onPut(fixture.op, null, true, true, new CompositeKey((Object) null, 1L),
+        fixture.sbTree);
   }
 
   @Test
@@ -161,7 +194,8 @@ public class BTreeEngineHistogramWiringTest {
 
     // Then onPut is called with wasInsert=true
     assertTrue(result);
-    verify(fixture.manager).onPut(fixture.op, "key1", true, true);
+    verify(fixture.manager).onPut(fixture.op, "key1", true, true, new CompositeKey("key1", 1L),
+        fixture.sbTree);
   }
 
   @Test
@@ -192,7 +226,8 @@ public class BTreeEngineHistogramWiringTest {
     order.verify(fixture.sbTree).iterateEntriesBetween(any(), eq(true), any(), eq(true),
         eq(true), eq(fixture.op));
     order.verify(validator).validate("key1", existingRid, new RecordId(1, 1));
-    verify(fixture.manager).onPut(fixture.op, "key1", true, false);
+    verify(fixture.manager).onPut(fixture.op, "key1", true, false, new CompositeKey("key1", 1L),
+        fixture.sbTree);
   }
 
   @Test
@@ -220,7 +255,8 @@ public class BTreeEngineHistogramWiringTest {
 
     // Then onPut is NOT called — validator returned IGNORE, no B-tree modification
     assertFalse(result);
-    verify(fixture.manager, never()).onPut(any(), any(), anyBoolean(), anyBoolean());
+    verify(fixture.manager, never()).onPut(any(), any(), anyBoolean(), anyBoolean(), any(), any());
+    verify(fixture.manager, never()).classifyChange(any(), any(), any());
   }
 
   @Test
@@ -270,7 +306,8 @@ public class BTreeEngineHistogramWiringTest {
     order.verify(fixture.sbTree).iterateEntriesBetween(any(), eq(true), any(), eq(true),
         eq(true), eq(fixture.op));
     order.verify(fixture.sbTree).remove(fixture.op, existingKey);
-    order.verify(fixture.manager).onRemove(fixture.op, "key1", true);
+    order.verify(fixture.manager).onRemove(fixture.op, "key1", true, new CompositeKey("key1"),
+        fixture.sbTree);
   }
 
   @Test
@@ -286,7 +323,8 @@ public class BTreeEngineHistogramWiringTest {
 
     // The direct miss neither notifies the manager nor requests a tree lock.
     assertFalse(result);
-    verify(fixture.manager, never()).onRemove(any(), any(), anyBoolean());
+    verify(fixture.manager, never()).onRemove(any(), any(), anyBoolean(), any(), any());
+    verify(fixture.manager, never()).classifyChange(any(), any(), any());
     verify(fixture.sbTree, never()).acquireAtomicExclusiveLock(fixture.op);
   }
 
@@ -309,7 +347,8 @@ public class BTreeEngineHistogramWiringTest {
 
     // Then onRemove is called with null key
     assertTrue(result);
-    verify(fixture.manager).onRemove(fixture.op, null, true);
+    verify(fixture.manager).onRemove(fixture.op, null, true, new CompositeKey((Object) null),
+        fixture.sbTree);
   }
 
   @Test
@@ -468,7 +507,8 @@ public class BTreeEngineHistogramWiringTest {
 
     // Then wasInsert propagates from B-tree and isSingleValue=false
     assertTrue(result);
-    verify(fixture.manager).onPut(fixture.op, "key1", false, true);
+    verify(fixture.manager).onPut(fixture.op, "key1", false, true,
+        new CompositeKey("key1", new RecordId(1, 1), 1L), fixture.svTree);
   }
 
   @Test
@@ -479,7 +519,7 @@ public class BTreeEngineHistogramWiringTest {
         .thenAnswer(inv -> Stream.of(new RawPair<>(new CompositeKey(42, rid, 0L), rid)));
     var holder = new HistogramDeltaHolder();
     when(fixture.op.getOrCreateHistogramDeltas()).thenReturn(holder);
-    var manager = statisticsManager(fixture.storage, fixture.engine.getId(), false);
+    var manager = spy(statisticsManager(fixture.storage, fixture.engine.getId(), false));
     fixture.engine.setHistogramManager(manager);
 
     assertTrue(fixture.engine.put(fixture.op, 42, rid));
@@ -487,6 +527,7 @@ public class BTreeEngineHistogramWiringTest {
         eq(true), eq(fixture.op));
     holder.getDeltas().values().forEach(manager::applyDelta);
     assertUnchangedStatistics(manager);
+    verify(manager, never()).classifyChange(any(), any(), any());
   }
 
   @Test
@@ -501,7 +542,8 @@ public class BTreeEngineHistogramWiringTest {
 
     // Then onPut is called with null key, isSingleValue=false, wasInsert=true
     assertTrue(result);
-    verify(fixture.manager).onPut(fixture.op, null, false, true);
+    verify(fixture.manager).onPut(fixture.op, null, false, true,
+        new CompositeKey(new RecordId(1, 1), 1L), fixture.nullTree);
   }
 
   @Test
@@ -545,7 +587,8 @@ public class BTreeEngineHistogramWiringTest {
 
     // Then onRemove is called with null key
     assertTrue(result);
-    verify(fixture.manager).onRemove(fixture.op, null, false);
+    verify(fixture.manager).onRemove(fixture.op, null, false, new CompositeKey(rid),
+        fixture.nullTree);
   }
 
   @Test
@@ -563,7 +606,8 @@ public class BTreeEngineHistogramWiringTest {
 
     // Then onRemove is NOT called
     assertFalse(result);
-    verify(fixture.manager, never()).onRemove(any(), any(), anyBoolean());
+    verify(fixture.manager, never()).onRemove(any(), any(), anyBoolean(), any(), any());
+    verify(fixture.manager, never()).classifyChange(any(), any(), any());
   }
 
   @Test
@@ -610,7 +654,8 @@ public class BTreeEngineHistogramWiringTest {
     order.verify(fixture.svTree).iterateEntriesBetween(any(), eq(true), any(), eq(true),
         eq(true), eq(fixture.op));
     order.verify(fixture.svTree).remove(fixture.op, compositeKey);
-    order.verify(fixture.manager).onRemove(fixture.op, "key1", false);
+    order.verify(fixture.manager).onRemove(fixture.op, "key1", false, new CompositeKey("key1", rid),
+        fixture.svTree);
   }
 
   @Test
@@ -627,7 +672,8 @@ public class BTreeEngineHistogramWiringTest {
 
     // The direct miss neither notifies the manager nor requests a tree lock.
     assertFalse(result);
-    verify(fixture.manager, never()).onRemove(any(), any(), anyBoolean());
+    verify(fixture.manager, never()).onRemove(any(), any(), anyBoolean(), any(), any());
+    verify(fixture.manager, never()).classifyChange(any(), any(), any());
     verify(fixture.svTree, never()).acquireAtomicExclusiveLock(fixture.op);
     verify(fixture.nullTree, never()).acquireAtomicExclusiveLock(fixture.op);
   }
@@ -644,7 +690,8 @@ public class BTreeEngineHistogramWiringTest {
 
     verify(fixture.nullTree).iterateEntriesBetween(prefix, true, prefix, true, true, fixture.op);
     verifyNoMoreInteractions(fixture.nullTree, fixture.svTree);
-    verify(fixture.manager, never()).onRemove(any(), any(), anyBoolean());
+    verify(fixture.manager, never()).onRemove(any(), any(), anyBoolean(), any(), any());
+    verify(fixture.manager, never()).classifyChange(any(), any(), any());
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -812,7 +859,7 @@ public class BTreeEngineHistogramWiringTest {
     when(fixture.sbTree.put(any(), eq(new CompositeKey("key1", 1L)), any(RID.class)))
         .thenReturn(true);
     doThrow(new RuntimeException("histogram error"))
-        .when(fixture.manager).onPut(any(), any(), anyBoolean(), anyBoolean());
+        .when(fixture.manager).onPut(any(), any(), anyBoolean(), anyBoolean(), any(), any());
 
     // When put is called, the exception propagates (histogram failure is
     // not silently swallowed — it should be visible to the caller)
@@ -870,9 +917,15 @@ public class BTreeEngineHistogramWiringTest {
     var fixture = new SingleValueFixture();
     var rid = new RecordId(1, 1);
     when(fixture.sbTree.iterateEntriesBetween(any(), eq(true), any(), eq(true), eq(true), any()))
-        .thenReturn(Stream.of(new RawPair<>(new CompositeKey("key1", 0L), new TombstoneRID(rid))));
-    assertTrue(fixture.engine.put(fixture.op, "key1", rid));
-    verify(fixture.manager).onPut(fixture.op, "key1", true, true);
+        .thenReturn(Stream.of(new RawPair<>(new CompositeKey(42, 0L), new TombstoneRID(rid))));
+    observeStatistics(fixture.storage, fixture.engine, fixture.op, true);
+    var manager = fixture.engine.getHistogramManager();
+    var writeKey = new CompositeKey(42, 1L);
+
+    assertTrue(fixture.engine.put(fixture.op, 42, rid));
+
+    verify(manager).onPut(fixture.op, 42, true, true, writeKey, fixture.sbTree);
+    verify(manager).classifyChange(42, writeKey, fixture.sbTree);
   }
 
   @Test
@@ -880,10 +933,16 @@ public class BTreeEngineHistogramWiringTest {
     var fixture = new MultiValueFixture();
     var rid = new RecordId(1, 1);
     when(fixture.svTree.iterateEntriesBetween(any(), eq(true), any(), eq(true), eq(true), any()))
-        .thenReturn(Stream.of(new RawPair<>(new CompositeKey("key1", rid, 0L),
+        .thenReturn(Stream.of(new RawPair<>(new CompositeKey(42, rid, 0L),
             new TombstoneRID(rid))));
-    assertTrue(fixture.engine.put(fixture.op, "key1", rid));
-    verify(fixture.manager).onPut(fixture.op, "key1", false, true);
+    observeStatistics(fixture.storage, fixture.engine, fixture.op, false);
+    var manager = fixture.engine.getHistogramManager();
+    var writeKey = new CompositeKey(42, rid, 1L);
+
+    assertTrue(fixture.engine.put(fixture.op, 42, rid));
+
+    verify(manager).onPut(fixture.op, 42, false, true, writeKey, fixture.svTree);
+    verify(manager).classifyChange(42, writeKey, fixture.svTree);
   }
 
   @Test
@@ -898,6 +957,19 @@ public class BTreeEngineHistogramWiringTest {
 
     assertNoWriteOrStatisticsChange(fixture.sbTree, fixture.op, prefix,
         fixture.engine.getHistogramManager(), holder);
+  }
+
+  @Test
+  public void singleValue_remove_liveEntryClassifiesItsPhysicalKeyAndTree() {
+    var fixture = new SingleValueFixture();
+    var rid = new RecordId(1, 1);
+    var prefix = CompositeKey.asCompositeKey(42);
+    observeStatistics(fixture.storage, fixture.engine, fixture.op, true);
+    stubExistingEntry(fixture.sbTree, fixture.op, prefix, 0L, rid);
+
+    assertTrue(fixture.engine.remove(fixture.op, 42));
+
+    verify(fixture.engine.getHistogramManager()).classifyChange(42, prefix, fixture.sbTree);
   }
 
   @Test
@@ -926,6 +998,19 @@ public class BTreeEngineHistogramWiringTest {
 
     assertNoWriteOrStatisticsChange(fixture.svTree, fixture.op, prefix,
         fixture.engine.getHistogramManager(), holder);
+  }
+
+  @Test
+  public void multiValue_remove_liveEntryClassifiesItsPhysicalKeyAndTree() {
+    var fixture = new MultiValueFixture();
+    var rid = new RecordId(1, 1);
+    var prefix = new CompositeKey(42, rid);
+    observeStatistics(fixture.storage, fixture.engine, fixture.op, false);
+    stubExistingEntry(fixture.svTree, fixture.op, prefix, 0L, rid);
+
+    assertTrue(fixture.engine.remove(fixture.op, 42, rid));
+
+    verify(fixture.engine.getHistogramManager()).classifyChange(42, prefix, fixture.svTree);
   }
 
   @Test
@@ -964,8 +1049,9 @@ public class BTreeEngineHistogramWiringTest {
     verifyNoMoreInteractions(tree);
     holder.getDeltas().values().forEach(manager::applyDelta);
     assertUnchangedStatistics(manager);
-    verify(manager, never()).onPut(any(), any(), anyBoolean(), eq(true));
-    verify(manager, never()).onRemove(any(), any(), anyBoolean());
+    verify(manager, never()).classifyChange(any(), any(), any());
+    verify(manager, never()).onPut(any(), any(), anyBoolean(), eq(true), any(), any());
+    verify(manager, never()).onRemove(any(), any(), anyBoolean(), any(), any());
   }
 
   private static IndexHistogramManager statisticsManager(

@@ -42,7 +42,10 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import java.io.IOException;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -92,6 +95,106 @@ public class BTreeHistogramReadTest {
     if (database != null) {
       database.close();
     }
+  }
+
+  @Test
+  public void histogramClassifiesWithStoredDateAndRidOnlyAfterFirstRefill() throws Exception {
+    try (var session = ((YouTrackDBImpl) database).open(DATABASE, "admin", "admin")) {
+      createBatchIndex(session, "NOTUNIQUE", false, 1);
+      var engine = (BTreeMultiValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
+      var manager = engine.getHistogramManager();
+      var dateTree = new BTree<CompositeKey>("histogramDate", ".sbt", ".nbt", session.getStorage());
+      operations.executeInsideAtomicOperation(op -> dateTree.create(op,
+          new IndexMultiValuKeySerializer(), new PropertyTypeInternal[] {
+              PropertyTypeInternal.DATE, PropertyTypeInternal.LINK, PropertyTypeInternal.LONG
+          }, 3));
+
+      var day = LocalDate.of(2025, 2, 3).atStartOfDay(ZoneId.systemDefault());
+      var midnight = Date.from(day.toInstant());
+      var noon = Date.from(day.plusHours(12).toInstant());
+      var rid = new RecordId(10, 2);
+      var at = new CompositeKey(noon, rid, 10L);
+      var behind = new CompositeKey(noon, new RecordId(10, 1));
+      var ahead = new CompositeKey(noon, new RecordId(10, 3), 1L);
+      var unusedTree = mock(BTree.class);
+      assertThat(manager.classifyChange(noon, at, unusedTree)).isNull();
+      verifyNoInteractions(unusedTree);
+
+      var classifiedDuringRebuild = new AtomicBoolean();
+      manager.setRebuildKeyStreamSupplier((op, scan) -> {
+        assertThat(manager.classifyChange(noon, at, unusedTree)).isNull();
+
+        // The cursor position contains the preprocessed date and a different version.
+        scan.advance(new CompositeKey(midnight, rid, 3L));
+        assertThat(dateTree.preprocessHistogramKey(at))
+            .isEqualTo(new CompositeKey(midnight, rid, 10L));
+        assertThat(manager.classifyChange(noon, at, dateTree)).isSameAs(scan);
+        assertThat(manager.classifyChange(noon, behind, dateTree)).isSameAs(scan);
+        assertThat(manager.classifyChange(noon, ahead, dateTree)).isNull();
+
+        var laterDate = Date.from(day.plusDays(1).toInstant());
+        var earlierDate = Date.from(day.minusDays(1).toInstant());
+        assertThat(manager.classifyChange(laterDate,
+            new CompositeKey(laterDate, new RecordId(10, 1), 1L), dateTree)).isNull();
+        assertThat(manager.classifyChange(earlierDate,
+            new CompositeKey(earlierDate, new RecordId(10, 3), 1L), dateTree)).isSameAs(scan);
+
+        scan.finish();
+        assertThat(manager.classifyChange(noon, ahead, unusedTree)).isSameAs(scan);
+        assertThat(manager.classifyChange(null, at, unusedTree)).isNull();
+        manager.setKeyFieldCount(2);
+        assertThat(manager.classifyChange(new CompositeKey(null, "tail"), at, unusedTree))
+            .isNull();
+        manager.setKeyFieldCount(1);
+        manager.setBulkLoading(true);
+        try {
+          assertThat(manager.classifyChange(noon, at, unusedTree)).isNull();
+        } finally {
+          manager.setBulkLoading(false);
+        }
+        classifiedDuringRebuild.set(true);
+        return Stream.empty();
+      });
+
+      manager.analyzeIndex();
+      assertThat(classifiedDuringRebuild).isTrue();
+      assertThat(manager.classifyChange(noon, at, unusedTree)).isNull();
+      verifyNoInteractions(unusedTree);
+    }
+  }
+
+  @Test
+  public void finishedHistogramScanExcludesSingleFieldWrappedNull() throws Exception {
+    try (var session = ((YouTrackDBImpl) database).open(DATABASE, "admin", "admin")) {
+      createBatchIndex(session, "UNIQUE", false, 1);
+      var engine = (BTreeSingleValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
+      var manager = engine.getHistogramManager();
+      var unusedTree = mock(BTree.class);
+      var entered = new AtomicBoolean();
+      manager.setRebuildKeyStreamSupplier((op, scan) -> {
+        scan.finish();
+        assertThat(manager.classifyChange(new CompositeKey((Object) null),
+            new CompositeKey(null, 1L), unusedTree)).isNull();
+        entered.set(true);
+        return Stream.empty();
+      });
+
+      manager.analyzeIndex();
+      assertThat(entered).isTrue();
+      verifyNoInteractions(unusedTree);
+    }
+  }
+
+  @Test
+  public void histogramPositionUsesTheSecondUserFieldBeforeTheRid() {
+    var scan = new HistogramScan(() -> {
+    });
+    scan.advance(new CompositeKey("same", "middle", new RecordId(10, 2), 7L));
+
+    assertThat(scan.position().includes(
+        new CompositeKey("same", "upper", new RecordId(10, 1), 1L))).isFalse();
+    assertThat(scan.position().includes(
+        new CompositeKey("same", "lower", new RecordId(10, 3), 1L))).isTrue();
   }
 
   @Test

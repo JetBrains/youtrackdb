@@ -3140,9 +3140,7 @@ public class IndexHistogramManagerUnitTest {
   }
 
   @Test
-  public void onPut_singleFieldIndex_compositeKeyNotExtracted() {
-    // When keyFieldCount=1, even a CompositeKey is used as-is (not
-    // extracted). The key itself is not null, so no null increment.
+  public void onPut_singleFieldIndex_countsNullLeadingFieldAsNull() {
     var fixture = new Fixture();
     // keyFieldCount defaults to 1
     installSnapshot(fixture, 100, 100, 0, null);
@@ -3153,10 +3151,49 @@ public class IndexHistogramManagerUnitTest {
     fixture.manager.onPut(op, compositeKey, true, true);
     var delta = holder.getDeltas().get(fixture.engineId);
 
-    // keyFieldCount=1 → extractLeadingField returns key as-is
-    // The key is a CompositeKey (not null), so no null increment
-    assertEquals(0, delta.nullCountDelta);
+    assertEquals(1, delta.nullCountDelta);
     assertEquals(1, delta.totalCountDelta);
+    assertNull(delta.frequencyDeltas);
+  }
+
+  @Test
+  public void singleFieldIndex_putAndRemoveWrappedNull_updateCountsWithoutABucket() {
+    var fixture = new Fixture();
+    var histogram = new EquiDepthHistogram(1, new Comparable<?>[] {0, 100},
+        new long[] {95}, new long[] {95}, 95, null, 0);
+    installSnapshot(fixture, 100, 100, 5, histogram);
+    var wrappedNull = new CompositeKey((Object) null);
+
+    var additions = new HistogramDeltaHolder();
+    fixture.manager.onPut(mockOp(additions), wrappedNull, true, true);
+    var add = additions.getDeltas().get(fixture.engineId);
+    assertEquals(1, add.totalCountDelta);
+    assertEquals(1, add.nullCountDelta);
+    assertNull(add.frequencyDeltas);
+
+    var removals = new HistogramDeltaHolder();
+    fixture.manager.onRemove(mockOp(removals), wrappedNull, true);
+    var remove = removals.getDeltas().get(fixture.engineId);
+    assertEquals(-1, remove.totalCountDelta);
+    assertEquals(-1, remove.nullCountDelta);
+    assertNull(remove.frequencyDeltas);
+  }
+
+  @Test
+  public void singleFieldIndex_putAndRemoveWrappedValues_useTheirScalarBuckets() {
+    var fixture = new Fixture();
+    var histogram = new EquiDepthHistogram(2, new Comparable<?>[] {0, 50, 100},
+        new long[] {50, 50}, new long[] {50, 50}, 100, null, 0);
+    installSnapshot(fixture, 100, 100, 0, histogram);
+    var holder = new HistogramDeltaHolder();
+    var op = mockOp(holder);
+
+    fixture.manager.onPut(op, new CompositeKey((Object) 75), true, true);
+    fixture.manager.onRemove(op, new CompositeKey((Object) 25), true);
+
+    var delta = holder.getDeltas().get(fixture.engineId);
+    assertEquals(0, delta.nullCountDelta);
+    assertArrayEquals(new int[] {-1, 1}, delta.frequencyDeltas);
   }
 
   // ═══════════════════════════════════════════════════════════════════════
