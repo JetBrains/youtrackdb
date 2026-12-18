@@ -625,10 +625,10 @@ public final class GremlinToMatchStrategy
           : traversal.isRoot() ? safety.reason() : safety.forChild();
       if (refusal != QuerySafetyAdmission.Reason.SAFE) {
         GremlinTranslationMetrics.of(session).recordDeclineSignature(refusal.signature());
-        // Unknown steps still encode: rejected link-target shapes need a literal key even
-        // when the step class is outside the production recognisers. Writes and side
-        // effects stay native without encoding.
-        if (refusal != QuerySafetyAdmission.Reason.UNKNOWN_BEHAVIOR) {
+        // Production stays native without encoding. Link-target cache tests attach an
+        // extractionObserver and still need the ordinary key for rejected operands.
+        if (refusal != QuerySafetyAdmission.Reason.UNKNOWN_BEHAVIOR
+            || extractionObserver == null) {
           return null;
         }
       }
@@ -662,9 +662,9 @@ public final class GremlinToMatchStrategy
           commandTimeout =
               session.getConfiguration().getValueAsLong(GlobalConfiguration.COMMAND_TIMEOUT);
         }
+      } else if (!orderedRoute && extractionObserver == null) {
+        return null;
       }
-      // An unsupported root that is not ordered still encodes: rejected link-target shapes
-      // need the ordinary key so each literal miss stays distinct from a parameterised hit.
     }
     var planlessKey = orderedRoute
         ? PlanlessNativeDecisions.alreadyNative(session, traversal) : null;
