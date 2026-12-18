@@ -577,8 +577,10 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     customHop.asAdmin().addStep(
         new VertexStep<Vertex>(customHop.asAdmin(), Vertex.class, Direction.OUT, LINK) {
         });
-    for (var traversal : List.of(
-        source.V().where(customHop.hasId(f.a())),
+    // A subclassed VertexStep is refused by QuerySafetyAdmission before encoding. The extract
+    // path below still proves link-target admission rejects it; the strategy route stays native.
+    var safetyNative = List.of(source.V().where(customHop.hasId(f.a())));
+    var encoded = List.of(
         source.V().where(__.out(LINK).hasId(f.a(), f.b())),
         source.V().where(__.out(LINK).hasId(P.within(f.a()))),
         source.V().where(__.out(LINK).hasId(P.neq(f.a()))),
@@ -605,17 +607,15 @@ public class LinkTargetCacheTest extends GraphBaseTest {
         source.V().where(a.clone()).where(__.out(LINK).hasId(f.b())),
         source.V().where(a.clone()).hasId(f.aContact()),
         source.V().hasId(f.aContact()).where(a.clone()),
-        source.V(f.aContact()).where(a.clone()))) {
+        source.V(f.aContact()).where(a.clone()));
+    for (var traversal : safetyNative) {
+      assertRejectedLinkTargetExtract(traversal.asAdmin());
+      assertStaysNativeWithoutEncoding(traversal.asAdmin(), productionSource, production, cache);
+      assertStaysNativeWithoutEncoding(traversal.asAdmin(), referenceSource, reference, cache);
+    }
+    for (var traversal : encoded) {
       var admin = traversal.asAdmin();
-      var encoder = new GremlinShapeEncoder(db(graph).getSchema());
-      encoder.admitLinkTarget = true;
-      var extraction = GremlinShapeExtractor.extract(GremlinStepWalker.PRODUCTION_RECOGNISERS,
-          GremlinStepWalker.TRANSPARENT_STEPS, admin, null, ResolvedOrderByNullsPlacement.SHIPPED,
-          true, TranslationEnvironment.resolve(admin, db(graph)), encoder);
-      assertThat(encoder.linkTarget()).as(admin.toString()).isNull();
-      assertThat(extraction.key()).isEqualTo(GremlinStepWalker.extractShape(admin, db(graph), null,
-          ResolvedOrderByNullsPlacement.SHIPPED, true).key());
-      assertThat(extraction.bindings()).as(admin.toString()).isEmpty();
+      assertRejectedLinkTargetExtract(admin);
 
       // Isolate both maps so the literal arm cannot supply the production arm's warm entry.
       cache.invalidate();
@@ -634,6 +634,38 @@ public class LinkTargetCacheTest extends GraphBaseTest {
           assertThat(route.storedPlans()).isZero();
         });
       }
+    }
+  }
+
+  private void assertRejectedLinkTargetExtract(Traversal.Admin<?, ?> admin) {
+    var encoder = new GremlinShapeEncoder(db(graph).getSchema());
+    encoder.admitLinkTarget = true;
+    var extraction = GremlinShapeExtractor.extract(GremlinStepWalker.PRODUCTION_RECOGNISERS,
+        GremlinStepWalker.TRANSPARENT_STEPS, admin, null, ResolvedOrderByNullsPlacement.SHIPPED,
+        true, TranslationEnvironment.resolve(admin, db(graph)), encoder);
+    assertThat(encoder.linkTarget()).as(admin.toString()).isNull();
+    assertThat(extraction.key()).isEqualTo(GremlinStepWalker.extractShape(admin, db(graph), null,
+        ResolvedOrderByNullsPlacement.SHIPPED, true).key());
+    assertThat(extraction.bindings()).as(admin.toString()).isEmpty();
+  }
+
+  private static void assertStaysNativeWithoutEncoding(Traversal.Admin<?, ?> raw,
+      GraphTraversalSource source, GremlinToMatchStrategy strategy, GremlinPlanCache cache)
+      throws Exception {
+    cache.invalidate();
+    var hits = cache.getTranslationHits();
+    var misses = cache.getTranslationMisses();
+    var observed = new AtomicInteger();
+    strategy.extractionObserver = extraction -> observed.incrementAndGet();
+    try (var run = raw.clone()) {
+      run.setStrategies(source.getStrategies());
+      run.applyStrategies();
+      assertThat(TranslatorEquivalenceSupport.countBoundarySteps(run.getSteps())).isZero();
+      assertThat(observed).as("safety-refused shape must not encode: %s", raw).hasValue(0);
+      assertThat(cache.getTranslationHits()).isEqualTo(hits);
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses);
+    } finally {
+      strategy.extractionObserver = null;
     }
   }
 

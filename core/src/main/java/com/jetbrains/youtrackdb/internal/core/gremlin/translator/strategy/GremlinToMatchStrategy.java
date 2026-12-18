@@ -625,12 +625,7 @@ public final class GremlinToMatchStrategy
           : traversal.isRoot() ? safety.reason() : safety.forChild();
       if (refusal != QuerySafetyAdmission.Reason.SAFE) {
         GremlinTranslationMetrics.of(session).recordDeclineSignature(refusal.signature());
-        // Production stays native without encoding. Link-target cache tests attach an
-        // extractionObserver and still need the ordinary key for rejected operands.
-        if (refusal != QuerySafetyAdmission.Reason.UNKNOWN_BEHAVIOR
-            || extractionObserver == null) {
-          return null;
-        }
+        return null;
       }
     }
     var gate = storedSafety == null ? earlyGate(traversal, session) : EarlyGate.PASS;
@@ -662,7 +657,7 @@ public final class GremlinToMatchStrategy
           commandTimeout =
               session.getConfiguration().getValueAsLong(GlobalConfiguration.COMMAND_TIMEOUT);
         }
-      } else if (!orderedRoute && extractionObserver == null) {
+      } else if (!orderedRoute) {
         return null;
       }
     }
