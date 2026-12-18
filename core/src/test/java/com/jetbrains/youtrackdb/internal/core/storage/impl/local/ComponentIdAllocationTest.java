@@ -10,13 +10,21 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
@@ -39,6 +47,8 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLog;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogGL;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogNoOP;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPage;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.PaginatedCollection;
@@ -48,6 +58,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCol
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionV2;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileKind;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
@@ -55,11 +66,15 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.StorageCollectionFactory;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkCollectionsBTreeManagerShared;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.SharedLinkBagBTree;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import java.io.File;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.nio.channels.FileChannel;
@@ -67,20 +82,31 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.IntConsumer;
+import org.apache.commons.configuration2.BaseConfiguration;
 import org.apache.commons.io.FileUtils;
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TestName;
 import org.mockito.AdditionalAnswers;
 
 public class ComponentIdAllocationTest {
+
+  @Rule
+  public final TestName testName = new TestName();
 
   private YouTrackDBImpl ytdb;
   private String directory;
@@ -88,12 +114,20 @@ public class ComponentIdAllocationTest {
   @Before
   public void setUp() {
     directory = DbTestBase.getBaseDirectoryPathStr(getClass());
-    ytdb = (YouTrackDBImpl) YourTracks.instance(directory);
+    // Set up the configured manager before JUnit starts the timed test body.
+    ytdb = (YouTrackDBImpl) switch (testName.getMethodName()) {
+      case "firstComponentWriteForcesTheCreatingCounterUnit",
+          "firstComponentWriteSkipsForceWhenTheCounterUnitIsCovered" ->
+          YourTracks.instance(directory, firstWriteSettings());
+      default -> YourTracks.instance(directory);
+    };
   }
 
   @After
   public void tearDown() throws Exception {
-    ytdb.close();
+    if (ytdb != null) {
+      ytdb.close();
+    }
     FileUtils.deleteDirectory(new File(directory));
   }
 
@@ -1916,13 +1950,51 @@ public class ComponentIdAllocationTest {
 
   // A real collection creation registers the complete unit end, after both file creation and
   // transactional configuration page changes that persist its newly allocated component counter.
-  @Test
+  @Test(timeout = 90_000)
   public void creationDependencyIsTheCounterUnitsEndRecord() throws Exception {
+    assertCreatingCounterUnit(FirstWrite.NOT_SELECTED);
+  }
+
+  @Test(timeout = 90_000)
+  public void firstComponentWriteForcesTheCreatingCounterUnit() throws Exception {
+    assertCreatingCounterUnit(FirstWrite.UNCOVERED);
+  }
+
+  @Test(timeout = 90_000)
+  public void firstComponentWriteSkipsForceWhenTheCounterUnitIsCovered() throws Exception {
+    assertCreatingCounterUnit(FirstWrite.COVERED);
+  }
+
+  private enum FirstWrite {
+    NOT_SELECTED, UNCOVERED, COVERED
+  }
+
+  private static BaseConfiguration firstWriteSettings() {
+    var settings = new BaseConfiguration();
+    settings.setProperty(GlobalConfiguration.STORAGE_CALL_FSYNC.getKey(), true);
+    settings.setProperty(GlobalConfiguration.STORAGE_USE_DOUBLE_WRITE_LOG.getKey(), true);
+    settings.setProperty(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT.getKey(), false);
+    settings.setProperty(GlobalConfiguration.WAL_COMMIT_TIMEOUT.getKey(), 3_600_000);
+    settings.setProperty(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL.getKey(), 3600);
+    settings.setProperty(GlobalConfiguration.STORAGE_COLLECTION_GC_PAUSE_INTERVAL.getKey(), 3600);
+    // Enable the force counter and keep reports from resetting it during the test.
+    settings.setProperty(GlobalConfiguration.STORAGE_PRINT_WAL_PERFORMANCE_STATISTICS.getKey(),
+        true);
+    settings.setProperty(GlobalConfiguration.STORAGE_PRINT_WAL_PERFORMANCE_INTERVAL.getKey(), 3600);
+    return settings;
+  }
+
+  private void assertCreatingCounterUnit(FirstWrite selection) throws Exception {
     create(StorageFormat.LAYOUT_31, DatabaseType.DISK);
     try (var session = open()) {
       var storage = layout31DiskStorage(session.getStorage());
-      var wal = storage.getWALInstance();
-      assertTrue(wal instanceof CASDiskWriteAheadLog);
+      var cache = (WOWCache) storage.getWriteCache();
+      cache.pauseBackgroundFlush();
+      if (selection != FirstWrite.NOT_SELECTED) {
+        assertTrue(cacheField("callFsync").getBoolean(cache));
+      }
+      assertTrue(storage.getWALInstance() instanceof CASDiskWriteAheadLog);
+      var wal = (CASDiskWriteAheadLog) storage.getWALInstance();
       var before = wal.end();
       int oldCounter = counter(storage, PageFileKind.COLLECTION);
       // Resolve the counter property itself, not an arbitrary CONFIG_DATA mutation.
@@ -1934,9 +2006,7 @@ public class ComponentIdAllocationTest {
               String>) btreeField.get(config(storage));
       long counterPosition = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
           op -> btree.get("collectionComponentIdCounter", op).getCollectionPosition());
-      var cache = (WOWCache) storage.getWriteCache();
-      var walField = WOWCache.class.getDeclaredField("writeAheadLog");
-      walField.setAccessible(true);
+      var walField = cacheField("writeAheadLog");
       var manager = storage.getAtomicOperationsManager();
       var managerWalField = manager.getClass().getDeclaredField("writeAheadLog");
       managerWalField.setAccessible(true);
@@ -1945,12 +2015,10 @@ public class ComponentIdAllocationTest {
       assertSame(wal, walField.get(cache));
       assertSame(wal, managerWalField.get(manager));
       assertSame(wal, storageWalField.get(storage));
-      var observedWal = org.mockito.Mockito.mock(
-          com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog.class,
-          org.mockito.AdditionalAnswers.delegatesTo(wal));
+      var observedWal = mock(WriteAheadLog.class, delegatesTo(wal));
       var foreground = Thread.currentThread();
-      var flushes = new java.util.concurrent.atomic.AtomicInteger();
-      org.mockito.Mockito.doAnswer(invocation -> {
+      var flushes = new AtomicInteger();
+      doAnswer(invocation -> {
         if (Thread.currentThread() == foreground) {
           flushes.incrementAndGet();
         }
@@ -1958,6 +2026,7 @@ public class ComponentIdAllocationTest {
         return null;
       }).when(observedWal).flush();
       final int collectionId;
+      final LogSequenceNumber commitEnd;
       // Observe every WAL owner on the creation path. The manager supplies the same WAL to
       // each new atomic operation and to commitChanges, including its upstream addFile branch.
       // flush() is the WriteAheadLog interface force entry point. Background WAL activity is
@@ -1966,7 +2035,9 @@ public class ComponentIdAllocationTest {
         walField.set(cache, observedWal);
         managerWalField.set(manager, observedWal);
         storageWalField.set(storage, observedWal);
-        collectionId = session.addCollection("dependency");
+        collectionId = selection == FirstWrite.NOT_SELECTED ? session.addCollection("dependency")
+            : createCollectionWithStatePage(storage);
+        commitEnd = wal.end();
         assertEquals("dependency-carrying creation must not force WAL", 0, flushes.get());
       } finally {
         storageWalField.set(storage, wal);
@@ -1984,10 +2055,13 @@ public class ComponentIdAllocationTest {
       var state = live.invoke(table, identity.internalId());
       var accessor = state.getClass().getDeclaredMethod("creationLsn");
       accessor.setAccessible(true);
-      var dependency =
-          (com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber) accessor
-              .invoke(state);
+      var dependency = (LogSequenceNumber) accessor.invoke(state);
       assertNotNull(dependency);
+      assertEquals("Creation must depend on the committing unit's end", commitEnd, dependency);
+      if (selection != FirstWrite.NOT_SELECTED) {
+        assertFirstWriteOrder(cache, wal, dependency, identity, selection);
+      }
+      // WAL reads can drive output. Inspect records only after any first-write assertions.
       var end =
           (com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord) wal
               .read(dependency, 1).getFirst();
@@ -2032,6 +2106,144 @@ public class ComponentIdAllocationTest {
       assertTrue("creating file record must precede its dependency", created);
       assertTrue("counter configuration changes must precede the same unit end", counterPages);
     }
+  }
+
+  private static int createCollectionWithStatePage(AbstractStorage storage) throws Exception {
+    var addCollection = AbstractStorage.class.getDeclaredMethod("doAddCollection",
+        AtomicOperation.class, String.class);
+    addCollection.setAccessible(true);
+    storage.stateLock.writeLock().lock();
+    try {
+      storage.makeStorageDirty();
+      return storage.getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
+        int id = (int) invoke(addCollection, storage, op, "dependency");
+        // Collection creation registers an empty data file. Give the writer a state page from
+        // the same unit as the file registration and the counter update.
+        var page = op.allocatePageForWrite(ordinary(storage, id).getFileId(), 0);
+        try {
+          var state = new PaginatedCollectionStateV2(page);
+          state.setFileSize(0);
+          state.setApproximateRecordsCount(0);
+        } finally {
+          op.releasePageFromWrite(page);
+        }
+        return id;
+      });
+    } finally {
+      storage.stateLock.writeLock().unlock();
+    }
+  }
+
+  private static void assertFirstWriteOrder(WOWCache cache, CASDiskWriteAheadLog wal,
+      LogSequenceNumber end, PageFileIdentity identity, FirstWrite selection) throws Exception {
+    var fsyncCount = CASDiskWriteAheadLog.class.getDeclaredField("fsyncCount");
+    fsyncCount.setAccessible(true);
+    long id = cache.externalFileId(identity.internalId());
+    var path = cache.getRootDirectory().resolve(PageFileNames.layout28DiskName(identity));
+    var handlesField = cacheField("files");
+    @SuppressWarnings("unchecked")
+    var handles = (ClosableLinkedContainer<Long,
+        com.jetbrains.youtrackdb.internal.core.storage.fs.File>) handlesField.get(cache);
+    assertEquals(id, cache.loadFile(PageFileNames.layout28(identity)));
+    assertFalse(Files.exists(path));
+    assertNull(handles.get(id));
+    assertTrue("Creation must start outside WAL coverage",
+        wal.getFlushedLsn() == null || wal.getFlushedLsn().compareTo(end) < 0);
+    if (selection == FirstWrite.COVERED) {
+      cache.syncDataFiles();
+      assertWalCovers(wal, end, "data sync");
+      assertFalse(Files.exists(path));
+      assertNull(handles.get(id));
+    }
+
+    var events = new ArrayList<String>();
+    var caller = Thread.currentThread();
+    var writerReadWal = new AtomicBoolean();
+    var observedWal = mock(WriteAheadLog.class, delegatesTo(wal));
+    doAnswer(call -> {
+      if (Thread.currentThread() != caller) {
+        writerReadWal.set(true);
+      }
+      return wal.getFlushedLsn();
+    }).when(observedWal).getFlushedLsn();
+    var dwlField = cacheField("doubleWriteLog");
+    var dwl = (DoubleWriteLog) dwlField.get(cache);
+    assertTrue("Fixture must use a real DWL", dwl instanceof DoubleWriteLogGL);
+    var observedDwl = mock(DoubleWriteLog.class, delegatesTo(dwl));
+    doAnswer(call -> {
+      if (call.<IntArrayList>getArgument(1).contains(identity.internalId())) {
+        assertTrue("The writer must read the observed WAL position before the target append",
+            writerReadWal.get());
+        assertWalCovers(wal, end, "DWL append");
+        events.add("dwl");
+      }
+      return dwl.write(call.getArgument(0), call.getArgument(1), call.getArgument(2));
+    }).when(observedDwl).write(any(), any(), any());
+    var observedHandles = mock(ClosableLinkedContainer.class, delegatesTo(handles));
+    doAnswer(call -> {
+      AsyncFile file = call.getArgument(1);
+      // Delegate to the already opened file so writes and strict shutdown share one channel.
+      // The writer can outlive an interrupted waiter, so leave its AsyncFile entry in place.
+      var observed = mock(AsyncFile.class, delegatesTo(file));
+      doAnswer(write -> {
+        assertWalCovers(wal, end, "page write");
+        events.add("write");
+        return file.write(write.getArgument(0));
+      }).when(observed).write(anyList());
+      handles.add(id, observed);
+      return null;
+    }).when(observedHandles).add(eq(id), any());
+
+    var observe = WOWCache.class.getDeclaredMethod("observePhysicalCreation", IntConsumer.class);
+    observe.setAccessible(true);
+    var walField = cacheField("writeAheadLog");
+    try (var observation = (AutoCloseable) observe.invoke(cache, (IntConsumer) internalId -> {
+      if (internalId == identity.internalId()) {
+        assertWalCovers(wal, end, "exclusive creation");
+        events.add("create");
+      }
+    })) {
+      // The periodic writer is paused and drained. Executor submission publishes the observers.
+      // The event assertions below require the writer to see each observer.
+      walField.set(cache, observedWal);
+      dwlField.set(cache, observedDwl);
+      handlesField.set(cache, observedHandles);
+      // The real WAL counter is authoritative. A force can bypass the cache observer.
+      var flushedBefore = wal.getFlushedLsn();
+      long forcesBefore = fsyncCount.getLong(wal);
+      cache.flushTillSegment(end.getSegment() + 1);
+      long forcesAfter = fsyncCount.getLong(wal);
+      var flushedAfter = wal.getFlushedLsn();
+      if (selection == FirstWrite.COVERED) {
+        assertEquals("Already covered first write must not force the real WAL",
+            forcesBefore, forcesAfter);
+        assertEquals("Already covered first write must not advance the real WAL flushed position",
+            flushedBefore, flushedAfter);
+      } else {
+        assertTrue("Uncovered first write must force the real WAL", forcesAfter > forcesBefore);
+        assertTrue("Uncovered first write must leave the real WAL covering the unit end",
+            flushedAfter != null && flushedAfter.compareTo(end) >= 0);
+      }
+      assertEquals(List.of("dwl", "create", "write"), events);
+      verify(observedWal, selection == FirstWrite.COVERED ? never() : atLeastOnce()).flush();
+    } finally {
+      handlesField.set(cache, handles);
+      dwlField.set(cache, dwl);
+      walField.set(cache, wal);
+    }
+    assertEquals(cache.pageSize(), Files.size(path));
+  }
+
+  private static Field cacheField(String name) throws Exception {
+    var field = WOWCache.class.getDeclaredField(name);
+    field.setAccessible(true);
+    return field;
+  }
+
+  private static void assertWalCovers(WriteAheadLog wal, LogSequenceNumber end, String boundary) {
+    var flushed = wal.getFlushedLsn();
+    assertTrue(boundary + " must follow WAL coverage of " + end + ", got " + flushed,
+        flushed != null && flushed.compareTo(end) >= 0);
   }
 
   // Birth, public create and schema commit all bind ownership before the family is published.
