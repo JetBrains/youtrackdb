@@ -22,6 +22,7 @@ package com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.comparator.DefaultComparator;
+import com.jetbrains.youtrackdb.internal.common.concur.lock.ThreadInterruptedException;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.BinarySerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
@@ -110,7 +111,7 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
   private static final int REFILL_PAGE_LIMIT = 8;
   static final int SPLITERATOR_CACHE_SIZE =
       GlobalConfiguration.INDEX_CURSOR_PREFETCH_SIZE.getValueAsInteger();
-  private static final int HISTOGRAM_REFILL_ENTRY_LIMIT = 1_000;
+  static final int HISTOGRAM_REFILL_ENTRY_LIMIT = 1_000;
   // Cached per-instance in create()/load() instead of reading from
   // GlobalConfiguration on every put(). Cannot be a static final because
   // the value depends on DISK_CACHE_PAGE_SIZE which is set by
@@ -2541,6 +2542,11 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     return iterateEntriesMajorAscLocked(key, inclusive, op, HISTOGRAM_REFILL_ENTRY_LIMIT);
   }
 
+  @Override
+  public Stream<RawPair<K, RID>> scanForHistogram(AtomicOperation op, HistogramScan scan) {
+    return StreamSupport.stream(new SpliteratorForward.Histogram<>(this, op, scan), false);
+  }
+
   private Stream<RawPair<K, RID>> iterateEntriesMajorAscLocked(
       K key, boolean inclusive, AtomicOperation op, int refillEntryLimit) {
     key = keySerializer.preprocess(serializerFactory, key, (Object[]) keyTypes);
@@ -3697,8 +3703,37 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
     try {
       readGuard.run();
       prepareForwardCacheFetch(iter);
-      doFetchForwardCachePortion(iter, atomicOperation);
+      doFetchForwardCachePortion(iter, atomicOperation, null);
     } catch (final IOException e) {
+      throw forwardFetchError(e);
+    } finally {
+      releaseSharedLock();
+    }
+  }
+
+  void fetchNextForwardCachePortionForRebuild(SpliteratorForward<K> iter,
+      AtomicOperation op, HistogramScan scan) {
+    RefillOutcomeCounters.record(Outcome.LOCKED_SCAN_POLICY);
+    prepareForwardCacheFetch(iter);
+    try {
+      acquireSharedLock(scan::checkReadAllowed);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw BaseException.wrapException(new ThreadInterruptedException(
+          "Interrupted while waiting for a histogram refill"), e, storage.getName());
+    }
+    try {
+      scan.checkReadAllowed();
+      doFetchForwardCachePortion(iter, op, scan.resumeIdentity());
+      var rows = iter.getDataCache();
+      // An unbounded refill ends early only if it reaches the end of the tree.
+      if (rows.size() < iter.getRefillEntryLimit()) {
+        scan.finish();
+        iter.exhausted = true;
+      } else {
+        scan.advance((CompositeKey) rows.getLast().first());
+      }
+    } catch (IOException e) {
       throw forwardFetchError(e);
     } finally {
       releaseSharedLock();
@@ -3721,18 +3756,20 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
       AtomicOperation atomicOperation) throws IOException {
     acquireSharedLock();
     try {
-      doFetchForwardCachePortion(iter, atomicOperation);
+      doFetchForwardCachePortion(iter, atomicOperation, null);
     } finally {
       releaseSharedLock();
     }
   }
 
   private void doFetchForwardCachePortion(SpliteratorForward<K> iter,
-      AtomicOperation atomicOperation) throws IOException {
+      AtomicOperation atomicOperation, @Nullable CompositeKey lastIdentity) throws IOException {
     if (isUninitialised(atomicOperation, false)) {
       return;
     }
     var continuation = iter.getContinuation();
+    // A matching anchor is still the only physical row for its identity in a versioned
+    // index. Its next slot is therefore past the whole identity, not just past this version.
     if (continuation != null && readKeysFromBucketsForward(atomicOperation, iter,
         continuation.pageIndex(), continuation.itemIndex(), continuation.key())) {
       return;
@@ -3747,8 +3784,16 @@ public final class BTree<K> extends StorageComponent implements CellBTreeSingleV
       return;
     }
 
-    var key = continuation == null ? iter.getFromKey()
-        : keySerializer.deserializeNativeObject(serializerFactory, continuation.key(), 0);
+    final K key;
+    if (lastIdentity != null) {
+      // Seek exclusively past every possible version of this full identity.
+      @SuppressWarnings("unchecked")
+      K upperCut = (K) new CompositeKey(lastIdentity, Long.MAX_VALUE);
+      key = upperCut;
+    } else {
+      key = continuation == null ? iter.getFromKey()
+          : keySerializer.deserializeNativeObject(serializerFactory, continuation.key(), 0);
+    }
     var position = findBucket(key, atomicOperation);
     int itemIndex = forwardStartSlot(position.getItemIndex(),
         continuation == null && iter.isFromKeyInclusive());

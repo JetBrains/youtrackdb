@@ -28,6 +28,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.CellBTreeSingleValue;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.HistogramScan;
 import java.io.IOException;
 import java.util.Objects;
 import java.util.Optional;
@@ -692,14 +693,21 @@ public final class BTreeMultiValueIndexEngine
    * <p>See {@link BTreeSingleValueIndexEngine#rawKeyStreamForHistogram} for the
    * full rationale.
    */
-  public Stream<Object> rawKeyStreamForHistogram(
-      @Nonnull AtomicOperation atomicOperation) {
+  public Stream<Object> rawKeyStreamForHistogram(AtomicOperation op, HistogramScan scan) {
+    return histogramKeys(svTree.scanForHistogram(op, scan));
+  }
+
+  private Stream<Object> fillHistogramKeys(AtomicOperation atomicOperation) {
     final var firstKey = svTree.firstKey(atomicOperation);
     if (firstKey == null) {
       return Stream.empty();
     }
-    return svTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation)
-        .filter(pair -> !(pair.second() instanceof TombstoneRID))
+    return histogramKeys(
+        svTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation));
+  }
+
+  private static Stream<Object> histogramKeys(Stream<RawPair<CompositeKey, RID>> entries) {
+    return entries.filter(pair -> !(pair.second() instanceof TombstoneRID))
         .map(pair -> extractKey(pair.first()))
         .filter(Objects::nonNull);
   }
@@ -722,7 +730,7 @@ public final class BTreeMultiValueIndexEngine
     // SI filtering is unnecessary here because the histogram tolerates the
     // tiny error from uncommitted/phantom entries (< 0.01% of index size),
     // and skipping it avoids drift between scanned counts and scalar counters.
-    try (var keyStream = rawKeyStreamForHistogram(atomicOperation)) {
+    try (var keyStream = fillHistogramKeys(atomicOperation)) {
       prepared = mgr.prepareHistogram(keyStream, approxTotal, approxNull,
           mgr.getKeyFieldCount());
     }

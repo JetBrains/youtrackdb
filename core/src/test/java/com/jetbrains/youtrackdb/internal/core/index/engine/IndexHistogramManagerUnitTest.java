@@ -1307,6 +1307,50 @@ public class IndexHistogramManagerUnitTest {
     exerciseAnalyzeAfterWithdrawal(null, "storage is shutting down");
   }
 
+  @Test
+  public void retiredScanCannotClearTheSuccessorPositionAfterFailedShutdown() throws Exception {
+    var manager = analysisFixture().manager;
+    var firstEntered = new CountDownLatch(1);
+    var secondEntered = new CountDownLatch(1);
+    var releaseFirst = new CountDownLatch(1);
+    var releaseSecond = new CountDownLatch(1);
+    var calls = new AtomicInteger();
+    manager.setRebuildKeyStreamSupplier((op, scan) -> {
+      boolean first = calls.incrementAndGet() == 1;
+      (first ? firstEntered : secondEntered).countDown();
+      await(first ? releaseFirst : releaseSecond);
+      return Stream.empty();
+    });
+    try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+      try {
+        var first =
+            threads.submit(() -> assertThrows(StorageException.class, manager::analyzeIndex));
+        await(firstEntered);
+        var drain = threads.submit(() -> {
+          Thread.currentThread().interrupt();
+          manager.blockRebalancesForStorageShutdown();
+          assertTrue(Thread.currentThread().isInterrupted());
+        });
+        drain.get(5, TimeUnit.SECONDS);
+        manager.resumeRebalancesAfterFailedStorageShutdown();
+
+        var second = threads.submit(manager::analyzeIndex);
+        await(secondEntered);
+        var successor = manager.activeHistogramScan();
+        assertNotNull(successor);
+        releaseFirst.countDown();
+        assertTrue(first.get(5, TimeUnit.SECONDS).getMessage().contains("shutting down"));
+        assertSame(successor, manager.activeHistogramScan());
+        releaseSecond.countDown();
+        second.get(5, TimeUnit.SECONDS);
+        assertNull(manager.activeHistogramScan());
+      } finally {
+        releaseFirst.countDown();
+        releaseSecond.countDown();
+      }
+    }
+  }
+
   @Test(timeout = 10_000)
   public void failedIndexDeleteRetainsOldWaitersNoticeButAllowsNewAnalyze() throws Exception {
     exerciseAnalyzeAfterWithdrawal(IndexHistogramManager::announceIndexDelete,
@@ -3269,6 +3313,32 @@ public class IndexHistogramManagerUnitTest {
     fixture.manager.setKeyStreamSupplier(op -> Stream.empty());
     runBackgroundScan(fixture);
     assertScan(scans, 100, 0);
+  }
+
+  @Test
+  public void plannerDoesNotImmediatelyRepeatAnAllNullLeadingFieldScan() {
+    setConfig(GlobalConfiguration.QUERY_STATS_REBALANCE_FAILURE_COOLDOWN, 600_000L);
+    var fixture = fixtureForScan(100, 10, 4);
+    var manager = fixture.manager;
+    manager.setKeyFieldCount(2);
+    var scanned = new AtomicInteger();
+    manager.setKeyStreamSupplier(op -> distinctKeys(100)
+        .<Object>map(key -> new CompositeKey(null, key)).peek(key -> scanned.incrementAndGet()));
+    var initial = fixture.cache.remove(fixture.engineId);
+    var executor = new CapturingExecutor();
+    manager.setBackgroundExecutor(executor);
+    fixture.cache.put(fixture.engineId, initial);
+
+    assertNull(manager.getHistogram());
+    assertEquals(1, executor.submitted.size());
+    executor.submitted.removeFirst().run();
+    assertEquals(100, scanned.get());
+    assertSame(initial, manager.getSnapshot());
+
+    assertNull(manager.getHistogram());
+    assertTrue(executor.submitted.isEmpty());
+    assertEquals(100, scanned.get());
+    assertSame(initial, manager.getSnapshot());
   }
 
   private Fixture fixtureForScan(long cached, int minSize, int target) {

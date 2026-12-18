@@ -9,6 +9,7 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeIntern
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.HistogramScan;
 import java.io.IOException;
 import java.util.stream.Stream;
 import javax.annotation.Nonnull;
@@ -94,6 +95,9 @@ public interface CellBTreeSingleValue<K> {
   /** Creates an ascending cursor with the histogram batch limit and locked refills. */
   Stream<RawPair<K, RID>> iterateEntriesMajorLockedForHistogram(K key, boolean inclusive,
       @Nonnull AtomicOperation atomicOperation);
+
+  /** Scans versioned index rows from the beginning and tracks the copied identities. */
+  Stream<RawPair<K, RID>> scanForHistogram(AtomicOperation op, HistogramScan scan);
 
   @Nullable K firstKey(@Nonnull AtomicOperation atomicOperation);
 

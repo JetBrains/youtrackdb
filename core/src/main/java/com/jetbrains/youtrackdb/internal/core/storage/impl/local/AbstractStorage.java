@@ -6236,13 +6236,11 @@ public abstract class AbstractStorage
     // from uncommitted/phantom entries (< 0.01% of index size), and skipping
     // it avoids drift between scanned counts and scalar counters.
     if (isSingleValue) {
-      mgr.setKeyStreamSupplier(
-          atomicOp -> ((BTreeSingleValueIndexEngine) engine)
-              .rawKeyStreamForHistogram(atomicOp));
+      mgr.setRebuildKeyStreamSupplier(
+          ((BTreeSingleValueIndexEngine) engine)::rawKeyStreamForHistogram);
     } else {
-      mgr.setKeyStreamSupplier(
-          atomicOp -> ((BTreeMultiValueIndexEngine) engine)
-              .rawKeyStreamForHistogram(atomicOp));
+      mgr.setRebuildKeyStreamSupplier(
+          ((BTreeMultiValueIndexEngine) engine)::rawKeyStreamForHistogram);
     }
     engine.setHistogramManager(mgr);
 
