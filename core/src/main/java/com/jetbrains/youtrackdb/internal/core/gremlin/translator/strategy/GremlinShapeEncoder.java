@@ -17,15 +17,16 @@ import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Compare;
 import org.apache.tinkerpop.gremlin.process.traversal.NotP;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
+import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Text;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.HasStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.TraversalFilterStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.map.NoOpBarrierStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.VertexStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer;
 import org.apache.tinkerpop.gremlin.process.traversal.util.AndP;
 import org.apache.tinkerpop.gremlin.process.traversal.util.OrP;
-import org.apache.tinkerpop.gremlin.structure.Direction;
 
 /**
  * Structural token writer with deferred positional-parameter harvest for the translation-cache
@@ -245,21 +246,8 @@ class GremlinShapeEncoder {
     var child = step.getTraversal();
     if (anotherId || runtimeRidStart != null || containerCount != 1
         || !(child.getParent() instanceof TraversalFilterStep<?> filter)
-        || !filter.getTraversal().isRoot() || child.getSteps().size() != 2
-        || child.getSteps().getLast() != step
-        || !(child.getSteps().getFirst() instanceof VertexStep<?> hop)
-        || !hop.returnsVertex() || hop.getDirection() != Direction.OUT) {
+        || !filter.getTraversal().isRoot() || !isLinkTargetPath(step)) {
       return false;
-    }
-    var labels = hop.getEdgeLabels();
-    if (labels.length == 0) {
-      return false;
-    }
-    // Preserve the walker's literal decline key if any label makes the hop invalid.
-    for (var label : labels) {
-      if (label == null || label.isBlank()) {
-        return false;
-      }
     }
     var predicate = container.getPredicate();
     if (container.getClass() != HasContainer.class || predicate == null
@@ -275,6 +263,46 @@ class GremlinShapeEncoder {
     linkTargetToken = tokens.size();
     appendRaw("boundLinkTarget");
     return true;
+  }
+
+  private static boolean isLinkTargetPath(HasStep<?> terminal) {
+    var child = terminal.getTraversal();
+    var steps = child.getSteps();
+    if (steps.size() < 2 || steps.getLast() != terminal
+        || GremlinStepLabels.hasUserLabel(terminal)) {
+      return false;
+    }
+    boolean hasHop = false;
+    boolean hasBarrier = false;
+    for (int i = 0; i < steps.size() - 1; i++) {
+      var step = steps.get(i);
+      if (isNamedVertexHop(step)) {
+        hasHop = true;
+      } else if (step.getClass() == NoOpBarrierStep.class && step.getLabels().isEmpty()) {
+        hasBarrier = true;
+      } else {
+        return false;
+      }
+    }
+    return hasHop && (!hasBarrier || DetachedChildGrammar.accepts(child));
+  }
+
+  private static boolean isNamedVertexHop(Step<?, ?> step) {
+    if (step.getClass() != VertexStep.class) {
+      return false;
+    }
+    var hop = (VertexStep<?>) step;
+    if (!hop.returnsVertex()) {
+      return false;
+    }
+    var labels = hop.getEdgeLabels();
+    // Preserve the literal key if any label makes the hop invalid.
+    for (var label : labels) {
+      if (label == null || label.isBlank()) {
+        return false;
+      }
+    }
+    return labels.length > 0;
   }
 
   void finishLinkTarget() {
