@@ -597,25 +597,16 @@ public class IndexHistogramManager extends StorageComponent {
    * @param op           current atomic operation
    * @param key          the original key (before CompositeKey wrapping); may be null
    * @param isSingleVal  true for single-value indexes
-   * @param wasInsert    true if a new key was inserted; false if an existing
-   *                     key's value was updated in-place (single-value only;
-   *                     always true for multi-value)
+   * @param addedEntry   true if a new or restored entry became live
    */
   public void onPut(AtomicOperation op, @Nullable Object key,
-      boolean isSingleVal, boolean wasInsert) {
-    if (bulkLoading) {
+      boolean isSingleVal, boolean addedEntry) {
+    if (!addedEntry || bulkLoading) {
       return;
     }
 
     var delta = op.getOrCreateHistogramDeltas().getOrCreate(engineId);
     delta.mutationCount++;
-
-    // For single-value updates (wasInsert == false), the key already exists.
-    // The B-tree's treeSize is unchanged, so no counter or frequency changes.
-    if (!wasInsert) {
-      return;
-    }
-
     delta.totalCountDelta++;
     if (key == null) {
       delta.nullCountDelta++;

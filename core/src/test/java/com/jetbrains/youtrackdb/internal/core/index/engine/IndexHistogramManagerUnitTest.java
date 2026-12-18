@@ -269,8 +269,7 @@ public class IndexHistogramManagerUnitTest {
     var holder = new HistogramDeltaHolder();
     var op = mockOp(holder);
     fixture.manager.onPut(op, 5, true, false);
-    var delta = holder.getDeltas().get(fixture.engineId);
-    fixture.manager.applyDelta(delta);
+    holder.getDeltas().values().forEach(fixture.manager::applyDelta);
 
     // Then totalCount is unchanged
     assertEquals(100, fixture.manager.getStatistics().totalCount());
@@ -290,27 +289,25 @@ public class IndexHistogramManagerUnitTest {
     // When onPut(wasInsert=false) is called
     var holder = new HistogramDeltaHolder();
     var op = mockOp(holder);
+    var delta = holder.getOrCreate(fixture.engineId);
     fixture.manager.onPut(op, 5, true, false);
 
-    // Then the delta has no frequency deltas
-    var delta = holder.getDeltas().get(fixture.engineId);
+    // Then the existing delta has no frequency changes.
     assertNull(delta.frequencyDeltas);
     assertEquals(0, delta.totalCountDelta);
     assertEquals(0, delta.nullCountDelta);
   }
 
   @Test
-  public void onPut_update_stillIncrementsMutationCount() {
-    // Updates still count as mutations (for rebalance threshold)
+  public void onPut_liveReplacementDoesNotIncrementMutationCount() {
     var fixture = new Fixture();
     installSnapshot(fixture, 100, 100, 0, null);
 
     var holder = new HistogramDeltaHolder();
-    var op = mockOp(holder);
-    fixture.manager.onPut(op, 5, true, false);
+    var delta = holder.getOrCreate(fixture.engineId);
+    fixture.manager.onPut(mockOp(holder), 5, true, false);
 
-    var delta = holder.getDeltas().get(fixture.engineId);
-    assertEquals(1, delta.mutationCount);
+    assertEquals(0, delta.mutationCount);
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -461,17 +458,16 @@ public class IndexHistogramManagerUnitTest {
   }
 
   @Test
-  public void mutationsSinceRebalance_incrementsOnUpdate() {
-    // Updates (wasInsert=false) also count toward rebalance threshold
+  public void mutationsSinceRebalance_doesNotIncrementOnLiveReplacement() {
     var fixture = new Fixture();
     installSnapshot(fixture, 100, 100, 0, null);
 
     var holder = new HistogramDeltaHolder();
     var op = mockOp(holder);
     fixture.manager.onPut(op, 1, true, false);
-    fixture.manager.applyDelta(holder.getDeltas().get(fixture.engineId));
+    holder.getDeltas().values().forEach(fixture.manager::applyDelta);
 
-    assertEquals(1, fixture.manager.getSnapshot().mutationsSinceRebalance());
+    assertEquals(0, fixture.manager.getSnapshot().mutationsSinceRebalance());
   }
 
   @Test
@@ -500,15 +496,15 @@ public class IndexHistogramManagerUnitTest {
     fixture.manager.onRemove(op1, 3, true);
     fixture.manager.applyDelta(holder1.getDeltas().get(fixture.engineId));
 
-    // Second transaction: 2 mutations
+    // Second transaction: one insert and one live replacement
     var holder2 = new HistogramDeltaHolder();
     var op2 = mockOp(holder2);
     fixture.manager.onPut(op2, 4, true, true);
     fixture.manager.onPut(op2, 5, true, false);
     fixture.manager.applyDelta(holder2.getDeltas().get(fixture.engineId));
 
-    // Total: 3 + 2 = 5 mutations
-    assertEquals(5, fixture.manager.getSnapshot().mutationsSinceRebalance());
+    // Total: 3 + 1 = 4 live-entry changes
+    assertEquals(4, fixture.manager.getSnapshot().mutationsSinceRebalance());
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -1943,9 +1939,8 @@ public class IndexHistogramManagerUnitTest {
     var op = mockOp(holder);
     fixture.manager.onPut(op, 42, true, false);
 
-    // Then delta's frequencyDeltas is null (update path returns early)
-    var delta = holder.getDeltas().get(fixture.engineId);
-    assertNull(delta.frequencyDeltas);
+    // No delta or frequency array is allocated for a live replacement.
+    assertTrue(holder.getDeltas().isEmpty());
   }
 
   @Test

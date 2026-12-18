@@ -10,17 +10,28 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.id.TombstoneRID;
 import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
+import com.jetbrains.youtrackdb.internal.core.index.engine.EquiDepthHistogram;
+import com.jetbrains.youtrackdb.internal.core.index.engine.HistogramDeltaHolder;
+import com.jetbrains.youtrackdb.internal.core.index.engine.HistogramSnapshot;
 import com.jetbrains.youtrackdb.internal.core.index.engine.IndexHistogramManager;
+import com.jetbrains.youtrackdb.internal.core.index.engine.IndexStatistics;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.CellBTreeSingleValue;
 import java.io.IOException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 import org.junit.Test;
 
@@ -73,6 +84,24 @@ public class BTreeEngineHistogramWiringTest {
     // Then it returns false and calls onPut with wasInsert=false
     assertFalse(result);
     verify(fixture.manager).onPut(fixture.op, "key1", true, false);
+  }
+
+  @Test
+  public void singleValue_put_replacesLiveEntryWithoutChangingStatistics() {
+    var fixture = new SingleValueFixture();
+    var oldRid = new RecordId(1, 1);
+    when(fixture.sbTree.iterateEntriesBetween(any(), eq(true), any(), eq(true), eq(true), any()))
+        .thenAnswer(inv -> Stream.of(new RawPair<>(new CompositeKey(42, 0L), oldRid)));
+    var holder = new HistogramDeltaHolder();
+    when(fixture.op.getOrCreateHistogramDeltas()).thenReturn(holder);
+    var manager = statisticsManager(fixture.storage, fixture.engine.getId(), true);
+    fixture.engine.setHistogramManager(manager);
+
+    assertTrue(fixture.engine.put(fixture.op, 42, new RecordId(1, 2)));
+    verify(fixture.sbTree).iterateEntriesBetween(any(), eq(true), any(), eq(true),
+        eq(true), eq(fixture.op));
+    holder.getDeltas().values().forEach(manager::applyDelta);
+    assertUnchangedStatistics(manager);
   }
 
   @Test
@@ -136,7 +165,7 @@ public class BTreeEngineHistogramWiringTest {
   }
 
   @Test
-  public void singleValue_validatedPut_existingEntry_callsOnPut()
+  public void singleValue_validatedPut_existingEntry_reportsNoLiveCountChange()
       throws IOException {
     // Given an existing entry in the B-tree (simulates update scenario).
     // With SI, the old versioned entry is removed and a new one is inserted.
@@ -157,9 +186,13 @@ public class BTreeEngineHistogramWiringTest {
     boolean result =
         fixture.engine.validatedPut(fixture.op, "key1", new RecordId(1, 1), validator);
 
-    // Then onPut is called (new versioned entry was inserted)
+    // Replacing the stored version does not add a live entry.
     assertTrue(result);
-    verify(fixture.manager).onPut(fixture.op, "key1", true, true);
+    var order = inOrder(fixture.sbTree, validator);
+    order.verify(fixture.sbTree).iterateEntriesBetween(any(), eq(true), any(), eq(true),
+        eq(true), eq(fixture.op));
+    order.verify(validator).validate("key1", existingRid, new RecordId(1, 1));
+    verify(fixture.manager).onPut(fixture.op, "key1", true, false);
   }
 
   @Test
@@ -233,7 +266,11 @@ public class BTreeEngineHistogramWiringTest {
 
     // Then onRemove is called with isSingleValue=true
     assertTrue(result);
-    verify(fixture.manager).onRemove(fixture.op, "key1", true);
+    var order = inOrder(fixture.sbTree, fixture.manager);
+    order.verify(fixture.sbTree).iterateEntriesBetween(any(), eq(true), any(), eq(true),
+        eq(true), eq(fixture.op));
+    order.verify(fixture.sbTree).remove(fixture.op, existingKey);
+    order.verify(fixture.manager).onRemove(fixture.op, "key1", true);
   }
 
   @Test
@@ -247,9 +284,10 @@ public class BTreeEngineHistogramWiringTest {
     // When remove is called
     boolean result = fixture.engine.remove(fixture.op, "key1");
 
-    // Then onRemove is NOT called (nothing was removed)
+    // The direct miss neither notifies the manager nor requests a tree lock.
     assertFalse(result);
     verify(fixture.manager, never()).onRemove(any(), any(), anyBoolean());
+    verify(fixture.sbTree, never()).acquireAtomicExclusiveLock(fixture.op);
   }
 
   @Test
@@ -434,6 +472,24 @@ public class BTreeEngineHistogramWiringTest {
   }
 
   @Test
+  public void multiValue_put_replacesLiveEntryWithoutChangingStatistics() {
+    var fixture = new MultiValueFixture();
+    var rid = new RecordId(1, 1);
+    when(fixture.svTree.iterateEntriesBetween(any(), eq(true), any(), eq(true), eq(true), any()))
+        .thenAnswer(inv -> Stream.of(new RawPair<>(new CompositeKey(42, rid, 0L), rid)));
+    var holder = new HistogramDeltaHolder();
+    when(fixture.op.getOrCreateHistogramDeltas()).thenReturn(holder);
+    var manager = statisticsManager(fixture.storage, fixture.engine.getId(), false);
+    fixture.engine.setHistogramManager(manager);
+
+    assertTrue(fixture.engine.put(fixture.op, 42, rid));
+    verify(fixture.svTree).iterateEntriesBetween(any(), eq(true), any(), eq(true),
+        eq(true), eq(fixture.op));
+    holder.getDeltas().values().forEach(manager::applyDelta);
+    assertUnchangedStatistics(manager);
+  }
+
+  @Test
   public void multiValue_put_nullKey_callsOnPutWithNullKey() throws IOException {
     // Given a multi-value engine with a histogram manager where null-tree reports insert
     var fixture = new MultiValueFixture();
@@ -532,7 +588,7 @@ public class BTreeEngineHistogramWiringTest {
   }
 
   @Test
-  public void multiValue_remove_nonNullKey_success_callsOnRemove() {
+  public void multiValue_remove_nonNullKey_success_callsOnRemove() throws IOException {
     // Given a multi-value engine with a svTree that returns entries
     var fixture = new MultiValueFixture();
     var rid = new RecordId(1, 1);
@@ -542,20 +598,19 @@ public class BTreeEngineHistogramWiringTest {
         any(), eq(true), any(), eq(true), eq(true), any()))
         .thenReturn(Stream.of(new RawPair<>(compositeKey, rid)));
     // Mock successful removal and tombstone insertion
-    try {
-      when(fixture.svTree.remove(any(), any())).thenReturn(rid);
-      when(fixture.svTree.put(any(), any(CompositeKey.class), any(RID.class)))
-          .thenReturn(true);
-    } catch (IOException e) {
-      throw new RuntimeException(e);
-    }
+    when(fixture.svTree.remove(any(), any())).thenReturn(rid);
+    when(fixture.svTree.put(any(), any(CompositeKey.class), any(RID.class))).thenReturn(true);
 
     // When remove is called with a non-null key
     boolean result = fixture.engine.remove(fixture.op, "key1", rid);
 
     // Then onRemove is called with the original key (not composite)
     assertTrue(result);
-    verify(fixture.manager).onRemove(fixture.op, "key1", false);
+    var order = inOrder(fixture.svTree, fixture.manager);
+    order.verify(fixture.svTree).iterateEntriesBetween(any(), eq(true), any(), eq(true),
+        eq(true), eq(fixture.op));
+    order.verify(fixture.svTree).remove(fixture.op, compositeKey);
+    order.verify(fixture.manager).onRemove(fixture.op, "key1", false);
   }
 
   @Test
@@ -570,8 +625,25 @@ public class BTreeEngineHistogramWiringTest {
     // When remove is called
     boolean result = fixture.engine.remove(fixture.op, "key1", rid);
 
-    // Then onRemove is NOT called
+    // The direct miss neither notifies the manager nor requests a tree lock.
     assertFalse(result);
+    verify(fixture.manager, never()).onRemove(any(), any(), anyBoolean());
+    verify(fixture.svTree, never()).acquireAtomicExclusiveLock(fixture.op);
+    verify(fixture.nullTree, never()).acquireAtomicExclusiveLock(fixture.op);
+  }
+
+  @Test
+  public void multiValue_remove_absentNullEntryDoesNotRequestATreeLock() {
+    var fixture = new MultiValueFixture();
+    var rid = new RecordId(1, 1);
+    var prefix = new CompositeKey(rid);
+    when(fixture.nullTree.iterateEntriesBetween(prefix, true, prefix, true, true, fixture.op))
+        .thenReturn(Stream.empty());
+
+    assertFalse(fixture.engine.remove(fixture.op, null, rid));
+
+    verify(fixture.nullTree).iterateEntriesBetween(prefix, true, prefix, true, true, fixture.op);
+    verifyNoMoreInteractions(fixture.nullTree, fixture.svTree);
     verify(fixture.manager, never()).onRemove(any(), any(), anyBoolean());
   }
 
@@ -792,6 +864,128 @@ public class BTreeEngineHistogramWiringTest {
   // ═══════════════════════════════════════════════════════════════════════
   // Fixtures — delegated to BTreeEngineTestFixtures
   // ═══════════════════════════════════════════════════════════════════════
+
+  @Test
+  public void singleValue_put_restoredEntryCountsAsAddition() {
+    var fixture = new SingleValueFixture();
+    var rid = new RecordId(1, 1);
+    when(fixture.sbTree.iterateEntriesBetween(any(), eq(true), any(), eq(true), eq(true), any()))
+        .thenReturn(Stream.of(new RawPair<>(new CompositeKey("key1", 0L), new TombstoneRID(rid))));
+    assertTrue(fixture.engine.put(fixture.op, "key1", rid));
+    verify(fixture.manager).onPut(fixture.op, "key1", true, true);
+  }
+
+  @Test
+  public void multiValue_put_restoredEntryCountsAsAddition() {
+    var fixture = new MultiValueFixture();
+    var rid = new RecordId(1, 1);
+    when(fixture.svTree.iterateEntriesBetween(any(), eq(true), any(), eq(true), eq(true), any()))
+        .thenReturn(Stream.of(new RawPair<>(new CompositeKey("key1", rid, 0L),
+            new TombstoneRID(rid))));
+    assertTrue(fixture.engine.put(fixture.op, "key1", rid));
+    verify(fixture.manager).onPut(fixture.op, "key1", false, true);
+  }
+
+  @Test
+  public void singleValue_put_identicalSameTransactionEntryDoesNotWriteOrChangeStatistics() {
+    var fixture = new SingleValueFixture();
+    var rid = new RecordId(1, 1);
+    var prefix = CompositeKey.asCompositeKey(42);
+    var holder = observeStatistics(fixture.storage, fixture.engine, fixture.op, true);
+    stubExistingEntry(fixture.sbTree, fixture.op, prefix, 1L, rid);
+
+    assertFalse(fixture.engine.put(fixture.op, 42, rid));
+
+    assertNoWriteOrStatisticsChange(fixture.sbTree, fixture.op, prefix,
+        fixture.engine.getHistogramManager(), holder);
+  }
+
+  @Test
+  public void singleValue_remove_tombstoneDoesNotWriteOrChangeStatistics() {
+    var fixture = new SingleValueFixture();
+    var rid = new RecordId(1, 1);
+    var prefix = CompositeKey.asCompositeKey(42);
+    var holder = observeStatistics(fixture.storage, fixture.engine, fixture.op, true);
+    stubExistingEntry(fixture.sbTree, fixture.op, prefix, 0L, new TombstoneRID(rid));
+
+    assertFalse(fixture.engine.remove(fixture.op, 42));
+
+    assertNoWriteOrStatisticsChange(fixture.sbTree, fixture.op, prefix,
+        fixture.engine.getHistogramManager(), holder);
+  }
+
+  @Test
+  public void multiValue_put_identicalSameTransactionEntryDoesNotWriteOrChangeStatistics() {
+    var fixture = new MultiValueFixture();
+    var rid = new RecordId(1, 1);
+    var prefix = new CompositeKey(42, rid);
+    var holder = observeStatistics(fixture.storage, fixture.engine, fixture.op, false);
+    stubExistingEntry(fixture.svTree, fixture.op, prefix, 1L, rid);
+
+    assertFalse(fixture.engine.put(fixture.op, 42, rid));
+
+    assertNoWriteOrStatisticsChange(fixture.svTree, fixture.op, prefix,
+        fixture.engine.getHistogramManager(), holder);
+  }
+
+  @Test
+  public void multiValue_remove_tombstoneDoesNotWriteOrChangeStatistics() {
+    var fixture = new MultiValueFixture();
+    var rid = new RecordId(1, 1);
+    var prefix = new CompositeKey(42, rid);
+    var holder = observeStatistics(fixture.storage, fixture.engine, fixture.op, false);
+    stubExistingEntry(fixture.svTree, fixture.op, prefix, 0L, new TombstoneRID(rid));
+
+    assertFalse(fixture.engine.remove(fixture.op, 42, rid));
+
+    assertNoWriteOrStatisticsChange(fixture.svTree, fixture.op, prefix,
+        fixture.engine.getHistogramManager(), holder);
+  }
+
+  private static HistogramDeltaHolder observeStatistics(
+      AbstractStorage storage, BTreeIndexEngine engine, AtomicOperation op, boolean singleValue) {
+    var holder = new HistogramDeltaHolder();
+    when(op.getOrCreateHistogramDeltas()).thenReturn(holder);
+    engine.setHistogramManager(spy(statisticsManager(storage, engine.getId(), singleValue)));
+    return holder;
+  }
+
+  private static void stubExistingEntry(CellBTreeSingleValue<CompositeKey> tree,
+      AtomicOperation op, CompositeKey prefix, long version, RID value) {
+    var storedKey = new CompositeKey(prefix, version);
+    when(tree.iterateEntriesBetween(prefix, true, prefix, true, true, op))
+        .thenReturn(Stream.of(new RawPair<>(storedKey, value)));
+  }
+
+  private static void assertNoWriteOrStatisticsChange(CellBTreeSingleValue<CompositeKey> tree,
+      AtomicOperation op, CompositeKey prefix, IndexHistogramManager manager,
+      HistogramDeltaHolder holder) {
+    verify(tree).iterateEntriesBetween(prefix, true, prefix, true, true, op);
+    verifyNoMoreInteractions(tree);
+    holder.getDeltas().values().forEach(manager::applyDelta);
+    assertUnchangedStatistics(manager);
+    verify(manager, never()).onPut(any(), any(), anyBoolean(), eq(true));
+    verify(manager, never()).onRemove(any(), any(), anyBoolean());
+  }
+
+  private static IndexHistogramManager statisticsManager(
+      AbstractStorage storage, int engineId, boolean singleValue) {
+    var cache = new ConcurrentHashMap<Integer, HistogramSnapshot>();
+    var histogram = new EquiDepthHistogram(1, new Comparable<?>[] {0, 100}, new long[] {10},
+        new long[] {10}, 10, null, 0);
+    cache.put(engineId, new HistogramSnapshot(new IndexStatistics(10, 10, 0), histogram,
+        0, 10, 0, false, null, false));
+    var factory = storage.getComponentsFactory().binarySerializerFactory;
+    return new IndexHistogramManager(storage, "stats", engineId, singleValue, cache,
+        IntegerSerializer.INSTANCE, factory, IntegerSerializer.ID);
+  }
+
+  private static void assertUnchangedStatistics(IndexHistogramManager manager) {
+    assertEquals(10, manager.getStatistics().totalCount());
+    assertEquals(0, manager.getStatistics().nullCount());
+    assertEquals(10, manager.getHistogram().frequencies()[0]);
+    assertEquals(0, manager.getSnapshot().mutationsSinceRebalance());
+  }
 
   private static class SingleValueFixture
       extends BTreeEngineTestFixtures.SingleValueFixture {

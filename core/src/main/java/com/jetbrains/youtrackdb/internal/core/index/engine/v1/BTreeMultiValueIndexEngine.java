@@ -31,7 +31,6 @@ import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.HistogramScan;
 import java.io.IOException;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
@@ -327,6 +326,10 @@ public final class BTreeMultiValueIndexEngine
     approximateNullCount.set(nullCount);
   }
 
+  /**
+   * The caller holds the exclusive lock of each engine tree for the atomic operation, as
+   * commit and index creation do. The live-entry sign is correct only under that lock.
+   */
   @Override
   public boolean remove(final @Nonnull AtomicOperation atomicOperation, Object key, RID value) {
     try {
@@ -542,23 +545,27 @@ public final class BTreeMultiValueIndexEngine
     return stream(null, atomicOperation).map(RawPair::first);
   }
 
+  /**
+   * The caller holds the exclusive lock of each engine tree for the atomic operation, as
+   * commit and index creation do. The live-entry sign is correct only under that lock.
+   */
   @Override
   public boolean put(@Nonnull AtomicOperation atomicOperation, Object key, RID value) {
     try {
-      boolean wasInserted;
+      VersionedIndexOps.PutResult result;
       if (key != null) {
-        wasInserted = doPut(svTree, indexesSnapshot, atomicOperation,
+        result = doPut(svTree, indexesSnapshot, atomicOperation,
             createCompositeKey(key, value), value, false);
       } else {
-        wasInserted = doPut(nullTree, nullIndexesSnapshot, atomicOperation,
+        result = doPut(nullTree, nullIndexesSnapshot, atomicOperation,
             new CompositeKey(value), value, true);
       }
 
       var mgr = histogramManager;
       if (mgr != null) {
-        mgr.onPut(atomicOperation, key, false, wasInserted);
+        mgr.onPut(atomicOperation, key, false, result == VersionedIndexOps.PutResult.ADDED);
       }
-      return wasInserted;
+      return result.wroteEntry();
     } catch (IOException e) {
       throw BaseException.wrapException(
           new IndexException(storage.getName(),
@@ -567,19 +574,15 @@ public final class BTreeMultiValueIndexEngine
     }
   }
 
-  private boolean doPut(
+  private VersionedIndexOps.PutResult doPut(
       CellBTreeSingleValue<CompositeKey> tree,
       IndexesSnapshot snapshot,
       @Nonnull AtomicOperation atomicOperation,
       CompositeKey newKey,
       RID value,
       boolean isNullKey) throws IOException {
-    // Find existing entry by (userKey, RID) prefix
-    Optional<RawPair<CompositeKey, RID>> existing;
-    try (var stream = tree.iterateEntriesBetween(
-        newKey, true, newKey, true, true, atomicOperation)) {
-      existing = stream.findAny();
-    }
+    // Find the existing entry by (userKey, RID) in the selected tree.
+    var existing = VersionedIndexOps.findExistingForWrite(tree, atomicOperation, newKey);
     return VersionedIndexOps.doVersionedPut(
         tree, snapshot, atomicOperation, newKey, value, id, isNullKey, existing);
   }
