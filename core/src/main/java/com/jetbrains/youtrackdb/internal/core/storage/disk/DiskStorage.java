@@ -2950,8 +2950,12 @@ public class DiskStorage extends AbstractStorage {
 
   @Override
   public void restoreFromBackup(Path backupDirectory, String expectedUUID) {
-    try (var prepared = prepareBackupChain(name, backupDirectory, expectedUUID)) {
-      restoreFromPreparedBackupChain(prepared);
+    try {
+      checkRequiredForceFailureAtAdmission();
+      try (var prepared = prepareBackupChainForRestore(
+          () -> prepareBackupChain(name, backupDirectory, expectedUUID))) {
+        restorePreparedBackupChainWithStateLock(prepared);
+      }
     } catch (Throwable failure) {
       retireRecordCacheForRestore();
       throw failure;
@@ -2961,13 +2965,31 @@ public class DiskStorage extends AbstractStorage {
   @Override
   public void restoreFromBackup(Supplier<Iterator<String>> ibuFilesSupplier,
       Function<String, InputStream> ibuInputStreamSupplier, @Nullable String expectedUUID) {
-    try (var prepared =
-        prepareBackupChain(name, ibuFilesSupplier, ibuInputStreamSupplier, expectedUUID)) {
-      restoreFromPreparedBackupChain(prepared);
+    try {
+      checkRequiredForceFailureAtAdmission();
+      try (var prepared = prepareBackupChainForRestore(
+          () -> prepareBackupChain(name, ibuFilesSupplier, ibuInputStreamSupplier, expectedUUID))) {
+        restorePreparedBackupChainWithStateLock(prepared);
+      }
     } catch (Throwable failure) {
       // A supplier can throw a checked exception even if its signature does not declare one.
       retireRecordCacheForRestore();
       throw failure;
+    }
+  }
+
+  private PreparedBackupChain prepareBackupChainForRestore(Supplier<PreparedBackupChain> prepare) {
+    try {
+      return prepare.get();
+    } catch (Throwable preparationFailure) {
+      // A source error can prevent restore from reaching the check under the state write lock.
+      try {
+        checkRequiredForceFailureAtAdmission();
+      } catch (StorageException refusal) {
+        refusal.addSuppressed(preparationFailure);
+        throw refusal;
+      }
+      throw preparationFailure;
     }
   }
 
@@ -3313,7 +3335,7 @@ public class DiskStorage extends AbstractStorage {
   @Override
   public void restoreFromPreparedBackupChain(PreparedBackupChain chain) {
     try {
-      chain.checkPageSize(configuration == null ? null : configuration.getContextConfiguration());
+      checkRequiredForceFailureAtAdmission();
       restorePreparedBackupChainWithStateLock(chain);
     } catch (Throwable failure) {
       // This also covers a failure to acquire the write lock or to release it.
@@ -3325,6 +3347,10 @@ public class DiskStorage extends AbstractStorage {
   private void restorePreparedBackupChainWithStateLock(PreparedBackupChain chain) {
     stateLock.writeLock().lock();
     try {
+      // A force may have failed during backup preparation. The state lock excludes other
+      // required forces from this check through the start of restore preparation.
+      checkRequiredForceFailureAtAdmission();
+      chain.checkPageSize(configuration == null ? null : configuration.getContextConfiguration());
       final var aesKeyEncoded =
           configuration
               .getContextConfiguration()
