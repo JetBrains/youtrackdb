@@ -424,8 +424,7 @@ public final class GremlinToMatchStrategy
   /** Bind only before the fresh generated start escapes. */
   public static void bindGeneratedVertexRoot(DefaultTraversal<?, ?> root, YTDBGraphEmbedded graph) {
     PartialAccess.bindGeneratedRoot(root, INSTANCE,
-        traversal -> INSTANCE.apply(traversal, null, true), graph::checkVertexResetSettings,
-        traversal -> needsOrderedPreparation(traversal));
+        traversal -> INSTANCE.apply(traversal, null, true), graph::checkVertexResetSettings);
   }
 
   @Override
@@ -521,37 +520,6 @@ public final class GremlinToMatchStrategy
         GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED);
   }
 
-  /**
-   * The partial preparation loop is only needed when a prefix may be cut. Ineligible tails use
-   * the ordinary strategy loop. An eligible root still encodes on the ordered route: that
-   * encoding is the cache key, including for a shape the ordinary encoder would also accept.
-   */
-  static boolean needsOrderedPreparation(Traversal.Admin<?, ?> traversal) {
-    try {
-      if (!orderedShape(traversal)) {
-        return false;
-      }
-      return YTDBStrategyUtil.resolveYtdbSession(traversal) != null;
-    } catch (RuntimeException failure) {
-      return false;
-    }
-  }
-
-  /** Structural eligibility for one ordered cut. Safety bulk is checked after admission. */
-  private static boolean orderedShape(Traversal.Admin<?, ?> traversal) {
-    if (!traversal.isRoot() || traversal.getSteps().size() <= 1) {
-      return false;
-    }
-    if (!(traversal.getStartStep() instanceof GraphStep<?, ?> start)
-        || start.getIds().length != 0) {
-      return false;
-    }
-    if (!SuffixAdmission.KINDS.containsKey(traversal.getSteps().getLast().getClass())) {
-      return false;
-    }
-    return !PartialSourceState.repeat(traversal) && !PartialSourceState.configured(traversal);
-  }
-
   @Nullable private static PrivateCandidatePreparation.Prepared prepareOrdered(
       Traversal.Admin<?, ?> traversal, DatabaseSessionEmbedded session, long generation,
       GremlinStepWalker.WalkInputs inputs, GremlinShapeExtractor.Extraction extraction,
@@ -632,12 +600,15 @@ public final class GremlinToMatchStrategy
     if (gate == EarlyGate.REFUSED) {
       return null;
     }
-    // The ordered encoding is the cache key for every eligible root. The ordinary encoder
-    // is a different key and drops translations this route still installs.
-    boolean orderedEligible = orderedRoot && orderedShape(traversal)
-        && !QuerySafetyAdmission.stored(traversal).oneBulk();
+    var steps = traversal.getSteps();
+    // Every proper cut retains the last step. A terminal suffix refusal makes any
+    // full capability decline switch-independent, without scanning cut admission.
+    boolean orderedRoute = orderedRoot && traversal.isRoot() && steps.size() > 1
+        && SuffixAdmission.KINDS.containsKey(steps.getLast().getClass())
+        && !PartialSourceState.repeat(traversal) && !PartialSourceState.configured(traversal)
+        && !QuerySafetyAdmission.stored(traversal).oneBulk()
+        && ((GraphStep<?, ?>) traversal.getStartStep()).getIds().length == 0;
     boolean partialOn = partialEnabled(session);
-    boolean orderedRoute = orderedEligible;
     @Nullable ChildrenExclusion exclusion = null;
     if (gate == EarlyGate.UNSUPPORTED) {
       // Explicit instructions are validated before a children-exclusion motif is recognised.
@@ -660,20 +631,6 @@ public final class GremlinToMatchStrategy
       } else if (!orderedRoute) {
         return null;
       }
-    }
-    var planlessKey = orderedRoute
-        ? PlanlessNativeDecisions.alreadyNative(session, traversal) : null;
-    if (planlessKey != null) {
-      // Skip the ordered encode, but still count the translation hit the resident owns.
-      if (populateTranslationCache && eligible) {
-        cache.getTranslationEntry(planlessKey, session,
-            new CacheScope(generation, eligible, session, commandTimeout));
-      }
-      // The unsupported gate already counted this call.
-      if (gate != EarlyGate.UNSUPPORTED) {
-        GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
-      }
-      return null;
     }
     // One snapshot for the encoding and the walk. A later read would let the two disagree.
     var inputs = orderedRoute ? GremlinStepWalker.WalkInputs.resolved(settings, environment,

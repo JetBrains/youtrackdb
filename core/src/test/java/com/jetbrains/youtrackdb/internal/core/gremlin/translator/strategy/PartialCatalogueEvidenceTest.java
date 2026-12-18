@@ -7,7 +7,6 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchP
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE;
-import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Set;
@@ -163,39 +162,11 @@ public class PartialCatalogueEvidenceTest extends GraphBaseTest {
   }
 
   /**
-   * A cheap identifier plus coalesce stays native. The first call publishes that planless
-   * decision. The next call must not encode the shape again, and it still returns the image.
-   */
-  @Test
-  public void warmPlainCoalesceDoesNotReencode() throws Exception {
-    var firstWork = new ArrayList<GremlinTranslationMetrics.Work>();
-    var first = graph.traversal().V().hasLabel("Message").has("id", 105L)
-        .coalesce(__.values("imageFile"), __.values("content"));
-    try (var observation = GremlinTranslationMetrics.observeWork(firstWork::add)) {
-      first.asAdmin().applyStrategies();
-    }
-    assertThat(first.asAdmin().getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
-    assertThat(firstWork).contains(GremlinTranslationMetrics.Work.EXTRACT);
-
-    var secondWork = new ArrayList<GremlinTranslationMetrics.Work>();
-    var second = graph.traversal().V().hasLabel("Message").has("id", 105L)
-        .coalesce(__.values("imageFile"), __.values("content"));
-    try (var observation = GremlinTranslationMetrics.observeWork(secondWork::add)) {
-      second.asAdmin().applyStrategies();
-    }
-    assertThat(second.asAdmin().getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
-    // The warm hit still counts the translation resident; it must not re-extract the shape.
-    assertThat(secondWork).as("planless native reuse skips shape encoding")
-        .containsExactly(GremlinTranslationMetrics.Work.LOOKUP);
-    assertThat(second.toList()).containsExactly("image-105");
-  }
-
-  /**
-   * Friend names are fully recognised. Partial stays on, and the result is still one ordinary
+   * Friend names are fully recognised. Partial stays on, and the result is still one full
    * MATCH step rather than a mixed boundary or a native suffix.
    */
   @Test
-  public void recognisedFriendNamesStayOnTheOrdinaryMatchPath() {
+  public void recognisedFriendNamesInstallAFullMatchBoundary() {
     var root = graph.traversal().V().hasLabel("Person").has("id", 90L).out("KNOWS")
         .values("firstName").asAdmin();
     root.applyStrategies();
