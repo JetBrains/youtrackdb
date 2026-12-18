@@ -5,6 +5,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
@@ -41,6 +42,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.ridbag.LinkBag;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.exception.UnsupportedBackupException;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
+import com.jetbrains.youtrackdb.internal.core.storage.Storage;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
@@ -87,10 +89,12 @@ import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.stream.Stream;
@@ -3258,6 +3262,96 @@ public class RestoreLifecycleTest {
         assertFalse(cache.exists(PageFileNames.layout28(cancelled)));
       }
     }
+  }
+
+  /** Restore admits ID-only entries, then cold open accepts them for the first indexed write. */
+  @Test(timeout = 120_000)
+  public void incrementalRestoreAdmitsIdOnlyFilesAndColdOpenAcceptsThemForFirstWrite()
+      throws Exception {
+    ConfiguredFileLifecycleTest.PagelessOwners owners;
+    AbstractStorage restored;
+    try (var manager = openManager()) {
+      try (var scope = StorageBirthTestSupport.selectBirthFormat(manager, SOURCE,
+          StorageFormat.LAYOUT_31)) {
+        createSourceDatabase(manager);
+      }
+      var storage = (DiskStorage) storageOf(manager, SOURCE);
+      var full = storage.fullBackup(backupPath);
+      var capture = new ConfiguredFileLifecycleTest.PagelessOwners[1];
+      try (var db = (DatabaseSessionEmbedded) manager.open(SOURCE, ADMIN, PASSWORD)) {
+        WalTestUtils.withWalProtection(db,
+            () -> capture[0] = ConfiguredFileLifecycleTest.PagelessOwners.create(db));
+      }
+      owners = capture[0];
+      var increment = storage.backup(backupPath);
+      var expected = new HashMap<String, Long>();
+      for (var file : owners.files()) {
+        expected.put(PageFileNames.layout28(file),
+            storage.getWriteCache().externalFileId(file.internalId()));
+      }
+      try (var zip = new ZipInputStream(Files.newInputStream(backupPath.resolve(full)))) {
+        for (var entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+          assertFalse("Full backup predates " + entry.getName(),
+              expected.containsKey(entry.getName()));
+        }
+      }
+      try (var zip = new ZipInputStream(Files.newInputStream(backupPath.resolve(increment)))) {
+        for (var entry = zip.getNextEntry(); entry != null; entry = zip.getNextEntry()) {
+          var name = entry.getName();
+          // The writer copies whole WAL segments and keeps their names in the archive.
+          assertFalse("Increment must exclude creating WAL segment " + name,
+              owners.walSegments().contains(name));
+          var fileId = expected.remove(name);
+          if (fileId != null) {
+            var payload = zip.readNBytes(LongSerializer.LONG_SIZE + 1);
+            assertEquals("Expected an ID-only entry for " + name, LongSerializer.LONG_SIZE,
+                payload.length);
+            assertEquals("Wrong file ID for " + name, fileId.longValue(),
+                LongSerializer.deserializeLiteral(payload, 0));
+          }
+        }
+      }
+      assertTrue("Increment omitted pageless entries: " + expected.keySet(), expected.isEmpty());
+
+      // Configuration can register a missing primary file as empty, but only restore can supply
+      // its backing file here. Check before any owner can fill in a missing file.
+      // Target creation seeds IDs while CLOSED. Restore seeds again after applying the entries.
+      var beforeRestoreOwnerLoad =
+          observeEmptyDiskFilesBeforeOwnerLoad(owners, "Restore", Storage.STATUS.OPEN);
+      try {
+        internalOf(manager).restore(target, backupPath.toString(), null, null);
+      } finally {
+        AbstractStorage.BEFORE_COMPONENT_ID_SEEDING.remove();
+      }
+      assertTrue("Restore must reach the pre-owner boundary", beforeRestoreOwnerLoad.get());
+      restored = storageOf(manager, target);
+    }
+    assertEquals(Storage.STATUS.CLOSED, restored.getStatus());
+
+    var beforeColdOwnerLoad =
+        observeEmptyDiskFilesBeforeOwnerLoad(owners, "Cold open", Storage.STATUS.CLOSED);
+    try (var manager = openManager();
+        var db = (DatabaseSessionEmbedded) manager.open(target, ADMIN, PASSWORD)) {
+      assertNotSame(restored, db.getStorage());
+      assertTrue("Cold open must reach the pre-owner boundary", beforeColdOwnerLoad.get());
+      // The auxiliaries open their existing files. Reconstruction requires an absent file.
+      owners.assertEmptyDiskFiles(db.getStorage(), "After cold open");
+      owners.assertOpenAndFirstWrite(db);
+    } finally {
+      AbstractStorage.BEFORE_COMPONENT_ID_SEEDING.remove();
+    }
+  }
+
+  private AtomicBoolean observeEmptyDiskFilesBeforeOwnerLoad(
+      ConfiguredFileLifecycleTest.PagelessOwners owners, String phase, Storage.STATUS status) {
+    var reached = new AtomicBoolean();
+    AbstractStorage.BEFORE_COMPONENT_ID_SEEDING.set(storage -> {
+      if (target.equals(storage.getName()) && storage.getStatus() == status) {
+        owners.assertEmptyDiskFiles(storage, phase + " before owner load");
+        reached.set(true);
+      }
+    });
+    return reached;
   }
 
   /** An error reported after the checkpoint must still close the WAL and reach CLOSED. */
