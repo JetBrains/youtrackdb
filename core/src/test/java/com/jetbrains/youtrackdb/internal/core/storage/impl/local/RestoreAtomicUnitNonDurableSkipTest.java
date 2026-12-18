@@ -8,12 +8,14 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
@@ -341,24 +343,30 @@ public class RestoreAtomicUnitNonDurableSkipTest {
     when(writeCache.externalFileId(DURABLE_INTERNAL_ID)).thenReturn(DURABLE_EXTERNAL_ID);
     when(writeCache.resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
         RecoveryFilePermission.REPLAY_CREATE)).thenReturn(true);
-    var entry = mock(com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry.class);
-    when(readCache.loadOrAddForWrite(eq(DURABLE_EXTERNAL_ID), eq(0L), eq(writeCache),
-        eq(true), any())).thenReturn(entry);
+    var retainedAllocation = new PageAllocatedWALRecord(0, DURABLE_EXTERNAL_ID, 1);
     setField(storage, "idGen", new AtomicOperationIdGen());
     var records = List.<WriteableWALRecord>of(new AtomicUnitStartRecord(false, 1),
         new FileCreatedWALRecord(1, "nd.dat", ND_EXTERNAL_ID),
         new PageAllocatedWALRecord(0, ND_EXTERNAL_ID, 1),
-        new PageAllocatedWALRecord(0, DURABLE_EXTERNAL_ID, 1),
+        retainedAllocation,
         new AtomicUnitEndRecord(1, false, null));
     for (int i = 0; i < records.size(); i++) {
       records.get(i).setLsn(new LogSequenceNumber(1, i + 1));
     }
+    var entry = mock(CacheEntry.class);
+    var allocationLsn = retainedAllocation.getLsn();
+    when(readCache.loadOrAddForWrite(DURABLE_EXTERNAL_ID, 0L, writeCache, true, allocationLsn))
+        .thenReturn(entry);
     var wal = RestoreLifecycleTest.mockReplayWal(records);
     when(wal.read(records.getFirst().getLsn(), 1_000)).thenReturn(records);
     assertEquals(records.getLast().getLsn(), storage.restoreFrom(wal, records.getFirst().getLsn()));
 
-    verify(writeCache).resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+    var order = inOrder(writeCache, readCache);
+    order.verify(writeCache).resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
         RecoveryFilePermission.REPLAY_CREATE);
+    order.verify(readCache).loadOrAddForWrite(DURABLE_EXTERNAL_ID, 0L, writeCache, true,
+        allocationLsn);
+    order.verify(readCache).releaseFromWrite(entry, writeCache, true);
     verify(writeCache, never()).resolveRecoveryFile(any(), eq(ND_EXTERNAL_ID), any());
     verify(readCache, never()).addFile(any(), anyLong(), any());
   }

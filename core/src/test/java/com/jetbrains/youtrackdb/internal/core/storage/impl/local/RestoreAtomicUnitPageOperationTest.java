@@ -160,6 +160,28 @@ public class RestoreAtomicUnitPageOperationTest {
   }
 
   @Test
+  public void logicalReplayOpeningExistingFileKeepsVerificationFailure() throws Exception {
+    var identity = new PageFileIdentity(PageFileRole.HISTOGRAM, 7);
+    var fileName = PageFileNames.layout28(identity);
+    var fileId = configureLogicalReplay(identity);
+    rememberVerificationFailuresDuringOpen(fileName);
+    when(writeCache.resolveRecoveryFile(null, fileId, RecoveryFilePermission.OPEN_ONLY))
+        .thenReturn(true);
+
+    // A page update alone can open a present file but cannot authorize its creation.
+    var pageOp = spy(new TestPageOperation(0, fileId, 1, new LogSequenceNumber(0, 0), 42));
+    replayFileTransition(pageOp);
+
+    verify(writeCache).resolveRecoveryFile(null, fileId, RecoveryFilePermission.OPEN_ONLY);
+    verify(writeCache, never()).resolveRecoveryFile(null, fileId,
+        RecoveryFilePermission.REPLAY_CREATE);
+    verify(pageOp).redo(any(DurablePage.class));
+    assertTrue("Opening an existing file must retain its verification failure",
+        storage.pageFailedVerificationAtOpen(fileName, 0));
+    assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
+  }
+
+  @Test
   public void logicalReplayAllocationKeepsVerificationFailureAfterMissedProbe() throws Exception {
     var identity = new PageFileIdentity(PageFileRole.HISTOGRAM, 7);
     var fileName = PageFileNames.layout28(identity);

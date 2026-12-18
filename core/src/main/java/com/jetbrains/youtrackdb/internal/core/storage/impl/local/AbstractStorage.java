@@ -10774,7 +10774,7 @@ public abstract class AbstractStorage
   private final class ReplayDeletions {
 
     private final WriteAheadLog wal;
-    // Present for layout 28 crash and backup replay. Legacy keeps its lookahead policy.
+    // Layout 31 crash and backup replay use whole-range evidence. Map-backed replay uses lookahead.
     private RecoveryWALEvidence evidence;
     private final Map<Long, List<FileDeletedWALRecord>> pending = new HashMap<>();
     private final Map<Integer, LogSequenceNumber> committed = new HashMap<>();

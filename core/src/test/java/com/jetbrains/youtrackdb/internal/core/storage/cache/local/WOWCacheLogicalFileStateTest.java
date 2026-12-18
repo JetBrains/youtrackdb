@@ -367,6 +367,11 @@ public class WOWCacheLogicalFileStateTest {
     assertEmptyFileCommits(DatabaseType.MEMORY, StorageFormat.productionDefault());
   }
 
+  @Test
+  public void layout30MemoryCommitsEmptyFileAndLeavesNoOperationInProgress() throws Exception {
+    assertEmptyFileCommits(DatabaseType.MEMORY, StorageFormat.LAYOUT_30);
+  }
+
   /** Map-backed reopen distinguishes a live alias, an explicit drop, and a missing backing file. */
   @Test
   public void ordinaryOpenSeparatesLiveAndNegativeMapEvidence() throws Exception {
@@ -2671,12 +2676,7 @@ public class WOWCacheLogicalFileStateTest {
 
   private void assertEmptyFileCommits(DatabaseType engine, StorageFormat format) throws Exception {
     try (var manager = (YouTrackDBImpl) YourTracks.instance(folder.newFolder().toString())) {
-      if (engine == DatabaseType.DISK) {
-        try (
-            var selection = StorageBirthTestSupport.selectBirthFormat(manager, "logical", format)) {
-          manager.create("logical", engine, "admin", "adminpwd", "admin");
-        }
-      } else {
+      try (var selection = StorageBirthTestSupport.selectBirthFormat(manager, "logical", format)) {
         manager.create("logical", engine, "admin", "adminpwd", "admin");
       }
       try (var session = (DatabaseSessionEmbedded) manager.open("logical", "admin", "adminpwd")) {
@@ -2701,11 +2701,11 @@ public class WOWCacheLogicalFileStateTest {
         assertTrue(cache.exists(name));
         assertEquals(cache.internalFileId(id), cache.internalFileId(cache.fileIdByName(name)));
         assertEquals(0, cache.getFilledUpTo(id));
+        assertEquals(format, storage.getStorageFormat());
         if (cache instanceof WOWCache disk) {
-          assertEquals(format, storage.getStorageFormat());
           assertEquals(0, Files.size(disk.getRootDirectory().resolve(disk.nativeFileNameById(id))));
         }
-        storage.synch();
+        assertNoInProgressOperationAndCheckpoint(storage);
       }
     }
   }
