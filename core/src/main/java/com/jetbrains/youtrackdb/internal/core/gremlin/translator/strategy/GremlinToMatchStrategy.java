@@ -245,9 +245,9 @@ public final class GremlinToMatchStrategy
         ResolvedOrderByNullsPlacement nulls, @Nullable Boolean polymorphic,
         TranslationEnvironment environment,
         @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart,
-        @Nullable GremlinShapeEncoder.LinkTarget linkTarget) {
+        @Nullable List<GremlinShapeEncoder.LinkTarget> linkTargets) {
       return GremlinStepWalker.production().walk(traversal, GremlinStepWalker.NO_CHILD_SCOPE,
-          missing, nulls, polymorphic, true, runtimeStart, environment, linkTarget);
+          missing, nulls, polymorphic, true, runtimeStart, environment, linkTargets);
     }
 
     @Nullable @Override
@@ -670,7 +670,7 @@ public final class GremlinToMatchStrategy
           ? GremlinToMatchTranslator.TranslationResult.fixedEnd(
               exclusion.request(), exclusion.parent())
           : translator.translate(traversal, orderIncludesMissingKey, orderByNullsPlacements,
-              polymorphic, environment, runtimeStart, extraction.encoder().linkTarget());
+              polymorphic, environment, runtimeStart, extraction.encoder().linkTargets());
       if (translation == null) {
         if (request == null && !listStart && populateTranslationCache && eligible
             && extraction.complete()) {
@@ -1617,7 +1617,7 @@ public final class GremlinToMatchStrategy
         ResolvedOrderByNullsPlacement nulls, @Nullable Boolean polymorphic,
         TranslationEnvironment environment,
         @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart,
-        @Nullable GremlinShapeEncoder.LinkTarget linkTarget) {
+        @Nullable List<GremlinShapeEncoder.LinkTarget> linkTargets) {
       return translate(traversal, missing, nulls, polymorphic, environment, runtimeStart);
     }
 

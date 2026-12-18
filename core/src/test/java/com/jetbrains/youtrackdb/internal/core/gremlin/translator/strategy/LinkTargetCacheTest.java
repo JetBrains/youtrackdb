@@ -559,6 +559,109 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     counters.assertAll();
   }
 
+  /**
+   * Two link-target filters bind one RID each. A later run reuses that translation and still
+   * applies each RID to its own filter when the values trade places or are equal. The rows match
+   * the literal translation and native Gremlin.
+   */
+  @Test
+  public void severalLinkTargetFiltersShareOneTemplateAndKeepEachRid() {
+    db(graph).createVertexClass(CONTACT);
+    db(graph).createVertexClass(USER);
+    db(graph).createEdgeClass(LINK);
+    db(graph).createEdgeClass("alt");
+    var userA = graph.addVertex(T.label, USER, "login", "alice");
+    var userB = graph.addVertex(T.label, USER, "login", "bob");
+    var onlyA = contact("only-a", true);
+    onlyA.addEdge(LINK, userA);
+    onlyA.addEdge("alt", userA);
+    var split = contact("split", true);
+    split.addEdge(LINK, userA);
+    split.addEdge("alt", userB);
+    var onlyB = contact("only-b", true);
+    onlyB.addEdge(LINK, userB);
+    onlyB.addEdge("alt", userB);
+    var swapped = contact("swapped", true);
+    swapped.addEdge(LINK, userB);
+    swapped.addEdge("alt", userA);
+    var both = contact("both", true);
+    both.addEdge(LINK, userA);
+    both.addEdge(LINK, userB);
+    graph.tx().commit();
+    var a = userA.id();
+    var b = userB.id();
+
+    var strategy = GremlinToMatchStrategy.withTranslationCache(true);
+    var source = graph.traversal().withStrategies(strategy);
+    var cache = GremlinPlanCache.instance(db(graph));
+    var expected = new AtomicReference<List<Object>>();
+    strategy.extractionObserver = extraction -> {
+      assertThat(extraction.encoder().linkTargets()).hasSize(2);
+      var bound = extraction.bindings();
+      var expectedRids = expected.get();
+      // Slot keys are the filter order. Map.copyOf does not keep that order in values().
+      assertThat(bound).hasSize(expectedRids.size());
+      for (int i = 0; i < expectedRids.size(); i++) {
+        assertThat(bound).containsEntry(i, expectedRids.get(i));
+      }
+    };
+    try {
+      expected.set(List.of(a, b));
+      var cold = twoTargetQuery(source, LINK, "alt", a, b);
+      var template = plan(cold.asAdmin()).getPlan();
+      assertLinkRows(cold, LINK, "alt", a, b, split.id());
+
+      var hits = cache.getTranslationHits();
+      var misses = cache.getTranslationMisses();
+      expected.set(List.of(b, a));
+      var roleSwap = twoTargetQuery(source, LINK, "alt", b, a);
+      assertThat(plan(roleSwap.asAdmin()).getPlan()).isSameAs(template);
+      assertLinkRows(roleSwap, LINK, "alt", b, a, swapped.id());
+      expected.set(List.of(a, a));
+      var sameValue = twoTargetQuery(source, LINK, "alt", a, a);
+      assertThat(plan(sameValue.asAdmin()).getPlan()).isSameAs(template);
+      assertLinkRows(sameValue, LINK, "alt", a, a, onlyA.id());
+      assertThat(cache.getTranslationHits()).isEqualTo(hits + 2);
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses);
+
+      // The same edge label is a separate shape. Equal values still occupy two slots.
+      expected.set(List.of(a, b));
+      var sameLabel = twoTargetQuery(source, LINK, LINK, a, b);
+      var sameLabelPlan = plan(sameLabel.asAdmin()).getPlan();
+      assertLinkRows(sameLabel, LINK, LINK, a, b, both.id());
+      hits = cache.getTranslationHits();
+      misses = cache.getTranslationMisses();
+      expected.set(List.of(a, a));
+      var repeated = twoTargetQuery(source, LINK, LINK, a, a);
+      assertThat(plan(repeated.asAdmin()).getPlan()).isSameAs(sameLabelPlan);
+      assertLinkRows(repeated, LINK, LINK, a, a);
+      assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+      assertThat(cache.getTranslationMisses()).isEqualTo(misses);
+    } finally {
+      strategy.extractionObserver = null;
+    }
+  }
+
+  private static GraphTraversal<Vertex, Vertex> twoTargetQuery(GraphTraversalSource source,
+      String firstLabel, String secondLabel, Object firstRid, Object secondRid) {
+    return source.V().hasLabel(CONTACT).where(__.out(firstLabel).hasId(firstRid))
+        .where(__.out(secondLabel).hasId(secondRid)).order().by(EMAIL);
+  }
+
+  private void assertLinkRows(GraphTraversal<Vertex, Vertex> translated, String firstLabel,
+      String secondLabel, Object firstRid, Object secondRid, Object... expectedIds) {
+    var rows = ids(translated.toList());
+    var nativeRows = ids(twoTargetQuery(
+        graph.traversal().withoutStrategies(GremlinToMatchStrategy.class), firstLabel,
+        secondLabel, firstRid, secondRid).toList());
+    var literalRows = ids(twoTargetQuery(literal(graph), firstLabel, secondLabel, firstRid,
+        secondRid).toList());
+    assertThat(rows).containsExactlyElementsOf(nativeRows).containsExactlyElementsOf(literalRows);
+    if (expectedIds.length > 0) {
+      assertThat(rows).containsExactly(expectedIds);
+    }
+  }
+
   @Test
   public void rejectedOperandsAndChildPositionsKeepTheirLiteralKeys() throws Exception {
     var f = seed(false);
@@ -602,7 +705,6 @@ public class LinkTargetCacheTest extends GraphBaseTest {
         source.V().where(__.out(LINK).out(" ").out(LINK).hasId(f.a())),
         source.V().where(__.out(LINK).out((String) null).out(LINK).hasId(f.a())),
         source.V().where(__.out(LINK).out().out(LINK).hasId(f.a())),
-        source.V().where(a.clone()).where(__.out(LINK).hasId(f.b())),
         source.V().where(a.clone()).hasId(f.aContact()),
         source.V().hasId(f.aContact()).where(a.clone()),
         source.V(f.aContact()).where(a.clone()))) {
