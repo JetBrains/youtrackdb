@@ -1905,6 +1905,137 @@ public class AbstractStorageWALCutDiskTest {
     }
   }
 
+  @Test
+  public void shrinkForcesTruncationOnlyFileBeforeFullCheckpointReleasesProtection()
+      throws Exception {
+    withLayout31(storage -> assertTruncationCheckpoint((DiskStorage) storage, false, false));
+  }
+
+  @Test
+  public void trimOnOpenForcesTruncationOnlyFileBeforeFullCheckpointReleasesProtection()
+      throws Exception {
+    withLayout31(storage -> assertTruncationCheckpoint((DiskStorage) storage, true, false));
+  }
+
+  @Test
+  public void failedOrderedForceOfTruncationOnlyFileKeepsWalAndStopsWrites() throws Exception {
+    withLayout31(storage -> assertTruncationCheckpoint((DiskStorage) storage, false, true));
+  }
+
+  private static void assertTruncationCheckpoint(DiskStorage disk, boolean trim, boolean failForce)
+      throws Exception {
+    AbstractStorage storage = disk;
+    var cache = (WOWCache) storage.getWriteCache();
+    var id = prepareFailingRelease(storage, OrderedStep.FULL);
+    var wal = storage.writeAheadLog;
+    var begin = wal.begin();
+    var segments = segmentFiles(disk, ".wal");
+    var file = (AsyncFile) handles(cache).get(id);
+    var path = disk.getStoragePath().resolve(file.getName());
+    assertEquals(cache.pageSize(), Files.size(path));
+
+    var channelField = field(AsyncFile.class, "fileChannel");
+    var realChannel = new AtomicReference<AsynchronousFileChannel>();
+    var checkpointThread = Thread.currentThread();
+    var injected = new IOException("Injected ordered force failure after truncation");
+    var successfulForces = new AtomicLong();
+    var preflights = new AtomicLong();
+
+    storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+      var result = delegatesTo(wal).answer(invocation);
+      if (!invocation.getMethod().getName().equals("preflightCut")) {
+        return result;
+      }
+      assertEquals(1, preflights.incrementAndGet());
+      // The recorder-less preparation has finished. Start with no unforced file changes.
+      assertFalse(file.needsSynchronizationOnClose());
+      if (trim) {
+        var container = handles(cache);
+        assertTrue(container.close(id));
+        assertFalse(file.isOpen());
+        try (var appender = FileChannel.open(path, java.nio.file.StandardOpenOption.APPEND)) {
+          assertEquals(1, appender.write(ByteBuffer.wrap(new byte[] {42})));
+          appender.force(true);
+        }
+        assertEquals(cache.pageSize() + 1L, Files.size(path));
+        var reopened = container.acquire(id);
+        try {
+          assertSame(file, reopened.get());
+        } finally {
+          container.release(reopened);
+        }
+      } else {
+        assertTrue(cache.shrinkFile(id, 0));
+      }
+      assertEquals(trim ? cache.pageSize() : 0, Files.size(path));
+
+      var channel = (AsynchronousFileChannel) channelField.get(file);
+      assertNotNull(channel);
+      realChannel.set(channel);
+      channelField.set(file, mock(AsynchronousFileChannel.class, call -> {
+        if (!call.getMethod().getName().equals("force")) {
+          return delegatesTo(channel).answer(call);
+        }
+        // The ordered pass is on the checkpoint thread, not on the cache writer.
+        assertSame(checkpointThread, Thread.currentThread());
+        assertPersistedDirty(disk);
+        assertEquals(begin, wal.begin());
+        assertTrue(segmentFiles(disk, ".wal").containsAll(segments));
+        if (failForce) {
+          throw injected;
+        }
+        var forced = delegatesTo(channel).answer(call);
+        successfulForces.incrementAndGet();
+        return forced;
+      }));
+      return result;
+    });
+    try {
+      if (failForce) {
+        var failure = assertThrows(RuntimeException.class, storage::synch);
+        assertCause(failure, injected);
+        assertAdmissionStopped(storage, injected);
+        assertPersistedDirty(disk);
+        assertEquals(begin, wal.begin());
+        assertTrue(segmentFiles(disk, ".wal").containsAll(segments));
+      } else {
+        storage.synch();
+        assertEquals("The checkpoint must force the file changed only by truncation",
+            1, successfulForces.get());
+        assertEquals(0, disk.readStartupMetadataForTesting()[12]);
+        assertTrue(wal.begin().compareTo(begin) > 0);
+        assertFalse(segmentFiles(disk, ".wal").containsAll(segments));
+      }
+      assertEquals(1, preflights.get());
+    } finally {
+      storage.writeAheadLog = wal;
+      if (realChannel.get() != null) {
+        channelField.set(file, realChannel.get());
+      }
+    }
+  }
+
+  @Test
+  public void shrinkDoesNotAddForceToLayout29FullCheckpoint() throws Exception {
+    withDiskSession(StorageFormat.LAYOUT_29, session -> {
+      var storage = (AbstractStorage) session.getStorage();
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = prepareFailingRelease(storage, OrderedStep.FULL);
+      var file = (AsyncFile) handles(cache).get(id);
+      assertEquals(cache.pageSize(), file.getUnderlyingFileSize());
+      assertFalse(file.needsSynchronizationOnClose());
+      var forces = new AtomicLong();
+      withDataForceFault(file, forces::incrementAndGet, () -> {
+        assertTrue(cache.shrinkFile(id, 0));
+        assertEquals(0, file.getUnderlyingFileSize());
+        storage.synch();
+        assertEquals("Layout 29 must not force the file changed only by truncation",
+            0, forces.get());
+        assertFalse(storage.isDirty());
+      });
+    });
+  }
+
   /** A failed channel force stops admission and leaves its dirty file eligible for a retry. */
   @Test
   public void failedDataForceIsReportedAsForceFailureAndRetried() throws Exception {

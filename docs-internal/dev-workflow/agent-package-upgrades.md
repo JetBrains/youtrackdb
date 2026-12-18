@@ -17,7 +17,7 @@ understood without it. Give each YTDB-specific rule one owning project document.
 
 ## Reconciliation record
 
-Last reconciled against **ytdb-slate 0.22.0**.
+Last reconciled against **ytdb-slate 0.23.0**.
 
 This reconciliation read these package documents:
 
@@ -50,6 +50,11 @@ This reconciliation read these package documents:
 - `review-perspectives/uf.md`
 - `roadmap.md`
 - `safety-and-trust.md`
+- `design-format.md`
+- `maps.md`
+- `diagram-rules.md`
+- `record-write-recovery.md`
+- `safe-record-write.md`
 
 The check covered the YTDB configuration in `.pi/slate.json` and its prompt documents.
 It also covered worker action folders and `change-records.md` § Manual records and safe writes.
