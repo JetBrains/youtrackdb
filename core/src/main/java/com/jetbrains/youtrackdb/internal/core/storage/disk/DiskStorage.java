@@ -1328,6 +1328,26 @@ public class DiskStorage extends AbstractStorage {
         this::recordCheckpointForceFailure, DiskStorage::forceWasInterrupted, this::isInError);
   }
 
+  /**
+   * For a live durable page file in layout 31, the write-ahead log (WAL) keeps all records from
+   * the start of the atomic unit that allocates page 0. The startup dirty flag stays set while
+   * the file needs this protection. The fuzzy checkpoint, WAL cleanup at the size limit, full
+   * flush, and close require a data force followed by a storage directory force before they
+   * remove the protected WAL or clear the flag. An earlier force of the same file data counts.
+   * For example, an append that triggers double-write log cleanup can force the data before
+   * the releasing step. The full flush covers synch, freeze, import, and the end of recovery or
+   * restore.
+   *
+   * <p>Windows skips the directory force. The data force is the last force this rule requires
+   * there. Durability of the file name on Windows is common practice and is not documented.
+   * A force that {@code STORAGE_CALL_FSYNC} disables counts as complete. A step can rely on the
+   * drop instead of forcing the file only after a WAL flush covers the end record of the atomic
+   * unit that drops the file. A checkpoint that confirmed an earlier WAL position may still need
+   * to force the dropped file. Not every dropped file needs a data force. The drop commit alone
+   * does not let a step remove the protected WAL or clear the startup dirty flag.
+   * Database creation clears the flag before its first unit commits. A separate record marks
+   * the database as incomplete. Open refuses an incomplete database.
+   */
   @Override
   protected void checkpointOrdered(long boundary, boolean full, boolean clean) throws IOException {
     orderedCheckpointLock.lock();
