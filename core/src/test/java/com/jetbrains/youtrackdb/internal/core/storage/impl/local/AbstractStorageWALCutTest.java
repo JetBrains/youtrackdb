@@ -75,6 +75,7 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.invocation.InvocationOnMock;
 
 /**
  * Verifies checkpoint WAL cut caps, operation/cache recovery ownership, force ordering,
@@ -555,8 +556,7 @@ public class AbstractStorageWALCutTest {
     // A real preflight acquires the actual WAL cutting lock. Neither publisher force may hold it.
     try (var realWal = createWal(); var publisher = observeFilesystem(call -> {
       final var method = call.getMethod().getName();
-      if (method.equals("forceFile") || method.equals("forceFolder")
-          || method.equals("windowsMove")) {
+      if (method.equals("forceFile") || performsFolderForce(call) || method.equals("windowsMove")) {
         trackerForces.incrementAndGet();
         assertThat(((ModifiableInteger) holds.get()).intValue()).isZero();
         assertThat(checkpointActive).isFalse();
@@ -1440,7 +1440,7 @@ public class AbstractStorageWALCutTest {
         final var method = call.getMethod().getName();
         if (method.equals("forceFile")) {
           events.add(method);
-        } else if (method.equals("forceFolder") || method.equals("windowsMove")) {
+        } else if (performsFolderForce(call) || method.equals("windowsMove")) {
           events.add("published");
         }
         return result;
@@ -1694,8 +1694,7 @@ public class AbstractStorageWALCutTest {
     final var forces = new AtomicInteger();
     try (var publisher = observeFilesystem(call -> {
       final var method = call.getMethod().getName();
-      if (method.equals("forceFile") || method.equals("forceFolder")
-          || method.equals("windowsMove")) {
+      if (method.equals("forceFile") || performsFolderForce(call) || method.equals("windowsMove")) {
         assertThat(paused).isTrue();
         assertThat(stateLock.isWriteLockedByCurrentThread()).isTrue();
         forces.incrementAndGet();
@@ -1711,6 +1710,12 @@ public class AbstractStorageWALCutTest {
     assertThat(storage.status).isEqualTo(Storage.STATUS.CLOSED);
     verify(storage.atomicOperationsManager, times(3)).unfreezeWriteOperations(0L);
     assertStateWriteLockReleased(stateLock);
+  }
+
+  private static boolean performsFolderForce(InvocationOnMock call) {
+    // The null recorder delegates to the one-argument force.
+    return call.getMethod().getName().equals("forceFolder")
+        && (call.getArguments().length == 1 || call.getArgument(1) != null);
   }
 
   /** Final clean-close metadata is separate from an unavailable earlier tracker checkpoint. */

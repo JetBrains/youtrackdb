@@ -32,6 +32,8 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import javax.annotation.Nullable;
 
 public final class AsyncFile implements File {
 
@@ -453,15 +455,24 @@ public final class AsyncFile implements File {
 
   @Override
   public void synch() {
+    synch(null);
+  }
+
+  @Override
+  public void synch(@Nullable Consumer<Throwable> forceFailureRecorder) {
     lock.sharedLock();
     try {
-      doSynch();
+      doSynch(forceFailureRecorder);
     } finally {
       lock.sharedUnlock();
     }
   }
 
   private void doSynch() {
+    doSynch(null);
+  }
+
+  private void doSynch(@Nullable Consumer<Throwable> forceFailureRecorder) {
     // Drain in-flight writes even when fsync is disabled because close relies on this barrier.
     syncSemaphore.acquireUninterruptibly(Integer.MAX_VALUE);
     try {
@@ -469,13 +480,21 @@ public final class AsyncFile implements File {
         var dirtyCounterValue = dirtyCounter.get();
         if (dirtyCounterValue > 0) {
           if (callFsync) {
+            dataFileFsyncCount.add(1);
             try {
-              dataFileFsyncCount.add(1);
               fileChannel.force(true);
             } catch (final IOException e) {
+              if (forceFailureRecorder != null) {
+                forceFailureRecorder.accept(e);
+              }
               // Keep the dirty count so the next synchronization tries this file again.
               throw BaseException.wrapException(
                   new StorageException(dbName, "Error synchronizing file " + osFile), e, dbName);
+            } catch (RuntimeException | Error failure) {
+              if (forceFailureRecorder != null) {
+                forceFailureRecorder.accept(failure);
+              }
+              throw failure;
             }
 
             dirtyCounter.addAndGet(-dirtyCounterValue);
@@ -542,6 +561,13 @@ public final class AsyncFile implements File {
 
   /** Attempts to release a newly opened but unregistered file after creation fails. */
   public void closeAfterFailedCreate() throws IOException {
+    closeWithoutSynchronization();
+  }
+
+  /**
+   * Releases the channel without forcing it. The caller must first drain every file write.
+   */
+  public void closeWithoutSynchronization() throws IOException {
     lock.exclusiveLock();
     try {
       try {

@@ -247,7 +247,7 @@ jobs:
     needs: [ detect-changes ]
     if: needs.detect-changes.outputs.should_build == 'true'
     runs-on: [ self-hosted, type-cpx42, image-x86-system-ubuntu-24.04, in-nbg1-fsn1-hel1 ]
-    timeout-minutes: ${{ github.event_name == 'push' && 480 || 360 }}
+    timeout-minutes: ${{ github.event_name == 'push' && 540 || 360 }}
     # Each matrix leg sets only its own output.
     outputs:
       unit-jdk-21: ${{ matrix.java == '21' && steps.unit-phase.outputs.passed || '' }}
@@ -278,7 +278,7 @@ jobs:
       # The two Maven limits end a hang as a step failure when all other steps
       # take their usual time of up to 30 minutes in total.
       - name: Run Unit Tests
-        timeout-minutes: ${{ github.event_name == 'push' && 160 || 360 }}
+        timeout-minutes: ${{ github.event_name == 'push' && 220 || 360 }}
         id: tests
         run: >-
           ./mvnw $MAVEN_SETTINGS clean package -B -Dmaven.test.failure.ignore=true

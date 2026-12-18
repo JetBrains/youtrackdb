@@ -2818,6 +2818,12 @@ public abstract class AbstractStorage
     }
   }
 
+  protected final void recordRequiredForceFailure(OrderedCheckpointForceException failure) {
+    // The first required force takes precedence over ordinary errors for this open storage.
+    error.updateAndGet(
+        previous -> previous instanceof OrderedCheckpointForceException ? previous : failure);
+  }
+
   private void setInError(final Throwable e) {
     // Defense-in-depth: skip AssertionError so a stray dev/test invariant violation
     // does not flip the storage into permanent error state. Safe because (i) the JVM
@@ -2834,9 +2840,9 @@ public abstract class AbstractStorage
     if (e instanceof AssertionError) {
       return;
     }
-    error.set(e);
-    // Postcondition: the AssertionError guard above is the only path that can
-    // leave error.get() != e for a non-null AssertionError argument. A future
+    error.updateAndGet(
+        previous -> previous instanceof OrderedCheckpointForceException ? previous : e);
+    // A future
     // refactor that reordered or removed the guard would surface here (with
     // -ea on, i.e. the test JVM default). Production has -ea off, so this is
     // free in shipped binaries.
@@ -8301,15 +8307,39 @@ public abstract class AbstractStorage
   }
 
   public void checkErrorState() {
-    if (this.error.get() != null) {
-      throw BaseException.wrapException(
-          new StorageException(name,
-              "Internal error happened in storage "
-                  + name
-                  + " please restart the server or re-open the storage to undergo the restore"
-                  + " process and fix the error."),
-          this.error.get(), name);
+    final var failure = error.get();
+    if (failure != null) {
+      throw storageError(failure);
     }
+  }
+
+  public final void checkRequiredForceFailureAtAdmission() {
+    if (usesOrderedCheckpoint()) {
+      rejectRecordedForceFailure();
+    }
+  }
+
+  // The caller has selected layout 31 disk storage.
+  protected final void rejectRecordedForceFailure() {
+    final var failure = error.get();
+    if (failure instanceof OrderedCheckpointForceException) {
+      throw storageError(failure);
+    }
+  }
+
+  // Used by layout 31 disk caches without taking the storage or checkpoint lock.
+  protected final boolean hasRecordedForceFailure() {
+    return error.get() instanceof OrderedCheckpointForceException;
+  }
+
+  private RuntimeException storageError(Throwable failure) {
+    return BaseException.wrapException(
+        new StorageException(name,
+            "Internal error happened in storage "
+                + name
+                + " please restart the server or re-open the storage to undergo the restore"
+                + " process and fix the error."),
+        failure, name);
   }
 
   public final void makeFuzzyCheckpoint() {
@@ -8391,9 +8421,7 @@ public abstract class AbstractStorage
         }
         LogManager.instance().debug(this, "Making fuzzy checkpoint", logger);
         saveMaintenanceFloorBeforeWalRemoval();
-        writeCache.syncDataFiles();
-        // Publish tracker coverage outside the cache checkpoint bracket and filesLock.
-        checkpointChangedPages(fuzzySegment);
+        finishMaintenanceCheckpoint(fuzzySegment);
 
         beginLSN = writeAheadLog.begin();
         endLSN = writeAheadLog.end();
@@ -8620,7 +8648,7 @@ public abstract class AbstractStorage
         if (protectedSegment > anchorSegment) {
           protectedSegment = anchorSegment;
         }
-        checkpointChangedPages(protectedSegment);
+        finishFullCheckpoint(protectedSegment, false);
         // Unresolved recovery requirements keep the dirty marker for the next open.
         LogManager.instance()
             .warn(
@@ -8629,11 +8657,7 @@ public abstract class AbstractStorage
                 (Throwable) null, name, protectedSegment);
       } else {
         // This record precedes the cache flush, so its segment cannot exceed the anchor.
-        final var result = checkpointChangedPages(lastLSN.getSegment());
-        // An unavailable preflight leaves recovery pending for the next checkpoint or open.
-        if (result.outcome() != CheckpointOutcome.PREFLIGHT_UNAVAILABLE) {
-          clearStorageDirty();
-        }
+        finishFullCheckpoint(lastLSN.getSegment(), true);
       }
 
     } catch (final IOException ioe) {
@@ -8678,6 +8702,45 @@ public abstract class AbstractStorage
    */
   protected abstract CheckpointResult checkpointChangedPages(long fixedBoundary) throws IOException;
 
+  private void finishMaintenanceCheckpoint(long boundary) throws IOException {
+    if (usesOrderedCheckpoint()) {
+      checkpointOrdered(boundary, false, false);
+    } else {
+      writeCache.syncDataFiles();
+      checkpointChangedPages(boundary);
+    }
+  }
+
+  private void finishFullCheckpoint(long boundary, boolean clean) throws IOException {
+    if (usesOrderedCheckpoint()) {
+      checkpointOrdered(boundary, true, clean);
+    } else {
+      var result = checkpointChangedPages(boundary);
+      if (clean && result.outcome() != CheckpointOutcome.PREFLIGHT_UNAVAILABLE) {
+        clearStorageDirty();
+      }
+    }
+  }
+
+  protected boolean usesOrderedCheckpoint() {
+    return false;
+  }
+
+  protected void checkpointOrdered(long boundary, boolean full, boolean clean) throws IOException {
+    throw new UnsupportedOperationException("Ordered checkpoints require layout 31 disk storage");
+  }
+
+  /**
+   * Reports a failed required force in an ordered checkpoint. The storage error reference
+   * uses this type to identify the first such failure.
+   */
+  protected static final class OrderedCheckpointForceException extends IOException {
+
+    public OrderedCheckpointForceException(Throwable cause) {
+      super("Required ordered checkpoint force failed", cause);
+    }
+  }
+
   /** Initializes an existing image. Storage without disk history uses its normal initializer. */
   protected void initWalAndDiskCacheOnOpen(ContextConfiguration contextConfiguration)
       throws IOException, java.lang.InterruptedException {
@@ -8691,6 +8754,18 @@ public abstract class AbstractStorage
   protected abstract void postCloseSteps(
       @SuppressWarnings("unused") boolean onDelete, boolean internalError, long lastTxId)
       throws IOException;
+
+  protected void postShutdownSteps(boolean internalError, long lastTxId, boolean clean)
+      throws IOException {
+    postCloseSteps(false, internalError, lastTxId);
+  }
+
+  protected boolean closeCacheForShutdown(boolean writesFrozen) throws IOException {
+    if (readCache != null) {
+      readCache.closeStorage(writeCache);
+    }
+    return false;
+  }
 
   @SuppressWarnings({"EmptyMethod"})
   protected Map<String, Object> preCloseSteps() {
@@ -9929,10 +10004,9 @@ public abstract class AbstractStorage
 
         writeAheadLog.removeCheckpointListener(this);
 
+        boolean finalForcesSucceeded = false;
         try {
-          if (readCache != null) {
-            readCache.closeStorage(writeCache);
-          }
+          finalForcesSucceeded = closeCacheForShutdown(closeFreeze >= 0);
         } catch (Exception e) {
           cacheCloseFailure = e;
           LogManager.instance().error(this, "Error during closing of disk cache", e);
@@ -9946,8 +10020,10 @@ public abstract class AbstractStorage
           }
         }
 
+        boolean walClosed = false;
         try {
           writeAheadLog.close();
+          walClosed = true;
         } catch (Exception e) {
           LogManager.instance().error(this, "Error during closing of write ahead log", e);
         }
@@ -9959,7 +10035,7 @@ public abstract class AbstractStorage
             cacheCloseFailure.addSuppressed(metadataFailure);
           }
         } else {
-          postCloseSteps(false, isInError(), idGen.getLastId());
+          postShutdownSteps(isInError(), idGen.getLastId(), finalForcesSucceeded && walClosed);
         }
 
         migration = new CountDownLatch(1);
@@ -11644,15 +11720,19 @@ public abstract class AbstractStorage
         beforeRead.run();
       }
       saveMaintenanceFloorBeforeWalRemoval();
-      writeCache.syncDataFiles();
-      // Publish tracker coverage outside the cache checkpoint bracket and filesLock.
-      coordinatorStarted = true;
-      checkpointChangedPages(minDirtySegment);
+      if (usesOrderedCheckpoint()) {
+        coordinatorStarted = true;
+        checkpointOrdered(minDirtySegment, false, false);
+      } else {
+        writeCache.syncDataFiles();
+        coordinatorStarted = true;
+        checkpointChangedPages(minDirtySegment);
+      }
     } catch (final Exception e) {
       LogManager.instance()
           .error(
               this, "Error during flushing of data for fuzzy checkpoint, in storage %s", e, name);
-      // Keep floor and data-force failures retryable. Coordinator failures also reach callers.
+      // Keep preparatory failures retryable. Coordinator failures also reach callers.
       if (coordinatorStarted) {
         throw BaseException.wrapException(
             new StorageException(name, "Error during changed-page checkpoint for storage " + name),

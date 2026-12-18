@@ -2011,6 +2011,151 @@ public class WOWCacheLoadOrAddTest {
   }
 
   @Test
+  public void recordedFailurePreservesCoveredDropAndReportsExplicitInterruption() throws Exception {
+    assertRetainedDropPass(DeleteCaller.EXPLICIT, true, true);
+  }
+
+  @Test
+  public void recordedFailurePreservesCoveredDropAndStopsInterruptedPeriodicPass()
+      throws Exception {
+    assertRetainedDropPass(DeleteCaller.PERIODIC, true, true);
+  }
+
+  @Test
+  public void firstExplicitPassReleasesCoveredDropWithoutRecord() throws Exception {
+    assertRetainedDropPass(DeleteCaller.EXPLICIT, false, false);
+  }
+
+  @Test
+  public void firstExplicitPassRetainsCoveredDropWithRecord() throws Exception {
+    assertRetainedDropPass(DeleteCaller.EXPLICIT, true, false);
+  }
+
+  @Test
+  public void firstPeriodicPassReleasesCoveredDropWithoutRecord() throws Exception {
+    assertRetainedDropPass(DeleteCaller.PERIODIC, false, false);
+  }
+
+  @Test
+  public void firstPeriodicPassRetainsCoveredDropWithRecord() throws Exception {
+    assertRetainedDropPass(DeleteCaller.PERIODIC, true, false);
+  }
+
+  @Test
+  public void firstClosePassReleasesCoveredDropWithoutRecord() throws Exception {
+    assertRetainedDropPass(DeleteCaller.CLOSE, false, false);
+  }
+
+  @Test
+  public void firstClosePassRetainsCoveredDropWithRecord() throws Exception {
+    assertRetainedDropPass(DeleteCaller.CLOSE, true, false);
+  }
+
+  @Test
+  public void legacyCacheNeverSamplesRequiredForceSupplierDuringRotationDeletionOrClose()
+      throws Exception {
+    wowCache.close();
+    files = new ClosableLinkedContainer<>(1024);
+    wowCache = newCache();
+    wowCache.setStorageFormat(StorageFormat.LAYOUT_29, () -> {
+      throw new AssertionError("Layout 29 must not sample the force supplier");
+    });
+    wowCache.loadRegisteredFiles();
+    wowCache.pauseBackgroundFlush();
+    var dwl = mock(DoubleWriteLog.class);
+    when(dwl.write(any(), any(), any())).thenReturn(new DoubleWriteLog.AppendResult(null, true, 7));
+    setCacheField("doubleWriteLog", dwl);
+    var fileId = wowCache.addFile(AUX, 123456);
+    var page = wowCache.loadOrAdd(fileId, 0, false);
+    try {
+      wowCache.store(fileId, 0, page);
+    } finally {
+      page.decrementReadersReferrer();
+    }
+    wowCache.flush(fileId);
+    Mockito.verify(dwl).acknowledgeSync(7);
+    reclaim(wowCache).deleteFile(fileId, DROP_END);
+    assertNull(files.get(fileId));
+    wowCache.close();
+    Mockito.verify(dwl).close();
+    wowCache = null;
+  }
+
+  private enum DeleteCaller {
+    EXPLICIT, PERIODIC, CLOSE
+  }
+
+  private void assertRetainedDropPass(DeleteCaller caller, boolean recorded, boolean interrupt)
+      throws Exception {
+    wowCache.close();
+    final var checks = new java.util.concurrent.atomic.AtomicInteger();
+    startLayout31Cache(() -> {
+      checks.incrementAndGet();
+      return recorded;
+    });
+    final var id = hideMaterializedFile();
+    final var path = deferredDropPath(id);
+    final var handle = files.get(id);
+    final var live = interrupt && caller == DeleteCaller.PERIODIC ? preparePendingPage(9481, null)
+        : caller == DeleteCaller.EXPLICIT ? registerPendingFixture(9481, null) : -1;
+    checks.set(0);
+    final var wal = deferredDeleteWal(DROP_END);
+    if (interrupt) {
+      Mockito.doAnswer(call -> {
+        Thread.currentThread().interrupt();
+        return DROP_END;
+      }).when(wal).getFlushedLsn();
+    }
+
+    assertTrue(Files.exists(path));
+    assertEquals(DROP_END,
+        wowCache.logicalFiles().hidden(wowCache.internalFileId(id)).dropEndLsn());
+    if (caller == DeleteCaller.EXPLICIT) {
+      if (interrupt) {
+        var failure = assertThrows(WriteCacheException.class, () -> wowCache.flush(live));
+        assertTrue(failure.getCause() instanceof ExecutionException);
+        assertTrue(failure.getCause().getCause() instanceof InterruptedException);
+      } else {
+        wowCache.flush(live);
+      }
+    } else if (caller == DeleteCaller.PERIODIC) {
+      wowCache = Mockito.spy(wowCache);
+      Mockito.doReturn(java.util.concurrent.CompletableFuture.completedFuture(null))
+          .when(wowCache).schedulePeriodicFlush(any(), Mockito.anyLong());
+      setCacheField("backgroundFlushPaused", false);
+      try {
+        onFlushExecutor(() -> {
+          try {
+            wowCache.executePeriodicFlush(mock(PeriodicFlushTask.class));
+            assertEquals(interrupt, Thread.currentThread().isInterrupted());
+          } finally {
+            Thread.interrupted();
+          }
+        });
+      } finally {
+        wowCache.pauseBackgroundFlush();
+      }
+      if (interrupt) {
+        assertNull("The interrupted pass must not materialize its pending page", files.get(live));
+      }
+    } else {
+      wowCache.close();
+      wowCache = null;
+    }
+
+    assertEquals(recorded, Files.exists(path));
+    assertTrue("The eligible release must check the record", checks.get() > 0);
+    if (caller != DeleteCaller.CLOSE) {
+      assertNull(cacheField("flushError"));
+      if (recorded) {
+        assertSame(handle, files.get(id));
+        assertTrue(handle.isOpen());
+      }
+      setCacheField("writeAheadLog", writeAheadLog);
+    }
+  }
+
+  @Test
   public void closeReportsWriterInterruptionWhileReadingUncoveredWalPosition() throws Exception {
     assertCloseInterruptedDuringWalSample(new LogSequenceNumber(9, 9));
   }
@@ -4416,9 +4561,15 @@ public class WOWCacheLoadOrAddTest {
   }
 
   private void startLayout31Cache() throws Exception {
+    startLayout31Cache(null);
+  }
+
+  private void startLayout31Cache(
+      @javax.annotation.Nullable java.util.function.BooleanSupplier requiredForceFailed)
+      throws Exception {
     files = new ClosableLinkedContainer<>(1024);
     wowCache = newCache();
-    wowCache.setStorageFormat(StorageFormat.LAYOUT_31);
+    wowCache.setStorageFormat(StorageFormat.LAYOUT_31, requiredForceFailed);
     wowCache.loadRegisteredFiles();
     wowCache.pauseBackgroundFlush();
   }
