@@ -184,7 +184,9 @@ public class PartialCatalogueEvidenceTest extends GraphBaseTest {
       second.asAdmin().applyStrategies();
     }
     assertThat(second.asAdmin().getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
-    assertThat(secondWork).as("planless native reuse happens before shape encoding").isEmpty();
+    // The warm hit still counts the translation resident; it must not re-extract the shape.
+    assertThat(secondWork).as("planless native reuse skips shape encoding")
+        .containsExactly(GremlinTranslationMetrics.Work.LOOKUP);
     assertThat(second.toList()).containsExactly("image-105");
   }
 

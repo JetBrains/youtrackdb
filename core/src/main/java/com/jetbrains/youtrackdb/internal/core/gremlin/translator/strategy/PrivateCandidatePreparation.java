@@ -313,7 +313,7 @@ final class PrivateCandidatePreparation {
         if (stored instanceof GremlinTranslationTemplate.Candidate resident
             && resident.translation() == null
             && GremlinPlanCache.instance(session).getGeneration() == generation) {
-          PlanlessNativeDecisions.remember(session, traversal);
+          PlanlessNativeDecisions.remember(session, traversal, key);
         }
       }
       return refusal(outcome.reason(), false, admission.visits());

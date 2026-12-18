@@ -4,6 +4,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.concurrent.ConcurrentHashMap;
+import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.HasStep;
@@ -17,26 +18,32 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.util.HasContainer;
 /**
  * A planless native decision, remembered before the ordered encoding. The key includes the
  * plan-cache identity and generation, so a schema change cannot keep a stale native answer.
- * A shape that published a real prefix is never entered here.
+ * A shape that published a real prefix is never entered here. The stored value is the
+ * translation-cache shape key so a warm hit can still count without re-encoding.
  */
 final class PlanlessNativeDecisions {
 
   private static final int LIMIT = 4096;
 
-  private static final ConcurrentHashMap<String, Boolean> NATIVE = new ConcurrentHashMap<>();
+  private static final ConcurrentHashMap<String, Object> NATIVE = new ConcurrentHashMap<>();
 
   private PlanlessNativeDecisions() {
   }
 
-  static boolean alreadyNative(DatabaseSessionEmbedded session, Traversal.Admin<?, ?> traversal) {
-    return NATIVE.containsKey(key(session, traversal));
+  /** Returns the published shape key when this traversal already stayed planless native. */
+  @Nullable static Object alreadyNative(DatabaseSessionEmbedded session, Traversal.Admin<?, ?> traversal) {
+    return NATIVE.get(key(session, traversal));
   }
 
-  static void remember(DatabaseSessionEmbedded session, Traversal.Admin<?, ?> traversal) {
+  static void remember(DatabaseSessionEmbedded session, Traversal.Admin<?, ?> traversal,
+      Object shapeKey) {
+    if (shapeKey == null) {
+      return;
+    }
     if (NATIVE.size() > LIMIT) {
       NATIVE.clear();
     }
-    NATIVE.put(key(session, traversal), Boolean.TRUE);
+    NATIVE.put(key(session, traversal), shapeKey);
   }
 
   private static String key(DatabaseSessionEmbedded session, Traversal.Admin<?, ?> traversal) {

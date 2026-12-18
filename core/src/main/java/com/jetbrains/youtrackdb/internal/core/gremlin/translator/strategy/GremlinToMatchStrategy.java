@@ -625,7 +625,12 @@ public final class GremlinToMatchStrategy
           : traversal.isRoot() ? safety.reason() : safety.forChild();
       if (refusal != QuerySafetyAdmission.Reason.SAFE) {
         GremlinTranslationMetrics.of(session).recordDeclineSignature(refusal.signature());
-        return null;
+        // Unknown steps still encode: rejected link-target shapes need a literal key even
+        // when the step class is outside the production recognisers. Writes and side
+        // effects stay native without encoding.
+        if (refusal != QuerySafetyAdmission.Reason.UNKNOWN_BEHAVIOR) {
+          return null;
+        }
       }
     }
     var gate = storedSafety == null ? earlyGate(traversal, session) : EarlyGate.PASS;
@@ -657,13 +662,19 @@ public final class GremlinToMatchStrategy
           commandTimeout =
               session.getConfiguration().getValueAsLong(GlobalConfiguration.COMMAND_TIMEOUT);
         }
-      } else if (!orderedRoute) {
-        return null;
       }
+      // An unsupported root that is not ordered still encodes: rejected link-target shapes
+      // need the ordinary key so each literal miss stays distinct from a parameterised hit.
     }
-    if (orderedRoute && PlanlessNativeDecisions.alreadyNative(session, traversal)) {
-      // The previous call published a planless native resident. Re-encoding would only
-      // find that same refusal. The unsupported gate already counted this call.
+    var planlessKey = orderedRoute
+        ? PlanlessNativeDecisions.alreadyNative(session, traversal) : null;
+    if (planlessKey != null) {
+      // Skip the ordered encode, but still count the translation hit the resident owns.
+      if (populateTranslationCache && eligible) {
+        cache.getTranslationEntry(planlessKey, session,
+            new CacheScope(generation, eligible, session, commandTimeout));
+      }
+      // The unsupported gate already counted this call.
       if (gate != EarlyGate.UNSUPPORTED) {
         GremlinTranslationMetrics.of(session).recordDeclineTraversal(traversal);
       }
@@ -712,13 +723,16 @@ public final class GremlinToMatchStrategy
           if (lease != null) {
             GremlinShapeBuffer.count(counters -> counters.emissions++);
           }
+          // Ordinary lease emission matches develop: admit link targets only on the
+          // extractShape fallback. A where()/filter child is detached from the buffer, so
+          // the first emit declines and the fallback binds the RID as a parameter.
           emitted = orderedRoute
               ? GremlinShapeExtractor.emitOrdered(traversal, inputs, environment,
                   orderedEncoder(inputs, lease, runtimeStart, eligible))
               : GremlinShapeExtractor.emit(GremlinStepWalker.PRODUCTION_RECOGNISERS,
                   GremlinStepWalker.TRANSPARENT_STEPS, traversal, orderIncludesMissingKey,
                   orderByNullsPlacements, polymorphic, environment,
-                  linkEncoder(session, lease, runtimeStart, eligible));
+                  new GremlinShapeEncoder(session.getSchema(), lease, runtimeStart));
         } catch (GremlinShapeBuffer.Unsupported unsupported) {
           GremlinShapeBuffer.count(counters -> counters.fallbacks++);
           if (runtimeStartEnabled && !evaluateRuntimeStart) {
@@ -727,8 +741,9 @@ public final class GremlinToMatchStrategy
           extraction = orderedRoute
               ? GremlinShapeExtractor.emitOrdered(traversal, inputs, environment,
                   orderedEncoder(inputs, null, runtimeStart, eligible)).extraction()
-              : GremlinStepWalker.extractShape(traversal, session, orderIncludesMissingKey,
-                  orderByNullsPlacements, polymorphic, environment, runtimeStart);
+              : extractShape(traversal, session, orderIncludesMissingKey,
+                  orderByNullsPlacements, polymorphic, environment, runtimeStart,
+                  eligible && translator == PRODUCTION_TRANSLATOR);
         }
       }
       var metrics = GremlinTranslationMetrics.of(session);
@@ -1111,14 +1126,6 @@ public final class GremlinToMatchStrategy
       @Nullable GremlinShapeBuffer lease,
       @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart, boolean eligible) {
     var encoder = new GremlinShapeEncoder(inputs.schema(), lease, runtimeStart);
-    encoder.admitLinkTarget = eligible && translator == PRODUCTION_TRANSLATOR;
-    return encoder;
-  }
-
-  private GremlinShapeEncoder linkEncoder(
-      DatabaseSessionEmbedded session, @Nullable GremlinShapeBuffer lease,
-      @Nullable RuntimeRidStartEligibility.EligibleStart runtimeStart, boolean eligible) {
-    var encoder = new GremlinShapeEncoder(session.getSchema(), lease, runtimeStart);
     encoder.admitLinkTarget = eligible && translator == PRODUCTION_TRANSLATOR;
     return encoder;
   }
