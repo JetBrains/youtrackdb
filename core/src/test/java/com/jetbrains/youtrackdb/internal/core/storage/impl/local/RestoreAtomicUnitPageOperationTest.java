@@ -132,45 +132,51 @@ public class RestoreAtomicUnitPageOperationTest {
     assertFalse(storage.pageFailedVerificationAtOpen(fileName, 0));
     assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
 
-    when(writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.OPEN_ONLY))
-        .thenReturn(false);
-    when(writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE))
+    when(writeCache.resolveRecoveryFile(null, fileId, RecoveryFilePermission.REPLAY_CREATE))
         .thenReturn(true);
-    replayFileTransition(new FileCreatedWALRecord(1, fileName, fileId));
+    replayFileTransition(new PageAllocatedWALRecord(0, fileId, 1));
 
     var order = inOrder(readCache, writeCache);
     order.verify(readCache).deleteFileForReplay(fileId, writeCache);
-    order.verify(writeCache).resolveRecoveryFile(fileName, fileId,
-        RecoveryFilePermission.OPEN_ONLY);
     order.verify(writeCache)
-        .resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE);
+        .resolveRecoveryFile(null, fileId, RecoveryFilePermission.REPLAY_CREATE);
     assertFalse(storage.pageFailedVerificationAtOpen(fileName, 0));
     assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
   }
 
   @Test
-  public void logicalReplayCreationKeepsVerificationFailureAfterMissedProbe() throws Exception {
+  public void logicalReplayIgnoresTransitionalCreationAndKeepsVerificationFailure()
+      throws Exception {
     var identity = new PageFileIdentity(PageFileRole.HISTOGRAM, 7);
     var fileName = PageFileNames.layout28(identity);
     var fileId = configureLogicalReplay(identity);
-    var creation = new FileCreatedWALRecord(1, fileName, fileId);
     rememberVerificationFailuresDuringOpen(fileName);
-    when(writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.OPEN_ONLY))
-        .thenReturn(true, false);
-    when(writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE))
+
+    replayFileTransition(new FileCreatedWALRecord(1, fileName, fileId));
+
+    verify(writeCache, never()).resolveRecoveryFile(any(), anyLong(), any());
+    assertTrue(storage.pageFailedVerificationAtOpen(fileName, 0));
+    assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
+  }
+
+  @Test
+  public void logicalReplayOpeningExistingFileKeepsVerificationFailure() throws Exception {
+    var identity = new PageFileIdentity(PageFileRole.HISTOGRAM, 7);
+    var fileName = PageFileNames.layout28(identity);
+    var fileId = configureLogicalReplay(identity);
+    rememberVerificationFailuresDuringOpen(fileName);
+    when(writeCache.resolveRecoveryFile(null, fileId, RecoveryFilePermission.OPEN_ONLY))
         .thenReturn(true);
 
-    replayFileTransition(creation);
-    assertTrue("Opening an existing file must retain its failure",
-        storage.pageFailedVerificationAtOpen(fileName, 0));
+    // A page update alone can open a present file but cannot authorize its creation.
+    var pageOp = spy(new TestPageOperation(0, fileId, 1, new LogSequenceNumber(0, 0), 42));
+    replayFileTransition(pageOp);
 
-    replayFileTransition(creation);
-    var order = inOrder(writeCache);
-    order.verify(writeCache, times(2))
-        .resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.OPEN_ONLY);
-    order.verify(writeCache)
-        .resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE);
-    assertTrue("Resolving a file after a missed probe must retain its failure",
+    verify(writeCache).resolveRecoveryFile(null, fileId, RecoveryFilePermission.OPEN_ONLY);
+    verify(writeCache, never()).resolveRecoveryFile(null, fileId,
+        RecoveryFilePermission.REPLAY_CREATE);
+    verify(pageOp).redo(any(DurablePage.class));
+    assertTrue("Opening an existing file must retain its verification failure",
         storage.pageFailedVerificationAtOpen(fileName, 0));
     assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
   }
@@ -181,34 +187,26 @@ public class RestoreAtomicUnitPageOperationTest {
     var fileName = PageFileNames.layout28(identity);
     var fileId = configureLogicalReplay(identity);
     rememberVerificationFailuresDuringOpen(fileName);
-    when(writeCache.resolveRecoveryFile(null, fileId, RecoveryFilePermission.OPEN_ONLY))
-        .thenReturn(false);
-    when(writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE))
+    when(writeCache.resolveRecoveryFile(null, fileId, RecoveryFilePermission.REPLAY_CREATE))
         .thenReturn(true);
-    var allocation = new PageAllocatedWALRecord(0, fileId, 1);
-    var lsn = new LogSequenceNumber(1, 2);
-    allocation.setLsn(lsn);
 
-    var declared = storage.scanDeclaredAllocationPages(List.of(
-        new AtomicUnitStartRecord(false, 1), allocation,
-        new FileCreatedWALRecord(1, fileName, fileId),
-        new AtomicUnitEndRecord(1, false, null)));
+    replayFileTransition(new PageAllocatedWALRecord(0, fileId, 1));
 
-    assertEquals(lsn, declared.get(identity.internalId()).get(0L));
-    var order = inOrder(writeCache);
-    order.verify(writeCache).resolveRecoveryFile(null, fileId, RecoveryFilePermission.OPEN_ONLY);
-    order.verify(writeCache)
-        .resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE);
+    verify(writeCache).resolveRecoveryFile(null, fileId, RecoveryFilePermission.REPLAY_CREATE);
     assertTrue("Resolving a file in the allocation scan must retain its failure",
         storage.pageFailedVerificationAtOpen(fileName, 0));
     assertTrue(storage.pageFailedVerificationAtOpen("other.dat", 0));
   }
 
-  private long configureLogicalReplay(PageFileIdentity identity) {
+  private long configureLogicalReplay(PageFileIdentity identity) throws IOException {
     int internalId = identity.internalId();
     long fileId = (1L << 32) | internalId;
     when(writeCache.usesLogicalPageFiles()).thenReturn(true);
     when(writeCache.internalFileId(fileId)).thenReturn(internalId);
+    when(writeCache.externalFileId(internalId)).thenReturn(fileId);
+    var entry = createCacheEntryWithLsn(fileId, 0, new LogSequenceNumber(0, 0));
+    when(readCache.loadOrAddForWrite(eq(fileId), eq(0L), eq(writeCache), eq(true), any()))
+        .thenReturn(entry);
     return fileId;
   }
 
@@ -584,7 +582,7 @@ public class RestoreAtomicUnitPageOperationTest {
     for (int i = 0; i < records.size(); i++) {
       records.get(i).setLsn(new LogSequenceNumber(1, i + 1));
     }
-    var wal = mock(WriteAheadLog.class);
+    var wal = RestoreLifecycleTest.mockReplayWal(records);
     when(wal.read(records.getFirst().getLsn(), 1_000)).thenAnswer(inv -> records);
     when(wal.next(any(), eq(1_000))).thenAnswer(inv -> {
       LogSequenceNumber cursor = inv.getArgument(0);

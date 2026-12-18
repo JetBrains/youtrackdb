@@ -4,6 +4,7 @@ import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
@@ -55,6 +56,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.StorageCollectionFactory;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkCollectionsBTreeManagerShared;
@@ -1992,7 +1994,7 @@ public class ComponentIdAllocationTest {
           (com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord) wal
               .read(dependency, 1).getFirst();
       assertEquals(dependency, end.getLsn());
-      boolean created = false;
+      boolean pageZeroDeclared = false;
       boolean counterPages = false;
       var cursor = before;
       while (cursor.compareTo(dependency) < 0) {
@@ -2002,10 +2004,15 @@ public class ComponentIdAllocationTest {
           if (record.getLsn().compareTo(dependency) >= 0) {
             break;
           }
-          if (record instanceof com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord file
+          if (record instanceof com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord file
+              && file.getPageIndex() == 0
               && file.getOperationUnitId() == end.getOperationUnitId()
               && AbstractWriteCache.extractFileId(file.getFileId()) == identity.internalId()) {
-            created = true;
+            pageZeroDeclared = true;
+          }
+          if (record instanceof FileCreatedWALRecord creation) {
+            assertNotEquals(identity.internalId(),
+                AbstractWriteCache.extractFileId(creation.getFileId()));
           }
           if (record instanceof com.jetbrains.youtrackdb.internal.core.storage.collection.CollectionPageAppendRecordOp page
               && PageFileIdentity.decode(AbstractWriteCache.extractFileId(page.getFileId()))
@@ -2029,7 +2036,7 @@ public class ComponentIdAllocationTest {
         }
         cursor = batch.getLast().getLsn();
       }
-      assertTrue("creating file record must precede its dependency", created);
+      assertFalse("Creating a pageless collection must not declare page zero", pageZeroDeclared);
       assertTrue("counter configuration changes must precede the same unit end", counterPages);
     }
   }

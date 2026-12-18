@@ -505,6 +505,9 @@ public abstract class AbstractStorage
     return recordCache;
   }
 
+  // Identity, not presence, certifies that this configuration finished create or load.
+  private StorageConfiguration initializedConfiguration;
+
   // Published when configuration is created or loaded, including after a restore.
   private volatile int recordedMaxIndexKeySize;
   protected volatile CurrentStorageComponentsFactory componentsFactory;
@@ -1008,8 +1011,7 @@ public abstract class AbstractStorage
               atomicOperation -> {
                 if (CollectionBasedStorageConfiguration.exists(this, atomicOperation)) {
                   configuration = new CollectionBasedStorageConfiguration(this);
-                  ((CollectionBasedStorageConfiguration) configuration)
-                      .load(contextConfiguration, atomicOperation);
+                  loadStorageConfiguration(contextConfiguration, atomicOperation);
                   refreshRecordedMaxIndexKeySize(atomicOperation);
 
                   // otherwise delayed to disk based storage to convert old format to new format.
@@ -1871,6 +1873,7 @@ public abstract class AbstractStorage
           configuration = new CollectionBasedStorageConfiguration(this);
           ((CollectionBasedStorageConfiguration) configuration)
               .create(atomicOperation, contextConfiguration);
+          initializedConfiguration = configuration;
           configuration.setUuid(atomicOperation, uuid.toString());
           seedComponentIds(atomicOperation);
 
@@ -9871,6 +9874,15 @@ public abstract class AbstractStorage
     }
   }
 
+  /** Publishes readiness only after the current configuration has loaded successfully. */
+  protected final void loadStorageConfiguration(ContextConfiguration contextConfiguration,
+      AtomicOperation atomicOperation) {
+    initializedConfiguration = null;
+    ((CollectionBasedStorageConfiguration) configuration).load(contextConfiguration,
+        atomicOperation);
+    initializedConfiguration = configuration;
+  }
+
   protected void doShutdown() throws IOException {
     shutdownDuration.timed(() -> {
       if (status == STATUS.CLOSED) {
@@ -9883,9 +9895,13 @@ public abstract class AbstractStorage
             this.error.get(), name);
       }
 
+      // A failed restore can leave an open target before its configuration has loaded.
+      // Such a target must release resources without checkpointing partial restored state.
+      final boolean configurationReady =
+          configuration != null && configuration == initializedConfiguration;
       status = STATUS.CLOSING;
 
-      if (!isInError()) {
+      if (!isInError() && configurationReady) {
         // Block background page readers before the checkpoint, but do not discard the
         // histogram file or snapshot until the checkpoint has succeeded.
         final var blocked = new ArrayList<IndexHistogramManager>();
@@ -9943,7 +9959,7 @@ public abstract class AbstractStorage
       closePureAdditionRanges();
       preCloseSteps();
 
-      if (!isInError()) {
+      if (!isInError() && configurationReady) {
         atomicOperationsManager.executeInsideAtomicOperation(
             atomicOperation -> {
               // we close all files inside cache system so we only clear index metadata and close
@@ -9965,14 +9981,15 @@ public abstract class AbstractStorage
         LogManager.instance()
             .error(
                 this,
-                "Because of JVM error happened inside of storage it can not be properly closed",
+                "Closing storage without a checkpoint because it is in error"
+                    + " or its configuration has not loaded",
                 null);
       }
 
       // Re-acquire the pause after the close-time atomic operation. Background GC can still
       // enter the freezer despite CLOSING. The final floor and indication clear in
       // postCloseSteps must therefore run under this second pause as well.
-      final var closeFreeze = !isInError()
+      final var closeFreeze = !isInError() && configurationReady
           ? atomicOperationsManager.freezeWriteOperations(FreezeKind.TRANSIENT_QUIESCE, null)
           : -1;
       Exception cacheCloseFailure = null;
@@ -10035,7 +10052,8 @@ public abstract class AbstractStorage
             cacheCloseFailure.addSuppressed(metadataFailure);
           }
         } else {
-          postShutdownSteps(isInError(), idGen.getLastId(), finalForcesSucceeded && walClosed);
+          postShutdownSteps(isInError() || !configurationReady, idGen.getLastId(),
+              configurationReady && finalForcesSucceeded && walClosed);
         }
 
         migration = new CountDownLatch(1);
@@ -10439,6 +10457,9 @@ public abstract class AbstractStorage
       RecoveryPageContext recoveryContext) throws IOException {
     final var atLeastOnePageUpdate = new ModifiableBoolean();
     final var replayDeletions = new ReplayDeletions(writeAheadLog);
+    // Backup replay uses the same file evidence, but keeps its page context null so it
+    // cannot acquire crash-only permission to rebuild damaged pages.
+    final boolean evidenceRecovery = writeCache.usesLogicalPageFiles();
     final var confirmedReplayFiles = new IntOpenHashSet();
     final var cursor = new RecoveryWALCursor(writeAheadLog);
 
@@ -10452,12 +10473,29 @@ public abstract class AbstractStorage
 
     long lastReportTime = 0;
     LogSequenceNumber lastUpdatedLSN = null;
+    LogSequenceNumber lastReadableLSN = null;
+    replayDeletions.replayPosition = lsn;
 
     try {
+      if (evidenceRecovery) {
+        replayDeletions.evidence = RecoveryWALEvidence.collect(
+            writeAheadLog, lsn, recoveryContext != null, Integer.MAX_VALUE);
+        if (replayDeletions.evidence.readableEnd() == null) {
+          return null; // No replayable prefix: an empty WAL, or a torn first crash-recovery record.
+        }
+      }
+      if (evidenceRecovery) {
+        cursor.readableEnd = replayDeletions.evidence.readableEnd();
+      }
       var records = cursor.read(lsn);
 
-      while (!records.isEmpty()) {
+      replay : while (!records.isEmpty()) {
         for (final var walRecord : records) {
+          if (evidenceRecovery
+              && walRecord.getLsn().compareTo(replayDeletions.evidence.readableEnd()) > 0) {
+            break replay;
+          }
+          replayDeletions.replayPosition = walRecord.getLsn();
           // Count the end before applying its unit, including that unit's own deletion.
           replayDeletions.position = walRecord.getLsn();
           replayDeletions.observe(walRecord);
@@ -10497,6 +10535,7 @@ public abstract class AbstractStorage
                     logger, walRecord);
           }
 
+          lastReadableLSN = walRecord.getLsn();
           recordsProcessed++;
 
           final var currentTime = System.currentTimeMillis();
@@ -10513,9 +10552,23 @@ public abstract class AbstractStorage
           }
         }
 
+        if (evidenceRecovery
+            && lastReadableLSN.equals(replayDeletions.evidence.readableEnd())) {
+          break;
+        }
+        // The next record position is unknown until decoding succeeds.
+        replayDeletions.replayPosition = null;
         records = cursor.next(records.getLast().getLsn());
       }
-      cursor.checkFailure();
+      if (!evidenceRecovery
+          || !replayDeletions.evidence.readableEnd().equals(lastReadableLSN)) {
+        replayDeletions.replayPosition = cursor.failedPosition;
+        cursor.checkFailure();
+        if (evidenceRecovery) {
+          throw new IOException("WAL replay ended before evidence readable end "
+              + replayDeletions.evidence.readableEnd());
+        }
+      }
     } catch (final IOException e) {
       try {
         try {
@@ -10527,8 +10580,18 @@ public abstract class AbstractStorage
       } catch (Throwable secondary) {
         suppressOpenFailure(e, secondary);
       }
+      if (evidenceRecovery && !(e instanceof RecoveryWALEvidence.ReadFailure)) {
+        throw replayFailureDiagnostic(e, replayDeletions.replayPosition,
+            replayDeletions.lastAppliedPosition,
+            replayDeletions.evidence);
+      }
       throw e;
     } catch (final WALPageBrokenException e) {
+      if (evidenceRecovery) {
+        throw recoveryReplayFailure(e, replayDeletions.replayPosition,
+            replayDeletions.lastAppliedPosition,
+            replayDeletions.evidence);
+      }
       try {
         try {
           cursor.attachFailure(e);
@@ -10545,6 +10608,11 @@ public abstract class AbstractStorage
         throw e;
       }
     } catch (final RuntimeException e) {
+      if (evidenceRecovery) {
+        throw recoveryReplayFailure(e, replayDeletions.replayPosition,
+            replayDeletions.lastAppliedPosition,
+            replayDeletions.evidence);
+      }
       try {
         try {
           cursor.attachFailure(e);
@@ -10560,6 +10628,13 @@ public abstract class AbstractStorage
         suppressOpenFailure(e, secondary);
         throw e;
       }
+    } catch (final Error e) {
+      if (evidenceRecovery) {
+        throw recoveryReplayFailure(e, replayDeletions.replayPosition,
+            replayDeletions.lastAppliedPosition,
+            replayDeletions.evidence);
+      }
+      throw e;
     }
 
     // WAL operation identifiers are highest-issued evidence, not the next identifier to issue.
@@ -10572,57 +10647,120 @@ public abstract class AbstractStorage
     return lastUpdatedLSN;
   }
 
+  private IOException recoveryReplayFailure(Throwable cause, LogSequenceNumber failedPosition,
+      LogSequenceNumber lastReadable, RecoveryWALEvidence evidence) {
+    try {
+      startupReplayFailed();
+    } catch (Throwable secondary) {
+      suppressOpenFailure(cause, secondary);
+    }
+    return replayFailureDiagnostic(cause, failedPosition, lastReadable, evidence);
+  }
+
+  private IOException replayFailureDiagnostic(Throwable cause, LogSequenceNumber failedPosition,
+      LogSequenceNumber lastReadable, RecoveryWALEvidence evidence) {
+    return new IOException("WAL replay failed at record "
+        + (failedPosition == null ? "unknown" : failedPosition)
+        + ", last successfully applied record " + lastReadable + ", evidence readable end "
+        + (evidence == null ? null : evidence.readableEnd()), cause);
+  }
+
   /**
-   * Both recovery reads consume the decoded prefix before reporting its failure.
-   * A deferred failure must also be checked when that prefix is empty.
+   * Recovery consumes decoded prefixes before reporting failures. Evidence-bounded reads
+   * retry a failed batch one record at a time so damaged bytes past the bound cannot hide
+   * a valid prefix. Healthy replay retains normal 1000-record batches.
    */
   private static final class RecoveryWALCursor {
 
     private final WriteAheadLog wal;
-    private RuntimeException failure;
+    private LogSequenceNumber readableEnd;
+    private LogSequenceNumber failedPosition;
+    private Throwable failure;
 
     private RecoveryWALCursor(WriteAheadLog wal) {
       this.wal = wal;
     }
 
     private List<WriteableWALRecord> read(LogSequenceNumber position) throws IOException {
-      checkFailure();
-      try {
-        if (wal instanceof CASDiskWriteAheadLog disk) {
-          return disk.readForRecovery(position, 1_000);
-        }
-        return wal.read(position, 1_000);
-      } catch (WALRecordDecodeException e) {
-        return deferFailure(e);
-      }
+      return fetch(position, false);
     }
 
     private List<WriteableWALRecord> next(LogSequenceNumber position) throws IOException {
+      return fetch(position, true);
+    }
+
+    private List<WriteableWALRecord> fetch(final LogSequenceNumber position, final boolean next)
+        throws IOException {
       checkFailure();
+      failedPosition = next ? null : position;
       try {
-        if (wal instanceof CASDiskWriteAheadLog disk) {
-          return disk.nextForRecovery(position, 1_000);
-        }
-        return wal.next(position, 1_000);
+        return fetch(position, next, 1_000);
       } catch (WALRecordDecodeException e) {
-        return deferFailure(e);
+        failure = e.getCauseWithSuppressed();
+        if (!e.getRecords().isEmpty()) {
+          failedPosition = null;
+        }
+        return e.getRecords();
+      } catch (IOException | RuntimeException e) {
+        if (readableEnd == null) {
+          throw e;
+        }
+        // Some page failures discard the whole batch. Recover its bounded prefix.
+        var prefix = new ArrayList<WriteableWALRecord>();
+        var retryPosition = position;
+        var readAfterRetryPosition = next;
+        try {
+          while (prefix.size() < 1_000) {
+            var records = fetch(retryPosition, readAfterRetryPosition, 1);
+            if (records.isEmpty()) {
+              break;
+            }
+            var record = records.getFirst();
+            if (record.getLsn().compareTo(readableEnd) > 0) {
+              break;
+            }
+            prefix.add(record);
+            failedPosition = null;
+            retryPosition = record.getLsn();
+            if (retryPosition.equals(readableEnd)) {
+              break;
+            }
+            readAfterRetryPosition = true;
+          }
+        } catch (WALRecordDecodeException retry) {
+          prefix.addAll(retry.getRecords());
+          failure = retry.getCauseWithSuppressed();
+        } catch (IOException | RuntimeException retry) {
+          failure = retry;
+        }
+        if (failure == null && prefix.size() < 1_000
+            && (prefix.isEmpty() || !prefix.getLast().getLsn().equals(readableEnd))) {
+          // A short retry has not proved the bounded prefix. Keep the triggering read cause.
+          failure = e;
+        }
+        return prefix;
       }
     }
 
-    private List<WriteableWALRecord> deferFailure(WALRecordDecodeException e) {
-      failure = e.getCauseWithSuppressed();
-      return e.getRecords();
+    private List<WriteableWALRecord> fetch(LogSequenceNumber position, boolean next, int limit)
+        throws IOException {
+      if (wal instanceof CASDiskWriteAheadLog disk) {
+        return next ? disk.nextForRecovery(position, limit) : disk.readForRecovery(position, limit);
+      }
+      return next ? wal.next(position, limit) : wal.read(position, limit);
     }
 
-    private void checkFailure() {
-      if (failure != null) {
-        throw failure;
+    private void checkFailure() throws IOException {
+      if (failure instanceof IOException io) {
+        throw io;
+      }
+      if (failure instanceof RuntimeException runtime) {
+        throw runtime;
       }
     }
 
     private void attachFailure(Throwable replayFailure) {
-      // Prefix replay can fail before the deferred decode error reaches checkFailure().
-      // Keep both causes without replacing the replay failure or suppressing it on itself.
+      // Preserve a deferred read failure when applying its prefix fails first.
       if (failure != null && failure != replayFailure) {
         replayFailure.addSuppressed(failure);
       }
@@ -10636,9 +10774,14 @@ public abstract class AbstractStorage
   private final class ReplayDeletions {
 
     private final WriteAheadLog wal;
+    // Layout 31 crash and backup replay use whole-range evidence. Map-backed replay uses lookahead.
+    private RecoveryWALEvidence evidence;
     private final Map<Long, List<FileDeletedWALRecord>> pending = new HashMap<>();
     private final Map<Integer, LogSequenceNumber> committed = new HashMap<>();
     private LogSequenceNumber position;
+    // The precise record being applied or prepared, separate from the unit-end scan position.
+    private LogSequenceNumber replayPosition;
+    private LogSequenceNumber lastAppliedPosition;
     private LogSequenceNumber observedThrough;
     private boolean scanned;
 
@@ -10647,6 +10790,9 @@ public abstract class AbstractStorage
     }
 
     private void observe(WALRecord record) {
+      if (evidence != null) {
+        return;
+      }
       // The normal reader eventually catches up with the forward reader. Do not count twice.
       if (observedThrough != null && record.getLsn().compareTo(observedThrough) <= 0) {
         return;
@@ -10667,6 +10813,10 @@ public abstract class AbstractStorage
     }
 
     private boolean deletedAfter(int internalId, LogSequenceNumber pagePosition) {
+      if (evidence != null) {
+        final var deletion = evidence.deletions().get(internalId);
+        return deletion != null && deletion.compareTo(pagePosition) > 0;
+      }
       if (!scanned) {
         scanned = true;
         // position is the last consumed record, not the end of its fetched batch.
@@ -10704,7 +10854,7 @@ public abstract class AbstractStorage
   private void restoreAtomicUnit(final List<WALRecord> atomicUnit,
       final ModifiableBoolean atLeastOnePageUpdate, RecoveryPageContext recoveryContext)
       throws IOException {
-    // Standalone replay has no WAL to read forward and retains its existing fallback behavior.
+    // Standalone layout 31 replay has no whole-range evidence to create missing files.
     restoreAtomicUnit(atomicUnit, atLeastOnePageUpdate, recoveryContext, null,
         new IntOpenHashSet());
   }
@@ -10731,6 +10881,9 @@ public abstract class AbstractStorage
           if (recoveryContext != null) {
             recoveryContext.setCurrentRecord(page.getValue());
           }
+          if (replayDeletions != null) {
+            replayDeletions.replayPosition = page.getValue();
+          }
           final var entry = readCache.loadOrAddForWrite(
               fileId, page.getKey(), writeCache, true, page.getValue());
           assert entry != null : "Declared allocation has no cache page: " + fileId + ":"
@@ -10742,6 +10895,9 @@ public abstract class AbstractStorage
       }
       applyAtomicUnitRecords(atomicUnit, atLeastOnePageUpdate, recoveryContext, replayDeletions,
           confirmedReplayFiles);
+      if (replayDeletions != null) {
+        replayDeletions.lastAppliedPosition = atomicUnit.getLast().getLsn();
+      }
     } finally {
       if (recoveryContext != null) {
         recoveryContext.setDeclaredPages(null);
@@ -10769,6 +10925,9 @@ public abstract class AbstractStorage
         if (deletedNonDurableFileIds.contains(internalId)) {
           continue;
         }
+        if (replayDeletions != null) {
+          replayDeletions.replayPosition = allocation.getLsn();
+        }
         if (!ensureFileForReplay(atomicUnit, fileId, internalId, allocation.getLsn(),
             replayDeletions, confirmedReplayFiles)) {
           continue;
@@ -10783,7 +10942,14 @@ public abstract class AbstractStorage
   private void applyAtomicUnitRecords(final List<WALRecord> atomicUnit,
       final ModifiableBoolean atLeastOnePageUpdate, RecoveryPageContext recoveryContext,
       ReplayDeletions replayDeletions, IntOpenHashSet confirmedReplayFiles) throws IOException {
+    LogSequenceNumber previousApplied = replayDeletions == null
+        ? null : replayDeletions.lastAppliedPosition;
     for (final var walRecord : atomicUnit) {
+      if (replayDeletions != null) {
+        replayDeletions.lastAppliedPosition = previousApplied;
+        replayDeletions.replayPosition = walRecord.getLsn();
+        previousApplied = walRecord.getLsn();
+      }
       if (recoveryContext != null) {
         recoveryContext.setCurrentRecord(walRecord.getLsn());
       }
@@ -10806,23 +10972,15 @@ public abstract class AbstractStorage
           }
         }
         case FileCreatedWALRecord creation -> {
+          if (writeCache.usesLogicalPageFiles()) {
+            continue; // Layout 31 transitional records carry no creation authorization.
+          }
           final long fileId = creation.getFileId();
           final int internalId = writeCache.internalFileId(fileId);
           if (deletedNonDurableFileIds.contains(internalId)) {
             continue;
           }
-          if (writeCache.usesLogicalPageFiles()) {
-            final var completeCreatingUnit = atomicUnit.getFirst() instanceof AtomicUnitStartRecord;
-            final var fileName = creation.getFileName();
-            if (!writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.OPEN_ONLY)
-                && (!completeCreatingUnit || !createLogicalFileForReplay(fileName, fileId))) {
-              if (replayDeletions != null && replayDeletions.deletedAfter(internalId,
-                  walRecord.getLsn())) {
-                continue;
-              }
-              throw new IOException("Missing replay file without a complete creating unit");
-            }
-          } else if (!writeCache.exists(creation.getFileName())) {
+          if (!writeCache.exists(creation.getFileName())) {
             confirmedReplayFiles.remove(internalId);
             readCache.addFile(creation.getFileName(), fileId, writeCache);
             forgetOpenPageFailures(creation.getFileName());
@@ -10986,11 +11144,9 @@ public abstract class AbstractStorage
   }
 
   /**
-   * Resolves the file referenced by a page change, or skips a change whose missing file is deleted
-   * later. The caller checks non-durable file exclusions first. Incremental-backup replay has no
-   * non-durable files and uses an empty exclusion set. Logical replay resolves each file by
-   * identity. The map-backed steps below remember a file only after checking its presence, not
-   * when materializing or restoring it.
+   * Resolves a page file after non-durable exclusions. Logical replay checks committed deletion
+   * before file access and authorizes creation only from whole-range page-0 evidence. The
+   * map-backed steps below remember a file only after checking its physical presence.
    *
    * <ol>
    *   <li><b>Existing file.</b> Return true on a remembered answer or a physical check.
@@ -11014,7 +11170,7 @@ public abstract class AbstractStorage
       int internalId, LogSequenceNumber position, ReplayDeletions replayDeletions,
       IntOpenHashSet confirmedReplayFiles) throws IOException {
     if (writeCache.usesLogicalPageFiles()) {
-      return ensureLogicalFileForReplay(atomicUnit, fileId, internalId, position, replayDeletions);
+      return ensureLogicalFileForReplay(fileId, internalId, position, replayDeletions);
     }
     // Backup replay can supply different external ids for the same internal file.
     if (confirmedReplayFiles.contains(internalId)) {
@@ -11077,38 +11233,33 @@ public abstract class AbstractStorage
             + " was deleted from storage, the rest of operations can not be restored");
   }
 
-  private boolean ensureLogicalFileForReplay(final List<WALRecord> atomicUnit, final long fileId,
-      int internalId, LogSequenceNumber position, ReplayDeletions replayDeletions)
-      throws IOException {
+  private boolean ensureLogicalFileForReplay(final long fileId, int internalId,
+      LogSequenceNumber position, ReplayDeletions replayDeletions) throws IOException {
+    if (replayDeletions != null && replayDeletions.evidence != null) {
+      final var evidence = replayDeletions.evidence;
+      // Deletion precedence applies even to present files, before registration or page preparation.
+      if (replayDeletions.deletedAfter(internalId, position)) {
+        return false;
+      }
+      final var permission = evidence.pageZeroFiles().contains(internalId)
+          ? RecoveryFilePermission.REPLAY_CREATE
+          : RecoveryFilePermission.OPEN_ONLY;
+      if (writeCache.resolveRecoveryFile(null, fileId, permission)) {
+        return true;
+      }
+      final var identity = PageFileIdentity.decode(internalId);
+      throw new IOException("Missing replay file " + identity + ", kind " + identity.kind()
+          + ", computed disk name " + PageFileNames.layout28DiskName(identity) + ", replay bounds ["
+          + evidence.start() + ", "
+          + evidence.readableEnd() + "]: page-0 allocation evidence is absent or unusable. "
+          + "Restoration from backup is required.");
+    }
+    // Standalone replay can use an existing file but cannot authorize creation.
     if (writeCache.resolveRecoveryFile(null, fileId, RecoveryFilePermission.OPEN_ONLY)) {
       return true;
     }
-
-    // Page redo precedes file creation in WAL. Only a complete unit supplies creation evidence.
-    if (atomicUnit.getFirst() instanceof AtomicUnitStartRecord) {
-      for (final var record : atomicUnit) {
-        if (record instanceof FileCreatedWALRecord creation
-            && writeCache.internalFileId(creation.getFileId()) == internalId) {
-          return createLogicalFileForReplay(creation.getFileName(), fileId);
-        }
-      }
-    }
-
-    if (replayDeletions != null && replayDeletions.deletedAfter(internalId, position)) {
-      LogManager.instance().info(this,
-          "Skipping page change at %s for missing file %d: committed deletion at %s",
-          position, fileId, replayDeletions.committed.get(internalId));
-      return false;
-    }
-
     throw new IOException("File with id " + fileId
         + " was deleted from storage, the rest of operations can not be restored");
-  }
-
-  // Call only after an open-only lookup missed under storage lifecycle exclusion.
-  private boolean createLogicalFileForReplay(String fileName, long fileId) throws IOException {
-    // Resolution can find the existing file. Only replay deletion clears its open failures.
-    return writeCache.resolveRecoveryFile(fileName, fileId, RecoveryFilePermission.REPLAY_CREATE);
   }
 
   private void forgetLogicalOpenPageFailures(int internalId) {
