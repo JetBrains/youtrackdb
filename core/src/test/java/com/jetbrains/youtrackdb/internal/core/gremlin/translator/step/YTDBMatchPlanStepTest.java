@@ -16,6 +16,7 @@ import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.internal.common.profiler.Ticker;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.YTDBQueryMetricsStep;
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
@@ -30,6 +31,7 @@ import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
+import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
 import java.lang.reflect.Field;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -203,8 +205,10 @@ public class YTDBMatchPlanStepTest {
           BoundaryOutputType.ELEMENT, Map.of(0, "current"), ResultShaping.NONE, true);
       var reported = new ArrayList<com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan>();
       when(tx.getQueryMonitoringMode()).thenReturn(QueryMonitoringMode.EXACT);
-      when(tx.getQueryMetricsListener())
-          .thenReturn((details, started, duration) -> reported.add(details.getExecutionPlan()));
+      var settings = new TransactionMonitoringSettings();
+      settings.addQueryListener(
+          (details, started, duration) -> reported.add(details.getExecutionPlan()));
+      when(tx.monitoringSettings()).thenReturn(settings);
       when(traversal.getSteps()).thenReturn(List.of(step));
       var metrics = new YTDBQueryMetricsStep<Vertex>(traversal, tx, null, mock(Ticker.class));
       metrics.setPreviousStep(step);
@@ -2496,10 +2500,13 @@ public class YTDBMatchPlanStepTest {
     when(graph.tx()).thenReturn(manualTx);
     when(host.getUnderlyingDatabaseSession()).thenReturn(threadSession);
     var opened = new boolean[1];
+    var frontend = mock(FrontendTransactionImpl.class);
     doAnswer(invocation -> {
       opened[0] = true;
-      return null;
+      return frontend;
     }).when(threadSession).begin();
+    when(threadSession.getActiveTransactionOrNull())
+        .thenAnswer(invocation -> opened[0] ? frontend : null);
     when(threadSession.isTxActive()).thenAnswer(invocation -> opened[0]);
     var row = scalarRow(7L);
     when(stream.hasNext(ctx)).thenReturn(true);

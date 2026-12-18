@@ -36,8 +36,16 @@ import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.ATTRIBUTES;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE;
+import java.util.AbstractList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import org.junit.Test;
 
 /**
@@ -481,6 +489,130 @@ public class SchemaImmutableClassShapeTest extends DbTestBase {
 
     var allSubs = sGrand.getAllSubclasses();
     assertEquals(2, allSubs.size());
+  }
+
+  @Test
+  public void diamondSubclassListIsDeduplicatedReadOnlyAndReused() {
+    var schema = session.getMetadata().getSchema();
+    var root = schema.createClass("DiamondRoot");
+    var left = schema.createClass("DiamondLeft", root);
+    var right = schema.createClass("DiamondRight", root);
+    var join = schema.createClass("DiamondJoin", left, right);
+    schema.createClass("DiamondLeaf", join);
+
+    var frozen = snapshotOf("DiamondRoot");
+    var subclasses = frozen.getAllSubclasses();
+    assertEquals(Set.of("DiamondLeft", "DiamondRight", "DiamondJoin", "DiamondLeaf"),
+        subclassNames(subclasses));
+    assertEquals(4, subclasses.size());
+    var mutable = session.getSharedContext().getSchema().getClass("DiamondRoot");
+    assertEquals(mutable.getAllSubclasses().stream().map(SchemaClassImpl::getName)
+        .collect(Collectors.toSet()), subclassNames(subclasses));
+    assertEquals(subclassNames(root.getAllSubclasses()), subclassNames(subclasses));
+    assertThrows(UnsupportedOperationException.class, subclasses::clear);
+    assertSame(subclasses, frozen.getAllSubclasses());
+  }
+
+  @Test
+  public void warmSubclassReadReusesListWithoutReadingDescendantLinks() throws Exception {
+    var schema = session.getMetadata().getSchema();
+    var root = schema.createClass("WalkRoot");
+    var child = schema.createClass("WalkChild", root);
+    schema.createClass("WalkGrandchild", child);
+
+    // Wrap the middle class's direct list in a private snapshot to observe the transitive walk
+    // without changing the production accessor or the shared snapshot.
+    var snapshot = session.getSharedContext().getSchema().makeUncachedSnapshot(session);
+    var frozenRoot = snapshot.getClass("WalkRoot");
+    var frozenChild = snapshot.getClass("WalkChild");
+    var directChildren = frozenChild.getSubclasses().stream()
+        .map(SchemaImmutableClass.class::cast).toList();
+    var observedLinks = new AbstractList<SchemaImmutableClass>() {
+      int reads;
+
+      @Override
+      public SchemaImmutableClass get(int index) {
+        reads++;
+        return directChildren.get(index);
+      }
+
+      @Override
+      public int size() {
+        return directChildren.size();
+      }
+    };
+    var field = SchemaImmutableClass.class.getDeclaredField("subclasses");
+    field.setAccessible(true);
+    field.set(frozenChild, observedLinks);
+
+    var subclasses = frozenRoot.getAllSubclasses();
+    int coldReads = observedLinks.reads;
+    assertTrue("The cold read must follow descendant links", coldReads > 0);
+    assertEquals(Set.of("WalkChild", "WalkGrandchild"), subclassNames(subclasses));
+    assertSame(subclasses, frozenRoot.getAllSubclasses());
+    assertEquals("A warm read must not follow descendant links", coldReads, observedLinks.reads);
+  }
+
+  @Test
+  public void committedAndTransactionPrivateSnapshotsKeepSeparateSubclassLists() {
+    var schema = session.getMetadata().getSchema();
+    var root = schema.createClass("SnapshotRoot");
+    var child = schema.createClass("SnapshotChild", root);
+    var oldRoot = snapshotOf("SnapshotRoot");
+    var oldList = oldRoot.getAllSubclasses();
+    assertEquals(Set.of("SnapshotChild"), subclassNames(oldList));
+
+    session.begin();
+    schema.createClass("SnapshotGrandchild", child);
+    var privateRoot = snapshotOf("SnapshotRoot");
+    var privateList = privateRoot.getAllSubclasses();
+    assertNotSame(oldList, privateList);
+    assertEquals(Set.of("SnapshotChild", "SnapshotGrandchild"), subclassNames(privateList));
+    assertSame(privateList, privateRoot.getAllSubclasses());
+    var committedRoot = session.getSharedContext().getSchema().makeSnapshot(session)
+        .getClass("SnapshotRoot");
+    assertSame(oldList, committedRoot.getAllSubclasses());
+
+    session.commit();
+    var newRoot = snapshotOf("SnapshotRoot");
+    var newList = newRoot.getAllSubclasses();
+    assertNotSame(oldList, newList);
+    assertNotSame(privateList, newList);
+    assertEquals(Set.of("SnapshotChild", "SnapshotGrandchild"), subclassNames(newList));
+    assertSame(newList, newRoot.getAllSubclasses());
+    assertSame(oldList, oldRoot.getAllSubclasses());
+    assertEquals(Set.of("SnapshotChild"), subclassNames(oldList));
+  }
+
+  @Test
+  public void concurrentReadersOfColdSnapshotShareOneCompleteSubclassList() throws Exception {
+    var schema = session.getMetadata().getSchema();
+    var root = schema.createClass("ConcurrentRoot");
+    var child = schema.createClass("ConcurrentChild", root);
+    schema.createClass("ConcurrentGrandchild", child);
+    var frozen = snapshotOf("ConcurrentRoot");
+    var start = new CyclicBarrier(2);
+
+    Callable<Collection<SchemaClass>> read = () -> {
+      start.await(5, TimeUnit.SECONDS);
+      return frozen.getAllSubclasses();
+    };
+    var readers = Executors.newFixedThreadPool(2, Thread.ofPlatform().daemon().factory());
+    try {
+      // Timed invokeAll cancels unfinished readers before returning.
+      var results = readers.invokeAll(List.of(read, read), 5, TimeUnit.SECONDS);
+      var subclasses = results.get(0).get();
+      assertSame(subclasses, results.get(1).get());
+      assertEquals(Set.of("ConcurrentChild", "ConcurrentGrandchild"), subclassNames(subclasses));
+    } finally {
+      readers.shutdownNow();
+      // A reader stuck on a monitor cannot respond to interruption.
+      readers.awaitTermination(5, TimeUnit.SECONDS);
+    }
+  }
+
+  private static Set<String> subclassNames(Collection<? extends SchemaClass> subclasses) {
+    return subclasses.stream().map(SchemaClass::getName).collect(Collectors.toSet());
   }
 
   @Test

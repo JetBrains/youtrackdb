@@ -187,7 +187,9 @@ public final class FilterBooleanMatchStep extends AbstractExecutionStep {
 
   @Override
   public boolean canBeCached() {
-    return (condition == null || condition.isCacheable(ctx.getDatabaseSession()))
+    // A detached template already passed the session-dependent admission check.
+    return (condition == null || ctx.isDetachedPlanTemplate()
+        || condition.isCacheable(ctx.getDatabaseSession()))
         && getSubSteps().stream().allMatch(step -> ((ExecutionStepInternal) step).canBeCached());
   }
 

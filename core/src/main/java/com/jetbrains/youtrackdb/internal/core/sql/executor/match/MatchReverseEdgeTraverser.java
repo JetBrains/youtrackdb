@@ -4,6 +4,7 @@ import com.jetbrains.youtrackdb.internal.common.collection.MultiValue;
 import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
+import com.jetbrains.youtrackdb.internal.core.record.impl.VertexFromLinkBagIterable;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.resultset.ExecutionStream;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLMatchPathItem;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLRid;
@@ -39,9 +40,15 @@ public class MatchReverseEdgeTraverser extends MatchEdgeTraverser {
 
   /** In reverse mode, we end at the syntactic *source* (`edge.out`). */
   private final String endPointAlias;
+  private final boolean readNeighbors;
 
   public MatchReverseEdgeTraverser(Result lastUpstreamRecord, EdgeTraversal edge) {
+    this(lastUpstreamRecord, edge, false);
+  }
+
+  MatchReverseEdgeTraverser(Result lastUpstreamRecord, EdgeTraversal edge, boolean readNeighbors) {
     super(lastUpstreamRecord, edge);
+    this.readNeighbors = readNeighbors;
     assert lastUpstreamRecord != null : "upstream record must not be null";
     // Swap source/target aliases relative to the syntactic direction
     this.startingPointAlias = edge.edge.in.alias;
@@ -82,7 +89,11 @@ public class MatchReverseEdgeTraverser extends MatchEdgeTraverser {
 
     qR = applyPreFilter(qR, iCommandContext);
 
-    var stream = toExecutionStream(qR, iCommandContext.getDatabaseSession());
+    // The native vertex iterator loads each neighbor and skips not-found records.
+    // The forward build must do this before testing a filter or collecting a key.
+    var stream = readNeighbors && qR instanceof VertexFromLinkBagIterable neighbors
+        ? ExecutionStream.iterator(neighbors.iterator())
+        : toExecutionStream(qR, iCommandContext.getDatabaseSession());
     String method = item.getMethod().getMethodNameString();
     if (("outE".equalsIgnoreCase(method) || "inE".equalsIgnoreCase(method)
         || "bothE".equalsIgnoreCase(method)) && !item.getMethod().getParams().isEmpty()) {

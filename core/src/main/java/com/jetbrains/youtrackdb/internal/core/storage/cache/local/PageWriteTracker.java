@@ -31,7 +31,16 @@ final class PageWriteTracker {
     }
 
     requirement.generation++;
-    return new PageWriteAttempt(pointer, requirement.generation, requirement.lsn);
+    return new PageWriteAttempt(pointer, requirement.generation);
+  }
+
+  /** Returns the retained requirement for a copy that cannot yet be published. */
+  @Nullable LogSequenceNumber requiredLsn(@Nullable final PageWriteAttempt attempt) {
+    if (attempt == null) {
+      return null;
+    }
+    final var requirement = requirements.get(attempt.pointer);
+    return requirement == null ? null : requirement.lsn;
   }
 
   /** Releases the requirement only when this attempt is the newest copy of the page. */
@@ -63,7 +72,7 @@ final class PageWriteTracker {
     return earliest;
   }
 
-  record PageWriteAttempt(CachePointer pointer, long generation, LogSequenceNumber dirtyLsn) {
+  record PageWriteAttempt(CachePointer pointer, long generation) {
   }
 
   private static final class PageRequirement {

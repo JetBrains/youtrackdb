@@ -25,6 +25,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.strategy.decoration.Connec
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.decoration.SideEffectStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.finalization.ProfileStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.FilterRankingStrategy;
+import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.GValueReductionStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.CountStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.ProductiveByStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.verification.ComputerVerificationStrategy;
@@ -47,6 +48,9 @@ public class TinkerGraphNoStrategyComputerProvider extends TinkerGraphComputerPr
             ProfileStrategy.class,
             ProductiveByStrategy.class, // this strategy is required to maintain 3.5.x null behaviors defined in tests
             FilterRankingStrategy.class,
+            // Without reduction, SubgraphStrategy can leave a VertexStepPlaceholder in the vertex program.
+            // A provider that removes this strategy must convert placeholder steps itself.
+            GValueReductionStrategy.class,
             ConnectiveStrategy.class,
             SideEffectStrategy.class));
 

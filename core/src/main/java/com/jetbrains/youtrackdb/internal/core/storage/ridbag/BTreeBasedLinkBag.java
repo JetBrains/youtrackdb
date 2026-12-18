@@ -191,7 +191,7 @@ public class BTreeBasedLinkBag extends AbstractLinkBag {
     if (tree != null) {
       btreeRecordsSpliterator = tree.spliteratorEntriesBetween(new RecordId(0, 0),
           true,
-          new RecordId(RID.COLLECTION_MAX, Integer.MAX_VALUE), true, true, atomicOperation);
+          new RecordId(RID.COLLECTION_MAX, Long.MAX_VALUE), true, true, atomicOperation);
     }
 
     return btreeRecordsSpliterator;

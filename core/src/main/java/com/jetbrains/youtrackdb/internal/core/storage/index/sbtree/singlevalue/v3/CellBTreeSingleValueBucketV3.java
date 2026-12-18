@@ -32,10 +32,15 @@ import com.jetbrains.youtrackdb.internal.core.id.SnapshotMarkerRID;
 import com.jetbrains.youtrackdb.internal.core.id.TombstoneRID;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailedException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadScope;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.PageView;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.CacheEntryChanges;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 
@@ -67,6 +72,107 @@ public final class CellBTreeSingleValueBucketV3<K> extends DurablePage {
 
   public CellBTreeSingleValueBucketV3(final PageView pageView) {
     super(pageView);
+  }
+
+  // Keep only header fields and the current entry, not a copy of the page.
+  static final class CursorPage {
+
+    // The serializers use fixed-size metadata to size a key. The small prefix also
+    // covers formats that store more than one length field.
+    private static final int KEY_SIZE_PREFIX = 32;
+
+    private ByteBuffer bytes = ByteBuffer.allocate(KEY_SIZE_PREFIX).order(ByteOrder.nativeOrder());
+    int size;
+    boolean leaf;
+    private int free;
+    private long sibling;
+    private int length;
+
+    void readHeader(ByteBuffer source, OptimisticReadScope scope, boolean forward) {
+      int capturedFree = source.getInt(FREE_POINTER_OFFSET);
+      int capturedSize = source.getInt(SIZE_OFFSET);
+      byte type = source.get(IS_LEAF_OFFSET);
+      long link = source.getLong(forward ? RIGHT_SIBLING_OFFSET : LEFT_SIBLING_OFFSET);
+      if (capturedFree < POSITIONS_ARRAY_OFFSET || capturedFree > source.limit()
+          || capturedSize < 0
+          || capturedSize > (capturedFree - POSITIONS_ARRAY_OFFSET) / Integer.BYTES
+          || (type != 0 && type != 1)) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+      scope.validateLastOrThrow();
+      free = capturedFree;
+      size = capturedSize;
+      leaf = type == 1;
+      sibling = link;
+    }
+
+    private int entryOffset(ByteBuffer source, OptimisticReadScope scope, int slot) {
+      if (slot < 0 || slot >= size) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+      int offset = source.getInt(POSITIONS_ARRAY_OFFSET + slot * Integer.BYTES);
+      int overhead = leaf ? RID_SIZE : 2 * Integer.BYTES;
+      if (offset < free || offset >= source.limit() - overhead) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+      scope.validateLastOrThrow();
+      return offset;
+    }
+
+    int child(ByteBuffer source, OptimisticReadScope scope, int slot, boolean right) {
+      int offset = entryOffset(source, scope, slot);
+      int child = source.getInt(offset + (right ? Integer.BYTES : 0));
+      scope.validateLastOrThrow();
+      return child;
+    }
+
+    long sibling() {
+      return sibling;
+    }
+
+    void readKey(ByteBuffer source, OptimisticReadScope scope, int slot,
+        BinarySerializer<?> serializer, BinarySerializerFactory factory) {
+      int offset = entryOffset(source, scope, slot) + (leaf ? 0 : 2 * Integer.BYTES);
+      int trailing = leaf ? RID_SIZE : 0;
+      int maxLength = source.limit() - offset - trailing;
+      int keyLength;
+      if (serializer.isFixedLength()) {
+        keyLength = serializer.getFixedLength();
+      } else {
+        int prefix = Math.min(KEY_SIZE_PREFIX, maxLength);
+        bytes.limit(prefix);
+        bytes.put(0, source, offset, prefix);
+        scope.validateLastOrThrow();
+        keyLength = serializer.getObjectSizeInByteBuffer(factory, 0, bytes);
+      }
+      if (keyLength <= 0 || keyLength > maxLength) {
+        throw OptimisticReadFailedException.INSTANCE;
+      }
+      int total = keyLength + trailing;
+      if (bytes.capacity() < total) {
+        bytes = ByteBuffer.allocate(total).order(ByteOrder.nativeOrder());
+      }
+      bytes.limit(total);
+      bytes.put(0, source, offset, total);
+      scope.validateLastOrThrow();
+      length = keyLength;
+    }
+
+    <K> K key(BinarySerializer<K> serializer, BinarySerializerFactory factory) {
+      return serializer.deserializeFromByteBufferObject(factory, 0, bytes);
+    }
+
+    boolean matches(byte[] anchor) {
+      return Arrays.equals(bytes.array(), 0, length, anchor, 0, anchor.length);
+    }
+
+    byte[] anchor() {
+      return Arrays.copyOf(bytes.array(), length);
+    }
+
+    RID value() {
+      return decodeRID(bytes.getShort(length), bytes.getLong(length + Short.BYTES));
+    }
   }
 
   public void switchBucketType() {
@@ -523,27 +629,19 @@ public final class CellBTreeSingleValueBucketV3<K> extends DurablePage {
   }
 
   /**
-   * Package-private: used by {@link BTreeSVBucketV3ShrinkOp#redo} during crash recovery.
-   * Resets the page (freePointer to MAX_PAGE_SIZE_BYTES, size to 0) and re-appends the
-   * retained entries. Per T5-2/R2/R10.
+   * Rebuilds an untracked page from the entries in the shrink record.
+   * During recovery, {@link BTreeSVBucketV3ShrinkOp#redo} calls this helper.
+   * Use {@link #shrink} on tracked pages.
    */
   void resetAndAddAll(List<byte[]> entries) {
+    if (getCacheEntry() instanceof CacheEntryChanges) {
+      throw new IllegalStateException("Cannot replay a shrink on a tracked page");
+    }
     setFreePointer(MAX_PAGE_SIZE_BYTES);
     setSize(0);
     addAll(entries, null);
     assert size() == entries.size()
         : "resetAndAddAll: expected size " + entries.size() + " but got " + size();
-  }
-
-  /**
-   * Resets the bucket to an empty state without reading any existing entries.
-   * More efficient than {@code shrink(0)} which materializes all entries
-   * into byte arrays only to discard them.
-   */
-  public void clear() {
-    assert isLeaf() : "clear() must only be called on leaf buckets";
-    setFreePointer(MAX_PAGE_SIZE_BYTES);
-    setSize(0);
   }
 
   /**
@@ -587,9 +685,8 @@ public final class CellBTreeSingleValueBucketV3<K> extends DurablePage {
    * Demotes a {@link SnapshotMarkerRID} value to a plain {@code RecordId}
    * in-place on the page by rewriting the encoded {@code collectionPosition}.
    *
-   * <p>{@code SnapshotMarkerRID} encodes as {@code -(realPos + 1)}. This
-   * method decodes it back to the real positive value and writes it directly
-   * to the page buffer (WAL-tracked via {@code setLongValue}).
+   * <p>This write registers no page operation of its own. The survivor append or the
+   * following split logs the demoted bytes.
    */
   public void demoteSnapshotMarkerValue(
       final int entryIndex,

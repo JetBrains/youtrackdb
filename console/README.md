@@ -120,8 +120,8 @@ gremlin> g.E().count()
 ==>8049
 ```
 
-*Tip:If you find yourself in a position where you need to ask a question on the
-[Zulip cthat](https://youtrackdb.zulipchat.com) about a traversal that you are having trouble with
+*Tip:If you find yourself in a position where you need to ask a question on
+[GitHub Discussions](https://github.com/JetBrains/youtrackdb/discussions) about a traversal that you are having trouble with
 in your application, try to convert the gist of it to one of the toy graphs.
 Taking this step will make it easier for advanced YTDB users to help you,
 which should lead to a faster response time for your problem.

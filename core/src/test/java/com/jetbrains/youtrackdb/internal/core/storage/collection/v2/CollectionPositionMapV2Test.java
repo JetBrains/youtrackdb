@@ -17,6 +17,7 @@ import com.jetbrains.youtrackdb.internal.common.directmemory.DirectMemoryAllocat
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.exception.CollectionPositionMapException;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
+import com.jetbrains.youtrackdb.internal.core.exception.ValidationException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntryImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
@@ -103,24 +104,22 @@ public class CollectionPositionMapV2Test {
   // Lifecycle operations
   // ---------------------------------------------------------------------------
 
-  // Verifies that create() initialises the entry-point page with file size 0 when the
-  // underlying file is new (filledUpTo == 0 at creation time). The entry-point page is
-  // dirtied first to prove create() actually writes 0, not just relying on zero-init.
   @Test
-  public void createOnNewFileInitialisesEntryPointToZero() throws IOException {
-    // Dirty the entry-point page so we can verify create() actually writes 0.
-    try (var entry = atomicOperation.loadPageForWrite(FILE_ID, 0, 1, false)) {
-      new MapEntryPoint(entry).setFileSize(42);
-    }
-    // Re-create should reset to 0.
-    positionMap.create(atomicOperation);
-    assertThat(readLastPageFromEntryPoint()).isEqualTo(0);
+  public void createAndTruncateLeaveNewMapWithoutPages() throws IOException {
+    positionMap.truncate(atomicOperation);
+    assertThat(positionMap.floorPositions(0, atomicOperation, 10)).isEmpty();
+    assertThat(positionMap.lowerPositions(Long.MAX_VALUE, atomicOperation, 10)).isEmpty();
+    assertThat(positionMap.getStatus(-1, atomicOperation))
+        .isEqualTo(CollectionPositionMapBucket.NOT_EXISTENT);
+    assertThat(positionMap.getStatus(Long.MAX_VALUE, atomicOperation))
+        .isEqualTo(CollectionPositionMapBucket.NOT_EXISTENT);
+    assertThat(pageCount).isZero();
+    verify(atomicOperation, never()).loadPageForRead(FILE_ID, 0);
+    verify(atomicOperation, never()).allocatePageForWrite(FILE_ID, 0);
   }
 
-  // Verifies that create() re-initialises the entry-point page even when the file already
-  // has pages (e.g. recovery scenario where filledUpTo > 0 before create is called).
   @Test
-  public void createOnExistingFileReInitialisesEntryPoint() throws IOException {
+  public void createDoesNotResetExistingEntryPoint() throws IOException {
     // Simulate a file that already has 2 pages before create() is called.
     // This new AtomicOperation shares the same pagePointers/pageCount as the primary
     // test infrastructure, which is intentional: we need the pre-created pages to be
@@ -132,7 +131,7 @@ public class CollectionPositionMapV2Test {
     makePage(1);
     pageCount = 2;
 
-    // Write a non-zero file size into the entry-point to prove create resets it.
+    // Preserve a nonzero logical page count in the existing entry point.
     try (var entry = op.loadPageForWrite(FILE_ID, 0, 1, false)) {
       new MapEntryPoint(entry).setFileSize(5);
     }
@@ -140,9 +139,8 @@ public class CollectionPositionMapV2Test {
     var map2 = new CollectionPositionMapV2(mockStorage, "reinitMap", LOCK_NAME, EXTENSION);
     map2.create(op);
 
-    // After create(), the file size stored in the entry point should be 0.
     try (var entry = op.loadPageForRead(FILE_ID, 0)) {
-      assertThat(new MapEntryPoint(entry).getFileSize()).isEqualTo(0);
+      assertThat(new MapEntryPoint(entry).getFileSize()).isEqualTo(5);
     }
   }
 
@@ -272,7 +270,7 @@ public class CollectionPositionMapV2Test {
   // would reject this orphan-reuse shape under the allocator-only contract.
   @Test
   public void firstAllocationReusesExistingPageWhenFilledUpToIsAhead() throws IOException {
-    // The setUp() create() left pageCount == 1 (just the entry-point).
+    positionMap.initRoot(atomicOperation);
     // Pre-create page index 1 so filledUpTo will return 2, but lastPage is still 0.
     makePage(1);
     pageCount = 2;
@@ -1116,11 +1114,8 @@ public class CollectionPositionMapV2Test {
   // Recovery-time orphan truncation (verifyAndTruncateOrphans)
   // ---------------------------------------------------------------------------
   //
-  // Anchors: CollectionPositionMapV2.create() at :133-153 allocates page 0 then
-  // setFileSize(0), so a healthy fresh map has physical=1 (EP only) and fileSize=0.
-  // allocate() bumps fileSize when extending to a new bucket page; pages map 1:1 to
-  // bucket pages with the EP page sitting implicitly at index 0. The helper therefore
-  // expects physical pages == fileSize + 1 in steady state.
+  // An initialized map has an entry point at page 0 and fileSize bucket pages.
+  // allocate() bumps fileSize when extending to a new bucket page.
 
   // Orphan-present branch: physical file has N pages past (fileSize + 1). The helper
   // must invoke ReadCache.shrinkFile with targetBytes = (fileSize + 1) * pageSize.
@@ -1189,9 +1184,8 @@ public class CollectionPositionMapV2Test {
   // capture rig here.
   @Test
   public void verifyAndTruncateOrphansSkipsOnCorruptionSignal() throws IOException {
-    // create() left pageCount == 1 (just the EP) with fileSize == 0. Add an orphan
-    // page at index 1 without bumping the EP fileSize counter — the corruption shape
-    // the guard detects.
+    positionMap.initRoot(atomicOperation);
+    // Add an orphan at index 1 without advancing the entry point counter.
     assertThat(readLastPageFromEntryPoint()).isEqualTo(0);
     makePage(1);
     pageCount = 2;
@@ -1201,15 +1195,14 @@ public class CollectionPositionMapV2Test {
     verify(mockReadCache, never()).shrinkFile(anyLong(), anyLong(), eq(mockWriteCache));
   }
 
-  // Fresh-map branch (legitimate post-create state): fileSize == 0 AND physical == 1
+  // Initialized empty map: fileSize == 0 AND physical == 1
   // (EP only). The corruption guard MUST NOT fire — both conditions of the
   // (fileSize == 0 && physicalBytes > pageSize) test are required, and physical == 1
   // page fails the second clause. The helper dispatches a no-op shrink (target =
   // pageSize via the max(pageSize, ...) floor).
   @Test
   public void verifyAndTruncateOrphansFreshMapDispatchesWithFloorTarget() throws IOException {
-    // setUp() left pageCount == 1 (EP page only) and EP fileSize == 0 — the legitimate
-    // post-create state.
+    positionMap.initRoot(atomicOperation);
     assertThat(readLastPageFromEntryPoint()).isEqualTo(0);
     assertThat(pageCount).isEqualTo(1);
 
@@ -1218,6 +1211,94 @@ public class CollectionPositionMapV2Test {
     // max(pageSize, (0 + 1) * pageSize) == pageSize. The cache layer's pre-flight
     // then makes the shrink itself a no-op at the WOWCache layer.
     verify(mockReadCache).shrinkFile(FILE_ID, (long) PAGE_SIZE_BYTES, mockWriteCache);
+  }
+
+  @Test
+  public void largeStartOffsetMapsAcrossBucketBoundaryAndCountsUnfilledTail() throws IOException {
+    long start = 5_000_000_000L;
+    assertThat(start).isGreaterThan(Integer.MAX_VALUE);
+    positionMap = new CollectionPositionMapV2(mockStorage, MAP_NAME, LOCK_NAME, EXTENSION,
+        null, null, start);
+    positionMap.create(atomicOperation);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(start);
+    assertThat(positionMap.getFirstPosition(atomicOperation)).isEqualTo(RID.COLLECTION_POS_INVALID);
+    assertThat(positionMap.getLastPosition(atomicOperation)).isEqualTo(RID.COLLECTION_POS_INVALID);
+
+    int capacity = CollectionPositionMapBucket.MAX_ENTRIES;
+    var positions = allocatePositions(capacity + 1);
+    long tail = start + capacity;
+    assertThat(positions.getFirst()).isEqualTo(start);
+    assertThat(positions.getLast()).isEqualTo(tail);
+    positionMap.update(start, new CollectionPositionMapBucket.PositionEntry(10, 7, 1),
+        atomicOperation);
+    positionMap.update(tail, new CollectionPositionMapBucket.PositionEntry(20, 8, 2),
+        atomicOperation);
+    positionMap.updateVersion(tail, 3, atomicOperation);
+
+    // Inspect the bucket bytes so matching errors in two point operations cannot pass.
+    try (var page = atomicOperation.loadPageForRead(FILE_ID, 2)) {
+      var entry = new CollectionPositionMapBucket(page).get(0);
+      assertThat(entry.getPageIndex()).isEqualTo(20);
+      assertThat(entry.getRecordPosition()).isEqualTo(8);
+      assertThat(entry.getRecordVersion()).isEqualTo(3);
+    }
+    assertThat(positionMap.get(start, atomicOperation).getPageIndex()).isEqualTo(10);
+    assertThat(positionMap.get(tail, atomicOperation).getPageIndex()).isEqualTo(20);
+    assertThat(positionMap.getFirstPosition(atomicOperation)).isEqualTo(start);
+    assertThat(positionMap.getLastPosition(atomicOperation)).isEqualTo(tail);
+    assertThat(positionMap.higherPositions(start, atomicOperation, 10)).containsExactly(tail);
+    assertThat(positionMap.lowerPositions(tail, atomicOperation, 10)).containsExactly(start);
+    assertThat(positionMap.ceilingPositions(Long.MIN_VALUE, atomicOperation, 10))
+        .containsExactly(start);
+    assertThat(positionMap.floorPositions(Long.MIN_VALUE, atomicOperation, 10)).isEmpty();
+
+    positionMap.remove(tail, 4, atomicOperation);
+    assertThat(positionMap.getStatus(tail, atomicOperation))
+        .isEqualTo(CollectionPositionMapBucket.REMOVED);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(tail + 1);
+    assertThat(positionMap.allocate(atomicOperation)).isEqualTo(tail + 1);
+    assertThat(positionMap.getStatus(tail + 1, atomicOperation))
+        .isEqualTo(CollectionPositionMapBucket.ALLOCATED);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(tail + 2);
+    assertThat(positionMap.getLastPosition(atomicOperation)).isEqualTo(start);
+
+    var visited = new ArrayList<Long>();
+    positionMap.forEachEntry(atomicOperation, (position, status, version) -> visited.add(position));
+    assertThat(visited).containsExactly(start, tail);
+  }
+
+  @Test
+  public void exhaustedEmptyMapDoesNotAllocateABucket() throws IOException {
+    long start = Long.MAX_VALUE;
+    assertThat(start).isPositive();
+    positionMap = new CollectionPositionMapV2(mockStorage, MAP_NAME, LOCK_NAME, EXTENSION,
+        null, null, start);
+    positionMap.create(atomicOperation);
+
+    assertThatThrownBy(() -> positionMap.allocate(atomicOperation))
+        .isInstanceOf(ValidationException.class).hasMessageContaining(MAP_NAME);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(start);
+    verify(atomicOperation, never()).allocatePageForWrite(FILE_ID, 1);
+  }
+
+  @Test
+  public void exhaustedFullBucketRejectsAllocationWithoutAddingAnotherBucket() throws IOException {
+    int capacity = CollectionPositionMapBucket.MAX_ENTRIES;
+    long start = Long.MAX_VALUE - capacity;
+    assertThat(start).isPositive();
+    positionMap = new CollectionPositionMapV2(mockStorage, MAP_NAME, LOCK_NAME, EXTENSION,
+        null, null, start);
+    positionMap.create(atomicOperation);
+
+    var positions = allocatePositions(capacity);
+    assertThat(positions.getFirst()).isEqualTo(start);
+    assertThat(positions.getLast()).isEqualTo(Long.MAX_VALUE - 1);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(Long.MAX_VALUE);
+
+    assertThatThrownBy(() -> positionMap.allocate(atomicOperation))
+        .isInstanceOf(ValidationException.class).hasMessageContaining(MAP_NAME);
+    assertThat(positionMap.getNextPosition(atomicOperation)).isEqualTo(Long.MAX_VALUE);
+    verify(atomicOperation, never()).allocatePageForWrite(FILE_ID, 2);
   }
 
   // ---------------------------------------------------------------------------

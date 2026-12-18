@@ -186,11 +186,14 @@ ahead" section and return here later. A reader who wants to understand plan life
 caching, and sharing across sessions should stay.
 
 Chapter 4 mentioned `YqlStatementCache` as the reason the planner deep-copies its input
-AST. That is half the story. There is a second cache — `YqlExecutionPlanCache` — that
-sits one level deeper and stores the finished `SelectExecutionPlan` after all eight phases
-have run. Understanding both caches answers the question of whether the first execution
-of a query template pays a one-time planning cost, and what happens when multiple sessions
-run the same query concurrently.
+AST. A second cache, `YqlExecutionPlanCache`, avoids repeating planning on a hit.
+
+An *ordinary plan template* is a closed copy of the assembled plan. On a hit,
+the cache copies the template with the caller's `CommandContext`. This is copy-on-read.
+
+For eligible `SELECT` lookups, a *binder* gives each caller a plan with its own
+`CommandContext`. The plan runs the *shared lookup chain* without copying it.
+Eligible calls reuse the same execution steps. The chain stores no session or run context.
 
 ### The two-cache design
 
@@ -202,8 +205,8 @@ against the same database.
 `YqlStatementCache` stores parsed `SQLStatement` objects, keyed by the raw SQL text. Its
 role is to avoid re-running the JavaCC parser on every invocation. Because the parser is
 pure — the same text always produces the same AST — the result is safe to cache
-indefinitely subject to eviction. `YqlExecutionPlanCache` stores the fully assembled
-`SelectExecutionPlan`, again keyed by raw SQL text. Its role is to skip all eight
+indefinitely subject to eviction. `YqlExecutionPlanCache` stores an ordinary plan template
+or a binder, again keyed by raw SQL text. Its role is to skip all eight
 planning phases when a structurally identical query arrives a second time.
 
 The two caches share one configuration knob:
@@ -240,20 +243,26 @@ A cached plan for a detached known-endpoint check can choose a different branch 
 The wrapper chooses before either branch emits a row (`KnownEndpointExistsStep.internalStart()`).
 [Chapter 13](13-hash-joins.md#finding-sources-from-a-known-endpoint) explains its costs and bounded discovery.
 
-### Concurrent sharing and the copy-on-read contract
+### Concurrent sharing and plan copies
 
 A `SelectExecutionPlan` contains mutable state — the execution context, iterator
 positions, the prefetch lists — that changes as each call to `next()` drives the pipeline
 forward. Sharing a single live plan across threads would cause data races. The cache avoids
 this by never handing out the stored object directly.
 
-On the *write* path, `YqlExecutionPlanCache.putInternal()` copies the assembled plan
-with `InternalExecutionPlan.copy()`. It closes the copy before storing it as a template
-(`core/src/main/java/com/jetbrains/youtrackdb/internal/core/sql/parser/YqlExecutionPlanCache.java:124–132`).
+For plans that use copy-on-read, `YqlExecutionPlanCache.putInternal()` stores a closed
+copy of the assembled plan. On a cache hit, `getInternal()` copies that template with
+the caller's `CommandContext`. Concurrent sessions use separate plan copies.
 
-On the *read* path, `getInternal()` calls `result.plan().copy(ctx)` on the stored template
-(`YqlExecutionPlanCache.java:178–184`). The caller receives an independent copy with its
-own `CommandContext`. Concurrent sessions use separate plan copies.
+A simple `SELECT` can instead run on a shared chain that stores no session or run context.
+The shared path requires a class lookup without a projection. The filter must compare one
+string property to a parameter or string literal for equality. The property must have its
+own unique index. The query can include a LIMIT.
+
+On each start, the source prepares one key if the value is a non-null string. Other values use
+general range preparation. The source reads the index range unless both bounds are null.
+For two null bounds, it reads the entries for the null key. The row filter checks equality
+against the records returned by either read.
 
 The deep-copy on planner entry (Chapter 4's AST copy) and the copy-on-read here serve
 complementary purposes: the AST copy protects the statement cache from planner mutation.
@@ -319,10 +328,9 @@ The configuration knobs mentioned here are collected in Table 17.2 of Chapter 17
 
 ### A third cache — results, not plans
 
-Both caches so far are *compile-phase*: `YqlStatementCache` skips the parser,
-`YqlExecutionPlanCache` skips the eight planning phases. Neither touches execution. Once a
-caller holds a plan, running it — pulling rows through every step, scanning storage,
-filtering, projecting — happens in full, every time.
+`YqlStatementCache` skips the parser. `YqlExecutionPlanCache` skips the planning
+phases. Neither cache stores query results. A plan cache hit reuses the plan for the
+current execution.
 
 Consider a transaction that issues the same query twice:
 
@@ -334,8 +342,7 @@ BEGIN;
 COMMIT;
 ```
 
-The plan cache makes the second call cheap to *plan* — it copies a template instead of
-replanning — but the copied plan still executes end to end. If nothing the transaction did
+A plan cache hit on the second call skips replanning. The plan still executes end to end. If nothing the transaction did
 between the two calls could have changed the answer, that second execution is pure
 repetition.
 

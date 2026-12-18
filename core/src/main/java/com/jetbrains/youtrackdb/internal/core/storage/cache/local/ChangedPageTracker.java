@@ -15,6 +15,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 import javax.annotation.Nullable;
 
@@ -297,45 +298,82 @@ public final class ChangedPageTracker {
       ChangedPageTrackerFile.FileOperations files) throws IOException {
     saveOrder.lock();
     try {
-      WriteAheadLog.CutPreflight preflight;
-      try {
-        preflight = wal.preflightCut(fixedBoundary);
-      } catch (IllegalStateException | NoSuchElementException unavailable) {
-        // Only prediction availability is recoverable here, not later contract or I/O failures.
-        return new CheckpointResult(CheckpointOutcome.PREFLIGHT_UNAVAILABLE, false);
-      }
-      if (preflight == null) {
-        throw new IllegalStateException("WAL cut preflight is required");
-      }
-      var outcome = CheckpointOutcome.NO_SAVE;
-      if (preflight.removesSegments()) {
-        var coverage = preflight.coverageLsn();
-        if (coverage == null) {
-          throw new IllegalStateException("Removing WAL cut requires retained-record coverage");
-        }
-        if (hasUnsavedChanges(coverage)) {
-          var saved = ChangedPageTrackerFile.save(sideFile, this, coverage, files);
-          if (!saved.allowsWalCut()) {
-            throw new IOException(
-                "Changed-page tracker side-file invalidation failed: " + sideFile);
-          }
-          outcome = saved == ChangedPageTrackerFile.SaveResult.SAVED
-              ? CheckpointOutcome.SAVED : CheckpointOutcome.INVALIDATED;
-        }
-      }
-      // The cutter can force channels. Inherited cancellation must not close those channels after
-      // publication or durable invalidation. Preserve the caller's flag even when cutting fails.
-      boolean interrupted = Thread.interrupted();
-      try {
-        return new CheckpointResult(outcome,
-            wal.cutAllSegmentsSmallerThan(preflight.effectiveBoundary()));
-      } finally {
-        if (interrupted) {
-          Thread.currentThread().interrupt();
-        }
-      }
+      var preflight = preflightForCheckpoint(wal, fixedBoundary);
+      return preflight == null
+          ? new CheckpointResult(CheckpointOutcome.PREFLIGHT_UNAVAILABLE, false)
+          : finishCheckpoint(sideFile, wal, preflight, files, false, null);
     } finally {
       saveOrder.unlock();
+    }
+  }
+
+  @Nullable public static WriteAheadLog.CutPreflight preflightForCheckpoint(
+      WriteAheadLog wal, long fixedBoundary) throws IOException {
+    final WriteAheadLog.CutPreflight preflight;
+    try {
+      preflight = wal.preflightCut(fixedBoundary);
+    } catch (IllegalStateException | NoSuchElementException unavailable) {
+      return null;
+    }
+    if (preflight == null) {
+      throw new IllegalStateException("WAL cut preflight is required");
+    }
+    return preflight;
+  }
+
+  /** Publishes and cuts at the frozen boundary after WAL and data synchronization. */
+  public CheckpointResult checkpointOrdered(Path sideFile, WriteAheadLog wal,
+      WriteAheadLog.CutPreflight preflight, boolean callFsync,
+      Consumer<Throwable> forceFailureRecorder) throws IOException {
+    Objects.requireNonNull(forceFailureRecorder);
+    saveOrder.lock();
+    try {
+      return finishCheckpoint(sideFile, wal, preflight,
+          new ChangedPageTrackerFile.FileOperations(), callFsync, forceFailureRecorder);
+    } finally {
+      saveOrder.unlock();
+    }
+  }
+
+  private CheckpointResult finishCheckpoint(Path sideFile, WriteAheadLog wal,
+      WriteAheadLog.CutPreflight preflight, ChangedPageTrackerFile.FileOperations files,
+      boolean callFsync, @Nullable Consumer<Throwable> forceFailureRecorder) throws IOException {
+    var outcome = CheckpointOutcome.NO_SAVE;
+    if (preflight.removesSegments()) {
+      var coverage = preflight.coverageLsn();
+      if (coverage == null) {
+        throw new IllegalStateException("Removing WAL cut requires retained-record coverage");
+      }
+      if (hasUnsavedChanges(coverage)) {
+        var saved =
+            ChangedPageTrackerFile.save(sideFile, this, coverage, files, forceFailureRecorder);
+        if (!saved.allowsWalCut()) {
+          throw new IOException("Changed-page tracker side-file invalidation failed: " + sideFile);
+        }
+        if (forceFailureRecorder != null && saved != ChangedPageTrackerFile.SaveResult.SAVED) {
+          throw new IOException("Changed-page tracker publication failed: " + sideFile);
+        }
+        outcome = saved == ChangedPageTrackerFile.SaveResult.SAVED
+            ? CheckpointOutcome.SAVED : CheckpointOutcome.INVALIDATED;
+      }
+    }
+    if (forceFailureRecorder != null && outcome == CheckpointOutcome.NO_SAVE) {
+      if (callFsync && !files.windows()) {
+        files.forceFolder(sideFile.toAbsolutePath().getParent(), forceFailureRecorder);
+      }
+      if (!preflight.removesSegments()) {
+        return new CheckpointResult(outcome, false);
+      }
+    }
+    // Preserve inherited cancellation without letting it close channels during the cut.
+    boolean interrupted = Thread.interrupted();
+    try {
+      return new CheckpointResult(outcome,
+          wal.cutAllSegmentsSmallerThan(preflight.effectiveBoundary()));
+    } finally {
+      if (interrupted) {
+        Thread.currentThread().interrupt();
+      }
     }
   }
 

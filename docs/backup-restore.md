@@ -123,15 +123,38 @@ Each service accepts a string `path` parameter. These service paths refer to the
 The `YouTrackDB.restore(...)` overloads also support remote connections. A remote restore path
 refers to the server host.
 
+When you restore an older backup, you restore its minimum position for new collections.
+The restored database can reuse record IDs that the database issued after the backup.
+Do not use record IDs from after the backup to refer to records in the restored database.
+
+See [record IDs after a collection drop](release-notes.md#record-ids-after-a-collection-drop).
+
 ## The header records the database format and creation completion evidence
 
 A backup header of this release also records two semantic values:
 
 - The **database format** identifies the storage features and on-disk storage layout.
-  This build creates storage layout 27 by default and accepts exactly layouts 27 and 28.
-  Layout 28 is test-selected only. Both layouts use a three-level free-space map. To use a database or backup
-  with storage layout 25 or 26, export the database with the older YouTrackDB version.
-  Import that export with the new YouTrackDB version. Direct open and restore are not supported.
+  By default, this build creates layout 29. It opens layouts 29, 30 and 31.
+  Layouts 30 and 31 are for tests only.
+  This build accepts backups of layouts 29, 30 and 31.
+  A restore creates a database with the layout of the backup.
+
+  A name-id map file is a list of file names with their numeric identifiers.
+  Unlike layout 30, a database with layout 31 keeps no name-id map file.
+  A page file holds pages for a collection, an index, or the database configuration.
+  When layout 31 creates an empty collection or index, it waits until the first write to create
+  each page file.
+  A full restore starts each page file at zero length.
+  An incremental restore reuses a file if it exists.
+  If the file does not exist, the restore creates it, even if the entry has no pages.
+
+  Export a database with an older layout using the older YouTrackDB version.
+  Import the export with the new version. This build cannot restore a physical backup
+  with an older layout.
+  If you only have an older backup, restore it with the older YouTrackDB version first.
+  Export the restored database with that version.
+  Import the export with the new version.
+  Create a new backup after migration.
 - The **creation completion evidence** states that creation of the backed-up database finished.
 
 Both values are admission conditions. Every selected unit must carry the supported database

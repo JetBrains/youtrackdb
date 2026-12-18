@@ -14,6 +14,7 @@ import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.PageSetEntryAssertions;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.WTinyLFUPolicy;
@@ -262,8 +263,9 @@ public class PageSetPinBudgetStressTest {
           new Bucket(entry).setRightSibling(2);
           op.releasePageFromWrite(entry);
         }
-        // Private deltas are staged now. Evict their source frames before commit pinning.
-        // Repeated filler scans promote filler instead of the recently staged target frames.
+        // Remove the source frames so the staged deltas commit against cold pages.
+        clearFile(read, files[0], write);
+        // Scan filler pages to fill the read cache before commit pinning.
         for (int pass = 0; pass < 8; pass++) {
           for (int p = 0; p < fillers / 2; p++) {
             checkDeadline();
@@ -271,7 +273,7 @@ public class PageSetPinBudgetStressTest {
             read.releaseFromRead(entry);
           }
           drain(read);
-          // Promote admitted filler out of probation so protected target frames age out too.
+          // Promote resident filler out of probation before the next scan.
           for (int p = 0; p < fillers / 2; p++) {
             if (read.getCacheEntryOptimistic(files[1], p) != null) {
               var entry = read.loadForRead(files[1], p, write, true);
@@ -437,6 +439,17 @@ public class PageSetPinBudgetStressTest {
     try {
       PageSetEntryAssertions.assertPins(entry, expected);
     } catch (Exception e) {
+      throw new AssertionError(e);
+    }
+  }
+
+  private static void clearFile(LockFreeReadCache read, long fileId, WriteCache write) {
+    try {
+      var clearFile = LockFreeReadCache.class.getDeclaredMethod("clearFile", long.class,
+          WriteCache.class);
+      clearFile.setAccessible(true);
+      clearFile.invoke(read, fileId, write);
+    } catch (ReflectiveOperationException e) {
       throw new AssertionError(e);
     }
   }

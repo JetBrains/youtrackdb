@@ -19,7 +19,10 @@
 // Modified by YouTrackDB.
 package org.apache.tinkerpop.gremlin.driver;
 
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.socket.SocketChannel;
 import nl.altindag.log.LogCaptor;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.tinkerpop.gremlin.socket.server.SimpleSocketServer;
 import org.apache.tinkerpop.gremlin.socket.server.SocketServerSettings;
 import org.apache.tinkerpop.gremlin.socket.server.TestChannelizers;
@@ -39,14 +42,13 @@ import org.apache.tinkerpop.gremlin.structure.Vertex;
 import org.apache.tinkerpop.gremlin.util.ExceptionHelper;
 
 import java.io.IOException;
-import java.nio.file.FileSystems;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -56,6 +58,7 @@ import static org.hamcrest.MatcherAssert.assertThat;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 public class WebSocketClientBehaviorIntegrateTest {
@@ -71,8 +74,7 @@ public class WebSocketClientBehaviorIntegrateTest {
     private SimpleSocketServer server;
 
     public WebSocketClientBehaviorIntegrateTest() throws IOException {
-        settings = SocketServerSettings.read(FileSystems.getDefault().getPath("..", "gremlin-socket-server", "conf", "test-ws-gremlin.yaml"));
-        settings.SERIALIZER = "GraphSONV2";
+        settings = WebSocketTestServer.readSettings();
     }
 
     @BeforeClass
@@ -90,20 +92,22 @@ public class WebSocketClientBehaviorIntegrateTest {
         logCaptor.clearLogs();
 
         server = new SimpleSocketServer(settings);
+        final ChannelInitializer<SocketChannel> initializer;
         if (name.getMethodName().equals("shouldAttemptHandshakeForLongerThanDefaultNettySslHandshakeTimeout") ||
                 name.getMethodName().equals("shouldPrintCorrectErrorForRegularWebSocketHandshakeTimeout")) {
-            server.start(new TestChannelizers.TestWSNoOpInitializer());
+            initializer = new TestChannelizers.TestWSNoOpInitializer();
         } else if (name.getMethodName().equals("shouldContinueRunningRemainingConnectionsIfServerThrottlesNewConnections") ||
                 name.getMethodName().equals("shouldReturnCorrectExceptionIfServerThrottlesNewConnectionsAndMaxWaitExceeded")) {
-            server.start(new TestChannelizers.TestConnectionThrottlingInitializer(settings));
+            initializer = new TestChannelizers.TestConnectionThrottlingInitializer(settings);
         } else {
-            server.start(new TestWSGremlinInitializer(settings));
+            initializer = new TestWSGremlinInitializer(settings);
         }
+        WebSocketTestServer.startOnEphemeralPort(server, settings, initializer);
     }
 
     @After
-    public void shutdown() {
-        server.stop();
+    public void shutdown() throws InterruptedException {
+        WebSocketTestServer.stopAndWait(server);
     }
 
     /**
@@ -477,17 +481,18 @@ public class WebSocketClientBehaviorIntegrateTest {
     }
 
     /**
-     * Tests that if a server throttles new connections (doesn't allow new connections to be made) then any request
-     * that can't find a connection within its maxWaitForConnection will return an informative exception regarding
-     * the inability to open new connections.
+     * Verifies that a borrow timeout reports the failed WebSocket handshake when the server
+     * leaves the first request unanswered and refuses to upgrade new connections.
      */
     @Test
     public void shouldReturnCorrectExceptionIfServerThrottlesNewConnectionsAndMaxWaitExceeded() {
         final Cluster cluster = Cluster.build("localhost").port(settings.PORT)
                 .minConnectionPoolSize(1)
                 .maxConnectionPoolSize(5)
-                .maxWaitForConnection(250) // small value ensures that requests will return TimeoutException.
-                .connectionSetupTimeoutMillis(100)
+                // The expansion start delay plus the setup timeout must fit within the borrow wait.
+                // At inspection, the failure record must be younger than the borrow wait plus 25 ms.
+                .maxWaitForConnection(10000)
+                .connectionSetupTimeoutMillis(5000)
                 .minInProcessPerConnection(0)
                 .maxInProcessPerConnection(1)
                 .minSimultaneousUsagePerConnection(0)
@@ -495,19 +500,35 @@ public class WebSocketClientBehaviorIntegrateTest {
                 .serializer(Serializers.GRAPHSON_V2)
                 .create();
 
-        final Client.ClusteredClient client = cluster.connect();
+        Throwable testFailure = null;
+        try {
+            final Client.ClusteredClient client = cluster.connect();
+            // Use an ID outside the fixture's special cases. The fixture drops nonnumeric scripts.
+            final UUID unansweredRequestId = UUID.fromString("00000000-0000-0000-0000-000000000001");
+            client.submitAsync("unanswered", RequestOptions.build().overrideRequestId(unansweredRequestId).create()).join();
 
-        for (int i = 0; i < 5; i++) {
+            final Exception failure = assertThrows("Expected the second request to fail before submission",
+                    Exception.class, () -> client.submitAsync("0"));
+            final Throwable rootCause = ExceptionHelper.getRootCause(failure);
+            final String causeChain = ExceptionUtils.getThrowableList(failure).toString();
+            assertTrue("Expected a TimeoutException but caught " + causeChain, rootCause instanceof TimeoutException);
+            final String message = rootCause.getMessage();
+            assertTrue("Expected a borrow timeout with the failed handshake but caught " + causeChain,
+                    message != null && message.contains("waiting for connection")
+                            && message.contains("WebSocket handshake not completed"));
+        } catch (RuntimeException | Error failure) {
+            testFailure = failure;
+            throw failure;
+        } finally {
             try {
-                client.submitAsync("3000");
-            } catch (Exception e) {
-                final Throwable rootCause = ExceptionHelper.getRootCause(e);
-                assertTrue(rootCause instanceof TimeoutException);
-                assertTrue(rootCause.getMessage().contains("WebSocket handshake not completed"));
+                cluster.close();
+            } catch (RuntimeException | Error closeFailure) {
+                if (testFailure == null) {
+                    throw closeFailure;
+                }
+                testFailure.addSuppressed(closeFailure);
             }
         }
-
-        cluster.close();
     }
 
     /**
@@ -520,31 +541,19 @@ public class WebSocketClientBehaviorIntegrateTest {
                 .serializer(Serializers.GRAPHSON_V2)
                 .create();
 
-        final Client.ClusteredClient client = cluster.connect();
-        final Object lock = new Object();
-
-        final ScheduledExecutorService scheduledPool = Executors.newScheduledThreadPool(1);
-        scheduledPool.schedule(() -> {
-            try {
-                server.stopSync();
-                server = new SimpleSocketServer(settings);
-                server.start(new TestWSGremlinInitializer(settings));
-                synchronized (lock) {
-                    lock.notify();
-                }
-            } catch (InterruptedException ignored) {
-                // Ignored.
-            }
-        }, 1000, TimeUnit.MILLISECONDS);
-
-        synchronized (lock) {
+        try {
+            final Client.ClusteredClient client = cluster.connect();
             assertNotNull(client.submit("1").one().getVertex());
-            lock.wait(30000);
+
+            WebSocketTestServer.stopAndWait(server);
+            // The existing client must reconnect to the same port.
+            server = new SimpleSocketServer(settings);
+            server.start(new TestWSGremlinInitializer(settings));
+
+            assertNotNull(client.submit("1").one().getVertex());
+        } finally {
+            cluster.close();
         }
-
-        assertNotNull(client.submit("1").one().getVertex());
-
-        cluster.close();
     }
 
     /**
@@ -563,7 +572,7 @@ public class WebSocketClientBehaviorIntegrateTest {
         final Client.ClusteredClient client = cluster.connect();
         client.submit("1");
 
-        server.stopSync();
+        WebSocketTestServer.stopAndWait(server);
 
         try {
             client.submit("1");

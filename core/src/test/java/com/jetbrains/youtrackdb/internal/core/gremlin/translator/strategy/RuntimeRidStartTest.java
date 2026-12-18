@@ -24,6 +24,19 @@ public class RuntimeRidStartTest {
     assertThat(start).isNotEqualTo("a");
   }
 
+  @Test
+  public void listShapeRequiresPositiveLengthAndDistinguishesScalarAndOtherLengths() {
+    var list = RuntimeRidStart.forList("a", "V", 2, 1);
+    assertThat(list.listLength()).isEqualTo(1);
+    assertThat(list).isEqualTo(RuntimeRidStart.forList("a", "V", 2, 1))
+        .isNotEqualTo(new RuntimeRidStart("a", "V", 2))
+        .isNotEqualTo(RuntimeRidStart.forList("a", "V", 2, 2));
+    for (int length : new int[] {0, -1}) {
+      assertThatIllegalArgumentException()
+          .isThrownBy(() -> RuntimeRidStart.forList("a", "V", 2, length));
+    }
+  }
+
   /** A missing alias or class and a negative slot never enter planner input. */
   @Test
   public void invalidStart_failsBeforeConstruction() {

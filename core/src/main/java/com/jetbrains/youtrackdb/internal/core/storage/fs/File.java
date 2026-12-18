@@ -6,10 +6,10 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.function.Consumer;
+import javax.annotation.Nullable;
 
 public interface File extends ClosableItem {
-
-  int HEADER_SIZE = 1024;
 
   long allocateSpace(int size) throws IOException;
 
@@ -29,6 +29,11 @@ public interface File extends ClosableItem {
   IOResult write(List<RawPairLongObject<ByteBuffer>> buffers) throws IOException;
 
   void synch();
+
+  /** Disk files report a failed force before releasing their synchronization guards. */
+  default void synch(@Nullable Consumer<Throwable> forceFailureRecorder) {
+    synch();
+  }
 
   void create() throws IOException;
 

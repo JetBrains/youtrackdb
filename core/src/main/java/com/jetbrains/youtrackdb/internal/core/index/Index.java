@@ -26,6 +26,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Identifiable;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.exception.InvalidIndexEngineIdException;
+import com.jetbrains.youtrackdb.internal.core.index.engine.BaseIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.engine.EquiDepthHistogram;
 import com.jetbrains.youtrackdb.internal.core.index.engine.HistogramSnapshot;
 import com.jetbrains.youtrackdb.internal.core.index.engine.IndexStatistics;
@@ -80,6 +81,20 @@ public interface Index extends Comparable<Index> {
    * @return The index instance itself to allow in chain calls
    */
   Index put(FrontendTransaction transaction, Object key, Identifiable value);
+
+  /**
+   * Checks the engine before deriving or explicitly staging fresh work. Skips lookup when the
+   * transaction already has work for this index name or the handle lacks a reference bound to its
+   * durable owner. If the reference is stale and the lookup finds no unique owner, leaves the
+   * handle unchanged. A normal return does not prove that the engine is valid.
+   */
+  void refreshForFreshWork(FrontendTransaction transaction);
+
+  /** Stages a put without refreshing the engine. */
+  void stagePut(FrontendTransaction transaction, Object key, Identifiable value);
+
+  /** Stages a removal without refreshing the engine. */
+  void stageRemove(FrontendTransaction transaction, Object key, Identifiable rid);
 
   /**
    * Removes an entry by its key.
@@ -232,9 +247,11 @@ public interface Index extends Comparable<Index> {
 
   /**
    * Acquires exclusive lock in the active atomic operation running on the current thread for this
-   * index.
+   * index. The caller holds storage state protection. Returns the exact engine selected by the
+   * handle's current reference. A missing or stale reference raises a retryable error without
+   * attempting owner recovery.
    */
-  boolean acquireAtomicExclusiveLock(AtomicOperation atomicOperation);
+  BaseIndexEngine acquireAtomicExclusiveLock(AtomicOperation atomicOperation);
 
   /**
    * Returns the number of entries in this index.

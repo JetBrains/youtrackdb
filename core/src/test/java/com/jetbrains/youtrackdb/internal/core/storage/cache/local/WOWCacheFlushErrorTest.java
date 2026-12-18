@@ -36,6 +36,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.lang.ref.WeakReference;
@@ -83,7 +84,7 @@ public class WOWCacheFlushErrorTest {
   /** Capacity pressure drains a started write, then retries the same live registered file. */
   @SuppressWarnings("unchecked")
   @Test
-  public void layout28PressureDrainsBeforeRetryWithoutCreation() throws Exception {
+  public void layout31PressureDrainsBeforeRetryWithoutCreation() throws Exception {
     final var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
     setField(cache, "pageSize", PAGE_SIZE);
     final var table = new LogicalPageFileTable();
@@ -149,7 +150,7 @@ public class WOWCacheFlushErrorTest {
     }
     final var executor = Executors.newSingleThreadExecutor();
     try {
-      assertNull(executor.submit(() -> invokePageWrites(cache, buffers))
+      assertNull(executor.submit(() -> invokeLogicalPageWrites(cache, buffers))
           .get(5, TimeUnit.SECONDS));
       assertEquals(3, calls.get());
       for (final var destination : destinations.values()) {
@@ -190,7 +191,7 @@ public class WOWCacheFlushErrorTest {
     });
     final var executor = Executors.newSingleThreadExecutor();
     try {
-      final var failure = executor.submit(() -> invokePageWrites(cache,
+      final var failure = executor.submit(() -> invokeLogicalPageWrites(cache,
           pageBuffers(identity.internalId()))).get(5, TimeUnit.SECONDS);
       assertTrue(failure instanceof PageFileFailure);
       assertEquals(failure, readFlushError(cache));
@@ -239,7 +240,7 @@ public class WOWCacheFlushErrorTest {
       assertTrue("release must follow drain", drained.get());
       return null;
     }).when(files).release(entry);
-    final var failure = invokePageWrites(cache, buffers);
+    final var failure = invokeLogicalPageWrites(cache, buffers);
     assertTrue(failure instanceof PageFileFailure);
     assertEquals(failure, readFlushError(cache));
     assertTrue(drained.get());
@@ -272,7 +273,7 @@ public class WOWCacheFlushErrorTest {
     final var cache = changedWriteCache(new LogicalPageFileTable(), files);
     final var id = new PageFileIdentity(PageFileRole.RECORD_DATA, 1).internalId();
 
-    final var failure = invokePageWrites(cache, pageBuffers(id));
+    final var failure = invokeLogicalPageWrites(cache, pageBuffers(id));
 
     assertTrue(failure instanceof PageFileFailure);
     assertSame(failure, readFlushError(cache));
@@ -291,7 +292,7 @@ public class WOWCacheFlushErrorTest {
     when(files.get(anyLong())).thenReturn(mock(File.class));
     final var cache = changedWriteCache(table, files);
 
-    final var failure = invokePageWrites(cache, pageBuffers(id));
+    final var failure = invokeLogicalPageWrites(cache, pageBuffers(id));
 
     assertTrue(failure instanceof PageFileFailure);
     assertSame(failure, readFlushError(cache));
@@ -325,7 +326,7 @@ public class WOWCacheFlushErrorTest {
     };
     setField(cache, "backgroundExceptionListeners",
         List.of(new WeakReference<>(listener)));
-    final var method = WOWCache.class.getDeclaredMethod("latchFlushError", Throwable.class);
+    final var method = WOWCache.class.getDeclaredMethod("latchLogicalFlushError", Throwable.class);
     method.setAccessible(true);
     method.invoke(cache, first);
     method.invoke(cache, new PageFileFailure("second"));
@@ -333,12 +334,17 @@ public class WOWCacheFlushErrorTest {
     assertEquals(1, notifications.get());
   }
 
+  private static Throwable invokeLogicalPageWrites(WOWCache cache,
+      Long2ObjectOpenHashMap<ArrayList<RawPairLongObject<ByteBuffer>>> buffers) throws Exception {
+    setField(cache, "pendingCreationHandles", new Int2ObjectOpenHashMap<>());
+    return invokePageWrites(cache, buffers);
+  }
+
   /** A failing result cannot release either file until every submitted write completes. */
   @SuppressWarnings("unchecked")
   @Test
   public void testFailedWriteDrainsAllFilesBeforeReleaseAndKeepsCacheWritable() throws Exception {
     final var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
-    setField(cache, "pageSize", PAGE_SIZE);
     final var files = mock(ClosableLinkedContainer.class);
     setField(cache, "files", files);
     final var firstFile = mock(File.class);
@@ -409,12 +415,41 @@ public class WOWCacheFlushErrorTest {
     }
   }
 
+  /** Failure acquiring the next handle still drains and releases the already submitted write. */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void failedSecondAcquisitionDrainsStartedWrite() throws Exception {
+    var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
+    var files = mock(ClosableLinkedContainer.class);
+    setField(cache, "files", files);
+    var buffers = pageBuffers(1L, 2L);
+    var ids = buffers.long2ObjectEntrySet().iterator();
+    long firstId = ids.next().getLongKey();
+    long secondId = ids.next().getLongKey();
+    var file = mock(File.class);
+    var entry = new ClosableEntry<Long, File>(file);
+    var failure = new IllegalStateException("second acquisition failed");
+    var drained = new java.util.concurrent.atomic.AtomicBoolean();
+    when(files.tryAcquire(firstId)).thenReturn(entry);
+    when(files.tryAcquire(secondId)).thenThrow(failure);
+    when(file.write(Mockito.anyList())).thenReturn((IOResult) () -> drained.set(true));
+    Mockito.doAnswer(call -> {
+      assertTrue(drained.get());
+      return null;
+    }).when(files).release(entry);
+
+    assertSame(failure, invokePageWrites(cache, buffers));
+
+    assertTrue(drained.get());
+    verify(files).release(entry);
+    assertNull(readFlushError(cache));
+  }
+
   /** Release errors do not replace the first write error or prevent releasing the next file. */
   @SuppressWarnings("unchecked")
   @Test
   public void testResultAndReleaseFailuresKeepFirstErrorAndReleaseEveryFile() throws Exception {
     final var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
-    setField(cache, "pageSize", PAGE_SIZE);
     final var files = mock(ClosableLinkedContainer.class);
     setField(cache, "files", files);
     final var firstFile = mock(File.class);
@@ -457,7 +492,6 @@ public class WOWCacheFlushErrorTest {
   @Test
   public void testReleaseFailuresKeepFirstErrorWithoutSelfSuppression() throws Exception {
     final var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
-    setField(cache, "pageSize", PAGE_SIZE);
     final var files = mock(ClosableLinkedContainer.class);
     setField(cache, "files", files);
     final var firstFile = mock(File.class);
@@ -486,7 +520,6 @@ public class WOWCacheFlushErrorTest {
   @Test
   public void testDuplicateSubmissionAndDrainErrorIsNotSelfSuppressed() throws Exception {
     final var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
-    setField(cache, "pageSize", PAGE_SIZE);
     final var files = mock(ClosableLinkedContainer.class);
     setField(cache, "files", files);
     final var firstFile = mock(File.class);
@@ -513,7 +546,6 @@ public class WOWCacheFlushErrorTest {
   @Test
   public void testInterruptedWriteWaitDrainsOtherResultAndRestoresFlag() throws Exception {
     final var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
-    setField(cache, "pageSize", PAGE_SIZE);
     final var files = mock(ClosableLinkedContainer.class);
     setField(cache, "files", files);
     final var firstFile = mock(File.class);
@@ -661,7 +693,6 @@ public class WOWCacheFlushErrorTest {
   @Test
   public void testSynchronousWriteFailureReleasesFile() throws Exception {
     final var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
-    setField(cache, "pageSize", PAGE_SIZE);
     final var files = mock(ClosableLinkedContainer.class);
     setField(cache, "files", files);
     final var file = mock(File.class);
@@ -696,7 +727,6 @@ public class WOWCacheFlushErrorTest {
 
   private static Throwable invokePageWrites(WOWCache cache,
       Long2ObjectOpenHashMap<ArrayList<RawPairLongObject<ByteBuffer>>> buffers) throws Exception {
-    setField(cache, "pendingCreationHandles", new ConcurrentHashMap<>());
     final var method = WOWCache.class.getDeclaredMethod("writePageChunksToFiles",
         Long2ObjectOpenHashMap.class);
     method.setAccessible(true);
@@ -822,8 +852,6 @@ public class WOWCacheFlushErrorTest {
   /** A real page write obtains the second file despite the first file's failed force. */
   @Test
   public void pageWriteReleasesFailedEvictionSlotWithinBoundedTime() throws Exception {
-    // Wait for metrics initialization when another parallel test starts the engine.
-    com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager.instance().startup();
     final var firstPath = Files.createTempFile("failed-eviction-page", ".dat");
     final var secondPath = Files.createTempFile("second-eviction-page", ".dat");
     Files.delete(firstPath);
@@ -858,7 +886,6 @@ public class WOWCacheFlushErrorTest {
         final var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
         setField(cache, "files", container);
         setField(cache, "storageName", "second-owner");
-        setField(cache, "pageSize", 1);
         final var writes = new Long2ObjectOpenHashMap<ArrayList<RawPairLongObject<ByteBuffer>>>();
         writes.put(2L, new ArrayList<>(java.util.List.of(
             new RawPairLongObject<>(0L, ByteBuffer.wrap(new byte[] {9})))));
@@ -1079,6 +1106,34 @@ public class WOWCacheFlushErrorTest {
 
     // Pass null latches to avoid NPE in the mock — the guard clause returns before using them
     cache.executeFlush(null, null);
+  }
+
+  /** Ordinary flush notifies before recording the failure, and the next flush does no work. */
+  @Test
+  @SuppressWarnings("unchecked")
+  public void ordinaryFlushNotifiesBeforeRecordingFirstFailure() throws Exception {
+    var cache = Mockito.mock(WOWCache.class, Mockito.CALLS_REAL_METHODS);
+    var pages = mock(ConcurrentHashMap.class);
+    var first = new IllegalStateException("first flush failed");
+    when(pages.isEmpty()).thenThrow(first, new IllegalStateException("later flush failed"));
+    setField(cache, "writeCachePages", pages);
+    var notifications = new ArrayList<Throwable>();
+    BackgroundExceptionListener listener = failure -> {
+      try {
+        assertNull(readFlushError(cache));
+      } catch (Exception reflectionFailure) {
+        throw new AssertionError(reflectionFailure);
+      }
+      notifications.add(failure);
+    };
+    setField(cache, "backgroundExceptionListeners", List.of(new WeakReference<>(listener)));
+
+    cache.executeFlush(null, null);
+    cache.executeFlush(null, null);
+
+    assertEquals(List.of(first), notifications);
+    assertSame(first, readFlushError(cache));
+    verify(pages).isEmpty();
   }
 
   /** A flush-to-segment request reports a latched write failure instead of claiming progress. */

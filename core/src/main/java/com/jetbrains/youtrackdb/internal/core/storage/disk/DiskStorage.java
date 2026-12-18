@@ -52,6 +52,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerBackup;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerFile;
@@ -96,6 +97,7 @@ import java.io.OutputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.Charset;
@@ -129,6 +131,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -174,6 +177,8 @@ public class DiskStorage extends AbstractStorage {
   private final AtomicReference<IOException> indicationFailureForTesting = new AtomicReference<>();
   private final AtomicReference<Runnable> beforeIndicationTestAction = new AtomicReference<>();
   private final AtomicReference<Runnable> beforeFinalFloorTestAction = new AtomicReference<>();
+
+  private static final int REQUIRED_FORCE_CAUSE_LIMIT = 64;
 
   private static final String BACKUP_LOCK = "backup.ibl";
 
@@ -332,7 +337,7 @@ public class DiskStorage extends AbstractStorage {
   protected static final String IV_NAME = "data" + IV_EXT;
 
   private static final String[] ALL_FILE_EXTENSIONS =
-      PageFileNames.LAYOUT_27_FALLBACK_EXTENSIONS.toArray(String[]::new);
+      PageFileNames.LAYOUT_29_FALLBACK_EXTENSIONS.toArray(String[]::new);
 
   private final int deleteMaxRetries;
   private final int deleteWaitTime;
@@ -346,14 +351,17 @@ public class DiskStorage extends AbstractStorage {
   private final Path storagePath;
   private final ClosableLinkedContainer<Long, File> files;
   // Replaced under lifecycle exclusion. Checkpoint callers retain storage state exclusion.
+  // Cold-open tests sample the real task before it is handed to the scheduler.
+  @Nullable Consumer<PeriodicFlushTask> beforeFirstCacheSubmissionForTesting;
+
   private volatile ChangedPageTracker changedPageTracker;
+  private final ReentrantLock orderedCheckpointLock = new ReentrantLock();
 
   /**
    * Backup completion bridge. The caller holds storage state exclusion across completion, samples
    * outside tracker save order, and preflights inside it. Sibling sampling places in AbstractStorage
-   * are fuzzy checkpoint, full flush and WAL vacuum. Fuzzy checkpoint syncs data files before
-   * checkpointChangedPages. Full flush flushes WAL, appends a new segment and flushes the cache.
-   * WAL vacuum runs a flushTillSegment loop. A shared helper would couple these distinct protocols.
+   * are fuzzy checkpoint, full flush and WAL vacuum. Those paths synchronize data and can cut
+   * WAL. Backup completion only publishes tracker coverage.
    */
   class DiskBackupCoverageSource implements ChangedPageTrackerBackup.CoverageSource {
 
@@ -398,9 +406,6 @@ public class DiskStorage extends AbstractStorage {
 
   private Future<?> fuzzyCheckpointTask;
   private Future<?> recordsGcTask;
-
-  // Cold-open tests sample the real task before it is handed to the scheduler.
-  @Nullable Consumer<PeriodicFlushTask> beforeFirstCacheSubmissionForTesting;
 
   private final long walMaxSegSize;
   private final long doubleWriteLogMaxSegSize;
@@ -472,7 +477,16 @@ public class DiskStorage extends AbstractStorage {
     try {
       stateLock.writeLock().lock();
       try {
-        doCreate(contextConfiguration, sourceFormat);
+        var previousCache = getRecordCache();
+        try {
+          doCreate(contextConfiguration, sourceFormat);
+        } catch (Throwable failure) {
+          // A rejected create must not detach the cache of an existing opening.
+          if (getRecordCache() != previousCache) {
+            retireRecordCacheOnClose();
+          }
+          throw failure;
+        }
       } finally {
         stateLock.writeLock().unlock();
       }
@@ -1024,6 +1038,21 @@ public class DiskStorage extends AbstractStorage {
   @Override
   protected void postCloseSteps(
       final boolean onDelete, final boolean internalError, final long lastTxId) throws IOException {
+    finishClose(onDelete, internalError, lastTxId, true, false);
+  }
+
+  @Override
+  protected void postShutdownSteps(boolean internalError, long lastTxId, boolean clean)
+      throws IOException {
+    if (usesOrderedCheckpoint()) {
+      finishClose(false, internalError, lastTxId, clean, true);
+    } else {
+      super.postShutdownSteps(internalError, lastTxId, clean);
+    }
+  }
+
+  private void finishClose(boolean onDelete, boolean internalError, long lastTxId, boolean clean,
+      boolean checkCurrentError) throws IOException {
     if (onDelete) {
       startupMetadata.delete();
     } else {
@@ -1033,7 +1062,9 @@ public class DiskStorage extends AbstractStorage {
           beforeFinalFloor.run();
         }
         startupMetadata.publishLastTxIdFloor(lastTxId);
-        startupMetadata.clearDirty();
+        if (clean && (!checkCurrentError || !isInError())) {
+          startupMetadata.clearDirty();
+        }
       }
       startupMetadata.close();
     }
@@ -1076,8 +1107,8 @@ public class DiskStorage extends AbstractStorage {
             }
             continue;
           }
-          // Canonical layout 28 files in the parent are not ours. Skip them before the
-          // layout 27 extension rule, since both layouts use the same extensions.
+          // Canonical layout 30 files in the parent are not ours. Skip them before the
+          // layout 29 extension rule, since both layouts use the same extensions.
           if (PageFileNames.parseLayout28DiskName(f.getName()).isPresent()) {
             if (usingParentDirectory) {
               continue;
@@ -1281,6 +1312,100 @@ public class DiskStorage extends AbstractStorage {
   }
 
   @Override
+  protected boolean usesOrderedCheckpoint() {
+    return getStorageFormat().usesLogicalPageFiles();
+  }
+
+  @Override
+  protected boolean closeCacheForShutdown(boolean writesFrozen) throws IOException {
+    if (!usesOrderedCheckpoint() || readCache == null || hasRecordedForceFailure()) {
+      return super.closeCacheForShutdown(writesFrozen);
+    }
+    var cache = (WOWCache) writeCache;
+    return cache.closeForShutdown(() -> ((LockFreeReadCache) readCache).drainAllEntries(cache),
+        writesFrozen && !isInError() ? () -> confirmWalForce("close") : null,
+        this::recordCheckpointForceFailure, DiskStorage::forceWasInterrupted, this::isInError);
+  }
+
+  @Override
+  protected void checkpointOrdered(long boundary, boolean full, boolean clean) throws IOException {
+    orderedCheckpointLock.lock();
+    try {
+      rejectRecordedForceFailure();
+      startupHistoryBarrier();
+      var preflight = ChangedPageTracker.preflightForCheckpoint(writeAheadLog, boundary);
+      var writeCleanMarker = clean && !isInError();
+      if (preflight == null || (!preflight.removesSegments() && !(writeCleanMarker && isDirty()))) {
+        return;
+      }
+      // Persist the recovery indication before a required force can fail. Marker write failures
+      // leave the release retryable and must not enter a required-force failure handler.
+      startupMetadata.makeDirtyForCheckpoint(YouTrackDBConstants::getRawVersion);
+
+      var cache = (WOWCache) writeCache;
+      var flushed = confirmWalForce("checkpoint");
+      // The data pass follows the WAL confirmation. The full flush repeats the file pass of its
+      // preparation here, because a write can complete between that pass and the fixed limit.
+      try {
+        cache.syncCheckpointDataFiles(!full, flushed, this::recordCheckpointForceFailure);
+      } catch (WOWCache.CheckpointDataForceException failure) {
+        throw new OrderedCheckpointForceException(failure);
+      }
+      changedPageTracker.checkpointOrdered(changedPageSideFile(), writeAheadLog, preflight,
+          cache.callsFsync(), this::recordCheckpointForceFailure);
+      if (writeCleanMarker) {
+        clearStorageDirty();
+      }
+    } finally {
+      orderedCheckpointLock.unlock();
+    }
+  }
+
+  private LogSequenceNumber confirmWalForce(String phase) throws IOException {
+    var end = writeAheadLog.end();
+    try {
+      writeAheadLog.flush();
+    } catch (RuntimeException failure) {
+      if (failure.getCause() instanceof java.lang.InterruptedException) {
+        // The wait for the WAL writer was interrupted. No force is known to have failed.
+        Thread.currentThread().interrupt();
+        throw failure;
+      }
+      throw recordCheckpointForceFailure(failure);
+    } catch (Error failure) {
+      recordCheckpointForceFailure(failure);
+      throw failure;
+    }
+    var flushed = writeAheadLog.getFlushedLsn();
+    if (end == null || flushed == null || flushed.compareTo(end) < 0) {
+      throw recordCheckpointForceFailure(
+          new IOException("WAL flush did not reach " + phase + " end " + end + ": " + flushed));
+    }
+    return flushed;
+  }
+
+  private static boolean forceWasInterrupted(Throwable failure) {
+    var cause = failure;
+    // A cycle or a deeper chain is not evidence of interruption.
+    for (var depth = 0; depth < REQUIRED_FORCE_CAUSE_LIMIT && cause != null; depth++) {
+      if (cause instanceof java.lang.InterruptedException
+          || cause instanceof ClosedByInterruptException) {
+        return true;
+      }
+      cause = cause.getCause();
+    }
+    return false;
+  }
+
+  private OrderedCheckpointForceException recordCheckpointForceFailure(Throwable cause) {
+    var failure = new OrderedCheckpointForceException(cause);
+    if (!forceWasInterrupted(cause)) {
+      recordRequiredForceFailure(failure);
+    }
+    return failure;
+  }
+
+  @Override
   protected void validateStorageConfiguration(ContextConfiguration contextConfiguration) {
     PageRetentionState.validateSynchronizationLimit(contextConfiguration.getValueAsInteger(
         GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT));
@@ -1333,7 +1458,7 @@ public class DiskStorage extends AbstractStorage {
 
             @Override
             public String currentName(int internalId) {
-              if (owner.cache.supportsIdentityRecovery()) {
+              if (owner.cache.usesLogicalPageFiles()) {
                 return currentRecoveryFileName(internalId);
               }
               return owner.cache.fileNameById(owner.cache.externalFileId(internalId));
@@ -1343,6 +1468,7 @@ public class DiskStorage extends AbstractStorage {
     }
   }
 
+  // Startup verification precedes hydration, so it cannot use logical registration as evidence.
   private String currentRecoveryFileName(int internalId) {
     try {
       var identity = PageFileIdentity.decode(internalId);
@@ -1536,6 +1662,7 @@ public class DiskStorage extends AbstractStorage {
             contextConfiguration.getValueAsInteger(
                 GlobalConfiguration.STORAGE_DOUBLE_WRITE_LOG_SYNCHRONIZATION_LIMIT),
             getStorageFormat(),
+            this::hasRecordedForceFailure,
             beforeFirstCacheSubmissionForTesting);
 
     // Failure cleanup must see the constructed cache even when registry loading fails.
@@ -2293,7 +2420,7 @@ public class DiskStorage extends AbstractStorage {
     StorageFormat headerFormat;
     String layoutRefusal = null;
     try {
-      headerFormat = StorageFormat.resolve(metadataLayoutVersion);
+      headerFormat = StorageFormat.resolveBackupLayout(metadataLayoutVersion);
     } catch (IllegalArgumentException unsupportedLayout) {
       headerFormat = null;
       layoutRefusal = sourceFormat == null ? unsupportedLayout.getMessage()
@@ -2776,30 +2903,22 @@ public class DiskStorage extends AbstractStorage {
       LogSequenceNumber[] lastLsn) throws IOException {
     final var cacheEntry =
         readCache.silentLoadForRead(fileId, backupPageIndex(pageIndex), writeCache, true);
-    // A silent miss inside layout 28 allocation is a known blank only outside written bytes.
-    // loadOrAdd preserves strict missing-file and EOF errors within the written range.
-    CachePointer blankPointer = null;
-    if (cacheEntry == null && getStorageFormat() == StorageFormat.LAYOUT_28
-        && pageIndex < writeCache.physicalSizeForBackupSnapshot(fileId)) {
-      blankPointer = writeCache.loadOrAdd(fileId, pageIndex, true);
-    }
-    if (cacheEntry == null && blankPointer == null) {
-      throw new IOException("Missing backup page " + pageIndex + " of file " + fileId);
-    }
-    // The fallback can return a live write-cache page that commits modify in place.
-    final long sharedStamp;
-    if (cacheEntry == null) {
-      sharedStamp = blankPointer.acquireSharedLock();
-    } else {
-      sharedStamp = cacheEntry.acquireSharedLock();
-    }
-    try {
-      final CachePointer cachePointer;
-      if (cacheEntry == null) {
-        cachePointer = blankPointer;
-      } else {
-        cachePointer = cacheEntry.getCachePointer();
+    CachePointer fallbackPointer = null;
+    if (cacheEntry == null && writeCache.usesLogicalPageFiles()) {
+      // Only an allocated but unwritten page may be blank. Keep errors for written pages.
+      if (pageIndex < writeCache.physicalSizeForBackupSnapshot(fileId)) {
+        fallbackPointer = writeCache.loadOrAdd(fileId, pageIndex, true);
       }
+      if (fallbackPointer == null) {
+        throw new IOException("Missing backup page " + pageIndex + " of file " + fileId);
+      }
+    }
+
+    // The fallback can return a live write-cache page that commits modify in place.
+    final long sharedStamp = fallbackPointer == null
+        ? cacheEntry.acquireSharedLock() : fallbackPointer.acquireSharedLock();
+    try {
+      var cachePointer = fallbackPointer == null ? cacheEntry.getCachePointer() : fallbackPointer;
       assert cachePointer != null;
       var cachePointerBuffer = cachePointer.getBuffer();
       assert cachePointerBuffer != null;
@@ -2818,12 +2937,12 @@ public class DiskStorage extends AbstractStorage {
         }
       }
     } finally {
-      if (cacheEntry != null) {
+      if (fallbackPointer == null) {
         cacheEntry.releaseSharedLock(sharedStamp);
         readCache.releaseFromRead(cacheEntry);
       } else {
-        blankPointer.releaseSharedLock(sharedStamp);
-        blankPointer.decrementReadersReferrer();
+        fallbackPointer.releaseSharedLock(sharedStamp);
+        fallbackPointer.decrementReadersReferrer();
       }
     }
   }
@@ -2832,6 +2951,9 @@ public class DiskStorage extends AbstractStorage {
   public void restoreFromBackup(Path backupDirectory, String expectedUUID) {
     try (var prepared = prepareBackupChain(name, backupDirectory, expectedUUID)) {
       restoreFromPreparedBackupChain(prepared);
+    } catch (Throwable failure) {
+      retireRecordCacheForRestore();
+      throw failure;
     }
   }
 
@@ -2841,6 +2963,17 @@ public class DiskStorage extends AbstractStorage {
     try (var prepared =
         prepareBackupChain(name, ibuFilesSupplier, ibuInputStreamSupplier, expectedUUID)) {
       restoreFromPreparedBackupChain(prepared);
+    } catch (Throwable failure) {
+      // A supplier can throw a checked exception even if its signature does not declare one.
+      retireRecordCacheForRestore();
+      throw failure;
+    }
+  }
+
+  private void retireRecordCacheForRestore() {
+    var cache = getRecordCache();
+    if (cache != null) {
+      cache.retire();
     }
   }
 
@@ -3162,7 +3295,7 @@ public class DiskStorage extends AbstractStorage {
           "Full backup file is absent in the backup, restore is "
               + "impossible.");
     }
-    chain.completePreparation(backupLastTxId, StorageFormat.resolve(chainLayout));
+    chain.completePreparation(backupLastTxId, StorageFormat.resolveBackupLayout(chainLayout));
   }
 
   /**
@@ -3178,7 +3311,17 @@ public class DiskStorage extends AbstractStorage {
    */
   @Override
   public void restoreFromPreparedBackupChain(PreparedBackupChain chain) {
-    chain.checkPageSize(configuration == null ? null : configuration.getContextConfiguration());
+    try {
+      chain.checkPageSize(configuration == null ? null : configuration.getContextConfiguration());
+      restorePreparedBackupChainWithStateLock(chain);
+    } catch (Throwable failure) {
+      // This also covers a failure to acquire the write lock or to release it.
+      retireRecordCacheForRestore();
+      throw failure;
+    }
+  }
+
+  private void restorePreparedBackupChainWithStateLock(PreparedBackupChain chain) {
     stateLock.writeLock().lock();
     try {
       final var aesKeyEncoded =
@@ -3199,58 +3342,71 @@ public class DiskStorage extends AbstractStorage {
                 + " in place into target layout version " + getStorageFormat().layoutVersion());
       }
 
-      // A restored image never shares its storage lineage with the backup source. A storage
-      // lineage is the identifier of the ancestry of one storage image. The production restore
-      // path creates a fresh target. The birth publication of that fresh target already
-      // generates a random storage identity and a random storage lineage. The call below is
-      // therefore a no-operation for the production restore path, because the target already
-      // carries the restore-in-progress lifecycle state. The call serves an in-place restore
-      // into an already active storage, which only a test performs today.
-      if (bootstrapSnapshot.state() == StorageBootstrapMetadata.State.ACTIVE
-          && writeCache instanceof WOWCache cache) {
-        cache.prepareForInPlaceRestore();
-      }
-      beginLineageReplacement();
-      var result = preprocessingIncrementalRestore();
-      for (var ibuFilePair : chain.units()) {
-        var ibuPath = ibuFilePair.left();
-
-        try (var inputStream = Files.newInputStream(ibuPath)) {
-          try (var bufferedInputStream = new BufferedInputStream(inputStream)) {
-            var isFullBackup = ibuFilePair.rightBoolean();
-            restoreFromIncrementalBackup(
-                result.charset,
-                result.locale,
-                result.contextConfiguration,
-                aesKey,
-                bufferedInputStream,
-                isFullBackup);
-          }
-        }
-      }
-
-      var backupLastTxId = chain.lastTxId();
-      if (backupLastTxId >= 0 && backupLastTxId >= getIdGen().getLastId()) {
-        getIdGen().advanceToAtLeast(
-            requireUsableOperationIdFloor(backupLastTxId, "backup restore"));
-      }
-
-      postProcessIncrementalRestore(result.contextConfiguration);
-      // Track 24 restore order. The restore target reaches the active lifecycle state only
-      // after the validation of the restored content and after the durability barrier over
-      // that content. A failed validation therefore leaves the restore-in-progress state, and
-      // the destructive restart entry accepts that state.
-      validateRestoredContent(chain.sourceFormat());
-      barrierWhileCallerOwnsStateLock();
-      // Capture after the barrier because histogram and index flushing can issue operations.
-      activateRestoredBootstrapSnapshot();
-      dropStaleIndexLifecycles();
+      // Lookups do not take the state lock. Detach old metadata before the first mutation.
+      retireRecordCacheForRestore();
+      restoreAdmittedBackupChain(chain, aesKey);
     } catch (IOException e) {
       throw BaseException.wrapException(
           new StorageException(name, "Error during restore from backup"), e, name);
     } finally {
+      // A rejected restore still clears the old generation. After replay, this also clears
+      // markers that readers can place without taking the state lock.
+      retireRecordCacheForRestore();
       stateLock.writeLock().unlock();
     }
+  }
+
+  private void restoreAdmittedBackupChain(PreparedBackupChain chain, byte[] aesKey)
+      throws IOException {
+    // A restored image never shares its storage lineage with the backup source. A storage
+    // lineage is the identifier of the ancestry of one storage image. The production restore
+    // path creates a fresh target. The birth publication of that fresh target already
+    // generates a random storage identity and a random storage lineage. The call below is
+    // therefore a no-operation for the production restore path, because the target already
+    // carries the restore-in-progress lifecycle state. The call serves an in-place restore
+    // into an already active storage, which only a test performs today.
+    if (bootstrapSnapshot.state() == StorageBootstrapMetadata.State.ACTIVE
+        && writeCache.usesLogicalPageFiles()
+        && writeCache instanceof WOWCache cache) {
+      cache.prepareForInPlaceRestore();
+    }
+    beginLineageReplacement();
+    // Keep the target's open-time setting. No proof survives a lineage replacement.
+    clearPureAdditionRanges();
+    var result = preprocessingIncrementalRestore();
+    for (var ibuFilePair : chain.units()) {
+      var ibuPath = ibuFilePair.left();
+
+      try (var inputStream = Files.newInputStream(ibuPath)) {
+        try (var bufferedInputStream = new BufferedInputStream(inputStream)) {
+          var isFullBackup = ibuFilePair.rightBoolean();
+          restoreFromIncrementalBackup(
+              result.charset,
+              result.locale,
+              result.contextConfiguration,
+              aesKey,
+              bufferedInputStream,
+              isFullBackup);
+        }
+      }
+    }
+
+    var backupLastTxId = chain.lastTxId();
+    if (backupLastTxId >= 0 && backupLastTxId >= getIdGen().getLastId()) {
+      getIdGen().advanceToAtLeast(
+          requireUsableOperationIdFloor(backupLastTxId, "backup restore"));
+    }
+
+    postProcessIncrementalRestore(result.contextConfiguration);
+    // Track 24 restore order. The restore target reaches the active lifecycle state only
+    // after the validation of the restored content and after the durability barrier over
+    // that content. A failed validation therefore leaves the restore-in-progress state, and
+    // the destructive restart entry accepts that state.
+    validateRestoredContent(chain.sourceFormat());
+    barrierWhileCallerOwnsStateLock();
+    // Capture after the barrier because histogram and index flushing can issue operations.
+    activateRestoredBootstrapSnapshot();
+    dropStaleIndexLifecycles();
   }
 
   /**
@@ -3295,6 +3451,7 @@ public class DiskStorage extends AbstractStorage {
           ((CollectionBasedStorageConfiguration) configuration).close(atomicOperation);
         });
 
+    atomicOperationsManager.getBTreeFileStates().clear();
     configuration = null;
 
     return new IncrementalRestorePreprocessingResult(contextConfiguration, charset, locale);
@@ -3365,7 +3522,9 @@ public class DiskStorage extends AbstractStorage {
 
   private void postProcessIncrementalRestore(ContextConfiguration contextConfiguration)
       throws IOException {
-    hydrateConfigurationFiles();
+    if (writeCache.usesLogicalPageFiles()) {
+      hydrateConfigurationFiles();
+    }
     if (CollectionBasedStorageConfiguration.exists(writeCache)) {
       configuration = new CollectionBasedStorageConfiguration(this);
       atomicOperationsManager.executeInsideAtomicOperation(
@@ -3377,7 +3536,9 @@ public class DiskStorage extends AbstractStorage {
     }
 
     refreshRecordedMaxIndexKeySize(null);
-    atomicOperationsManager.executeInsideAtomicOperation(this::hydrateComponentFiles);
+    if (writeCache.usesLogicalPageFiles()) {
+      atomicOperationsManager.executeInsideAtomicOperation(this::hydrateComponentFiles);
+    }
     atomicOperationsManager.executeInsideAtomicOperation(this::seedComponentIds);
     atomicOperationsManager.executeInsideAtomicOperation(this::openCollections);
     linkCollectionsBTreeManager.close();
@@ -3498,8 +3659,13 @@ public class DiskStorage extends AbstractStorage {
       }
 
       var fileName = zipEntryPath.getFileName().toString();
-      if (writeCache.supportsIdentityRecovery()) {
-        writeCache.resolveRecoveryFile(fileName, expectedFileId, RecoveryFilePermission.RESTORE);
+      if (writeCache.usesLogicalPageFiles()) {
+        // Create the file even if the entry has no pages. WAL replay can write its first page.
+        if (isFull) {
+          writeCache.resolveFullRestoreFile(fileName, expectedFileId);
+        } else {
+          writeCache.resolveRecoveryFile(fileName, expectedFileId, RecoveryFilePermission.RESTORE);
+        }
         fileId = writeCache.externalFileId(writeCache.internalFileId(expectedFileId));
       } else if (!writeCache.exists(fileName)) {
         fileId = readCache.addFile(fileName, expectedFileId, writeCache);

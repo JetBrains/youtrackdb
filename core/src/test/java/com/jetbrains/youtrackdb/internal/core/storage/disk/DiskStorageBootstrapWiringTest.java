@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -51,6 +52,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
@@ -787,6 +789,7 @@ public class DiskStorageBootstrapWiringTest {
 
   /** Open-time atomic work must set the indication after a clean close and before its timestamp. */
   @Test(timeout = 60_000)
+  @Category(SequentialTest.class)
   public void openTimeAtomicWriteMarksBeforeTakingTimestamp() throws Exception {
     try (var ignored = createDatabase()) {
       // A clean close leaves open-time work responsible for enabling recovery again.
@@ -819,20 +822,20 @@ public class DiskStorageBootstrapWiringTest {
   }
 
   @Test(timeout = 60_000)
-  public void layout27UsesMapModeAtFirstCacheSubmissionBeforeLoad() throws Exception {
-    assertInitialCacheSubmission(StorageFormat.LAYOUT_27);
+  public void layout29UsesMapAtFirstCacheSubmissionBeforeLoad() throws Exception {
+    assertInitialCacheSubmission(StorageFormat.LAYOUT_29);
   }
 
   @Test(timeout = 60_000)
-  public void layout28UsesIdentityModeAtFirstCacheSubmissionBeforeLoad() throws Exception {
-    assertInitialCacheSubmission(StorageFormat.LAYOUT_28);
+  public void layout30UsesMapAtFirstCacheSubmissionBeforeLoad() throws Exception {
+    assertInitialCacheSubmission(StorageFormat.LAYOUT_30);
   }
 
-  private void assertInitialCacheSubmission(StorageFormat format) throws Exception {
-    createDiskImage(format);
-    boolean identityMode = format == StorageFormat.LAYOUT_28;
+  @Test(timeout = 60_000)
+  public void layout31UsesIdentityModeAtFirstCacheSubmissionBeforeLoad() throws Exception {
+    createDiskImage(StorageFormat.LAYOUT_31);
     var map = directory.resolve(DATABASE).resolve("name_id_map_v3.cm");
-    assertEquals(!identityMode, Files.exists(map));
+    boolean mapAbsentAtBirth = Files.notExists(map);
     try (var manager = openManager()) {
       var storage = coldDiskStorage(manager);
       try (var cleanup = cleanupColdStorage(storage)) {
@@ -841,23 +844,49 @@ public class DiskStorageBootstrapWiringTest {
         storage.open(periodicOpenConfiguration());
         var observed = first.get();
         assertNotNull(observed);
-        assertEquals("mode at first submission", identityMode, observed.identityMode());
+        assertTrue("mode at first submission", observed.logicalPageFiles());
+        assertTrue(mapAbsentAtBirth);
+        assertFalse("registration load already started", observed.registrationStarted());
+        assertSame(storage.getWriteCache(), observed.cache());
+        assertEquals(StorageFormat.LAYOUT_31, storage.getStorageFormat());
+        // The logical cache does not use a map path as its registration-load marker.
+        assertFalse("registration load already attempted", observed.registrationLoadAttempted());
+        assertTrue(field(WOWCache.class, "registrationLoadAttempted").getBoolean(observed.cache()));
+        assertFalse(field(WOWCache.class, "closed").getBoolean(observed.cache()));
+        assertNull(field(WOWCache.class, "nameIdMapHolderPath").get(observed.cache()));
+        assertThrows(IllegalStateException.class,
+            () -> observed.cache().setStorageFormat(StorageFormat.LAYOUT_30));
+      }
+    }
+    assertTrue(Files.notExists(map));
+  }
+
+  private void assertInitialCacheSubmission(StorageFormat format) throws Exception {
+    createDiskImage(format);
+    var map = directory.resolve(DATABASE).resolve("name_id_map_v3.cm");
+    assertTrue(Files.exists(map));
+    try (var manager = openManager()) {
+      var storage = coldDiskStorage(manager);
+      try (var cleanup = cleanupColdStorage(storage)) {
+        var first = new AtomicReference<InitialCacheSubmission>();
+        observeFirstCacheSubmission(storage, first);
+        storage.open(periodicOpenConfiguration());
+        var observed = first.get();
+        assertNotNull(observed);
+        assertFalse("mode at first submission", observed.logicalPageFiles());
         assertFalse("registration load already started", observed.registrationStarted());
         assertSame(storage.getWriteCache(), observed.cache());
         assertEquals(format, storage.getStorageFormat());
         assertNotNull(field(WOWCache.class, "nameIdMapHolderPath").get(observed.cache()));
-        assertThrows(IllegalStateException.class,
-            () -> observed.cache().setStorageFormat(
-                identityMode ? StorageFormat.LAYOUT_27 : StorageFormat.LAYOUT_28));
       }
     }
-    assertEquals(!identityMode, Files.exists(map));
+    assertTrue(Files.exists(map));
   }
 
-  /** Break DWL open after the real layout 27 map has installed page-file handles. */
+  /** Break DWL open after the real layout 29 map has installed page-file handles. */
   @Test(timeout = 60_000)
   public void failedRegistrationLoadStopsCacheAndReleasesHandlesBeforeUnlock() throws Exception {
-    createDiskImage(StorageFormat.LAYOUT_27);
+    createDiskImage(StorageFormat.LAYOUT_29);
     try (var manager = openManager()) {
       var storage = coldDiskStorage(manager);
       try (var cleanup = cleanupColdStorage(storage)) {
@@ -914,7 +943,7 @@ public class DiskStorageBootstrapWiringTest {
     config.setValue(ContextConfiguration.DOUBLE_WRITE_LOG_NAME, "missing-parent/registration");
     var failure = assertThrows(RuntimeException.class, () -> storage.open(config));
     assertTrue(failure.toString(),
-        hasCauseMessage(failure, "missing-parent/registration_0.dwl"));
+        hasCauseMessage(failure, Path.of("missing-parent", "registration_0.dwl").toString()));
     assertTrue("metadata close must follow cache stop and page handle release",
         cleanedBeforeUnlock.get());
   }
@@ -956,11 +985,13 @@ public class DiskStorageBootstrapWiringTest {
       DiskStorage storage, AtomicReference<InitialCacheSubmission> first) {
     var taskCache = field(PeriodicFlushTask.class, "WOWCache");
     var registrationPath = field(WOWCache.class, "nameIdMapHolderPath");
+    var registrationAttempted = field(WOWCache.class, "registrationLoadAttempted");
     storage.beforeFirstCacheSubmissionForTesting = task -> {
       try {
         var cache = (WOWCache) taskCache.get(task);
         first.set(new InitialCacheSubmission(
-            cache, cache.supportsIdentityRecovery(), registrationPath.get(cache) != null));
+            cache, registrationPath.get(cache) != null, cache.usesLogicalPageFiles(),
+            registrationAttempted.getBoolean(cache)));
       } catch (IllegalAccessException e) {
         throw new AssertionError(e);
       }
@@ -978,11 +1009,13 @@ public class DiskStorageBootstrapWiringTest {
   }
 
   private record InitialCacheSubmission(
-      WOWCache cache, boolean identityMode, boolean registrationStarted) {
+      WOWCache cache, boolean registrationStarted, boolean logicalPageFiles,
+      boolean registrationLoadAttempted) {
   }
 
   /** A failed open-time indication releases the startup metadata lock for a fresh open. */
   @Test(timeout = 60_000)
+  @Category(SequentialTest.class)
   public void failedOpenIndicationClosesMetadataAndPermitsRetry() throws Exception {
     try (var ignored = createDatabase()) {
       // The next open must perform its own atomic setup on a clean image.
@@ -1163,30 +1196,28 @@ public class DiskStorageBootstrapWiringTest {
     }
   }
 
-  /** Layout 27 restore reuses the map-mode cache and adopts the backed-up progress. */
+  /** Layout 29 restore reuses the map-mode cache and adopts the backed-up progress. */
   @Test
   public void restoreAdoptsProgressWithoutLifecycleRewrite() throws Exception {
-    assertRestoreAdoptsProgress(StorageFormat.LAYOUT_27);
+    assertRestoreAdoptsProgress(StorageFormat.LAYOUT_29);
   }
 
-  /** Map-free layout 28 restore reuses the identity-mode cache and adopts the backed-up progress. */
+  /** Layout 30 restore reuses the map-backed cache and adopts the backed-up progress. */
   @Test
-  public void layout28RestoreAdoptsProgressWithoutReplacingCache() throws Exception {
-    assertRestoreAdoptsProgress(StorageFormat.LAYOUT_28);
+  public void layout30RestoreAdoptsProgressWithoutReplacingCache() throws Exception {
+    assertRestoreAdoptsProgress(StorageFormat.LAYOUT_30);
   }
 
   private void assertRestoreAdoptsProgress(StorageFormat format) throws Exception {
     createDiskImage(format);
     var backupDirectory = Files.createDirectory(directory.resolve("backup"));
-    boolean identityMode = format == StorageFormat.LAYOUT_28;
     var map = directory.resolve(DATABASE).resolve("name_id_map_v3.cm");
-    assertEquals(!identityMode, Files.exists(map));
+    assertTrue(Files.exists(map));
     try (var youTrackDB = openManager();
         var session = youTrackDB.open(DATABASE, ADMIN, ADMIN)) {
       var storage = (DiskStorage) session.getStorage();
       var cache = (WOWCache) storage.getWriteCache();
       assertEquals(format, storage.getStorageFormat());
-      assertEquals(identityMode, cache.supportsIdentityRecovery());
       var manager = session.getSharedContext().getIndexManager();
       var index = manager.getIndex("OUser.name");
       var lifecycle =
@@ -1209,8 +1240,63 @@ public class DiskStorageBootstrapWiringTest {
 
       assertSame(cache, storage.getWriteCache());
       assertEquals(format, storage.getStorageFormat());
-      assertEquals(identityMode, cache.supportsIdentityRecovery());
-      assertEquals(!identityMode, Files.exists(map));
+      assertTrue(Files.exists(map));
+      assertEquals(storageIdentity, storage.getStorageIdentity());
+      assertNotEquals(lineageIdentity, storage.getStorageLineageIdentity());
+      assertThrows(IllegalStateException.class, firstHolder::get);
+      var restoredIndex = manager.getIndex("OUser.name");
+      var restored = storage.getIndexLifecycle(restoredIndex.getIdentity()).snapshot();
+      assertNotSame(firstHolder, storage.getIndexLifecycle(restoredIndex.getIdentity()));
+      assertEquals(IndexLifecycle.EXISTS, restored.lifecycle());
+      assertEquals(31, restored.buildState().completedUnits());
+      assertEquals(null, restored.buildState().ownerEpoch());
+      var durable = store.read(restoredIndex.getIdentity(), lifecycle);
+      assertEquals(31, durable.buildState().completedUnits());
+      assertEquals(Long.valueOf(77), durable.buildState().ownerEpoch());
+      assertEquals(backedUp.recordVersion(), durable.recordVersion());
+      assertEquals(
+          storage.getStorageLineageIdentity(),
+          authority().readActiveRequired().lineageIdentity());
+    }
+  }
+
+  /** Map-free layout 31 restore reuses the logical page-file cache and adopts the backed-up progress. */
+  @Test
+  public void layout31RestoreAdoptsProgressWithoutReplacingCache() throws Exception {
+    createDiskImage(StorageFormat.LAYOUT_31);
+    var backupDirectory = Files.createDirectory(directory.resolve("backup"));
+    var map = directory.resolve(DATABASE).resolve("name_id_map_v3.cm");
+    assertTrue(Files.notExists(map, LinkOption.NOFOLLOW_LINKS));
+    try (var youTrackDB = openManager();
+        var session = youTrackDB.open(DATABASE, ADMIN, ADMIN)) {
+      var storage = (DiskStorage) session.getStorage();
+      var cache = (WOWCache) storage.getWriteCache();
+      assertEquals(StorageFormat.LAYOUT_31, storage.getStorageFormat());
+      assertTrue(cache.usesLogicalPageFiles());
+      var manager = session.getSharedContext().getIndexManager();
+      var index = manager.getIndex("OUser.name");
+      var lifecycle =
+          session.computeInTx(
+              tx -> tx.loadEntity(index.getIdentity()).getLink(Index.LIFECYCLE_RECORD));
+      var store = storage.getIndexBuildStateStore();
+      var initial = store.read(index.getIdentity(), lifecycle);
+      var state = initial.buildState();
+      var backedUpState = lifecycleState(state, 31, 77L);
+      var backedUp = store.publish(index.getIdentity(), lifecycle, initial, backedUpState);
+      var firstHolder = storage.getIndexLifecycle(index.getIdentity());
+
+      var storageIdentity = storage.getStorageIdentity();
+      var lineageIdentity = storage.getStorageLineageIdentity();
+      storage.backup(backupDirectory);
+      store.publish(
+          index.getIdentity(), lifecycle, backedUp, lifecycleState(backedUpState, 99, null));
+      storage.restoreFromBackup(backupDirectory, null);
+      manager.reload(session);
+
+      assertSame(cache, storage.getWriteCache());
+      assertEquals(StorageFormat.LAYOUT_31, storage.getStorageFormat());
+      assertTrue(cache.usesLogicalPageFiles());
+      assertTrue(Files.notExists(map, LinkOption.NOFOLLOW_LINKS));
       assertEquals(storageIdentity, storage.getStorageIdentity());
       assertNotEquals(lineageIdentity, storage.getStorageLineageIdentity());
       assertThrows(IllegalStateException.class, firstHolder::get);

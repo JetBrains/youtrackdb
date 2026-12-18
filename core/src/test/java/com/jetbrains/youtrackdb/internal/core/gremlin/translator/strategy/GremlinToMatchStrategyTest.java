@@ -19,6 +19,7 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.MultiPlanM
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.PostConcatOp;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.ResultShaping;
 import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy.CacheScope;
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.step.sideeffect.YTDBGraphStep;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
@@ -113,7 +114,7 @@ public class GremlinToMatchStrategyTest extends GraphBaseTest {
     var context = new BasicCommandContext(nativeSession);
     context.setInputParameters(translation.inputParameters());
     var plan = GremlinToMatchStrategy.buildPlanEntry(nativeSession, translation,
-        new GremlinToMatchStrategy.CacheScope(0, false)).value;
+        new CacheScope(0, false, nativeSession)).value;
     try {
       var evidence = NativeStartProof.prove(raw, nativeSession);
       assertThat(evidence).isNotNull();
@@ -1027,7 +1028,7 @@ public class GremlinToMatchStrategyTest extends GraphBaseTest {
               .doAnswer(invocation -> org.mockito.Mockito.spy(invocation.callRealMethod()))
               .when(publishing).copy(org.mockito.ArgumentMatchers.any());
           var fp = GremlinPlanFingerprint.fingerprint(result.inputs(), result.shaping());
-          cache.putInternal(fp, publishing, db, generation.generation);
+          cache.putInternal(fp, publishing, db, generation);
           var shared = cache.peekStored(fp);
           // The instrumented object is the actual stored template, not an unrelated fixture plan.
           org.mockito.Mockito.clearInvocations(shared);
@@ -1042,7 +1043,7 @@ public class GremlinToMatchStrategyTest extends GraphBaseTest {
               return copy;
             }).when(shared).copy(org.mockito.ArgumentMatchers.any());
           }
-          return cache.peekEntry(fp, generation.generation);
+          return cache.peekEntry(fp, db, generation);
         });
     var query = graph.traversal().withoutStrategies(GremlinToMatchStrategy.class).V()
         .union(__.out("unionGuardLink"), __.in("unionGuardLink")).asAdmin();

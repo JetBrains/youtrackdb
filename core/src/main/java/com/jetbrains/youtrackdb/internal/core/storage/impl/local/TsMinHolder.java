@@ -79,6 +79,7 @@ final class TsMinHolder {
   // entries those sessions need. The table-based bound in computeGlobalLowWaterMark() handles
   // the TOCTOU for idle threads (tsMin=MAX_VALUE), but active readers must be visible.
   volatile long tsMin = Long.MAX_VALUE;
+  volatile long rangeMin = Long.MAX_VALUE;
 
   // Number of active transactions on the owning thread. Only accessed by the owning thread.
   int activeTxCount;

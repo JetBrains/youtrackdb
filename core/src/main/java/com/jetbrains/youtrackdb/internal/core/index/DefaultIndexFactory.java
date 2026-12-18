@@ -103,7 +103,9 @@ public class DefaultIndexFactory implements IndexFactory {
   @Override
   public int getLastVersion(final String algorithm) {
     if (algorithm.equals(BTREE_ALGORITHM)) {
-      return BTreeIndexEngine.VERSION;
+      // Keep this value at 4. Older B-tree indexes store a negative version that means version 4.
+      // New B-tree indexes from the default factory store version 5 explicitly.
+      return BTreeIndexEngine.IMPLICIT_VERSION;
     }
 
     throw new IllegalStateException("Invalid algorithm name " + algorithm);

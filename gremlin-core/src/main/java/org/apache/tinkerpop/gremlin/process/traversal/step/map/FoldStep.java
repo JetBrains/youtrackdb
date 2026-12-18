@@ -76,6 +76,15 @@ public final class FoldStep<S, E> extends ReducingBarrierStep<S, E> {
         return listFold;
     }
 
+    /** True when projection, seed and reducer implement the unmodulated list fold. */
+    public boolean isPlainListFold() {
+        return this.isListFold()
+                && this.getSeedSupplier() instanceof ArrayListSupplier<?>
+                && this.getBiOperator() instanceof FoldBiOperator<?> fold
+                && fold.getClass() == FoldBiOperator.class
+                && fold.biFunction == Operator.addAll;
+    }
+
     public static class FoldBiOperator<E> implements BinaryOperator<E>, Serializable {
 
         private BiFunction biFunction;

@@ -130,15 +130,15 @@ public class YouTrackDBEmbeddedTests {
     }
   }
 
-  // Listing finds a database with only a canonical layout 28 disk name.
-  // Foreign extensions and a layout 28 name with the wrong suffix do not identify a database.
+  // Listing finds a database with only a canonical layout 30 disk name.
+  // Foreign extensions and a layout 30 name with the wrong suffix do not identify a database.
   @Test
-  public void listLayout28DatabaseButNotForeignDirectories() throws Exception {
+  public void listLayout30DatabaseButNotForeignDirectories() throws Exception {
     var folder = new TemporaryFolder();
     folder.create();
     try {
       var root = folder.getRoot().toPath();
-      var database = Files.createDirectory(root.resolve("layout28"));
+      var database = Files.createDirectory(root.resolve("layout30"));
       Files.createFile(database.resolve("ytdb-p28-collection-0-record-data_650489682.pcl"));
       var indexDatabase = Files.createDirectory(root.resolve("layout28Index"));
       Files.createFile(indexDatabase.resolve("ytdb-p28-index-7-null-key-data_2055768198.cbt"));
@@ -147,7 +147,7 @@ public class YouTrackDBEmbeddedTests {
       var wrongSuffix = Files.createDirectory(root.resolve("wrongSuffix"));
       Files.createFile(wrongSuffix.resolve("ytdb-p28-collection-0-record-data_587100165.pcl"));
       try (var youTrackDb = YourTracks.instance(root)) {
-        assertEquals(Set.of("layout28", "layout28Index"), Set.copyOf(youTrackDb.listDatabases()));
+        assertEquals(Set.of("layout30", "layout28Index"), Set.copyOf(youTrackDb.listDatabases()));
       }
     } finally {
       folder.delete();

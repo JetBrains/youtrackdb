@@ -63,7 +63,7 @@ public final class BTreeMultiValueIndexEngine
 
   /**
    * The engine's stable, never-reused file base id. All storage-component names derive from it
-   * through role identities on layout 28 and {@code ie_<fileBaseId>} stems on layout 27.
+   * through role identities on layouts 30 and 31 and {@code ie_<fileBaseId>} stems on layout 29.
    * The logical index name ({@link #name}) never touches a file.
    * A drop-and-recreate of a same-named index gets fresh
    * files, and a rename never moves any.
@@ -106,14 +106,18 @@ public final class BTreeMultiValueIndexEngine
 
     if (version == 1 || version == 2 || version == 3) {
       throw new IllegalArgumentException("Unsupported version of index : " + version);
-    } else if (version == 4) {
-      final boolean roleAware = storage.getStorageFormat() == StorageFormat.LAYOUT_28;
+    } else if (version == IMPLICIT_VERSION || version == LAZY_PAGES_VERSION) {
+      final var formatPolicy = version == LAZY_PAGES_VERSION
+          ? BTree.FormatPolicy.LAZY_PAGES : BTree.FormatPolicy.EAGER_PAGES;
+      final boolean roleAware =
+          StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat());
       svTree = roleAware
           ? new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
               storage.getComponentsFactory().binarySerializerFactory,
               new PageFileIdentity(PageFileRole.INDEX_DATA, fileBaseId),
-              new PageFileIdentity(PageFileRole.INDEX_NULL_BUCKET, fileBaseId))
-          : new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage);
+              new PageFileIdentity(PageFileRole.INDEX_NULL_BUCKET, fileBaseId), formatPolicy)
+          : new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, formatPolicy,
+              storage);
       svTree.setHistoryFileBaseId(this.fileBaseId);
       // User-facing diagnostics report the index's logical name, never the ie_<n> file stems.
       svTree.setDisplayName(name);
@@ -121,8 +125,9 @@ public final class BTreeMultiValueIndexEngine
           ? new BTree<>(nullTreeName, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
               storage.getComponentsFactory().binarySerializerFactory,
               new PageFileIdentity(PageFileRole.NULL_KEY_DATA, fileBaseId),
-              new PageFileIdentity(PageFileRole.NULL_KEY_NULL_BUCKET, fileBaseId))
-          : new BTree<>(nullTreeName, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage);
+              new PageFileIdentity(PageFileRole.NULL_KEY_NULL_BUCKET, fileBaseId), formatPolicy)
+          : new BTree<>(nullTreeName, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION,
+              formatPolicy, storage);
       nullTree.setHistoryFileBaseId(this.fileBaseId);
       nullTree.setDisplayName(name + AbstractStorage.NULL_TREE_SUFFIX);
       // Explicit null-tree identity for the tombstone-GC snapshot lookup — the component name
@@ -188,13 +193,21 @@ public final class BTreeMultiValueIndexEngine
 
   @Override
   public void delete(@Nonnull AtomicOperation atomicOperation) {
+    var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexDelete();
     try {
-      clearSVTree(atomicOperation);
-      // Retain regular and null-key history for failed-DROP reconstruction under
-      // the same file base id. Low-water-mark eviction reclaims it after readers finish.
-      svTree.delete(atomicOperation);
-      nullTree.delete(atomicOperation);
-      var mgr = histogramManager;
+      try {
+        clearSVTree(atomicOperation);
+        // Retain regular and null-key history for failed-DROP reconstruction under
+        // the same file base id. Low-water-mark eviction reclaims it after readers finish.
+        svTree.delete(atomicOperation);
+        nullTree.delete(atomicOperation);
+      } catch (IOException | RuntimeException | Error failure) {
+        if (withdraw != null) {
+          withdraw.run();
+        }
+        throw failure;
+      }
       if (mgr != null) {
         mgr.deleteStatsFile(atomicOperation);
       }
@@ -214,9 +227,9 @@ public final class BTreeMultiValueIndexEngine
 
   private void doClearTree(CellBTreeSingleValue<CompositeKey> tree,
       @Nonnull AtomicOperation atomicOperation) {
-    // A single iterate-and-remove pass may miss entries when the B-tree
-    // spliterator's LSN-based cursor terminates prematurely after page
-    // modifications from remove(). Retry until the tree is empty.
+    // Each removal changes a leaf in the same transaction. A refill resumes after the last
+    // returned key. Run another pass if entries remain. The check below requires each completed
+    // pass to reduce the tree size.
     int pass = 0;
     long sizeBeforePass;
     while ((sizeBeforePass = tree.size(atomicOperation)) > 0) {
@@ -260,6 +273,16 @@ public final class BTreeMultiValueIndexEngine
 
   @Override
   public void load(IndexEngineData data, @Nonnull AtomicOperation atomicOperation) {
+    load(data, atomicOperation, false);
+  }
+
+  @Override
+  public void loadForDiskOpen(IndexEngineData data, AtomicOperation atomicOperation) {
+    load(data, atomicOperation, true);
+  }
+
+  private void load(IndexEngineData data, AtomicOperation atomicOperation,
+      boolean checkDataFiles) {
     assert data.getFileBaseId() == fileBaseId
         : "engine constructed for fileBaseId " + fileBaseId + " but loaded with "
             + data.getFileBaseId();
@@ -276,6 +299,10 @@ public final class BTreeMultiValueIndexEngine
         nullTreeName, 2,
         new PropertyTypeInternal[] {PropertyTypeInternal.LINK, PropertyTypeInternal.LONG},
         new IndexMultiValuKeySerializer(), atomicOperation);
+    if (checkDataFiles) {
+      ((BTree<?>) svTree).checkDataFileAtOpen(atomicOperation, name);
+      ((BTree<?>) nullTree).checkDataFileAtOpen(atomicOperation, name);
+    }
 
     // Read persisted visible counts from both trees' entry point pages — O(1)
     // instead of the previous O(n) visibility-filtered scans.
@@ -408,9 +435,17 @@ public final class BTreeMultiValueIndexEngine
 
   @Override
   public void close() {
-    svTree.close();
-    nullTree.close();
     var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexClose();
+    try {
+      svTree.close();
+      nullTree.close();
+    } catch (RuntimeException | Error failure) {
+      if (withdraw != null) {
+        withdraw.run();
+      }
+      throw failure;
+    }
     if (mgr != null) {
       mgr.closeStatsFile();
     }
@@ -663,7 +698,7 @@ public final class BTreeMultiValueIndexEngine
     if (firstKey == null) {
       return Stream.empty();
     }
-    return svTree.iterateEntriesMajor(firstKey, true, true, atomicOperation)
+    return svTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation)
         .filter(pair -> !(pair.second() instanceof TombstoneRID))
         .map(pair -> extractKey(pair.first()))
         .filter(Objects::nonNull);
@@ -677,7 +712,8 @@ public final class BTreeMultiValueIndexEngine
       return;
     }
 
-    // Use approximate count for bucket sizing, scan for exact count + keys.
+    // The input counts serve the early-exit check and the statistics snapshot.
+    // If the build scans the keys, it derives the exact non-null count and bucket sizes.
     long approxTotal = approximateIndexEntriesCount.get();
     long approxNull = approximateNullCount.get();
 
@@ -701,7 +737,7 @@ public final class BTreeMultiValueIndexEngine
     } else {
       try (var nullStream = nullIndexesSnapshot.visibilityFilterValues(
           atomicOperation,
-          nullTree.iterateEntriesMajor(nullFirstKey, true, true, atomicOperation))) {
+          nullTree.iterateEntriesMajorLockedForHistogram(nullFirstKey, true, atomicOperation))) {
         exactNullCount = nullStream.count();
       }
     }

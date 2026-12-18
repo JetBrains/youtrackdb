@@ -519,15 +519,12 @@ public class WOWCacheShrinkFileTest {
     wowCache.flush();
     assertThat(wowCache.getFilledUpTo(fileId)).isEqualTo(0);
 
-    // Physical on-disk size — verifies the underlying file actually shrank, not just that
-    // the in-memory AsyncFile counter dropped to zero. AsyncFile prefixes every file with a
-    // {@link File#HEADER_SIZE}-byte header that {@link AsyncFile#shrink} never removes; after
-    // shrinkFile(0) the file is expected to be exactly the header.
+    // Verify that the physical file shrank, not just the in-memory counter.
     final var nativeFileName = wowCache.nativeFileNameById(fileId);
     final var underlyingPath = storagePath.resolve(nativeFileName);
     assertThat(Files.size(underlyingPath))
-        .as("on-disk file must shrink to exactly HEADER_SIZE bytes after shrinkFile(0)")
-        .isEqualTo((long) File.HEADER_SIZE);
+        .as("on-disk file must be empty after shrinkFile(0)")
+        .isZero();
   }
 
   /**

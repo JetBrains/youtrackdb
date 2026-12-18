@@ -295,7 +295,7 @@ public class DiskStorageStaticHelpersTest {
     }
   }
 
-  // A directory with only a layout 28 disk name is visible and the fallback sweep removes it.
+  // A directory with only a layout 30 disk name is visible and the fallback sweep removes it.
   // Legacy omissions and foreign files remain untouched.
   @Test
   public void computedDiskNamesAreStorageEvidenceAndFallbackDeletionTargets() throws IOException {
@@ -326,23 +326,23 @@ public class DiskStorageStaticHelpersTest {
     }
   }
 
-  // A missing database directory must not make the parent sweep delete layout 28 files.
+  // A missing database directory must not make the parent sweep delete layout 30 files.
   // The legacy .cm deletion and foreign-file retention still apply in that parent.
   @Test
-  public void missingDatabaseDirectoryRetainsParentLayout28Files() throws IOException {
-    assertParentSweepRetainsLayout28Files(testDir.resolve("missing-database"));
+  public void missingDatabaseDirectoryRetainsParentLayout30Files() throws IOException {
+    assertParentSweepRetainsLayout30Files(testDir.resolve("missing-database"));
   }
 
   // A plain file used as the database path has the same parent-sweep boundary.
-  // Layout 28 files and unrelated files survive, while the legacy .cm file is deleted.
+  // Layout 30 files and unrelated files survive, while the legacy .cm file is deleted.
   @Test
-  public void plainFileDatabasePathRetainsParentLayout28Files() throws IOException {
+  public void plainFileDatabasePathRetainsParentLayout30Files() throws IOException {
     var databasePath = Files.createFile(testDir.resolve("database-path"));
-    assertParentSweepRetainsLayout28Files(databasePath);
+    assertParentSweepRetainsLayout30Files(databasePath);
     assertTrue(Files.exists(databasePath));
   }
 
-  private void assertParentSweepRetainsLayout28Files(Path databasePath) throws IOException {
+  private void assertParentSweepRetainsLayout30Files(Path databasePath) throws IOException {
     var firstPage = Files.createFile(
         testDir.resolve("ytdb-p28-collection-0-record-data_650489682.pcl"));
     var secondPage = Files.createFile(
@@ -599,7 +599,7 @@ public class DiskStorageStaticHelpersTest {
     for (var format : com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat
         .values()) {
       DiskStorage.validateRestoredStorageLayoutVersion("matrix", format.layoutVersion(), format);
-      for (var conflicting : new int[] {24, 25, 26, 27, 28, 29}) {
+      for (var conflicting : new int[] {24, 25, 26, 27, 28, 29, 30, 31}) {
         if (conflicting != format.layoutVersion()) {
           var failure = assertThrows(StorageException.class,
               () -> DiskStorage.validateRestoredStorageLayoutVersion("matrix", conflicting,
@@ -616,7 +616,7 @@ public class DiskStorageStaticHelpersTest {
     }
     DiskStorage.validateRestoredStorageLayoutVersion(
         "acceptedLayout", StorageConfiguration.CURRENT_VERSION,
-        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27);
+        com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29);
   }
 
   /**
@@ -633,7 +633,7 @@ public class DiskStorageStaticHelpersTest {
             StorageException.class,
             () -> DiskStorage.validateRestoredStorageLayoutVersion(
                 "refusedLayout", StorageConfiguration.CURRENT_VERSION - 1,
-                com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_27));
+                com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat.LAYOUT_29));
 
     assertTrue(
         "the refusal must name the restored storage layout version, saw: " + refusal.getMessage(),

@@ -46,6 +46,10 @@ public class LimitExecutionStep extends AbstractExecutionStep {
     this.negativeIsUnbounded = negativeIsUnbounded;
   }
 
+  boolean usesLimit(SQLLimit source) {
+    return !negativeIsUnbounded && limit == source;
+  }
+
   @Override
   public ExecutionStream internalStart(CommandContext ctx) throws TimeoutException {
     // LimitExecutionStep is always chained after another step (never a source step).

@@ -2,6 +2,8 @@ package com.jetbrains.youtrackdb.internal.core.tx;
 
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
 import com.jetbrains.youtrackdb.internal.core.exception.NoTxRecordReadException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransaction.TXSTATUS;
@@ -24,6 +26,21 @@ import org.junit.Test;
 public class FrontendTransactionNoTxTest extends DbTestBase {
 
   private FrontendTransactionNoTx noTx;
+
+  @Test
+  public void noTransactionHasNoListenerMembershipOrTrackingValues() {
+    var settings = noTx.monitoringSettings();
+    Assert.assertSame(TransactionMonitoringSettings.EMPTY, settings);
+    Assert.assertThrows(IllegalStateException.class,
+        () -> settings.setMode(QueryMonitoringMode.EXACT));
+    Assert.assertTrue(settings.queryListeners().isEmpty());
+    Assert.assertTrue(settings.transactionListeners().isEmpty());
+    Assert.assertEquals(QueryMonitoringMode.LIGHTWEIGHT, settings.mode());
+    Assert.assertNull(settings.getExplicitTrackingId());
+    Assert.assertNull(settings.slowQueryThresholdOverride());
+    Assert.assertNull(noTx.getFallbackTrackingId());
+    Assert.assertNull(noTx.getTrackingId());
+  }
 
   @Before
   public void initNoTx() {

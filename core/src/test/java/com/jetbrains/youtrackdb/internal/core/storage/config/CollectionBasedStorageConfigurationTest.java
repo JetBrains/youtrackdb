@@ -19,6 +19,7 @@
  */
 package com.jetbrains.youtrackdb.internal.core.storage.config;
 
+import static com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters.count;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -31,7 +32,9 @@ import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YouTrackDB.LocalUserCredential;
 import com.jetbrains.youtrackdb.api.YouTrackDB.PredefinedLocalRole;
 import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.DbTestBase;
+import com.jetbrains.youtrackdb.internal.common.concur.resource.SharedResourceAbstract;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.util.RawPairObjectInteger;
 import com.jetbrains.youtrackdb.internal.core.config.StorageCollectionConfiguration;
@@ -41,6 +44,7 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters.Outcome;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
@@ -50,6 +54,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
@@ -58,7 +63,11 @@ import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.TimeZone;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -87,7 +96,7 @@ public class CollectionBasedStorageConfigurationTest {
       new org.junit.rules.TemporaryFolder();
 
   /** Fixed configuration registrations survive a real disk restart and remain distinct from
-   * ordinary collections. Layout 27 retains its custom names and cache-assigned registrations. */
+   * ordinary collections. Layout 29 retains its custom names and cache-assigned registrations. */
   @Test
   public void configurationRegistrationsAcrossLayoutsAndStorageKinds() throws Exception {
     for (var format : StorageFormat.values()) {
@@ -106,6 +115,10 @@ public class CollectionBasedStorageConfigurationTest {
             var field = AbstractStorage.class.getDeclaredField("configuration");
             field.setAccessible(true);
             var configuration = (CollectionBasedStorageConfiguration) field.get(selected);
+            var treeField = CollectionBasedStorageConfiguration.class.getDeclaredField("btree");
+            treeField.setAccessible(true);
+            assertEquals(BTree.FormatPolicy.EAGER_PAGES,
+                ((BTree<?>) treeField.get(configuration)).getFormatPolicy());
             selected.getAtomicOperationsManager().executeInsideAtomicOperation(
                 op -> configuration.setProperty(op, "activation", "persisted"));
           }
@@ -127,21 +140,21 @@ public class CollectionBasedStorageConfigurationTest {
     }
   }
 
-  /** Deleting a real configuration makes all six files undiscoverable by name and identifier. */
+  /** Deleting a real configuration removes all six registrations and their disk files. */
   @Test
   public void configurationDeleteRemovesAllSixFixedIdentities() throws Exception {
     for (var type : DatabaseType.values()) {
       var root = configurationFolder.newFolder("delete-" + type).toPath();
       try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
         try (var selection = StorageBirthTestSupport.selectBirthFormat(
-            manager, "selected", StorageFormat.LAYOUT_28)) {
+            manager, "selected", StorageFormat.LAYOUT_30)) {
           manager.create("selected", type, "admin", DbTestBase.ADMIN_PASSWORD, "admin");
         }
         AbstractStorage selected;
         try (var opened = (DatabaseSessionEmbedded) manager.open(
             "selected", "admin", DbTestBase.ADMIN_PASSWORD)) {
           selected = opened.getStorage();
-          assertConfigurationRegistrations(selected, StorageFormat.LAYOUT_28);
+          assertConfigurationRegistrations(selected, StorageFormat.LAYOUT_30);
         }
         var field = AbstractStorage.class.getDeclaredField("configuration");
         field.setAccessible(true);
@@ -159,6 +172,10 @@ public class CollectionBasedStorageConfigurationTest {
             assertFalse(name, cache.files().containsKey(name));
             assertFalse(name, cache.exists(name));
             assertFalse(name, cache.exists(cache.externalFileId(identity.internalId())));
+            if (type == DatabaseType.DISK) {
+              assertFalse(name, java.nio.file.Files.exists(
+                  root.resolve("selected").resolve(PageFileNames.layout28DiskName(identity))));
+            }
           }
         } finally {
           // The configuration is intentionally gone. Discard the storage instead of closing it,
@@ -191,7 +208,7 @@ public class CollectionBasedStorageConfigurationTest {
     var root = configurationFolder.newFolder(missingRole.name()).toPath();
     try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
       try (var selection = StorageBirthTestSupport.selectBirthFormat(
-          manager, "selected", StorageFormat.LAYOUT_28)) {
+          manager, "selected", StorageFormat.LAYOUT_30)) {
         manager.create("selected", DatabaseType.DISK,
             "admin", DbTestBase.ADMIN_PASSWORD, "admin");
       }
@@ -239,12 +256,12 @@ public class CollectionBasedStorageConfigurationTest {
         continue;
       }
       var identity = new PageFileIdentity(role, PageFileIdentity.CONFIGURATION_COMPONENT_ID);
-      var name = format == StorageFormat.LAYOUT_28
+      var name = format != StorageFormat.LAYOUT_29
           ? PageFileNames.layout28(identity) : "config" + role.layout27Extension();
       long id = cache.fileIdByName(name);
       assertTrue(name, id > 0);
       assertTrue(name, ids.add(id));
-      if (format == StorageFormat.LAYOUT_28) {
+      if (format != StorageFormat.LAYOUT_29) {
         assertEquals(name, identity.internalId(), cache.internalFileId(id));
         assertFalse(cache.exists("config" + role.layout27Extension()));
       }
@@ -265,7 +282,7 @@ public class CollectionBasedStorageConfigurationTest {
       try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
         try (var selection =
             StorageBirthTestSupport.selectBirthFormat(manager, "selected",
-                StorageFormat.LAYOUT_28)) {
+                StorageFormat.LAYOUT_30)) {
           manager.create("selected", DatabaseType.DISK,
               "admin", DbTestBase.ADMIN_PASSWORD, "admin");
         }
@@ -280,7 +297,7 @@ public class CollectionBasedStorageConfigurationTest {
         } else {
           try (var opened = (DatabaseSessionEmbedded) manager.open(
               "selected", "admin", DbTestBase.ADMIN_PASSWORD)) {
-            assertConfigurationRegistrations(opened.getStorage(), StorageFormat.LAYOUT_28);
+            assertConfigurationRegistrations(opened.getStorage(), StorageFormat.LAYOUT_30);
           }
         }
       }
@@ -296,7 +313,7 @@ public class CollectionBasedStorageConfigurationTest {
     var operation = org.mockito.Mockito.mock(AtomicOperation.class);
     org.mockito.Mockito.when(selected.getAtomicOperationsManager())
         .thenReturn(org.mockito.Mockito.mock(AtomicOperationsManager.class));
-    org.mockito.Mockito.when(selected.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_28);
+    org.mockito.Mockito.when(selected.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
     org.mockito.Mockito.when(selected.getWriteCache()).thenReturn(cache);
     org.mockito.Mockito.when(cache.getId()).thenReturn(17);
     new CollectionBasedStorageConfiguration(selected);
@@ -401,8 +418,13 @@ public class CollectionBasedStorageConfigurationTest {
 
   private static StoragePaginatedCollectionConfiguration collectionEntry(
       int id, Integer componentId) {
+    return collectionEntry(id, componentId, 0);
+  }
+
+  private static StoragePaginatedCollectionConfiguration collectionEntry(
+      int id, Integer componentId, long startOffset) {
     return new StoragePaginatedCollectionConfiguration(
-        id, "x", null, false, 0, 0, "c", "e", null, "s", 7, componentId);
+        id, "x", null, false, 0, 0, "c", "e", null, "s", 7, componentId, startOffset);
   }
 
   private Object invokeConfig(String method, Class<?>[] types, Object... args) throws Exception {
@@ -520,7 +542,7 @@ public class CollectionBasedStorageConfigurationTest {
     // Invalid evidence fails in both the writer and the tag-driven decoder without a default.
     for (var componentId : new int[] {-1, 33554432}) {
       var message = "Component id " + componentId
-          + " in collection 'x' is outside the layout 28 range 0..33554431";
+          + " in collection 'x' is outside the layout 30 range 0..33554431";
       atomicOps.executeInsideAtomicOperation(op -> {
         collectionTestOperation = op;
         var writerError = assertThrows(StorageException.class,
@@ -591,6 +613,143 @@ public class CollectionBasedStorageConfigurationTest {
         preloadCollections();
         assertCollectionFields(config.getCollections().get(80), null);
         config.dropCollection(op, 80);
+      });
+    }
+  }
+
+  @Test
+  public void legacyCollectionTagsDecodeAndEncodeExactlyWithZeroOffset() throws Exception {
+    for (var componentId : new Integer[] {null, 1234567}) {
+      var expected = componentId == null ? legacyCollectionBytes()
+          : ByteBuffer.allocate(legacyCollectionBytes().length + Integer.BYTES)
+              .order(ByteOrder.nativeOrder()).put(legacyCollectionBytes()).putInt(componentId)
+              .array();
+      var tag = componentId == null ? 0 : 1;
+      atomicOps.executeInsideAtomicOperation(op -> {
+        collectionTestOperation = op;
+        storeCollectionBytes(expected, tag);
+        preloadCollections();
+        var decoded = (StoragePaginatedCollectionConfiguration) config.getCollections().get(80);
+        assertCollectionFields(decoded, componentId);
+        assertEquals(0, decoded.getStartOffset());
+        config.dropCollection(op, 80);
+        config.updateCollection(op, collectionEntry(80, componentId));
+        var stored = storedCollection(80);
+        assertEquals(tag, stored.second);
+        assertArrayEquals(expected, stored.first);
+        config.dropCollection(op, 80);
+      });
+    }
+  }
+
+  @Test
+  public void offsetTagsRejectTruncationTrailingBytesAndNonpositiveOffsets() throws Exception {
+    for (var tag : new int[] {2, 3}) {
+      var body = legacyCollectionBytes();
+      var fullSize = body.length + (tag == 3 ? Integer.BYTES : 0) + Long.BYTES;
+      var buffer = ByteBuffer.allocate(fullSize).order(ByteOrder.nativeOrder()).put(body);
+      if (tag == 3) {
+        buffer.putInt(1234567);
+      }
+      var valid = buffer.putLong(1L << 33).array();
+      var zero = buffer.putLong(fullSize - Long.BYTES, 0).array().clone();
+      var negative = buffer.putLong(fullSize - Long.BYTES, -1).array().clone();
+      buffer.putLong(fullSize - Long.BYTES, 1L << 33);
+      for (var malformed : new byte[][] {
+          Arrays.copyOf(valid, fullSize - 1), Arrays.copyOf(valid, fullSize + 1), zero, negative}) {
+        assertInvalidCollectionEntry(malformed, tag);
+      }
+      assertInvalidCollectionEntry(valid, tag + 100);
+    }
+  }
+
+  @Test
+  public void offsetTagsRejectInvalidWalAndEveryInvalidStringMarker() throws Exception {
+    for (var tag : new int[] {2, 3}) {
+      var body = legacyCollectionBytes();
+      var buffer = ByteBuffer.allocate(
+          body.length + (tag == 3 ? Integer.BYTES : 0) + Long.BYTES)
+          .order(ByteOrder.nativeOrder()).put(body);
+      if (tag == 3) {
+        buffer.putInt(1234567);
+      }
+      var valid = buffer.putLong(1L << 33).array();
+      // Change just one marker at a time: name, WAL, encryption, conflict strategy or compression.
+      for (var pos : new int[] {0, 9, 14, 23, 32}) {
+        var malformed = valid.clone();
+        malformed[pos] = 2;
+        assertInvalidCollectionEntry(malformed, tag);
+      }
+    }
+  }
+
+  @Test
+  public void legacyTagsStillDecodeInvalidWalAsFalseAndNonzeroStringMarkersAsPresent()
+      throws Exception {
+    for (var tag : new int[] {0, 1}) {
+      var body = legacyCollectionBytes();
+      for (var pos : new int[] {0, 9, 14, 23, 32}) {
+        body[pos] = 2;
+      }
+      var bytes = tag == 0 ? body
+          : ByteBuffer.allocate(body.length + Integer.BYTES).order(ByteOrder.nativeOrder())
+              .put(body).putInt(1234567).array();
+      atomicOps.executeInsideAtomicOperation(op -> {
+        collectionTestOperation = op;
+        storeCollectionBytes(bytes, tag);
+        preloadCollections();
+        assertCollectionFields(config.getCollections().get(80), tag == 0 ? null : 1234567);
+        config.dropCollection(op, 80);
+      });
+    }
+  }
+
+  @Test
+  public void updateCollectionRejectsChangingPositiveOffsetUnderSameTag() throws Exception {
+    var offset = 1L << 33;
+    for (var componentId : new Integer[] {null, 1234567}) {
+      atomicOps.executeInsideAtomicOperation(op -> {
+        collectionTestOperation = op;
+        config.updateCollection(op, collectionEntry(80, componentId, offset));
+        var before = storedCollection(80);
+        assertEquals(componentId == null ? 2 : 3, before.second);
+
+        var replacement = collectionEntry(80, componentId, offset + 1);
+        assertThrows(StorageException.class, () -> config.updateCollection(op, replacement));
+
+        var after = storedCollection(80);
+        assertEquals(before.second, after.second);
+        assertArrayEquals(before.first, after.first);
+        preloadCollections();
+        var decoded = (StoragePaginatedCollectionConfiguration) config.getCollections().get(80);
+        assertEquals(offset, decoded.getStartOffset());
+        config.dropCollection(op, 80);
+      });
+    }
+  }
+
+  private void assertInvalidCollectionEntry(byte[] bytes, int tag) throws Exception {
+    atomicOps.executeInsideAtomicOperation(op -> {
+      collectionTestOperation = op;
+      storeCollectionBytes(bytes, tag);
+      assertThrows(StorageException.class, this::preloadCollections);
+      config.dropCollection(op, 80);
+    });
+  }
+
+  @Test
+  public void presentGlobalOffsetRejectsWrongSizeTagAndNegativeValue() throws Exception {
+    var negative = ByteBuffer.allocate(Long.BYTES).order(ByteOrder.nativeOrder())
+        .putLong(-1).array();
+    for (var bytes : new byte[][] {
+        new byte[Long.BYTES - 1], new byte[Long.BYTES + 1], negative, new byte[Long.BYTES]}) {
+      atomicOps.executeInsideAtomicOperation(op -> {
+        invokeConfig("storeProperty",
+            new Class<?>[] {AtomicOperation.class, String.class, byte[].class, int.class},
+            op, "global_position_offset", bytes, bytes.length == Long.BYTES && bytes != negative
+                ? 1 : 0);
+        assertThrows(StorageException.class, () -> config.getGlobalPositionOffset(op));
+        op.rollbackInProgress();
       });
     }
   }
@@ -704,6 +863,108 @@ public class CollectionBasedStorageConfigurationTest {
 
     assertNull(config.getProperty("clearA"));
     assertNull(config.getProperty("clearB"));
+  }
+
+  @Test
+  public void clearPropertiesWaitsForEarlierWriterThenClearsLiveAndPersistedViews()
+      throws Exception {
+    var root = configurationFolder.newFolder("clear-concurrent").toPath();
+    var configurationField = AbstractStorage.class.getDeclaredField("configuration");
+    configurationField.setAccessible(true);
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(root)) {
+      manager.create("selected", DatabaseType.DISK, "admin", DbTestBase.ADMIN_PASSWORD, "admin");
+      try (var opened = (DatabaseSessionEmbedded) manager.open(
+          "selected", "admin", DbTestBase.ADMIN_PASSWORD)) {
+        var storage = opened.getStorage();
+        var config = (CollectionBasedStorageConfiguration) configurationField.get(storage);
+        var operations = storage.getAtomicOperationsManager();
+        operations.executeInsideAtomicOperation(config::clearProperties);
+        var treeField = CollectionBasedStorageConfiguration.class.getDeclaredField("btree");
+        treeField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        var tree = (BTree<String>) treeField.get(config);
+        var lockField = SharedResourceAbstract.class.getDeclaredField("rwLock");
+        lockField.setAccessible(true);
+        var treeLock = (ReentrantReadWriteLock) lockField.get(tree);
+
+        int batch = GlobalConfiguration.INDEX_CURSOR_PREFETCH_SIZE.getValueAsInteger();
+        operations.executeInsideAtomicOperation(op -> {
+          for (int i = 0; i < batch + 1; i++) {
+            config.setProperty(op, "existing" + i, "value");
+          }
+        });
+        long scannedBeforeWriter = operations.calculateInsideAtomicOperation(op -> {
+          try (var entries = tree.iterateEntriesMajor("property_", false, true, op)) {
+            return entries.count();
+          }
+        });
+        // Include the pending property and the final empty refill.
+        long expectedRefills = Math.ceilDiv(scannedBeforeWriter + 1, batch) + 1;
+
+        var staged = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var writer = new FutureTask<Void>(() -> {
+          operations.executeInsideAtomicOperation(op -> {
+            config.setProperty(op, "pending", "written");
+            staged.countDown();
+            try {
+              assertTrue(release.await(10, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+              throw new AssertionError(e);
+            }
+          });
+          return null;
+        });
+        var clear = new FutureTask<Void>(() -> {
+          var policy = Outcome.LOCKED_SCAN_POLICY;
+          var success = Outcome.SUCCESS;
+          long lockedBefore = count(policy);
+          long successBefore = count(success);
+          long totalBefore = java.util.Arrays.stream(Outcome.values())
+              .mapToLong(
+                  com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters::count)
+              .sum();
+          operations.executeInsideAtomicOperation(config::clearProperties);
+          assertEquals(expectedRefills, count(policy) - lockedBefore);
+          assertEquals(expectedRefills, java.util.Arrays.stream(Outcome.values())
+              .mapToLong(
+                  com.jetbrains.youtrackdb.internal.core.storage.cache.RefillOutcomeCounters::count)
+              .sum() - totalBefore);
+          assertEquals(successBefore, count(success));
+          return null;
+        });
+        var clearer = Thread.ofPlatform().daemon().unstarted(clear);
+        Thread.ofPlatform().daemon().start(writer);
+        try {
+          assertTrue(staged.await(10, TimeUnit.SECONDS));
+          clearer.start();
+          long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+          while (!treeLock.hasQueuedThread(clearer) && !clear.isDone()
+              && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+          }
+          assertTrue("Clear must wait at the tree refill lock", treeLock.hasQueuedThread(clearer));
+        } finally {
+          release.countDown();
+        }
+        writer.get(10, TimeUnit.SECONDS);
+        clear.get(10, TimeUnit.SECONDS);
+        assertNull(config.getProperty("pending"));
+        assertTrue(config.getProperties().isEmpty());
+
+        // Read committed entries directly without running database admission.
+        operations.executeInsideAtomicOperation(op -> {
+          long lockedBefore = count(Outcome.LOCKED_SCAN_POLICY);
+          long successBefore = count(Outcome.SUCCESS);
+          try (var entries = tree.iterateEntriesMajor("property_", true, true, op)) {
+            assertTrue(entries.noneMatch(entry -> entry.first().startsWith("property_")));
+          }
+          assertTrue(count(Outcome.LOCKED_SCAN_POLICY) > lockedBefore);
+          assertEquals(successBefore, count(Outcome.SUCCESS));
+        });
+      }
+    }
   }
 
   // --- getProperties (list) ---
@@ -1009,43 +1270,12 @@ public class CollectionBasedStorageConfigurationTest {
     }
   }
 
-  // --- setMinimumCollections / getMinimumCollections ---
-  //
-  // Coverage gap: setMinimumCollections is intentionally NOT exercised here. The
-  // method holds a latent production deadlock that surfaced during this test
-  // class's authoring:
-  //
-  //   setMinimumCollections (line 323) → lock.writeLock().lock()
-  //                                    → getContextConfiguration() (line 372)
-  //                                    → lock.readLock().lock()  ← spins forever
-  //
-  // The class's ScalableRWLock is non-reentrant (see the Javadoc on
-  // readMinimumCollections, lines 338-342, which deliberately accesses the
-  // configuration field directly to avoid the same trap). setMinimumCollections
-  // failed to apply that workaround and therefore self-deadlocks on every call.
-  //
-  // Symptom observed during Phase B authoring of this test: JUnitTestListener
-  // deadlock-watchdog dumps diagnostics and halts the surefire JVM after 900 s,
-  // turning the run into "VM crash or System.exit called?" with Tests run: 0.
-  //
-  // We do not pin the deadlock with a regression test because the only available
-  // pin would leak a daemon thread spinning in Thread.yield() — the
-  // ScalableRWLock fast path does not respond to interrupt — which would burn
-  // CPU during every subsequent test method in the class.
-  //
-  // WHEN-FIXED: replace the `getContextConfiguration()` call inside
-  // setMinimumCollections (line 326) with a direct `configuration.setValue(...)`
-  // call mirroring readMinimumCollections (line 346). At that point, add:
-  //
-  //   @Test
-  //   public void testSetMinimumCollectionsUpdatesGetMinimumCollections() {
-  //     config.setMinimumCollections(16);
-  //     assertTrue(config.getMinimumCollections() > 0);
-  //   }
-  //
-  // and remove this comment block. getMinimumCollections() is exercised
-  // transitively by other tests (Locale tests via auto-init), so the read-path
-  // already has coverage; only the broken write-path is uncovered.
+  /** The write-held setter can call its read-locking configuration accessor. */
+  @Test(timeout = 10_000)
+  public void testSetMinimumCollectionsUpdatesGetMinimumCollections() {
+    config.setMinimumCollections(16);
+    assertEquals(16, config.getMinimumCollections());
+  }
 
   // --- getContextConfiguration ---
 

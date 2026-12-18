@@ -17,6 +17,10 @@ final class EnsurePageIsValidInFileTask implements Runnable {
 
   @Override
   public void run() {
-    writeCache.writeValidPageInFile(internalFileId, pageIndex, token);
+    if (writeCache.usesLogicalPageFiles()) {
+      writeCache.writeValidPageInFile(internalFileId, pageIndex, token);
+    } else {
+      writeCache.writeValidPageInFile(internalFileId, pageIndex);
+    }
   }
 }

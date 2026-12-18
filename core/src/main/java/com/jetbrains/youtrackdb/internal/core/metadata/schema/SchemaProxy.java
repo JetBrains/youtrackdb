@@ -73,6 +73,11 @@ public final class SchemaProxy extends SchemaProxedResource<SchemaShared>
     // write's write-amplification win.
   }
 
+  /** Returns the committed delegate's view identity without building a snapshot. */
+  public SchemaShared.ViewIdentity committedViewIdentity() {
+    return delegate.currentViewIdentity();
+  }
+
   @Override
   public ImmutableSchema makeSnapshot() {
     assert session.assertIfNotActive();

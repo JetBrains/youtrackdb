@@ -287,12 +287,16 @@ public final class OptimisticReadScope {
     return frames[index];
   }
 
-  /**
-   * Returns the cache entry at the given index.
-   */
+  /** Returns the cache entry at the given index. */
   public CacheEntry getEntry(int index) {
     assert index >= 0 && index < count : "Index out of bounds: " + index;
     return entries[index];
+  }
+
+  /** Returns the optimistic stamp recorded for the page at this index. */
+  public long getStamp(int index) {
+    assert index >= 0 && index < count : "Index out of bounds: " + index;
+    return stamps[index];
   }
 
   private void grow() {

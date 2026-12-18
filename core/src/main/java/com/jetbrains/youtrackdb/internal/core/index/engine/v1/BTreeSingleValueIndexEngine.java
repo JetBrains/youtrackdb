@@ -52,7 +52,7 @@ public final class BTreeSingleValueIndexEngine
 
   /**
    * The engine's stable, never-reused file base id. All storage-component names derive from it
-   * through role identities on layout 28 and {@code ie_<fileBaseId>} on layout 27.
+   * through role identities on layouts 30 and 31 and {@code ie_<fileBaseId>} on layout 29.
    * The logical index name ({@link #name}) never touches a file:
    * a drop-and-recreate of a same-named index gets fresh files, and a rename never moves any.
    */
@@ -90,14 +90,17 @@ public final class BTreeSingleValueIndexEngine
     this.storage = storage;
     this.engineReference = storage.allocateIndexEngineReference(id, API_VERSION);
 
-    if (version == 3 || version == 4) {
+    if (version == 3 || version == IMPLICIT_VERSION || version == LAZY_PAGES_VERSION) {
+      final var formatPolicy = version == LAZY_PAGES_VERSION
+          ? BTree.FormatPolicy.LAZY_PAGES : BTree.FormatPolicy.EAGER_PAGES;
       final var stem = AbstractStorage.indexEngineFileStem(fileBaseId);
-      this.sbTree = storage.getStorageFormat() == StorageFormat.LAYOUT_28
+      this.sbTree = StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())
           ? new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage,
               storage.getComponentsFactory().binarySerializerFactory,
               new PageFileIdentity(PageFileRole.INDEX_DATA, fileBaseId),
-              new PageFileIdentity(PageFileRole.INDEX_NULL_BUCKET, fileBaseId))
-          : new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, storage);
+              new PageFileIdentity(PageFileRole.INDEX_NULL_BUCKET, fileBaseId), formatPolicy)
+          : new BTree<>(stem, DATA_FILE_EXTENSION, NULL_BUCKET_FILE_EXTENSION, formatPolicy,
+              storage);
       this.sbTree.setHistoryFileBaseId(this.fileBaseId);
       // User-facing diagnostics report the index's logical name, never the ie_<n> file stem.
       this.sbTree.setDisplayName(name);
@@ -155,12 +158,20 @@ public final class BTreeSingleValueIndexEngine
 
   @Override
   public void delete(final @Nonnull AtomicOperation atomicOperation) {
+    var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexDelete();
     try {
-      doClearTree(atomicOperation);
-      // Retain history for failed-DROP reconstruction under the same file base id.
-      // Low-water-mark eviction reclaims it after the last reader finishes.
-      sbTree.delete(atomicOperation);
-      var mgr = histogramManager;
+      try {
+        doClearTree(atomicOperation);
+        // Retain history for failed-DROP reconstruction under the same file base id.
+        // Low-water-mark eviction reclaims it after the last reader finishes.
+        sbTree.delete(atomicOperation);
+      } catch (IOException | RuntimeException | Error failure) {
+        if (withdraw != null) {
+          withdraw.run();
+        }
+        throw failure;
+      }
       if (mgr != null) {
         mgr.deleteStatsFile(atomicOperation);
       }
@@ -172,9 +183,12 @@ public final class BTreeSingleValueIndexEngine
   }
 
   private void doClearTree(@Nonnull AtomicOperation atomicOperation) {
-    // A single iterate-and-remove pass may miss entries when the B-tree
-    // spliterator's LSN-based cursor terminates prematurely after page
-    // modifications from remove(). Retry until the tree is empty.
+    // Take the tree lock before the first size read and before any statistics manager lock,
+    // even for an empty tree. The atomic operation retains the tree lock until it ends.
+    acquireAtomicExclusiveLock(atomicOperation);
+    // Each removal changes a leaf in the same transaction. A refill resumes after the last
+    // returned key. Run another pass if entries remain. The check below requires each completed
+    // pass to reduce the tree size.
     int pass = 0;
     long sizeBeforePass;
     while ((sizeBeforePass = sbTree.size(atomicOperation)) > 0) {
@@ -215,6 +229,16 @@ public final class BTreeSingleValueIndexEngine
 
   @Override
   public void load(IndexEngineData data, @Nonnull AtomicOperation atomicOperation) {
+    load(data, atomicOperation, false);
+  }
+
+  @Override
+  public void loadForDiskOpen(IndexEngineData data, AtomicOperation atomicOperation) {
+    load(data, atomicOperation, true);
+  }
+
+  private void load(IndexEngineData data, AtomicOperation atomicOperation,
+      boolean checkDataFiles) {
     assert data.getFileBaseId() == fileBaseId
         : "engine constructed for fileBaseId " + fileBaseId + " but loaded with "
             + data.getFileBaseId();
@@ -226,6 +250,9 @@ public final class BTreeSingleValueIndexEngine
     // name, which keys no file.
     sbTree.load(AbstractStorage.indexEngineFileStem(fileBaseId), keySize + 1, sbTypes,
         new IndexMultiValuKeySerializer(), atomicOperation);
+    if (checkDataFiles) {
+      ((BTree<?>) sbTree).checkDataFileAtOpen(atomicOperation, name);
+    }
 
     // Read persisted visible count from the BTree entry point page — O(1)
     // instead of the previous O(n) visibility-filtered scan.
@@ -278,27 +305,14 @@ public final class BTreeSingleValueIndexEngine
   @Override
   public void clear(Storage storage, @Nonnull AtomicOperation atomicOperation) {
     try {
-      // Order is load-bearing for race-freedom on the clearIndex API path:
-      // when doClearTree() enters its while-loop body (the common case for any
-      // populated index), the per-tree exclusive lock is acquired transitively
-      // via tree.remove → executeInsideComponentOperation →
-      // acquireExclusiveLockTillOperationComplete and held for the remainder
-      // of this call. For genuinely empty indexes, no lock is taken; the
-      // snapshot reads then race against any concurrent commit's apply hook on
-      // the same engine, but currentTotal/currentNull are 0 in normal
-      // operation and the resulting (0, 0) delta is a no-op. The commit path
-      // independently holds the per-engine lock at AbstractStorage.lockIndexes
-      // before clear() runs, so this race is API-path-only.
       doClearTree(atomicOperation);
-      // Postcondition: doClearTree must remove every entry from the B-tree.
-      // If entries remain, the iterate-and-remove loop missed them (e.g., due
-      // to cursor invalidation during page rebalancing). This assert fires
-      // BEFORE the snapshot read, so the CI stack trace distinguishes
-      // "doClearTree left entries" from "entries appeared later."
+      // Check that the removal passes emptied the tree before reading the counter snapshot.
+      // The assertion fails if firstKey still finds a key after doClearTree returns.
       assert sbTree.firstKey(atomicOperation) == null
           : "doClearTree() left entries in engine=" + name + " id=" + id
               + " treeSize=" + sbTree.size(atomicOperation);
-      // Snapshot under the per-tree lock acquired by doClearTree() above.
+      // Read the counts while the tree lock excludes other commits.
+      // The operation retains the lock through the post-commit count apply hook.
       final long currentTotal = approximateIndexEntriesCount.get();
       final long currentNull = approximateNullCount.get();
       assert currentTotal >= 0 && currentNull >= 0 && currentNull <= currentTotal
@@ -345,16 +359,6 @@ public final class BTreeSingleValueIndexEngine
       // of the null-counter delta on this engine — Hook A's persistCountDelta
       // still ignores nullDelta for SV, but Hook A is a no-op for this seam
       // because clear() no longer writes to getTotalDelta()/getNullDelta().
-      //
-      // Race posture vs the prior pure-delta encoding. Mixed-mode narrows the
-      // snapshot-read race the lock-window comment block above documents: the
-      // persisted side is now an absolute zero write (immune to a wrong
-      // (currentTotal, currentNull) snapshot); only the in-mem side keeps the
-      // race window. The consequence is bounded the same way the prior
-      // encoding documented: the in-mem-side delta is additively composable,
-      // so concurrent recalibrations on the same engine compose via
-      // AtomicLong.addAndGet, and any residual drift self-heals on the next
-      // buildInitialHistogram() recalibration.
       IndexCountDelta.accumulateInMemRecalibration(
           atomicOperation, id, -currentTotal, -currentNull);
       // mgr.resetOnClear() must remain LAST in this sequence. An IOException
@@ -376,8 +380,16 @@ public final class BTreeSingleValueIndexEngine
 
   @Override
   public void close() {
-    sbTree.close();
     var mgr = histogramManager;
+    var withdraw = mgr == null ? null : mgr.announceIndexClose();
+    try {
+      sbTree.close();
+    } catch (RuntimeException | Error failure) {
+      if (withdraw != null) {
+        withdraw.run();
+      }
+      throw failure;
+    }
     if (mgr != null) {
       mgr.closeStatsFile();
     }
@@ -688,7 +700,7 @@ public final class BTreeSingleValueIndexEngine
     if (firstKey == null) {
       return Stream.empty();
     }
-    return sbTree.iterateEntriesMajor(firstKey, true, true, atomicOperation)
+    return sbTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation)
         .filter(pair -> !(pair.second() instanceof TombstoneRID))
         .map(pair -> extractKey(pair.first()))
         .filter(Objects::nonNull);
@@ -702,7 +714,8 @@ public final class BTreeSingleValueIndexEngine
       return;
     }
 
-    // Use approximate count for bucket sizing, scan for exact count + keys.
+    // The input counts serve the early-exit check and the statistics snapshot.
+    // If the build scans the keys, it derives the exact non-null count and bucket sizes.
     long approxTotal = approximateIndexEntriesCount.get();
     long exactNullCount = countNulls(atomicOperation);
 

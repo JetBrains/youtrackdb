@@ -10,6 +10,7 @@ import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexBuildStateStore;
 import com.jetbrains.youtrackdb.internal.core.metadata.MetadataDefault;
 import com.jetbrains.youtrackdb.internal.core.record.impl.RecordBytes;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -41,17 +42,30 @@ final class IndexBuildStateStorageBackend implements IndexBuildStateStore.Backen
   @Override
   public synchronized Optional<IndexBuildStateStore.VersionedRecord> read(RID recordIdentity) {
     verifyBuildStateIdentity(recordIdentity);
-    return runAtomic(
-        operation -> {
-          try {
-            var result = storage.readRecord(new RecordId(recordIdentity), operation).toRawBuffer();
-            return Optional.of(
-                new IndexBuildStateStore.VersionedRecord(
-                    decode(result.buffer()), result.recordVersion()));
-          } catch (RecordNotFoundException exception) {
-            return Optional.empty();
-          }
-        });
+    if (!storage.usesOrderedCheckpoint()) {
+      return runAtomic(operation -> readOne(recordIdentity, operation));
+    }
+
+    // The backend monitor excludes replacements until the current record is materialized.
+    // This snapshot does not enter apply or write the recovery indication.
+    var snapshot = storage.getAtomicOperationsManager().startAtomicOperation();
+    try {
+      return readOne(recordIdentity, snapshot);
+    } finally {
+      snapshot.deactivate();
+    }
+  }
+
+  private Optional<IndexBuildStateStore.VersionedRecord> readOne(
+      RID recordIdentity, AtomicOperation operation) {
+    try {
+      var result = storage.readRecord(new RecordId(recordIdentity), operation).toRawBuffer();
+      return Optional.of(
+          new IndexBuildStateStore.VersionedRecord(decode(result.buffer()),
+              result.recordVersion()));
+    } catch (RecordNotFoundException exception) {
+      return Optional.empty();
+    }
   }
 
   @Override
@@ -78,7 +92,7 @@ final class IndexBuildStateStorageBackend implements IndexBuildStateStore.Backen
   }
 
   IndexBuildStateStore.CreatedRecord createInsideAtomicOperation(
-      com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation operation,
+      AtomicOperation operation,
       Map<String, Object> value) {
     var rid = new ChangeableRecordId(buildStateCollectionId(), RID.COLLECTION_POS_INVALID);
     try {

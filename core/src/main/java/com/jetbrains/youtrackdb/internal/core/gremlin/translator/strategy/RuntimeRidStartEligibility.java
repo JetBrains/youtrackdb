@@ -4,8 +4,11 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.lambda.RecordIdS
 import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.strategy.YTDBStrategyUtil;
 import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.ImmutableSchema;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaShared;
 import java.math.BigDecimal;
 import java.util.Collection;
+import java.util.function.Supplier;
 import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Compare;
 import org.apache.tinkerpop.gremlin.process.traversal.Contains;
@@ -50,7 +53,77 @@ final class RuntimeRidStartEligibility {
    * The RID is an immutable snapshot, not the traversal's live identity.
    */
   record EligibleStart(GraphStep<?, ?> startStep, @Nullable HasContainer idContainer,
-      RecordId rid) {
+      @Nullable RecordId rid, @Nullable RuntimeRidListBinding list, @Nullable String listClass) {
+
+    EligibleStart(GraphStep<?, ?> startStep, @Nullable HasContainer idContainer, RecordId rid) {
+      this(startStep, idContainer, rid, null, null);
+    }
+
+    Object binding() {
+      return list == null ? rid : list;
+    }
+  }
+
+  static @Nullable EligibleStart evaluateList(Traversal.Admin<?, ?> traversal,
+      Supplier<ImmutableSchema> schemaSnapshot) {
+    var steps = traversal.getSteps();
+    if (!traversal.isRoot() || steps.size() < 3 || steps.size() > 4
+        || steps.getFirst().getClass() != GraphStep.class) {
+      return null;
+    }
+    var start = (GraphStep<?, ?>) steps.getFirst();
+    var ids = start.getIds();
+    if (!start.returnsVertex() || ids.length < 2 || ids.length > 128) {
+      return null;
+    }
+    var className = WalkerContext.VERTEX_ROOT_CLASS;
+    if (steps.size() == 4) {
+      if (steps.get(1).getClass() != HasStep.class) {
+        return null;
+      }
+      var containers = ((HasStep<?>) steps.get(1)).getHasContainers();
+      if (containers.size() != 1) {
+        return null;
+      }
+      var label = containers.getFirst();
+      if (!plainContainer(label) || !T.label.getAccessor().equals(label.getKey())
+          || !labelEquality(label)) {
+        return null;
+      }
+      className = (String) label.getPredicate().getValue();
+    }
+    var order = steps.get(steps.size() - 2);
+    var tail = steps.getLast();
+    if (order.getClass() != OrderGlobalStep.class
+        || (tail.getClass() != RangeGlobalStep.class
+            && tail.getClass() != RangeGlobalStepPlaceholder.class)) {
+      return null;
+    }
+    var limit = (RangeGlobalStepContract<?>) tail;
+    var low = limit.getLowRange();
+    var high = limit.getHighRange();
+    if (low == null || high == null || low != 0 || high < 0 || high == Long.MAX_VALUE
+        || !allowedOrder(traversal, (OrderGlobalStep<?, ?>) order)
+        || !unambiguousListSortKey((OrderGlobalStep<?, ?>) order)) {
+      return null;
+    }
+    var schema = schemaSnapshot.get();
+    var startClass = schema == null ? null : schema.getClassInternal(className);
+    if (startClass == null || !startClass.isVertexType()) {
+      return null;
+    }
+    var binding = RuntimeRidListBinding.admit(ids, startClass);
+    return binding == null ? null : new EligibleStart(start, null, null, binding, className);
+  }
+
+  private static boolean unambiguousListSortKey(OrderGlobalStep<?, ?> order) {
+    var key = ((ValueTraversal<?, ?>) order.getComparators().getFirst().getValue0())
+        .getPropertyKey();
+    // Only ordinary property names are proved here. The validator excludes the separators
+    // that could make one rendered key look like a direction, null ordering or another item.
+    return key != null && !key.isEmpty()
+        && (key.charAt(0) == '_' || Character.isLetter(key.charAt(0)))
+        && SchemaShared.checkPropertyNameIfValid(key) == null;
   }
 
   /**
@@ -227,12 +300,12 @@ final class RuntimeRidStartEligibility {
   }
 
   /** Descriptive fields cannot stand in for overridden native predicate or container behavior. */
-  private static boolean plainContainer(HasContainer container) {
+  static boolean plainContainer(HasContainer container) {
     return container.getClass() == HasContainer.class && container.getPredicate() != null
         && container.getPredicate().getClass() == P.class;
   }
 
-  private static boolean labelEquality(HasContainer container) {
+  static boolean labelEquality(HasContainer container) {
     return container.getPredicate().getBiPredicate() == Compare.eq
         && container.getPredicate().getValue() instanceof String label && !label.isBlank();
   }
@@ -280,15 +353,15 @@ final class RuntimeRidStartEligibility {
         && ((AbstractLambdaTraversal<?, ?>) child).getBypassTraversal() == null;
   }
 
-  private static boolean allowedPropertyKey(Traversal.Admin<?, ?> root,
-      ValueTraversal<?, ?> value) {
-    var keys = root.getStrategies().getStrategy(ProductiveByStrategy.class)
-        .map(ProductiveByStrategy::getProductiveKeys).orElse(null);
-    // Match WalkerContext.byModulatorIsProductive. Native order reads the bypass instead.
-    boolean wrapped = keys != null && (keys.isEmpty() || !keys.contains(value.getPropertyKey()));
+  enum OrderProductivity {
+    ABSENT, DECLARED_PRESENT, WRAPPED
+  }
+
+  private static boolean allowedPropertyKey(ValueTraversal<?, ?> value,
+      OrderProductivity productivity) {
     var bypass = value.getBypassTraversal();
-    if (!wrapped || bypass == null) {
-      return !wrapped && plainLambda(value, ValueTraversal.class);
+    if (productivity != OrderProductivity.WRAPPED || bypass == null) {
+      return productivity != OrderProductivity.WRAPPED && plainLambda(value, ValueTraversal.class);
     }
     if (bypass.getClass() != DefaultGraphTraversal.class
         || bypass.getSteps().size() != 1
@@ -304,25 +377,38 @@ final class RuntimeRidStartEligibility {
         && children.getLast().next() == null;
   }
 
-  private static boolean allowedOrder(Traversal.Admin<?, ?> root, OrderGlobalStep<?, ?> order) {
+  static boolean allowedOrder(Traversal.Admin<?, ?> root, OrderGlobalStep<?, ?> order) {
+    return checkedOrderProductivity(root, order) != null;
+  }
+
+  static @Nullable OrderProductivity checkedOrderProductivity(Traversal.Admin<?, ?> root,
+      OrderGlobalStep<?, ?> order) {
     // The translator resolves dropping missing keys from the strategy, not the step flag.
     if (order.isFilteringUnproductiveTraversers()
         != YTDBStrategyUtil.hasStandardOrderSemanticsStrategy(root)) {
-      return false;
+      return null;
     }
     var keys = order.getComparators();
     if (keys.size() < 1 || keys.size() > 2) {
-      return false;
+      return null;
     }
     var property = keys.getFirst();
-    // Translation reads the property key and strategy configuration, not the bypass.
-    if (property.getValue0().getClass() != ValueTraversal.class
-        || !allowedPropertyKey(root, (ValueTraversal<?, ?>) property.getValue0())
+    if (property.getValue0().getClass() != ValueTraversal.class) {
+      return null;
+    }
+    var value = (ValueTraversal<?, ?>) property.getValue0();
+    var productiveKeys = root.getStrategies().getStrategy(ProductiveByStrategy.class)
+        .map(ProductiveByStrategy::getProductiveKeys).orElse(null);
+    // Check the native bypass against the same decision the walker uses for this property.
+    var productivity = productiveKeys == null ? OrderProductivity.ABSENT
+        : productiveKeys.contains(value.getPropertyKey()) ? OrderProductivity.DECLARED_PRESENT
+            : OrderProductivity.WRAPPED;
+    if (!allowedPropertyKey(value, productivity)
         || (!Order.asc.equals(property.getValue1()) && !Order.desc.equals(property.getValue1()))) {
-      return false;
+      return null;
     }
     return keys.size() == 1
         || (plainLambda(keys.get(1).getValue0(), RecordIdSortKeyTraversal.class)
-            && keys.get(1).getValue1() == property.getValue1());
+            && keys.get(1).getValue1() == property.getValue1()) ? productivity : null;
   }
 }

@@ -72,7 +72,7 @@ public class PageFileIdDistributionTest {
   }
 
   // 125 complete role families plus six files have 59 pages each, with 662 extra pages.
-  // Random IDs provide a layout-27-style baseline. Packed IDs must fail the same limits.
+  // Random IDs provide a layout-29-style baseline. Packed IDs must fail the same limits.
   @Test
   public void pageBucketsAndSketchInputsStayNearRandom() throws Exception {
     for (var encoding : Encoding.values()) {

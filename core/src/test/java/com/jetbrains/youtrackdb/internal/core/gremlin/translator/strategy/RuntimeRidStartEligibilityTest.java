@@ -11,7 +11,12 @@ import com.jetbrains.youtrackdb.internal.core.gremlin.traversal.lambda.RecordIdS
 import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.ContextualRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.ImmutableSchema;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.SchemaImmutableClass;
+import java.lang.reflect.Modifier;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.apache.tinkerpop.gremlin.process.traversal.Order;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
@@ -41,6 +46,74 @@ public class RuntimeRidStartEligibilityTest {
 
   private static final RecordId A = new RecordId(25, 7);
   private static final RecordId B = new RecordId(26, 8);
+
+  @Test
+  public void orderedPageAdmissionChecksExactBoundsAndDeclinesUnprovedOperands() {
+    var schema = mock(ImmutableSchema.class);
+    var vertex = mock(SchemaImmutableClass.class);
+    when(schema.getClassInternal("V")).thenReturn(vertex);
+    when(schema.getClassInternal("Page")).thenReturn(vertex);
+    when(vertex.isVertexType()).thenReturn(true);
+    when(vertex.hasPolymorphicCollectionId(25)).thenReturn(true);
+    when(vertex.hasPolymorphicCollectionId(26)).thenReturn(true);
+    var ids = new Object[129];
+    for (int i = 0; i < ids.length; i++) {
+      ids[i] = new RecordId(25, i);
+    }
+    for (int length : List.of(1, 2, 128, 129)) {
+      var traversal = postStrategy(__.V(java.util.Arrays.copyOf(ids, length))
+          .order().by("name", Order.asc).limit(2));
+      var result = RuntimeRidStartEligibility.evaluateList(traversal, () -> schema);
+      if (length == 2 || length == 128) {
+        assertThat(result).as("eligible length %s", length).isNotNull();
+        assertThat(result.startStep()).isSameAs(traversal.getStartStep());
+        assertThat(result.list().size()).isEqualTo(length);
+      } else {
+        assertThat(result).as("ineligible length %s", length).isNull();
+      }
+    }
+    for (var traversal : List.of(__.V(A, B).order().by("name").range(1, 2),
+        __.V(A, B).order().by("name").limit(Long.MAX_VALUE),
+        __.V(A, B).has("name", "a").order().by("name").limit(2),
+        __.V(A, B).hasLabel("Unknown").order().by("name").limit(2),
+        __.V(A, B).order().by("name", Order.shuffle).limit(2),
+        __.V(A, B).order().by("name").by("surname").limit(2),
+        __.V(A, "not a RID").order().by("name").limit(2),
+        __.V(A, new RecordId(25, -1)).order().by("name").limit(2),
+        __.V(A, new RecordId(27, 1)).order().by("name").limit(2),
+        __.V(A, A.toString()).order().by("name").limit(2))) {
+      assertThat(RuntimeRidStartEligibility.evaluateList(postStrategy(traversal), () -> schema))
+          .as("unproved page %s", traversal).isNull();
+    }
+  }
+
+  @Test
+  public void nonCandidateListShapesNeverRequestASchemaSnapshot() {
+    var builds = new AtomicInteger();
+    for (var traversal : List.of(__.V(A, B), __.V(A, B).out(),
+        __.V(A, B).order().by("name").range(1, 2),
+        __.V(A, B).has("name", "a").order().by("name").limit(2),
+        __.V(A, B).order().by("name").by("other").limit(2))) {
+      assertThat(RuntimeRidStartEligibility.evaluateList(postStrategy(traversal), () -> {
+        builds.incrementAndGet();
+        return null;
+      })).isNull();
+    }
+    assertThat(builds.get()).as("non-candidate snapshot requests").isZero();
+  }
+
+  @Test
+  public void onlyAdmissionCanConstructAProvenListBinding() {
+    var type = RuntimeRidListBinding.class;
+    assertThat(type.getDeclaredConstructors()).hasSize(1)
+        .allMatch(constructor -> Modifier.isPrivate(constructor.getModifiers()));
+    assertThat(Arrays.stream(type.getDeclaredMethods())
+        .filter(method -> method.getReturnType() == type).toList())
+        .singleElement().satisfies(factory -> {
+          assertThat(factory.getName()).isEqualTo("admit");
+          assertThat(factory.getModifiers()).isEqualTo(Modifier.STATIC);
+        });
+  }
 
   // All three spellings allow out/in/both with zero or one structural hop label.
   @Test

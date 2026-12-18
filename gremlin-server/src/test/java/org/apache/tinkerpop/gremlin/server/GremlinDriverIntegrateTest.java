@@ -489,7 +489,7 @@ public class GremlinDriverIntegrateTest extends AbstractGremlinServerIntegration
             assertThat(root, instanceOf(ConnectException.class));
         }
 
-        startServer();
+        startServerOnSamePort();
 
         // default reconnect time is 1 second so wait some extra time to be sure it has time to try to bring it
         // back to life. usually this passes on the first attempt, but docker is sometimes slow and we get failures
@@ -1932,7 +1932,7 @@ public class GremlinDriverIntegrateTest extends AbstractGremlinServerIntegration
 
             // restart server
             logger.info("Restarting server.");
-            this.startServer();
+            this.startServerOnSamePort();
 
             // try a bunch of times to reconnect. on slower systems this may simply take longer...looking at you travis
             for (int ix = 1; ix < 11; ix++) {

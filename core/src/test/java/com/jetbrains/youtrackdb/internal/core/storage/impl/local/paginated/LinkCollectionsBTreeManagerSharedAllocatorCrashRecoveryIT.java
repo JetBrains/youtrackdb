@@ -54,8 +54,8 @@ public class LinkCollectionsBTreeManagerSharedAllocatorCrashRecoveryIT {
   // Dirty copies omit committed data pages, so both counts and component counters need WAL redo.
   // This extends the existing crash harness rather than introducing a second recovery fixture.
   @Test(timeout = 180000)
-  public void bothLayoutsReplayHistogramAndLayout28ReplaysEveryComponentKind() throws Exception {
-    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_27, StorageFormat.LAYOUT_28}) {
+  public void bothLayoutsReplayHistogramAndLayout30ReplaysEveryComponentKind() throws Exception {
+    for (var format : new StorageFormat[] {StorageFormat.LAYOUT_29, StorageFormat.LAYOUT_30}) {
       var sourceName = "identitySource" + format;
       var recoveredName = "identityRecovered" + format;
       try (var ignored =
@@ -83,7 +83,7 @@ public class LinkCollectionsBTreeManagerSharedAllocatorCrashRecoveryIT {
             }
           });
           histogram(storage).flushIfDirtyOrFail();
-          if (format == StorageFormat.LAYOUT_28) {
+          if (format == StorageFormat.LAYOUT_30) {
             for (var kind : PageFileKind.values()) {
               issued[kind.ordinal()] = allocateForRecovery(storage, kind);
             }
@@ -117,7 +117,7 @@ public class LinkCollectionsBTreeManagerSharedAllocatorCrashRecoveryIT {
                 PageFileNames.layout28DiskName(identity.get()))));
           }
         }
-        if (format == StorageFormat.LAYOUT_28) {
+        if (format == StorageFormat.LAYOUT_30) {
           for (var kind : PageFileKind.values()) {
             var configuration = configuration(storage);
             assertEquals(issued[kind.ordinal()],

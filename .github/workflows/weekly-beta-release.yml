@@ -63,7 +63,7 @@ jobs:
           # we're publishing", and the `head_sha` captured below is then
           # propagated to every downstream job via `ref:`, so deploy /
           # docker / release-tag all stay consistent even if `main`
-          # advances during the multi-hour deploy window.
+          # advances while the deploy jobs run.
           ref: refs/heads/main
           # Full history so we can diff against the previous beta tag.
           fetch-depth: 0
@@ -336,7 +336,7 @@ jobs:
     needs: classify
     if: needs.classify.outputs.should_publish == 'true'
     runs-on: ubuntu-latest-8-cores-x64-public
-    timeout-minutes: 270
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -408,10 +408,15 @@ jobs:
             'distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/' \
             'apache-maven/3.9.16/apache-maven-3.9.16-bin.zip' \
             >> .mvn/wrapper/maven-wrapper.properties
+          # The pre-release runs no tests.
+          # The nightly build (maven-integration-tests-pipeline.yml) tests each commit
+          # before it reaches `main`.
+          # `-DskipTests` still compiles tests and builds the published test JAR files.
+          # Do not use `-Dmaven.test.skip=true` because it would omit those files.
           ./mvnw -s .github/workflows/settings.xml clean deploy \
             -P sonatype-oss-release \
             -Dchangelist="$CHANGELIST" \
-            -Dspotless.check.skip=true -B
+            -DskipTests -Dspotless.check.skip=true -B
           echo "::notice title=Maven Artifact Deployed::${RELEASE_TAG}"
 
   deploy-docker:
@@ -419,6 +424,7 @@ jobs:
     needs: [ classify, deploy ]
     if: needs.classify.outputs.should_publish == 'true'
     runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
@@ -469,6 +475,11 @@ jobs:
           DOCKER_PLATFORM: ${{ matrix.platform.docker_platform }}
         run: |
           set -euo pipefail
+          # The pre-release runs no tests.
+          # The nightly build (maven-integration-tests-pipeline.yml) tests each commit
+          # before it reaches `main`.
+          # `-DskipTests` still compiles tests and builds the published test JAR files.
+          # Do not use `-Dmaven.test.skip=true` because it would omit those files.
           mvn -s .github/workflows/settings.xml clean deploy -pl console,server -am \
             -Dchangelist="$CHANGELIST" \
             -Ddocker.username=youtrackdb \
@@ -476,7 +487,7 @@ jobs:
             -Ddocker.tags.latest=latest \
             -Ddocker.tags.majorVersion.minorVersion="$RELEASE_TAG" \
             -Ddocker.platforms="$DOCKER_PLATFORM" \
-            -P docker-images -Dspotless.check.skip=true -B
+            -P docker-images -DskipTests -Dspotless.check.skip=true -B
 
   create-release:
     name: Create GitHub release tag

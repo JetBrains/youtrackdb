@@ -1,6 +1,9 @@
 package com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree;
 
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
+import com.jetbrains.youtrackdb.internal.common.function.TxConsumer;
+import com.jetbrains.youtrackdb.internal.common.function.TxFunction;
+import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
@@ -9,6 +12,10 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailedException;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.PageView;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
+import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
@@ -20,6 +27,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
@@ -29,6 +37,7 @@ import java.util.Optional;
 import java.util.Spliterator;
 import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
+import java.util.zip.CRC32;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 
@@ -47,7 +56,17 @@ public final class SharedLinkBagBTree extends StorageComponent {
   private static final int CURSOR_BUCKET_HEADER_SIZE =
       DurablePage.NEXT_FREE_POSITION + 2 * Integer.BYTES + 1 + 2 * Long.BYTES;
 
+  // The disk cache keeps these two stamp values private.
+  private static final long MAGIC_NUMBER_WITHOUT_CHECKSUM = 0xEF30BCAFL;
+  private static final long MAGIC_NUMBER_WITHOUT_CHECKSUM_ENCRYPTED = 0x2L;
+  private static final long ENCRYPTED_MAGIC_MASK = 0xffL;
+
   private volatile long fileId;
+  private volatile boolean pagesInitialized;
+  // An admitted writer can use its own pages without publishing the shared fact.
+  private long initializingCommitTs = -1;
+  // A failed first write can leave operation-local pages that readers must not use.
+  private long failedInitializationCommitTs = -1;
   private final BinarySerializerFactory serializerFactory;
   private final @Nullable PageFileIdentity identity;
 
@@ -77,21 +96,15 @@ public final class SharedLinkBagBTree extends StorageComponent {
         (operation) -> {
           acquireExclusiveLock();
           try {
-            fileId = addFile(atomicOperation, getFullName(), identity);
-
-            // Fresh file: entry point lives at the well-known ENTRY_POINT_INDEX (0).
-            try (final var entryPointCacheEntry =
-                allocatePageForWrite(atomicOperation, fileId, ENTRY_POINT_INDEX)) {
-              final var entryPoint = new EntryPoint(entryPointCacheEntry);
-              entryPoint.init();
-            }
-
-            // Fresh file: root bucket lives at pageIndex ROOT_INDEX, immediately
-            // after the entry point page.
-            try (final var rootCacheEntry =
-                allocatePageForWrite(atomicOperation, fileId, ROOT_INDEX)) {
-              final var rootBucket = new Bucket(rootCacheEntry);
-              rootBucket.init(true);
+            rejectFailedInitialization(operation);
+            final var fileName =
+                identity == null ? getFullName() : PageFileNames.layout28(identity);
+            final var initialize = !(storage instanceof DiskStorage)
+                || writeCache.registeredFileId(fileName) != null;
+            fileId = addFile(operation, getFullName(), identity);
+            clearPageKnowledge();
+            if (initialize) {
+              initializePages(operation);
             }
           } finally {
             releaseExclusiveLock();
@@ -99,10 +112,100 @@ public final class SharedLinkBagBTree extends StorageComponent {
         });
   }
 
+  private void initializePages(AtomicOperation operation) throws IOException {
+    try {
+      try (var entry = allocatePageForWrite(operation, fileId, ENTRY_POINT_INDEX)) {
+        new EntryPoint(entry).init();
+      }
+      try (var entry = allocatePageForWrite(operation, fileId, ROOT_INDEX)) {
+        new Bucket(entry).init(true);
+      }
+      initializingCommitTs = operation.getCommitTsUnsafe();
+    } catch (IOException | RuntimeException | Error failure) {
+      failInitialization(operation);
+      throw failure;
+    }
+  }
+
+  // Track initialization per call so a later write in the same operation cannot claim it.
+  private final class FirstWrite {
+    private boolean initializedHere;
+
+    void initialize(AtomicOperation operation) throws IOException {
+      initializePages(operation);
+      initializedHere = true;
+    }
+
+    void rollBackOnFailure(AtomicOperation operation) {
+      if (initializedHere) {
+        failInitialization(operation);
+      }
+    }
+  }
+
+  private void failInitialization(AtomicOperation operation) {
+    failedInitializationCommitTs = operation.getCommitTsUnsafe();
+    operation.rollbackInProgress();
+  }
+
+  private void rejectFailedInitialization(AtomicOperation operation) {
+    if (failedInitializationCommitTs != -1
+        && failedInitializationCommitTs == operation.getCommitTsUnsafe()) {
+      throw new StorageException(storage.getName(),
+          "Link bag tree initialization failed. The operation must roll back.");
+    }
+  }
+
+  /** Clears transient knowledge when the manager discards this handle or recovery removes its pages. */
+  public void clearPageKnowledge() {
+    pagesInitialized = false;
+    initializingCommitTs = -1;
+  }
+
+  private boolean hasPages(AtomicOperation operation) {
+    if (pagesInitialized) {
+      return true;
+    }
+    if (isExclusiveOwner()) {
+      return hasPagesLocked(operation);
+    }
+    acquireSharedLock();
+    try {
+      return hasPagesLocked(operation);
+    } finally {
+      releaseSharedLock();
+    }
+  }
+
+  private boolean hasPagesLocked(AtomicOperation operation) {
+    if (pagesInitialized) {
+      return true;
+    }
+    rejectFailedInitialization(operation);
+    return (initializingCommitTs != -1 && initializingCommitTs == operation.getCommitTsUnsafe())
+        || discoverCommittedPages(operation);
+  }
+
+  // The component lock excludes the writer. Serialize discovery among shared readers.
+  private synchronized boolean discoverCommittedPages(AtomicOperation operation) {
+    if (pagesInitialized) {
+      return true;
+    }
+    if (physicalSize(operation, fileId, PhysicalReadIntent.DEFENSIVE_PRESENCE) <= 0) {
+      return false;
+    }
+    // A local metadata page can belong to an initialization that has not committed.
+    if (!operation.hasChangesForPage(fileId, ENTRY_POINT_INDEX)) {
+      pagesInitialized = true;
+    }
+    return true;
+  }
+
   public void load(AtomicOperation atomicOperation) {
     acquireExclusiveLock();
     try {
       fileId = openFile(atomicOperation, getFullName(), identity);
+      clearPageKnowledge();
     } catch (final IOException e) {
       throw BaseException.wrapException(
           new StorageException(storage.getName(),
@@ -127,8 +230,14 @@ public final class SharedLinkBagBTree extends StorageComponent {
   }
 
   @Override
+  protected boolean allowsPagelessOrphanCheck() {
+    return true;
+  }
+
+  @Override
   protected int readLogicalPageCountFromEntryPoint(@Nonnull final AtomicOperation atomicOperation)
       throws IOException {
+    rejectFailedInitialization(atomicOperation);
     try (final var entryPointCacheEntry =
         loadPageForRead(atomicOperation, fileId, ENTRY_POINT_INDEX)) {
       final var entryPoint = new EntryPoint(entryPointCacheEntry);
@@ -136,10 +245,84 @@ public final class SharedLinkBagBTree extends StorageComponent {
     }
   }
 
+  @Override
+  protected boolean truncateUninitializedFile(AtomicOperation operation, ReadCache readCache,
+      WriteCache writeCache, long physicalPages) throws IOException {
+    if (!(storage instanceof DiskStorage) || physicalPages <= ENTRY_POINT_INDEX
+        || !isBlankPage(operation, ENTRY_POINT_INDEX)
+        || (physicalPages > ROOT_INDEX && !isBlankPage(operation, ROOT_INDEX))) {
+      return false;
+    }
+
+    // An interrupted first write can allocate pages beyond the root. Drop the entire extent.
+    // The reads above release their pins before the cache evicts the removed pages.
+    try {
+      readCache.shrinkFile(fileId, 0, writeCache);
+    } finally {
+      // The reported file size can change even when shrinking throws.
+      clearPageKnowledge();
+    }
+    LogManager.instance().warn(this, "Removed %d pages from uninitialized link bag tree '%s'.",
+        physicalPages, getFullName());
+    return true;
+  }
+
+  private boolean isBlankPage(AtomicOperation operation, int index) throws IOException {
+    try (var entry = loadPageForRead(operation, fileId, index)) {
+      if (entry == null) {
+        throw new IOException("Could not read page " + index + " of " + getFullName());
+      }
+      var bytes = entry.getCachePointer().getBuffer();
+      long magic = bytes.getLong(DurablePage.MAGIC_NUMBER_OFFSET);
+      if (magic == 0) {
+        // The open path still has status CLOSED here. Restore runs with status OPEN.
+        return storage.getStatus() == AbstractStorage.STATUS.CLOSED && allZero(bytes, 0);
+      }
+
+      // Verified encrypted pages already have decoded bytes here.
+      // The Off and Store modes return encoded bytes for encrypted storage, so this test
+      // keeps the file.
+      var lsn = DurablePage.getLogSequenceNumberFromPage(bytes);
+      if (lsn.getSegment() != -1 || lsn.getPosition() != -1
+          || !allZero(bytes, DurablePage.NEXT_FREE_POSITION)) {
+        return false;
+      }
+
+      // A page read can return damaged bytes. Check the stamp as well as the empty content.
+      long encryptedMagic = magic & ENCRYPTED_MAGIC_MASK;
+      boolean hasUpdateCounter = (magic & ~ENCRYPTED_MAGIC_MASK) != 0;
+      if (magic == MAGIC_NUMBER_WITHOUT_CHECKSUM
+          || (hasUpdateCounter && encryptedMagic == MAGIC_NUMBER_WITHOUT_CHECKSUM_ENCRYPTED)) {
+        return bytes.getInt(WOWCache.CHECKSUM_OFFSET) == 0;
+      }
+      if (magic == WOWCache.MAGIC_NUMBER_WITH_CHECKSUM
+          || (hasUpdateCounter
+              && encryptedMagic == WOWCache.MAGIC_NUMBER_WITH_CHECKSUM_ENCRYPTED)) {
+        var crc = new CRC32();
+        // Read a duplicate so the checksum does not change the pinned buffer's position.
+        crc.update(bytes.duplicate().position(DurablePage.WAL_SEGMENT_OFFSET));
+        return (int) crc.getValue() == bytes.getInt(WOWCache.CHECKSUM_OFFSET);
+      }
+      return false;
+    }
+  }
+
+  private static boolean allZero(ByteBuffer bytes, int from) {
+    for (int i = from; i < bytes.capacity(); i++) {
+      if (bytes.get(i) != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   public long getRidBagIdCounter(AtomicOperation atomicOperation) {
     return calculateInsideComponentOperation(
         atomicOperation,
         operation -> {
+          if (!hasPagesLocked(operation)) {
+            return 0L;
+          }
           try (var entryPointCacheEntry =
               loadPageForRead(operation, fileId, ENTRY_POINT_INDEX)) {
             return new EntryPoint(entryPointCacheEntry).getRidBagIdCounter();
@@ -148,17 +331,28 @@ public final class SharedLinkBagBTree extends StorageComponent {
   }
 
   public void updateRidBagIdCounter(AtomicOperation atomicOperation, long counter) {
-    executeInsideComponentOperation(
-        atomicOperation,
-        operation -> {
-          try (var entryPointCacheEntry =
-              loadPageForWrite(operation, fileId, ENTRY_POINT_INDEX, true)) {
-            var entryPoint = new EntryPoint(entryPointCacheEntry);
-            if (entryPoint.getRidBagIdCounter() < counter) {
-              entryPoint.setRidBagIdCounter(counter);
-            }
-          }
-        });
+    final var firstWrite = new FirstWrite();
+    final TxConsumer update = operation -> {
+      if (!hasPagesLocked(operation)) {
+        if (counter <= 0) {
+          return;
+        }
+        firstWrite.initialize(operation);
+      }
+      try (var entryPointCacheEntry =
+          loadPageForWrite(operation, fileId, ENTRY_POINT_INDEX, true)) {
+        var entryPoint = new EntryPoint(entryPointCacheEntry);
+        if (entryPoint.getRidBagIdCounter() < counter) {
+          entryPoint.setRidBagIdCounter(counter);
+        }
+      }
+    };
+    try {
+      executeInsideComponentOperation(atomicOperation, update);
+    } catch (RuntimeException | Error failure) {
+      firstWrite.rollBackOnFailure(atomicOperation);
+      throw failure;
+    }
   }
 
   @Override
@@ -169,7 +363,7 @@ public final class SharedLinkBagBTree extends StorageComponent {
   @Override
   protected String getLogicalCountFieldName() {
     // EP wrapper class ridbagbtree.EntryPoint stores the highest occupied data-page
-    // index as pagesSize; init() seeds it at 1 (root + EP). See create() at lines 51-77.
+    // index as pagesSize. Initialization seeds it at 1 (root + EP).
     return "pagesSize";
   }
 
@@ -195,6 +389,9 @@ public final class SharedLinkBagBTree extends StorageComponent {
       final int targetCollection,
       final long targetPosition) {
     try {
+      if (!hasPages(atomicOperation)) {
+        return null;
+      }
       // Belt-and-braces hardening (YTDB-1178): a validated optimistic NULL is re-checked
       // once via the pinned path — the false-null is exactly the failure mode of the
       // historical mixed-apply-state race, and upstream LinkBag.remove turns it into
@@ -468,6 +665,9 @@ public final class SharedLinkBagBTree extends StorageComponent {
       final int targetCollection,
       final long targetPosition) {
     try {
+      if (!hasPages(atomicOperation)) {
+        return null;
+      }
       // Belt-and-braces hardening (YTDB-1178), keyed on the INNER tree-lookup null (the
       // holder written by the optimistic lambda) rather than the composed result: a stale
       // snapshot-index entry could otherwise mask a false tree-null. See
@@ -542,6 +742,9 @@ public final class SharedLinkBagBTree extends StorageComponent {
 
   public LinkBagValue get(final EdgeKey key, AtomicOperation atomicOperation) {
     try {
+      if (!hasPages(atomicOperation)) {
+        return null;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> getOptimistic(key, atomicOperation),
@@ -621,13 +824,16 @@ public final class SharedLinkBagBTree extends StorageComponent {
 
   public boolean put(final AtomicOperation atomicOperation, final EdgeKey key,
       final LinkBagValue value) {
-    return calculateInsideComponentOperation(
-        atomicOperation,
+    final var firstWrite = new FirstWrite();
+    final TxFunction<Boolean> insert =
         operation -> {
           boolean result;
           boolean crossTxReplacement = false;
           acquireExclusiveLock();
           try {
+            if (!hasPagesLocked(operation)) {
+              firstWrite.initialize(operation);
+            }
             // SI: check for existing entry with same logical edge but
             // possibly different ts (cross-transaction update).
             final var existing = findCurrentEntryInternal(
@@ -721,7 +927,13 @@ public final class SharedLinkBagBTree extends StorageComponent {
           }
 
           return result;
-        });
+        };
+    try {
+      return calculateInsideComponentOperation(atomicOperation, insert);
+    } catch (RuntimeException | Error failure) {
+      firstWrite.rollBackOnFailure(atomicOperation);
+      throw failure;
+    }
   }
 
   /**
@@ -773,6 +985,9 @@ public final class SharedLinkBagBTree extends StorageComponent {
 
   @Nullable public EdgeKey firstKey(AtomicOperation atomicOperation) {
     try {
+      if (!hasPages(atomicOperation)) {
+        return null;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> doFirstKey(atomicOperation),
@@ -863,6 +1078,9 @@ public final class SharedLinkBagBTree extends StorageComponent {
 
   @Nullable public EdgeKey lastKey(AtomicOperation atomicOperation) {
     try {
+      if (!hasPages(atomicOperation)) {
+        return null;
+      }
       return executeOptimisticStorageRead(
           atomicOperation,
           () -> doLastKey(atomicOperation),
@@ -1548,6 +1766,9 @@ public final class SharedLinkBagBTree extends StorageComponent {
         operation -> {
           acquireExclusiveLock();
           try {
+            if (!hasPagesLocked(operation)) {
+              return null;
+            }
             // Find existing entry by prefix lookup (regardless of ts)
             final var existing = findCurrentEntryInternal(
                 atomicOperation, key.ridBagId, key.targetCollection, key.targetPosition);
@@ -1800,6 +2021,9 @@ public final class SharedLinkBagBTree extends StorageComponent {
     }
 
     try {
+      if (!hasPages(atomicOperation)) {
+        return;
+      }
       executeOptimisticStorageRead(atomicOperation,
           () -> scanForwardOptimistic(seekKey, lastKey == null && startInclusive,
               endKey, endInclusive, atomicOperation, batch),
@@ -1931,6 +2155,9 @@ public final class SharedLinkBagBTree extends StorageComponent {
       List<RawPair<EdgeKey, LinkBagValue>> batch) {
     acquireSharedLock();
     try {
+      if (!hasPagesLocked(atomicOperation)) {
+        return;
+      }
       readCursorBatchLocked(startKey, startInclusive, endKey, endInclusive, forward, lastKey,
           atomicOperation, batch);
     } catch (IOException e) {

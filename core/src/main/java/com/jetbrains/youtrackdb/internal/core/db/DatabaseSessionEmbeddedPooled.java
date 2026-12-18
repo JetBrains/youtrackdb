@@ -26,6 +26,8 @@ public class DatabaseSessionEmbeddedPooled extends DatabaseSessionEmbedded imple
     PooledSession {
 
   private final DatabasePoolInternal pool;
+  // Pool shutdown cannot retry a close refused on the listener thread. The borrower retries it.
+  private volatile boolean refusedPoolShutdown;
 
   public DatabaseSessionEmbeddedPooled(DatabasePoolInternal pool,
       AbstractStorage storage, boolean serverMode) {
@@ -35,7 +37,13 @@ public class DatabaseSessionEmbeddedPooled extends DatabaseSessionEmbedded imple
 
   @Override
   public void close() {
+    checkCommitOutcomeListenerAccess();
     if (isClosed()) {
+      return;
+    }
+
+    if (refusedPoolShutdown) {
+      realClose();
       return;
     }
 
@@ -66,6 +74,7 @@ public class DatabaseSessionEmbeddedPooled extends DatabaseSessionEmbedded imple
 
   @Override
   public void reuse() {
+    checkCommitOutcomeListenerAccess();
     activateOnCurrentThread();
     // Clear the Dekker teardown-intent mark for this fresh borrow. For a RECYCLED session this
     // clear is the ONLY belt: the recycle teardown (internalClose(true)) legitimately marks — it
@@ -88,6 +97,12 @@ public class DatabaseSessionEmbeddedPooled extends DatabaseSessionEmbedded imple
 
   @Override
   public void realClose() {
+    try {
+      checkCommitOutcomeListenerAccess();
+    } catch (IllegalStateException refused) {
+      refusedPoolShutdown = pool.isClosed();
+      throw refused;
+    }
     // Pool-side Dekker completer handshake: write the teardown-intent mark FIRST (volatile
     // store), then re-validate the skip condition. Pairs with the owner side, which publishes its
     // commit-completion state (the volatile tx status write) first and then reads the mark in its

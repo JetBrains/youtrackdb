@@ -1,14 +1,14 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated;
 
 /**
- * An identity for a layout 28 page file.
+ * An identity for a layout 30 page file.
  *
  * <p>Before mixing, bits 30..28 hold kind, 27..25 hold role and 24..0 hold component id.
  * A bijection over 31 bits spreads these fields across the positive internal id. Zero maps to
  * zero, so every valid identity stays positive. The storage-id portion of a cache-facing file
  * id is outside this codec.
  *
- * <p>Layout 28 requires this encoding. IDs from a different encoding can decode to a different
+ * <p>Layout 30 requires this encoding. IDs from a different encoding can decode to a different
  * valid identity. Decode alone cannot identify the encoding.
  */
 public record PageFileIdentity(PageFileRole role, int componentId) {

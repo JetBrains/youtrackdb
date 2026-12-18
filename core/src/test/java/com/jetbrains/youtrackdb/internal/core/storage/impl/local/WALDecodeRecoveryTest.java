@@ -271,7 +271,7 @@ public class WALDecodeRecoveryTest {
       wal.log(new AtomicUnitEndRecord(1, false, null));
     }
     var cache = mock(WriteCache.class);
-    when(cache.supportsIdentityRecovery()).thenReturn(true);
+    when(cache.usesLogicalPageFiles()).thenReturn(true);
     var readCache = mock(ReadCache.class);
     var storage = storage(cache, readCache);
     var method = AbstractStorage.class.getDeclaredMethod("restoreFrom",
@@ -312,7 +312,7 @@ public class WALDecodeRecoveryTest {
       wal.log(new AtomicUnitEndRecord(1, false, null));
     }
     var cache = mock(WriteCache.class);
-    when(cache.supportsIdentityRecovery()).thenReturn(true);
+    when(cache.usesLogicalPageFiles()).thenReturn(true);
     var readCache = mock(ReadCache.class);
     var storage = storage(cache, readCache);
     for (Throwable cause : List.of(
@@ -342,7 +342,7 @@ public class WALDecodeRecoveryTest {
     when(wal.read(start, 1000)).thenThrow(cause);
     when(wal.read(start, 1)).thenThrow(cause);
     var cache = mock(WriteCache.class);
-    when(cache.supportsIdentityRecovery()).thenReturn(true);
+    when(cache.usesLogicalPageFiles()).thenReturn(true);
     var storage = storage(cache, mock(ReadCache.class));
     var method = AbstractStorage.class.getDeclaredMethod("restoreFrom",
         com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog.class,
@@ -411,7 +411,7 @@ public class WALDecodeRecoveryTest {
         }
       }
       var cache = mock(WriteCache.class);
-      when(cache.supportsIdentityRecovery()).thenReturn(true);
+      when(cache.usesLogicalPageFiles()).thenReturn(true);
       var storage = storage(cache, mock(ReadCache.class));
       var method = AbstractStorage.class.getDeclaredMethod("restoreFrom",
           com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog.class,
@@ -476,7 +476,7 @@ public class WALDecodeRecoveryTest {
     when(wal.read(anchor.getLsn(), 1)).thenReturn(List.of(anchor));
     when(wal.next(anchor.getLsn(), 1)).thenReturn(List.of(end));
     var cache = mock(WriteCache.class);
-    when(cache.supportsIdentityRecovery()).thenReturn(true);
+    when(cache.usesLogicalPageFiles()).thenReturn(true);
     var readCache = mock(ReadCache.class);
 
     assertEquals(end.getLsn(),
@@ -522,7 +522,7 @@ public class WALDecodeRecoveryTest {
     });
     when(wal.next(retryEnd, 1000)).thenReturn(records.subList(2000, 2002));
     var cache = mock(WriteCache.class);
-    when(cache.supportsIdentityRecovery()).thenReturn(true);
+    when(cache.usesLogicalPageFiles()).thenReturn(true);
 
     assertEquals(end,
         replayWithIdentityEvidence(wal, start, end, cache, mock(ReadCache.class)));
@@ -575,7 +575,7 @@ public class WALDecodeRecoveryTest {
         wal.log(new AtomicUnitEndRecord(sameUnit ? 1 : 2, false, null));
       }
       var cache = mock(WriteCache.class);
-      when(cache.supportsIdentityRecovery()).thenReturn(true);
+      when(cache.usesLogicalPageFiles()).thenReturn(true);
       when(cache.internalFileId(7)).thenReturn(7);
       when(cache.exists(7)).thenReturn(present);
       var read = mock(ReadCache.class);

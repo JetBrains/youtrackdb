@@ -3,25 +3,112 @@ package com.jetbrains.youtrackdb.benchmarks.ldbc;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
+import com.jetbrains.youtrackdb.api.DatabaseType;
+import com.jetbrains.youtrackdb.api.YourTracks;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.api.gremlin.YTDBGraphTraversalSource;
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.apache.commons.lang3.function.FailableConsumer;
 import org.apache.commons.lang3.function.FailableFunction;
 import org.apache.tinkerpop.gremlin.structure.util.empty.EmptyGraph;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.Param;
 
 /** Verifies workload selection for the IC2 and pre-valueMap bulking benchmark identities. */
 public class LdbcGremlinBenchmarkWiringTest {
+
+  @Rule
+  public final TemporaryFolder directory = new TemporaryFolder();
+
+  @Test
+  public void benchmarkSetupOpensPrebuiltDatabaseWithTheSharedRecordCacheOff() throws Exception {
+    withPrebuiltDatabase(false, state -> {
+      state.setup();
+      var tx = (YTDBTransaction) state.traversal.tx();
+      tx.open();
+      try {
+        assertNull(tx.getDatabaseSession().getStorage().getRecordCache());
+      } finally {
+        tx.rollback();
+      }
+    });
+  }
+
+  @Test
+  public void setupRejectsPrebuiltDatabaseWithStoredCacheEnabled() throws Exception {
+    withPrebuiltDatabase(true, state -> {
+      var failure = assertThrows(IllegalStateException.class, state::setup);
+      assertTrue(failure.getMessage().contains(
+          GlobalConfiguration.STORAGE_RECORD_CACHE_ENABLED.getKey()));
+      assertTrue(failure.getMessage().contains("LDBC benchmarks require the record cache off"));
+    });
+  }
+
+  private void withPrebuiltDatabase(boolean enableStoredCache,
+      FailableConsumer<LdbcBenchmarkState, Exception> test) throws Exception {
+    var path = directory.getRoot().toPath();
+    try (var db = YourTracks.instance(path.toString())) {
+      db.create("ldbc_benchmark", DatabaseType.DISK, "admin", "admin", "admin");
+      if (enableStoredCache) {
+        try (var g = db.openTraversal("ldbc_benchmark", "admin", "admin")) {
+          var tx = (YTDBTransaction) g.tx();
+          tx.open();
+          try {
+            tx.getDatabaseSession().getStorage()
+                .setProperty(GlobalConfiguration.STORAGE_RECORD_CACHE_ENABLED.getKey(), "true");
+          } finally {
+            tx.rollback();
+          }
+        }
+      }
+    }
+    // Provide empty curated inputs so setup opens the database without running queries.
+    Files.writeString(path.resolve("curated-params-v3.json"), """
+        {
+          "isPersonIds": [], "isMessageIds": [], "ic1": [], "ic2": [], "ic3": [],
+          "ic4": [], "ic5PersonIds": [], "ic6": [], "ic7PersonIds": [], "ic8PersonIds": [],
+          "ic9": [], "ic10PersonIds": [], "ic11PersonIds": [], "ic11CountryNames": [],
+          "ic12": [], "ic13PersonIds1": [], "ic13PersonIds2": [], "dates": []
+        }
+        """);
+    var state = new LdbcBenchmarkState();
+    var previous = System.setProperty("ldbc.db.path", path.toString());
+    try {
+      test.accept(state);
+    } finally {
+      try {
+        state.tearDown();
+      } finally {
+        if (previous == null) {
+          System.clearProperty("ldbc.db.path");
+        } else {
+          System.setProperty("ldbc.db.path", previous);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void benchmarkDatabaseConfigurationDisablesTheSharedRecordCache() {
+    var configuration = LdbcBenchmarkState.databaseConfiguration();
+    assertFalse(
+        configuration.getBoolean(GlobalConfiguration.STORAGE_RECORD_CACHE_ENABLED.getKey()));
+  }
 
   /** Maven combines workflow exclusions with the default and supports an empty manual override. */
   @Test

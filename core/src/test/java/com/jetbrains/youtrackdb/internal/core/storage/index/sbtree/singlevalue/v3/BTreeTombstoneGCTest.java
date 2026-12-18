@@ -1061,11 +1061,8 @@ public class BTreeTombstoneGCTest {
 
   @Test
   public void testAllTombstoneBucketIsFullyClearedByGC() throws Exception {
-    // When a leaf bucket contains ONLY tombstones below LWM,
-    // filterAndRebuildBucket removes all entries, calls clear(), then
-    // addAll(survivors) with an empty list. The subsequent addLeafEntry
-    // must succeed on the empty bucket. This exercises the extreme case
-    // where the survivor list is empty after GC.
+    // Every tombstone is below the low water mark. Cleanup shrinks the leaf to zero.
+    // The next insert must succeed even though cleanup retained no entries.
 
     // Pin LWM at 1 (equal to tombstone version) during insertion so
     // tombstones are NOT eligible for GC (condition is version < lwm,

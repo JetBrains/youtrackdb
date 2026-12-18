@@ -5,6 +5,7 @@ import com.jetbrains.youtrackdb.internal.common.concur.lock.ScalableRWLock;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.ByteSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
+import com.jetbrains.youtrackdb.internal.common.serialization.types.LongSerializer;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.StringSerializer;
 import com.jetbrains.youtrackdb.internal.common.util.RawPair;
 import com.jetbrains.youtrackdb.internal.common.util.RawPairObjectInteger;
@@ -102,6 +103,10 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   private static final int COLLECTIONS_PROPERTY_VERSION = 0;
   // Version 1 appends a component id to the unchanged version 0 fields.
   private static final int COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION = 1;
+  // Positive offsets append a long after the fields of version 0 or 1.
+  private static final int COLLECTIONS_OFFSET_PROPERTY_VERSION = 2;
+  private static final int COLLECTIONS_COMPONENT_ID_OFFSET_PROPERTY_VERSION = 3;
+  private static final String GLOBAL_POSITION_OFFSET_PROPERTY = "global_position_offset";
   private static final String PROPERTY_PREFIX_PROPERTY = "property_";
 
   private static final String ENGINE_PREFIX_PROPERTY = "engine_";
@@ -193,7 +198,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       ThreadLocal.withInitial(PausedNotificationsState::new);
 
   public static boolean exists(final WriteCache writeCache) {
-    if (writeCache.supportsIdentityRecovery()) {
+    if (writeCache.usesLogicalPageFiles()) {
       return writeCache.exists(PageFileNames.layout28(new PageFileIdentity(PageFileRole.CONFIG_DATA,
           PageFileIdentity.CONFIGURATION_COMPONENT_ID)));
     }
@@ -202,7 +207,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
 
   /** Presence uses the admitted layout and validates the fixed data identity before opening. */
   public static boolean exists(AbstractStorage storage, AtomicOperation operation) {
-    if (storage.getStorageFormat() != StorageFormat.LAYOUT_28) {
+    if (!StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       return exists(storage.getWriteCache());
     }
     var identity = new PageFileIdentity(PageFileRole.CONFIG_DATA,
@@ -212,7 +217,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   }
 
   public CollectionBasedStorageConfiguration(final AbstractStorage storage) {
-    if (storage.getStorageFormat() == StorageFormat.LAYOUT_28) {
+    if (StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       collection = new PaginatedCollectionV2(COMPONENT_NAME, DATA_FILE_EXTENSION,
           MAP_FILE_EXTENSION, FREE_MAP_FILE_EXTENSION, DIRTY_PAGE_FILE_EXTENSION, storage,
           new PageFileIdentity(PageFileRole.CONFIG_DATA,
@@ -222,7 +227,8 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
           new PageFileIdentity(PageFileRole.PROPERTY_DATA,
               PageFileIdentity.CONFIGURATION_COMPONENT_ID),
           new PageFileIdentity(PageFileRole.PROPERTY_NULL_BUCKET,
-              PageFileIdentity.CONFIGURATION_COMPONENT_ID));
+              PageFileIdentity.CONFIGURATION_COMPONENT_ID),
+          BTree.FormatPolicy.EAGER_PAGES, true);
     } else {
       collection =
           StorageCollectionFactory.createCollection(
@@ -235,7 +241,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
               DIRTY_PAGE_FILE_EXTENSION);
       btree =
           new BTree<>(COMPONENT_NAME, TREE_DATA_FILE_EXTENSION, TREE_NULL_FILE_EXTENSION, storage,
-              null);
+              null, null, null, BTree.FormatPolicy.EAGER_PAGES, true);
     }
     this.storage = storage;
   }
@@ -346,7 +352,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       // error against a layout these binaries cannot know.
       checkStorageLayoutVersionConsistency();
 
-      if (storage.getStorageFormat() == StorageFormat.LAYOUT_28) {
+      if (StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
         for (var kind : PageFileKind.values()) {
           readComponentIdCounter(kind, atomicOperation);
         }
@@ -360,9 +366,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       readMinimumCollections(atomicOperation);
       recalculateLocale();
 
-      // Access the cache directly instead of going through getProperty() which
-      // would try to acquire the read lock, causing a deadlock with the write lock
-      // already held by this method (ScalableRWLock is non-reentrant).
+      // The caller holds write mode, so the preloaded cache needs no extra read hold.
       @SuppressWarnings("unchecked")
       final var properties = (Map<String, String>) cache.get(PROPERTIES);
       validation = properties != null
@@ -383,8 +387,8 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   }
 
   /**
-   * Requires configuration to agree with the admitted image layout. The preloaded cache avoids
-   * reentering the write lock. Missing versions are invalid. No disagreement repairs either source.
+   * Requires configuration to agree with the admitted image layout. The preloaded cache needs no
+   * extra lock hold. Missing versions are invalid. No disagreement repairs either source.
    */
   private void checkStorageLayoutVersionConsistency() {
     final var version = (Integer) cache.get(VERSION_PROPERTY);
@@ -459,8 +463,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   /// Reads the minimumCollections property from the cache and applies it.
   /// Called while the write lock is already held (from load()), so it accesses
   /// the configuration field directly instead of going through lock-acquiring
-  /// methods (setMinimumCollections/getContextConfiguration) to avoid deadlock
-  /// with the non-reentrant ScalableRWLock.
+  /// methods. setMinimumCollections takes non-reentrant write mode. Read mode is reentrant.
   private void readMinimumCollections(AtomicOperation atomicOperation) {
     if (containsProperty(MINIMUM_COLLECTIONS_PROPERTY, atomicOperation)) {
       var minimumCollections = readIntProperty(MINIMUM_COLLECTIONS_PROPERTY);
@@ -1060,6 +1063,14 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     }
   }
 
+  // Record cache overrides are stored as database properties, not as shared context values.
+  private static boolean skipsStoredContext(GlobalConfiguration key) {
+    return key == GlobalConfiguration.STORAGE_MERGE_CONCURRENT_EDGE_ADDITIONS
+        || key == GlobalConfiguration.STORAGE_RECORD_CACHE_ENABLED
+        || key == GlobalConfiguration.STORAGE_RECORD_CACHE_MAX_WEIGHT
+        || key == GlobalConfiguration.STORAGE_RECORD_CACHE_EXPIRY_SECONDS;
+  }
+
   private void updateConfigurationProperty(AtomicOperation atomicOperation) {
     final List<byte[]> entries = new ArrayList<>(8);
     var totalSize = 0;
@@ -1068,10 +1079,13 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     totalSize += contextSize.length;
     entries.add(contextSize);
 
-    IntegerSerializer.serializeNative(configuration.getContextSize(), contextSize, 0);
-
+    int storedCount = 0;
     for (final var k : configuration.getContextKeys()) {
       final var cfg = GlobalConfiguration.findByKey(k);
+      if (skipsStoredContext(cfg)) {
+        continue;
+      }
+      storedCount++;
       final var key = serializeStringValue(k);
       totalSize += key.length;
       entries.add(key);
@@ -1093,6 +1107,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       }
     }
 
+    IntegerSerializer.serializeNative(storedCount, contextSize, 0);
     final var property = mergeBinaryEntries(totalSize, entries);
     storeProperty(
         atomicOperation, CONFIGURATION_PROPERTY, property, CONFIGURATION_PROPERTY_VERSION);
@@ -1118,6 +1133,9 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       pos += getSerializedStringSize(property, pos);
 
       final var cfg = GlobalConfiguration.findByKey(key);
+      if (skipsStoredContext(cfg)) {
+        continue;
+      }
       if (cfg != null) {
         if (value != null) {
           if (cfg.getType().isEnum()) {
@@ -1562,6 +1580,63 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     return value;
   }
 
+  /** Reads the committed offset and the caller's own writes under storage state protection. */
+  public long getGlobalPositionOffset(AtomicOperation operation) {
+    lock.readLock().lock();
+    try {
+      return readGlobalPositionOffset(operation);
+    } finally {
+      lock.readLock().unlock();
+    }
+  }
+
+  /** Raises the offset inside an operation that holds the storage state write lock. */
+  public void raiseGlobalPositionOffset(AtomicOperation operation, long candidate) {
+    lock.writeLock().lock();
+    try {
+      if (candidate > readGlobalPositionOffset(operation)) {
+        final var bytes = new byte[Long.BYTES];
+        LongSerializer.serializeNative(candidate, bytes, 0);
+        // This offset is transactional metadata. Only the collection drop notifies listeners.
+        try {
+          writeProperty(operation, GLOBAL_POSITION_OFFSET_PROPERTY, bytes,
+              CONFIGURATION_PROPERTY_VERSION);
+        } catch (Exception e) {
+          final var failure = new StorageException(storage.getName(),
+              "Cannot write global position offset");
+          failure.initCause(e);
+          throw failure;
+        }
+      }
+    } finally {
+      lock.writeLock().unlock();
+    }
+  }
+
+  private long readGlobalPositionOffset(AtomicOperation operation) {
+    final var reference = btree.get(GLOBAL_POSITION_OFFSET_PROPERTY, operation);
+    if (reference == null) {
+      return 0;
+    }
+    try {
+      // A transaction can begin before another operation commits a raise.
+      final var bytes = ((PaginatedCollectionV2) collection)
+          .readCurrentRecord(reference.getCollectionPosition(), operation).buffer();
+      if (reference.getCollectionId() != CONFIGURATION_PROPERTY_VERSION
+          || bytes.length != Long.BYTES) {
+        throw new StorageException(storage.getName(), "Malformed global position offset");
+      }
+      final var offset = LongSerializer.deserializeNative(bytes, 0);
+      if (offset < 0) {
+        throw new StorageException(storage.getName(), "Negative global position offset: " + offset);
+      }
+      return offset;
+    } catch (IOException e) {
+      throw BaseException.wrapException(new StorageException(storage.getName(),
+          "Cannot read global position offset"), e, storage.getName());
+    }
+  }
+
   /** Writes the highest issued id in the caller's component creation operation. */
   public void setComponentIdCounter(PageFileKind kind, AtomicOperation atomicOperation, int value) {
     lock.writeLock().lock();
@@ -1573,8 +1648,9 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   }
 
   private String componentIdCounterKey(PageFileKind kind) {
-    if (storage.getStorageFormat() != StorageFormat.LAYOUT_28) {
-      throw new StorageException(storage.getName(), "Component counters require storage layout 28");
+    if (!StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
+      throw new StorageException(storage.getName(),
+          "Component counters require storage layout 30 or 31");
     }
     return switch (kind) {
       case COLLECTION -> "collectionComponentIdCounter";
@@ -1676,15 +1752,18 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       StorageCollectionConfiguration config, CollectionNameCheck checked) {
     lock.writeLock().lock();
     try {
-      final var indexed = storage.getStorageFormat() == StorageFormat.LAYOUT_28;
+      final var indexed = StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat());
       if (indexed && (checked == null || checked.operation != atomicOperation
           || checked.owner != config.id()
           || !checked.destination.equals(CollectionNameKey.normalize(config.name())))) {
         checked = checkCollectionName(atomicOperation, config.id(), config.name());
       }
       final var paginated = (StoragePaginatedCollectionConfiguration) config;
+      final var hasOffset = paginated.getStartOffset() > 0;
       final var entryVersion = paginated.getComponentId() == null
-          ? COLLECTIONS_PROPERTY_VERSION : COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION;
+          ? (hasOffset ? COLLECTIONS_OFFSET_PROPERTY_VERSION : COLLECTIONS_PROPERTY_VERSION)
+          : (hasOffset ? COLLECTIONS_COMPONENT_ID_OFFSET_PROPERTY_VERSION
+              : COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION);
       final var storedCollectionConfig = updateCollectionConfig(config);
       final var identity = btree.get(COLLECTIONS_PREFIX_PROPERTY + config.id(), atomicOperation);
       // storeProperty preserves an existing tag. Reject format changes before touching either
@@ -1700,12 +1779,17 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
         }
       }
       final StoragePaginatedCollectionConfiguration previous;
-      if (!indexed || identity == null) {
+      if (identity == null || (!indexed && !hasOffset)) {
         previous = null;
-      } else if (checked.previous != null) {
+      } else if (indexed && checked.previous != null) {
         previous = checked.previous;
       } else {
         previous = readCurrentCollection(config.id(), identity, atomicOperation);
+      }
+      // A matching tag does not guarantee that a positive offset is unchanged.
+      if (previous != null && previous.getStartOffset() != paginated.getStartOffset()) {
+        throw new StorageException(storage.getName(),
+            "Cannot change start offset for collection '" + config.name() + "'");
       }
       @SuppressWarnings("unchecked")
       final var collections =
@@ -1796,12 +1880,12 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   }
 
   /**
-   * Finds a stored owner without the cache. Layout 28 requires storage state protection and reads
-   * current metadata plus this operation's changes. Layout 27 retains snapshot visibility.
+   * Finds a stored owner without the cache. Layouts 30 and 31 require storage state protection
+   * and read current metadata plus this operation's changes. Layout 29 uses snapshot visibility.
    */
   @Nullable public StoragePaginatedCollectionConfiguration readCollectionByName(
       String normalizedName, AtomicOperation atomicOperation) {
-    if (storage.getStorageFormat() != StorageFormat.LAYOUT_28) {
+    if (!StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       return readCollections(atomicOperation).stream()
           .filter(owner -> owner.name().toLowerCase(Locale.ROOT).equals(normalizedName))
           .findFirst().orElse(null);
@@ -1949,7 +2033,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
               });
     }
 
-    if (validateNames && storage.getStorageFormat() == StorageFormat.LAYOUT_28) {
+    if (validateNames && StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       validateCollectionNames(collections, references, atomicOperation);
     }
     cache.put(COLLECTIONS, collections);
@@ -2009,7 +2093,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
   public void dropCollection(final AtomicOperation atomicOperation, final int collectionId) {
     lock.writeLock().lock();
     try {
-      if (storage.getStorageFormat() == StorageFormat.LAYOUT_28) {
+      if (StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
         var reference = btree.get(COLLECTIONS_PREFIX_PROPERTY + collectionId, atomicOperation);
         if (reference != null) {
           var previous = readCurrentCollection(collectionId, reference, atomicOperation);
@@ -2303,38 +2387,58 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
       totalSize += componentData.length;
     }
 
+    final var startOffset = paginatedCollectionConfiguration.getStartOffset();
+    if (startOffset > 0) {
+      final var offsetData = new byte[Long.BYTES];
+      LongSerializer.serializeNative(startOffset, offsetData, 0);
+      entries.add(offsetData);
+      totalSize += offsetData.length;
+    }
+
     return mergeBinaryEntries(totalSize, entries);
   }
 
   private StorageCollectionConfiguration deserializeStorageCollectionConfig(
       final int id, final byte[] property, final int entryVersion) {
     var pos = 0;
+    final var hasOffset = entryVersion == COLLECTIONS_OFFSET_PROPERTY_VERSION
+        || entryVersion == COLLECTIONS_COMPONENT_ID_OFFSET_PROPERTY_VERSION;
 
+    validateCollectionEntryMarker(property[pos], hasOffset, id, "name");
     final var name = deserializeStringValue(property, pos);
     pos += getSerializedStringSize(property, pos);
 
-    if (entryVersion != COLLECTIONS_PROPERTY_VERSION
-        && entryVersion != COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION) {
+    if (entryVersion < COLLECTIONS_PROPERTY_VERSION
+        || entryVersion > COLLECTIONS_COMPONENT_ID_OFFSET_PROPERTY_VERSION) {
       throw new StorageException(storage.getName(),
           "Unknown entry version " + entryVersion + " for collection '" + name + "'");
     }
 
+    validateCollectionEntryMarker(property[pos], hasOffset, id, "useWal");
     final var useWal = (property[pos] == 1);
     pos++;
 
     final var binaryVersion = IntegerSerializer.deserializeNative(property, pos);
     pos += IntegerSerializer.INT_SIZE;
 
+    validateCollectionEntryMarker(property[pos], hasOffset, id, "encryption");
     final var encryption = deserializeStringValue(property, pos);
     pos += getSerializedStringSize(property, pos);
 
+    validateCollectionEntryMarker(property[pos], hasOffset, id, "conflict strategy");
     final var conflictStrategy = deserializeStringValue(property, pos);
     pos += getSerializedStringSize(property, pos);
 
+    validateCollectionEntryMarker(property[pos], hasOffset, id, "compression");
     final var compression = deserializeStringValue(property, pos);
-    Integer componentId = null;
+    pos += getSerializedStringSize(property, pos);
+    final var hasComponentId = entryVersion == COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION
+        || entryVersion == COLLECTIONS_COMPONENT_ID_OFFSET_PROPERTY_VERSION;
+    if (hasOffset && property.length - pos != Long.BYTES + (hasComponentId ? Integer.BYTES : 0)) {
+      throw new StorageException(storage.getName(),
+          "Invalid offset entry length for collection '" + name + "'");
+    }
     if (entryVersion == COLLECTIONS_COMPONENT_ID_PROPERTY_VERSION) {
-      pos += getSerializedStringSize(property, pos);
       if (property.length - pos < IntegerSerializer.INT_SIZE) {
         throw new StorageException(storage.getName(),
             "Missing component id for collection '" + name + "'");
@@ -2343,8 +2447,17 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
         throw new StorageException(storage.getName(),
             "Trailing bytes after component id for collection '" + name + "'");
       }
+    }
+    Integer componentId = null;
+    if (hasComponentId) {
       componentId = IntegerSerializer.deserializeNative(property, pos);
       PageFileNames.validateLayout28ComponentIdEvidence(componentId, "collection '" + name + "'");
+      pos += Integer.BYTES;
+    }
+    final var startOffset = hasOffset ? LongSerializer.deserializeNative(property, pos) : 0;
+    if (hasOffset && startOffset <= 0) {
+      throw new StorageException(storage.getName(),
+          "Nonpositive start offset for collection '" + name + "': " + startOffset);
     }
 
     return new StoragePaginatedCollectionConfiguration(
@@ -2359,7 +2472,17 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
         configuration.getValueAsString(GlobalConfiguration.STORAGE_ENCRYPTION_KEY),
         conflictStrategy,
         binaryVersion,
-        componentId);
+        componentId,
+        startOffset);
+  }
+
+  private void validateCollectionEntryMarker(
+      byte marker, boolean hasOffset, int collectionId, String field) {
+    // Only the offset formats require binary markers. Legacy entries keep their own decoding.
+    if (hasOffset && marker != 0 && marker != 1) {
+      throw new StorageException(storage.getName(),
+          "Invalid " + field + " marker " + marker + " for collection " + collectionId);
+    }
   }
 
   private void dropProperty(final AtomicOperation atomicOperation, final String name) {
@@ -2445,33 +2568,41 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     storeProperty(atomicOperation, name, property, 0);
   }
 
+  private void writeProperty(
+      AtomicOperation atomicOperation,
+      final String name,
+      final byte[] property,
+      final int propertyBinaryVersion) {
+    var identity = btree.get(name, atomicOperation);
+
+    if (identity == null) {
+      final var position =
+          collection.createRecord(property, (byte) 0, null, atomicOperation);
+      identity = new RecordId(propertyBinaryVersion, position.collectionPosition);
+      btree.put(atomicOperation, name, identity);
+    } else {
+      // The property's version tag rides the b-tree value's collection-id component and is
+      // written only on create — this update branch keeps the existing tag. A caller that
+      // bumps a property's format version must therefore delete+add, never update in place
+      // (the discipline engine entries rely on for INDEX_ENGINE_PROPERTY_VERSION); assert the
+      // tags agree so a version-crossing in-place update fails loudly under -ea instead of
+      // persisting bytes that disagree with their tag.
+      assert identity.getCollectionId() == propertyBinaryVersion
+          : "property '" + name + "' is stored under version tag " + identity.getCollectionId()
+              + " but an in-place update was attempted with version " + propertyBinaryVersion
+              + "; version-bumped properties must be deleted and re-added";
+      collection.updateRecord(identity.getCollectionPosition(), property, (byte) 0,
+          atomicOperation);
+    }
+  }
+
   private void storeProperty(
       AtomicOperation atomicOperation,
       final String name,
       final byte[] property,
       final int propertyBinaryVersion) {
     try {
-      var identity = btree.get(name, atomicOperation);
-
-      if (identity == null) {
-        final var position =
-            collection.createRecord(property, (byte) 0, null, atomicOperation);
-        identity = new RecordId(propertyBinaryVersion, position.collectionPosition);
-        btree.put(atomicOperation, name, identity);
-      } else {
-        // The property's version tag rides the b-tree value's collection-id component and is
-        // written only on create — this update branch keeps the existing tag. A caller that
-        // bumps a property's format version must therefore delete+add, never update in place
-        // (the discipline engine entries rely on for INDEX_ENGINE_PROPERTY_VERSION); assert the
-        // tags agree so a version-crossing in-place update fails loudly under -ea instead of
-        // persisting bytes that disagree with their tag.
-        assert identity.getCollectionId() == propertyBinaryVersion
-            : "property '" + name + "' is stored under version tag " + identity.getCollectionId()
-                + " but an in-place update was attempted with version " + propertyBinaryVersion
-                + "; version-bumped properties must be deleted and re-added";
-        collection.updateRecord(identity.getCollectionPosition(), property, (byte) 0,
-            atomicOperation);
-      }
+      writeProperty(atomicOperation, name, property, propertyBinaryVersion);
 
       final var pausedNotificationsState = pauseNotifications.get();
       if (updateListener != null) {
@@ -2582,7 +2713,7 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     // open, or a genesis-bootstrap allocation on this virgin configuration) finds a durable
     // value; a missing floor on a v24 database reads as corruption.
     updateIntProperty(atomicOperation, INDEX_ENGINE_FILE_BASE_ID_FLOOR_PROPERTY, 0);
-    if (storage.getStorageFormat() == StorageFormat.LAYOUT_28) {
+    if (StorageFormat.usesIdentityOwnedPageFiles(storage.getStorageFormat())) {
       updateIntProperty(atomicOperation, componentIdCounterKey(PageFileKind.COLLECTION), 0);
       updateIntProperty(atomicOperation, componentIdCounterKey(PageFileKind.CONFIGURATION),
           PageFileIdentity.CONFIGURATION_COMPONENT_ID);

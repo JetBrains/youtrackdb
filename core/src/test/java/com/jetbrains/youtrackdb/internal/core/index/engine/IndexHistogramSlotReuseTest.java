@@ -1,7 +1,7 @@
 package com.jetbrains.youtrackdb.internal.core.index.engine;
 
-import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -14,6 +14,7 @@ import static org.mockito.Mockito.when;
 import com.jetbrains.youtrackdb.internal.common.function.TxFunction;
 import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSerializer;
 import com.jetbrains.youtrackdb.internal.core.db.record.CurrentStorageComponentsFactory;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.serialization.serializer.binary.BinarySerializerFactory;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
@@ -93,7 +94,7 @@ public class IndexHistogramSlotReuseTest {
     // Let a mistaken write admission return without dereferencing an absent cache entry.
     when(fixture.atomicOperationsManager.calculateInsideAtomicOperation(any())).thenReturn(false);
 
-    assertNull(fixture.manager.analyzeIndex());
+    assertDetachedAnalysisFails(fixture.manager);
 
     assertTrue(fixture.manager.isDetached());
     verify(fixture.operation).deactivate();
@@ -118,7 +119,7 @@ public class IndexHistogramSlotReuseTest {
         .calculateInsideComponentOperation(any(), any(), any());
 
     try {
-      assertSame(replacement, fixture.manager.analyzeIndex());
+      assertDetachedAnalysisFails(fixture.manager);
     } finally {
       fixture.manager.setPrePublicationTestHook(null);
     }
@@ -175,7 +176,7 @@ public class IndexHistogramSlotReuseTest {
     verify(executor, never()).submit(any(Runnable.class));
   }
 
-  /** U9 proves detached analysis returns before consulting the stale key supplier. */
+  /** U9 proves detached analysis fails without consulting the stale key supplier. */
   @Test
   public void detachedManagerCannotAnalyzeStaleKeys() {
     var fixture = new Fixture();
@@ -186,8 +187,13 @@ public class IndexHistogramSlotReuseTest {
       return Stream.of(1);
     });
 
-    assertNull(fixture.manager.analyzeIndex());
+    assertDetachedAnalysisFails(fixture.manager);
     assertTrue("detached analysis must not scan keys", scans.get() == 0);
+  }
+
+  private static void assertDetachedAnalysisFails(IndexHistogramManager manager) {
+    var error = assertThrows(StorageException.class, manager::analyzeIndex);
+    assertTrue(error.getMessage().contains("index was detached"));
   }
 
   private static HistogramSnapshot snapshot(long totalCount) {

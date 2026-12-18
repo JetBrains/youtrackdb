@@ -37,6 +37,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.CacheEntryChanges;
 import java.io.IOException;
 import java.util.List;
 import java.util.Objects;
@@ -220,7 +221,7 @@ public class StorageComponentOptimisticReadTest {
 
   @Test
   public void testFallbackOnCacheMiss() throws IOException {
-    // When the page is not in cache, falls back to the pinned path.
+    // An unsupported cache cannot load a missing entry during an attempt.
     when(mockReadCache.getCacheEntryOptimistic(anyLong(), anyLong())).thenReturn(null);
 
     String result = component.testExecuteOptimisticStorageRead(
@@ -232,6 +233,53 @@ public class StorageComponentOptimisticReadTest {
         () -> "pinned-result");
 
     assertEquals("pinned-result", result);
+    verify(mockAtomicOp, never()).loadPageForRead(anyLong(), anyLong());
+  }
+
+  @Test
+  public void liveEntryWithoutPointerFallsBackWithoutLoading() throws IOException {
+    when(mockReadCache.supportsOptimisticReads()).thenReturn(true);
+    var entry = mock(CacheEntry.class);
+    when(entry.isAlive()).thenReturn(true);
+    when(mockReadCache.getCacheEntryOptimistic(FILE_ID, PAGE_INDEX)).thenReturn(entry);
+
+    var before = counterSnapshot();
+    assertEquals("pinned-result", component.testExecuteOptimisticStorageRead(mockAtomicOp, () -> {
+      component.testLoadPageOptimistic(mockAtomicOp, FILE_ID, PAGE_INDEX);
+      return "optimistic-result";
+    }, () -> "pinned-result"));
+    assertCounterDelta(before, Cause.LOOKUP_MISS);
+    verify(mockAtomicOp, never()).loadPageForRead(anyLong(), anyLong());
+  }
+
+  @Test
+  public void checkedColdLoadFailureCountsOnlyLoadAndReturnsPinnedResult() throws IOException {
+    when(mockReadCache.supportsOptimisticReads()).thenReturn(true);
+    when(mockAtomicOp.loadPageForRead(FILE_ID, PAGE_INDEX)).thenThrow(new IOException("load"));
+
+    assertColdLoadFallback(Cause.LOAD, () -> "pinned-result");
+  }
+
+  @Test
+  public void coldLoadPrivateWrapperCountsOnlyLocalChangesAndReleasesBeforeFallback()
+      throws IOException {
+    when(mockReadCache.supportsOptimisticReads()).thenReturn(true);
+    var entry = mock(CacheEntryChanges.class);
+    when(mockAtomicOp.loadPageForRead(FILE_ID, PAGE_INDEX)).thenReturn(entry);
+
+    assertColdLoadFallback(Cause.LOCAL_CHANGES, () -> {
+      verify(mockAtomicOp).releasePageFromRead(entry);
+      return "pinned-result";
+    });
+  }
+
+  private void assertColdLoadFallback(Cause expected, Supplier<String> pinned) throws IOException {
+    var before = counterSnapshot();
+    assertEquals("pinned-result", component.testExecuteOptimisticStorageRead(mockAtomicOp, () -> {
+      component.testLoadPageOptimistic(mockAtomicOp, FILE_ID, PAGE_INDEX);
+      return "optimistic-result";
+    }, pinned::get));
+    assertCounterDelta(before, expected);
   }
 
   @Test

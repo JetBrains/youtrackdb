@@ -7,6 +7,7 @@ import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
+import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
@@ -23,6 +24,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -97,8 +99,6 @@ public class WOWCachePhysicalSizeForBackupSnapshotTest {
     cleanUp();
 
     Files.createDirectories(storagePath);
-    files = new ClosableLinkedContainer<>(1024);
-
     writeAheadLog =
         new CASDiskWriteAheadLog(
             storageName,
@@ -121,6 +121,11 @@ public class WOWCachePhysicalSizeForBackupSnapshotTest {
             true,
             10);
     asyncFileExecutor = Executors.newCachedThreadPool();
+    openCache(StorageFormat.LAYOUT_29);
+  }
+
+  private void openCache(StorageFormat format) throws IOException, InterruptedException {
+    files = new ClosableLinkedContainer<>(1024);
     wowCache =
         new WOWCache(
             PAGE_SIZE,
@@ -141,6 +146,7 @@ public class WOWCachePhysicalSizeForBackupSnapshotTest {
             null,
             false,
             asyncFileExecutor);
+    wowCache.setStorageFormat(format);
     wowCache.loadRegisteredFiles();
   }
 
@@ -186,8 +192,9 @@ public class WOWCachePhysicalSizeForBackupSnapshotTest {
   // Backup must include allocated cache-only pages even when the disk file is still empty.
   @Test
   public void snapshotLengthIncludesUnwrittenLogicalTail() throws Exception {
+    wowCache.close();
+    openCache(StorageFormat.LAYOUT_31);
     wowCache.pauseBackgroundFlush();
-    wowCache.setStorageFormat(StorageFormat.LAYOUT_28);
     var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 9100);
     var name = PageFileNames.layout28(identity);
     long fileId = wowCache.externalFileId(identity.internalId());
@@ -201,10 +208,32 @@ public class WOWCachePhysicalSizeForBackupSnapshotTest {
     } finally {
       pointer.decrementReadersReferrer();
     }
-    assertEquals(File.HEADER_SIZE,
-        Files.size(storagePath.resolve(PageFileNames.layout28DiskName(identity))));
+    assertEquals(0, Files.size(storagePath.resolve(PageFileNames.layout28DiskName(identity))));
     assertEquals(5, wowCache.physicalSizeForBackupSnapshot(fileId));
     assertEquals(0, wowCache.logicalFiles().live(identity.internalId()).diskExtent());
+  }
+
+  /** A real allocation is visible to the snapshot before the file bytes are written. */
+  @Test
+  public void snapshotLengthIncludesUnflushedOrdinaryAllocation() throws IOException {
+    wowCache.pauseBackgroundFlush();
+    long id = wowCache.addFile(FILE_NAME);
+    var path = storagePath.resolve(wowCache.nativeFileNameById(id));
+
+    // Hold the executor ahead of the blank-page writes that loadOrAdd queues.
+    var allowWrites = new CountDownLatch(1);
+    YouTrackDBEnginesManager.instance().getWowCacheFlushExecutor().submit(() -> {
+      allowWrites.await();
+      return null;
+    });
+    try {
+      wowCache.loadOrAdd(id, 4, false).decrementReadersReferrer();
+
+      assertEquals(0, Files.size(path));
+      assertEquals(5, wowCache.physicalSizeForBackupSnapshot(id));
+    } finally {
+      allowWrites.countDown();
+    }
   }
 
   /**

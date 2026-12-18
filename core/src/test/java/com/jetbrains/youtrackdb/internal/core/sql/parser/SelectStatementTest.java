@@ -9,6 +9,7 @@ import static org.junit.Assert.fail;
 
 import com.jetbrains.youtrackdb.internal.DbTestBase;
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
+import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
 import java.util.HashMap;
@@ -411,6 +412,37 @@ public class SelectStatementTest extends DbTestBase {
       assertEquals("SELECT FROM bar WHERE name NOT IN []", parsed.toString());
     } catch (Exception e) {
       fail();
+    }
+  }
+
+  @Test
+  public void positionalRecordIdParameterRendersLikeItsLiteralAtSmallAndLargePositions()
+      throws ParseException {
+    assertRecordIdParameterRendersLikeLiteral("?", 0);
+  }
+
+  @Test
+  public void namedRecordIdParameterRendersLikeItsLiteralAtSmallAndLargePositions()
+      throws ParseException {
+    assertRecordIdParameterRendersLikeLiteral(":recordId", "recordId");
+  }
+
+  private static void assertRecordIdParameterRendersLikeLiteral(String marker, Object key)
+      throws ParseException {
+    var parameter = getParserFor(marker).InputParameter();
+    for (var position : new long[] {7, 5_000_000_000L}) {
+      var identity = new RecordId(12, position);
+      var literal = getParserFor("#12:" + position).Rid();
+      Map<Object, Object> params = Map.of(key, identity);
+      var bound = (SQLRid) parameter.bindFromInputParams(params);
+      assertTrue(bound.legacy);
+      assertEquals(literal.position.getValue(), bound.position.getValue());
+      var expected = new StringBuilder();
+      literal.toString(Map.of(), expected);
+      var actual = new StringBuilder();
+      parameter.toString(params, actual);
+      assertEquals("#12:" + position, actual.toString());
+      assertEquals(expected.toString(), actual.toString());
     }
   }
 

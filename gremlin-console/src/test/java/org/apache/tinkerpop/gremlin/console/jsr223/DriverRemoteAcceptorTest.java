@@ -19,13 +19,17 @@
 package org.apache.tinkerpop.gremlin.console.jsr223;
 
 import org.apache.groovy.groovysh.Groovysh;
-import org.apache.tinkerpop.gremlin.TestHelper;
 import org.apache.tinkerpop.gremlin.jsr223.console.RemoteException;
 import org.apache.tinkerpop.gremlin.structure.io.Storage;
 import org.junit.After;
 import org.junit.Before;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Map;
@@ -41,6 +45,9 @@ public class DriverRemoteAcceptorTest {
 
     private final Groovysh groovysh = new Groovysh();
     private DriverRemoteAcceptor acceptor;
+
+    @Rule
+    public TemporaryFolder temporaryFolder = new TemporaryFolder();
 
     @Before
     public void setUp() {
@@ -128,9 +135,12 @@ public class DriverRemoteAcceptorTest {
 
     @Test
     public void shouldConnectWithError() throws Exception {
-        // there is no gremlin server running for this test, so the driver will throw NoHostAvailableException, log an
-        // error, and return with a message to the console.
-        assertThat(acceptor.connect(Arrays.asList(Storage.toPath(TestHelper.generateTempFileFromResource(this.getClass(),
-                        "remote.yaml", ".tmp")))).toString(), startsWith("Configured "));
+        // Hold a port without listening so the driver takes the connection error path.
+        try (Socket socket = new Socket()) {
+            socket.bind(new InetSocketAddress(0));
+            final Path yaml = temporaryFolder.newFile("remote.yaml").toPath();
+            AbstractGremlinServerIntegrationTest.writeRemoteYaml(yaml, socket.getLocalPort());
+            assertThat(acceptor.connect(Arrays.asList(Storage.toPath(yaml.toFile()))).toString(), startsWith("Configured "));
+        }
     }
 }

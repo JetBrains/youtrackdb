@@ -1752,7 +1752,7 @@ public class YouTrackDBInternalEmbedded implements YouTrackDBInternal {
             for (var cf : db.listFiles()) {
               var fileName = cf.getName();
               // Match the disk storage existence probe for bootstrap artifacts and canonical
-              // layout 28 page files. Listing also finds an interrupted storage birth.
+              // layout 30 page files. Listing also finds an interrupted storage birth.
               if (fileName.equals("database.ocf")
                   || (fileName.startsWith(CollectionBasedStorageConfiguration.COMPONENT_NAME)
                       && fileName.endsWith(

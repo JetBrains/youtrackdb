@@ -50,6 +50,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.M
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.EmptyWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTreeFileStates;
 import com.jetbrains.youtrackdb.internal.core.tx.FrontendTransactionImpl;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import java.io.DataInputStream;
@@ -74,6 +75,7 @@ import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.invocation.InvocationOnMock;
 
 /**
  * Verifies checkpoint WAL cut caps, operation/cache recovery ownership, force ordering,
@@ -557,8 +559,7 @@ public class AbstractStorageWALCutTest {
     // A real preflight acquires the actual WAL cutting lock. Neither publisher force may hold it.
     try (var realWal = createWal(); var publisher = observeFilesystem(call -> {
       final var method = call.getMethod().getName();
-      if (method.equals("forceFile") || method.equals("forceFolder")
-          || method.equals("windowsMove")) {
+      if (method.equals("forceFile") || performsFolderForce(call) || method.equals("windowsMove")) {
         trackerForces.incrementAndGet();
         assertThat(((ModifiableInteger) holds.get()).intValue()).isZero();
         assertThat(checkpointActive).isFalse();
@@ -734,9 +735,9 @@ public class AbstractStorageWALCutTest {
     final var fileId = IndexHistogramManager.class.getDeclaredField("fileId");
     fileId.setAccessible(true);
     fileId.setLong(manager, 42L);
-    final var rebalanceGuard = IndexHistogramManager.class.getDeclaredField("rebalanceInProgress");
+    final var rebalanceGuard = IndexHistogramManager.class.getDeclaredField("rebalanceOwner");
     rebalanceGuard.setAccessible(true);
-    final var guard = (AtomicBoolean) rebalanceGuard.get(manager);
+    final var guard = (java.util.concurrent.atomic.AtomicReference<?>) rebalanceGuard.get(manager);
     final var engine = mock(BTreeSingleValueIndexEngine.class);
     when(engine.getHistogramManager()).thenReturn(manager);
     setPrivateField(storage, "indexEngines", new java.util.ArrayList<>(java.util.List.of(engine)));
@@ -746,12 +747,12 @@ public class AbstractStorageWALCutTest {
     assertThatThrownBy(storage::doShutdown)
         .hasMessageContaining("injected initial force failure");
     assertThat(storage.status).isEqualTo(Storage.STATUS.OPEN);
-    assertThat(guard.get()).isFalse();
+    assertThat(guard.get()).isNull();
     assertThat(fileId.getLong(manager)).isEqualTo(42L);
     verify(monitor, never()).stop();
     storage.doShutdown();
     assertThat(storage.status).isEqualTo(Storage.STATUS.CLOSED);
-    assertThat(guard.get()).isTrue();
+    assertThat(guard.get()).isNotNull();
     assertThat(fileId.getLong(manager)).isEqualTo(-1L);
     verify(monitor).stop();
     verify(storage, times(2)).flushAllData();
@@ -1441,7 +1442,7 @@ public class AbstractStorageWALCutTest {
         final var method = call.getMethod().getName();
         if (method.equals("forceFile")) {
           events.add(method);
-        } else if (method.equals("forceFolder") || method.equals("windowsMove")) {
+        } else if (performsFolderForce(call) || method.equals("windowsMove")) {
           events.add("published");
         }
         return result;
@@ -1695,8 +1696,7 @@ public class AbstractStorageWALCutTest {
     final var forces = new AtomicInteger();
     try (var publisher = observeFilesystem(call -> {
       final var method = call.getMethod().getName();
-      if (method.equals("forceFile") || method.equals("forceFolder")
-          || method.equals("windowsMove")) {
+      if (method.equals("forceFile") || performsFolderForce(call) || method.equals("windowsMove")) {
         assertThat(paused).isTrue();
         assertThat(stateLock.isWriteLockedByCurrentThread()).isTrue();
         forces.incrementAndGet();
@@ -1712,6 +1712,12 @@ public class AbstractStorageWALCutTest {
     assertThat(storage.status).isEqualTo(Storage.STATUS.CLOSED);
     verify(storage.atomicOperationsManager, times(3)).unfreezeWriteOperations(0L);
     assertStateWriteLockReleased(stateLock);
+  }
+
+  private static boolean performsFolderForce(InvocationOnMock call) {
+    // The null recorder delegates to the one-argument force.
+    return call.getMethod().getName().equals("forceFolder")
+        && (call.getArguments().length == 1 || call.getArgument(1) != null);
   }
 
   /** Final clean-close metadata is separate from an unavailable earlier tracker checkpoint. */
@@ -1816,6 +1822,8 @@ public class AbstractStorageWALCutTest {
       final var declared = AbstractStorage.class.getDeclaredField(field);
       setPrivateField(storage, field, mock(declared.getType()));
     }
+    when(storage.atomicOperationsManager.getBTreeFileStates())
+        .thenReturn(new BTreeFileStates.Registry(writeCache));
     storage.status = Storage.STATUS.OPEN;
   }
 

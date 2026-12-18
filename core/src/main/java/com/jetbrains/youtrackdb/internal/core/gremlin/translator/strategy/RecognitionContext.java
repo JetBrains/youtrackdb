@@ -373,9 +373,15 @@ interface RecognitionContext extends ParamSink, HasBindingContext.VertexClassFac
    * Marks this walk as non-cacheable for literal RIDs or unsafe deferred has operands.
    * Those values are not rebound into cached templates.
    * An eligible root walk instead binds its RID as parameter slot zero. It adds no {@code @rid IN}
-   * filter and does not call this method. Its runtime-start plan may be cached.
+   * filter and does not call this method. An eligible link filter binds its target in
+   * {@code @rid IN [?]} and does not call this method either.
    */
   void markRidBearing();
+
+  /** Invocation-local binding for the admitted link filter's ID container. */
+  @Nullable default GremlinShapeEncoder.LinkTarget linkTarget() {
+    return null;
+  }
 
   /** Invocation-local root decision. Predicate contexts have no runtime start. */
   @Nullable default RuntimeRidStartEligibility.EligibleStart runtimeRidStart() {

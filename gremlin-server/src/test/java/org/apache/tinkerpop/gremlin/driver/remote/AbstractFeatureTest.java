@@ -21,10 +21,10 @@ package org.apache.tinkerpop.gremlin.driver.remote;
 import org.apache.tinkerpop.gremlin.server.GremlinServer;
 import org.apache.tinkerpop.gremlin.server.ServerTestHelper;
 import org.apache.tinkerpop.gremlin.server.Settings;
+import org.apache.tinkerpop.gremlin.server.TestClientFactory;
 import org.junit.AfterClass;
 import org.junit.BeforeClass;
 
-import java.io.InputStream;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -40,7 +40,7 @@ public abstract class AbstractFeatureTest {
 
         ServerTestHelper.rewritePathsInGremlinServerSettings(settings);
         server = new GremlinServer(settings);
-        server.start().get(100, TimeUnit.SECONDS);
+        TestClientFactory.startServer(server).get(100, TimeUnit.SECONDS);
     }
 
     @AfterClass

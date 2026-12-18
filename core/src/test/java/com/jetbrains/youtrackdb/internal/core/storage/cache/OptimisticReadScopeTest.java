@@ -2,6 +2,7 @@ package com.jetbrains.youtrackdb.internal.core.storage.cache;
 
 import static com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadTestSupport.cacheEntry;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.fail;
 
@@ -83,29 +84,37 @@ public class OptimisticReadScopeTest {
     scope.endAttempt();
   }
 
+  /** Both recorded pages validate, and the scope keeps the original stamp after a write lock. */
   @Test
   public void testRecordAndValidateHappyPath() {
-    // Records multiple frames with valid stamps and validates all succeed.
     var scope = new OptimisticReadScope();
     var frame1 = pool.acquire(true, Intention.TEST);
     var frame2 = pool.acquire(true, Intention.TEST);
 
-    long stamp1 = frame1.tryOptimisticRead();
-    long stamp2 = frame2.tryOptimisticRead();
+    try {
+      frame2.releaseExclusiveLock(frame2.acquireExclusiveLock());
+      long stamp1 = frame1.tryOptimisticRead();
+      long stamp2 = frame2.tryOptimisticRead();
 
-    var entry1 = cacheEntry(frame1);
-    var entry2 = cacheEntry(frame2);
-    scope.record(frame1, stamp1, entry1);
-    scope.record(frame2, stamp2, entry2);
+      var entry1 = cacheEntry(frame1);
+      var entry2 = cacheEntry(frame2);
+      scope.record(frame1, stamp1, entry1);
+      scope.record(frame2, stamp2, entry2);
 
-    assertEquals(2, scope.count());
-    assertSame(entry1, scope.getEntry(0));
-    assertSame(entry2, scope.getEntry(1));
-    // Should not throw — all stamps are still valid
-    scope.validateOrThrow();
+      assertEquals(2, scope.count());
+      assertSame(entry1, scope.getEntry(0));
+      assertSame(entry2, scope.getEntry(1));
+      assertEquals(stamp1, scope.getStamp(0));
+      assertEquals(stamp2, scope.getStamp(1));
+      scope.validateOrThrow();
 
-    releaseFrame(frame1);
-    releaseFrame(frame2);
+      frame2.releaseExclusiveLock(frame2.acquireExclusiveLock());
+      assertNotEquals(stamp2, frame2.tryOptimisticRead());
+      assertEquals(stamp2, scope.getStamp(1));
+    } finally {
+      releaseFrame(frame1);
+      releaseFrame(frame2);
+    }
   }
 
   @Test(expected = OptimisticReadFailedException.class)

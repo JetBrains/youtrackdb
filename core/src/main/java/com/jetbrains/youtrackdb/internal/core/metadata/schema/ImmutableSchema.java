@@ -59,8 +59,11 @@ public class ImmutableSchema implements SchemaInternal {
   private final CollectionSelectionFactory collectionSelectionFactory;
   private final Map<String, IndexDefinition> indexes;
 
-  public ImmutableSchema(@Nonnull SchemaShared schemaShared,
-      @Nonnull DatabaseSessionEmbedded session) {
+  private final SchemaShared.ViewIdentity viewIdentity;
+
+  ImmutableSchema(@Nonnull SchemaShared schemaShared, @Nonnull DatabaseSessionEmbedded session,
+      SchemaShared.ViewIdentity viewIdentity) {
+    this.viewIdentity = viewIdentity;
     version = schemaShared.getVersion();
     identity = schemaShared.getIdentity();
     collectionSelectionFactory = schemaShared.getCollectionSelectionFactory();
@@ -115,6 +118,10 @@ public class ImmutableSchema implements SchemaInternal {
     }
 
     this.indexes = Collections.unmodifiableMap(indexes);
+  }
+
+  public SchemaShared.ViewIdentity viewIdentity() {
+    return viewIdentity;
   }
 
   @Override

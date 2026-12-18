@@ -1,6 +1,8 @@
 package com.jetbrains.youtrackdb.internal.core.storage.impl.local;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -14,6 +16,7 @@ import static org.mockito.Mockito.when;
 import com.jetbrains.youtrackdb.internal.common.types.ModifiableBoolean;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
@@ -22,9 +25,12 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.L
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.UpdatePageRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.List;
 import org.junit.Before;
 import org.junit.Test;
 import org.mockito.Mockito;
@@ -217,16 +223,144 @@ public class RestoreAtomicUnitNonDurableSkipTest {
     verify(readCache, never()).deleteFileForReplay(anyLong(), any());
   }
 
+  /** A durable drop in logical mode uses replay deletion even without a hydrated handle. */
   @Test
   public void dropRedoUsesOnlyReplayDeleteForIdentityRecovery() throws Exception {
-    when(writeCache.supportsIdentityRecovery()).thenReturn(true);
-    final var unit = java.util.List.<WALRecord>of(new AtomicUnitStartRecord(false, 1),
-        new FileDeletedWALRecord(1, DURABLE_EXTERNAL_ID), new AtomicUnitEndRecord(1, false, null));
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    when(writeCache.exists(DURABLE_EXTERNAL_ID)).thenReturn(false);
+    final var unit = List.<WALRecord>of(new AtomicUnitStartRecord(false, 1),
+        new FileDeletedWALRecord(1, DURABLE_EXTERNAL_ID),
+        new FileDeletedWALRecord(1, ND_EXTERNAL_ID), new AtomicUnitEndRecord(1, false, null));
 
     storage.restoreAtomicUnit(unit, new ModifiableBoolean());
 
     verify(readCache).deleteFileForReplay(DURABLE_EXTERNAL_ID, writeCache);
+    verify(readCache, never()).deleteFileForReplay(ND_EXTERNAL_ID, writeCache);
     verify(readCache, never()).deleteFile(anyLong(), any());
+    verify(writeCache, never()).exists(DURABLE_EXTERNAL_ID);
+  }
+
+  /** A declaration can open a retained file without any creation evidence. */
+  @Test
+  public void logicalReplayOpensRetainedFileWithoutCreationEvidence() throws Exception {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    when(writeCache.resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.OPEN_ONLY)).thenReturn(true);
+
+    final var allocation = new PageAllocatedWALRecord(0, DURABLE_EXTERNAL_ID, 1);
+    final var lsn = new LogSequenceNumber(0, 10);
+    allocation.setLsn(lsn);
+    final var pages = storage.scanDeclaredAllocationPages(
+        List.of(allocation, new AtomicUnitEndRecord(1, false, null)));
+
+    assertEquals(lsn, pages.get(DURABLE_INTERNAL_ID).get(0L));
+    verify(writeCache).resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.OPEN_ONLY);
+    verify(writeCache, never()).resolveRecoveryFile(any(), anyLong(),
+        eq(RecoveryFilePermission.REPLAY_CREATE));
+    verify(writeCache, never()).exists(DURABLE_EXTERNAL_ID);
+  }
+
+  /** A standalone allocation scan cannot use transitional creation records as evidence. */
+  @Test
+  public void logicalStandaloneReplayIgnoresMatchingCreationRecord() throws Exception {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    final long recordedFileId = (2L << 32) | DURABLE_INTERNAL_ID;
+    final var allocation = new PageAllocatedWALRecord(0, DURABLE_EXTERNAL_ID, 1);
+    allocation.setLsn(new LogSequenceNumber(0, 10));
+    assertThrows(IOException.class, () -> storage.scanDeclaredAllocationPages(
+        List.of(new AtomicUnitStartRecord(false, 1), allocation,
+            new FileCreatedWALRecord(1, "nd.dat", ND_EXTERNAL_ID),
+            new FileCreatedWALRecord(1, "durable.dat", recordedFileId),
+            new AtomicUnitEndRecord(1, false, null))));
+    verify(writeCache).resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.OPEN_ONLY);
+    verify(writeCache, never()).resolveRecoveryFile(any(), anyLong(),
+        eq(RecoveryFilePermission.REPLAY_CREATE));
+    verify(readCache, never()).addFile(any(), anyLong(), any());
+    verify(writeCache, never()).restoreFileById(anyLong());
+  }
+
+  /** An incomplete unit cannot create an absent file or consult a map tombstone. */
+  @Test
+  public void logicalReplayRefusesCreationFromAnIncompleteUnit() throws Exception {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    when(writeCache.exists(DURABLE_EXTERNAL_ID)).thenReturn(false);
+    final var allocation = new PageAllocatedWALRecord(0, DURABLE_EXTERNAL_ID, 1);
+    assertThrows(IOException.class, () -> storage.scanDeclaredAllocationPages(
+        List.of(allocation, new FileCreatedWALRecord(1, "durable.dat", DURABLE_EXTERNAL_ID),
+            new AtomicUnitEndRecord(1, false, null))));
+    storage.restoreAtomicUnit(
+        List.of(new FileCreatedWALRecord(1, "durable.dat", DURABLE_EXTERNAL_ID),
+            new AtomicUnitEndRecord(1, false, null)),
+        new ModifiableBoolean());
+
+    verify(writeCache).resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.OPEN_ONLY);
+    verify(writeCache, never()).resolveRecoveryFile(eq("durable.dat"), anyLong(), any());
+    verify(writeCache, never()).resolveRecoveryFile(any(), anyLong(),
+        eq(RecoveryFilePermission.REPLAY_CREATE));
+    verify(writeCache, never()).restoreFileById(anyLong());
+    verify(readCache, never()).addFile(any(), anyLong(), any());
+  }
+
+  /** A later committed drop covers a missing declaration and a cut create record. */
+  @Test
+  public void logicalReplaySkipsMissingFileCoveredByLaterCommittedDrop() throws Exception {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    when(writeCache.exists(DURABLE_EXTERNAL_ID)).thenReturn(false);
+    setField(storage, "idGen", new AtomicOperationIdGen());
+
+    final var allocation = new PageAllocatedWALRecord(0, DURABLE_EXTERNAL_ID, 1);
+    final var create = new FileCreatedWALRecord(1, "durable.dat", DURABLE_EXTERNAL_ID);
+    final var end = new AtomicUnitEndRecord(1, false, null);
+    final var drop = new FileDeletedWALRecord(2, DURABLE_EXTERNAL_ID);
+    final var dropEnd = new AtomicUnitEndRecord(2, false, null);
+    final var records = List.of(allocation, create, end, drop, dropEnd);
+    for (int i = 0; i < records.size(); i++) {
+      records.get(i).setLsn(new LogSequenceNumber(1, i + 1));
+    }
+
+    final var wal = RestoreLifecycleTest.mockReplayWal(records);
+    when(wal.read(allocation.getLsn(), 1_000))
+        .thenReturn(List.of(allocation, create, end));
+    when(wal.next(end.getLsn(), 1_000)).thenReturn(List.of(drop, dropEnd));
+
+    assertEquals(dropEnd.getLsn(), storage.restoreFrom(wal, allocation.getLsn()));
+
+    verify(writeCache, never()).resolveRecoveryFile(any(), anyLong(), any());
+    verify(writeCache, never()).restoreFileById(anyLong());
+    verify(readCache, never()).loadOrAddForWrite(anyLong(), anyLong(), any(), anyBoolean(), any());
+    verify(readCache).deleteFileForReplay(DURABLE_EXTERNAL_ID, writeCache);
+  }
+
+  /** Page-zero evidence creates the durable file but skips an excluded file in the same unit. */
+  @Test
+  public void logicalReplayCreatesOnlyRetainedFileInCompleteUnit() throws Exception {
+    when(writeCache.usesLogicalPageFiles()).thenReturn(true);
+    when(writeCache.externalFileId(DURABLE_INTERNAL_ID)).thenReturn(DURABLE_EXTERNAL_ID);
+    when(writeCache.resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.REPLAY_CREATE)).thenReturn(true);
+    var entry = mock(com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry.class);
+    when(readCache.loadOrAddForWrite(eq(DURABLE_EXTERNAL_ID), eq(0L), eq(writeCache),
+        eq(true), any())).thenReturn(entry);
+    setField(storage, "idGen", new AtomicOperationIdGen());
+    var records = List.<WriteableWALRecord>of(new AtomicUnitStartRecord(false, 1),
+        new FileCreatedWALRecord(1, "nd.dat", ND_EXTERNAL_ID),
+        new PageAllocatedWALRecord(0, ND_EXTERNAL_ID, 1),
+        new PageAllocatedWALRecord(0, DURABLE_EXTERNAL_ID, 1),
+        new AtomicUnitEndRecord(1, false, null));
+    for (int i = 0; i < records.size(); i++) {
+      records.get(i).setLsn(new LogSequenceNumber(1, i + 1));
+    }
+    var wal = RestoreLifecycleTest.mockReplayWal(records);
+    when(wal.read(records.getFirst().getLsn(), 1_000)).thenReturn(records);
+    assertEquals(records.getLast().getLsn(), storage.restoreFrom(wal, records.getFirst().getLsn()));
+
+    verify(writeCache).resolveRecoveryFile(null, DURABLE_EXTERNAL_ID,
+        RecoveryFilePermission.REPLAY_CREATE);
+    verify(writeCache, never()).resolveRecoveryFile(any(), eq(ND_EXTERNAL_ID), any());
+    verify(readCache, never()).addFile(any(), anyLong(), any());
   }
 
   /**
@@ -293,12 +427,12 @@ public class RestoreAtomicUnitNonDurableSkipTest {
   }
 
   /**
-   * Layout 27 control: a mixed unit skips the deleted non-durable creation record and creates
+   * Layout 29 control: a mixed unit skips the deleted non-durable creation record and creates
    * the missing durable file from its creation record.
    */
   @Test
   public void testFileCreatedRecordMixedDurableAndNonDurable() throws Exception {
-    when(writeCache.supportsIdentityRecovery()).thenReturn(false);
+    when(writeCache.usesLogicalPageFiles()).thenReturn(false);
     // Durable file does not yet exist (needs to be created by WAL replay)
     when(writeCache.exists("durable.dat")).thenReturn(false);
 

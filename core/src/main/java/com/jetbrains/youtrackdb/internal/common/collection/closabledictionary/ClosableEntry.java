@@ -159,15 +159,7 @@ public class ClosableEntry<K, V extends ClosableItem> {
     }
   }
 
-  boolean makeClosed() {
-    return makeClosed(false);
-  }
-
-  boolean makeClosedForEviction() {
-    return makeClosed(true);
-  }
-
-  private boolean makeClosed(boolean eviction) {
+  boolean makeClosed(java.util.function.Consumer<? super V> closeItem) {
     stateLock.lock();
     try {
       if (state == STATUS_CLOSED) {
@@ -178,17 +170,17 @@ public class ClosableEntry<K, V extends ClosableItem> {
         return false;
       }
 
-      if (eviction) {
-        item.closeForEviction();
-      } else {
-        item.close();
-      }
+      closeItem.accept(item);
       state = STATUS_CLOSED;
     } finally {
       stateLock.unlock();
     }
 
     return true;
+  }
+
+  boolean makeClosedForEviction() {
+    return makeClosed(ClosableItem::closeForEviction);
   }
 
   boolean isClosed() {

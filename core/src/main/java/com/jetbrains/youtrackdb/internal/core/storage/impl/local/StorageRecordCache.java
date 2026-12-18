@@ -1,0 +1,277 @@
+package com.jetbrains.youtrackdb.internal.core.storage.impl.local;
+
+import static com.jetbrains.youtrackdb.api.config.GlobalConfiguration.STORAGE_RECORD_CACHE_ENABLED;
+import static com.jetbrains.youtrackdb.api.config.GlobalConfiguration.STORAGE_RECORD_CACHE_EXPIRY_SECONDS;
+import static com.jetbrains.youtrackdb.api.config.GlobalConfiguration.STORAGE_RECORD_CACHE_MAX_WEIGHT;
+
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Scheduler;
+import com.github.benmanes.caffeine.cache.Ticker;
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
+import com.jetbrains.youtrackdb.internal.common.log.LogManager;
+import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
+import com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration;
+import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
+import it.unimi.dsi.fastutil.HashCommon;
+import java.time.Duration;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ForkJoinPool;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import javax.annotation.Nullable;
+
+/** Storage-local cache of shared values. Callers supply immutable record IDs. */
+public final class StorageRecordCache {
+
+  public static final int EMPTY_ENTRY_WEIGHT = 64;
+
+  sealed interface Item permits StorageRecordCacheEntry, Marker {
+    int weight();
+  }
+
+  public static final class Marker implements Item {
+    // Keep only the generation identity, not its contents.
+    private final Object epoch;
+
+    private Marker(Object epoch) {
+      this.epoch = epoch;
+    }
+
+    @Override
+    public int weight() {
+      return 64;
+    }
+  }
+
+  private record CacheKey(int collection, long position) implements Comparable<CacheKey> {
+
+    private CacheKey(RecordId id) {
+      this(id.collectionId(), id.collectionPosition());
+    }
+
+    @Override
+    public int hashCode() {
+      return hashRecordId(collection, position);
+    }
+
+    @Override
+    public int compareTo(CacheKey other) {
+      // ConcurrentHashMap can order equal hashes in a tree bin by this concrete key type.
+      var result = Integer.compare(collection, other.collection);
+      return result != 0 ? result : Long.compare(position, other.position);
+    }
+  }
+
+  /** Mixes the fields independently for both cached and staged record IDs. */
+  public static int hashRecordId(int collection, long position) {
+    return Integer.rotateLeft(HashCommon.mix(collection), 16)
+        ^ Long.hashCode(HashCommon.mix(position));
+  }
+
+  private record Generation(Object epoch, Cache<CacheKey, Item> cache) {
+  }
+
+  private final AtomicReference<Generation> current = new AtomicReference<>();
+  private final long maxWeight;
+  private final Duration expiry;
+  private final Ticker ticker;
+  private final Executor executor;
+  private final Scheduler scheduler;
+
+  StorageRecordCache(long maxWeight, Duration expiry, Ticker ticker, Executor executor,
+      Scheduler scheduler) {
+    this.maxWeight = maxWeight;
+    this.expiry = expiry;
+    this.ticker = ticker;
+    this.executor = executor;
+    this.scheduler = scheduler;
+    current.set(newGeneration());
+  }
+
+  @Nullable static StorageRecordCache open(StorageConfiguration storage,
+      ContextConfiguration context) {
+    try {
+      var enabled = option(storage, context, STORAGE_RECORD_CACHE_ENABLED);
+      if (!"true".equalsIgnoreCase(enabled)) {
+        if (!"false".equalsIgnoreCase(enabled)) {
+          LogManager.instance().warn(storage,
+              "Invalid value '%s' for %s. Storage record cache is off.",
+              new Object[] {enabled, STORAGE_RECORD_CACHE_ENABLED.getKey()});
+        }
+        return null;
+      }
+      return new StorageRecordCache(
+          Long.parseLong(option(storage, context, STORAGE_RECORD_CACHE_MAX_WEIGHT)),
+          Duration.ofSeconds(
+              Long.parseLong(option(storage, context, STORAGE_RECORD_CACHE_EXPIRY_SECONDS))),
+          Ticker.systemTicker(), ForkJoinPool.commonPool(), Scheduler.systemScheduler());
+    } catch (Throwable failure) {
+      logFailure(storage, failure);
+      return null;
+    }
+  }
+
+  private static String option(StorageConfiguration storage, ContextConfiguration context,
+      GlobalConfiguration key) {
+    var value = storage.getProperty(key.getKey());
+    return value != null ? value : context.getValueAsString(key);
+  }
+
+  private Generation newGeneration() {
+    return new Generation(new Object(), Caffeine.newBuilder()
+        .maximumWeight(maxWeight)
+        .weigher((CacheKey key, Item item) -> item.weight())
+        // Caffeine can retain the prior write time, so rapid replacements can expire up to 1s early.
+        .expireAfterWrite(expiry)
+        .ticker(ticker)
+        .executor(executor)
+        .scheduler(scheduler)
+        .build());
+  }
+
+  @Nullable public StorageRecordCacheEntry lookup(RecordId id, AtomicOperationsSnapshot snapshot) {
+    try {
+      var generation = current.get();
+      if (generation == null) {
+        return null;
+      }
+      // Report access for eviction. Only try its lock to hand maintenance to the shared executor.
+      var item = generation.cache.getIfPresent(new CacheKey(id));
+      return item instanceof StorageRecordCacheEntry entry
+          && snapshot.isEntryVisible(entry.version()) && generation == current.get() ? entry : null;
+    } catch (Throwable failure) {
+      recover(failure);
+      return null;
+    }
+  }
+
+  @Nullable public Marker placeMarker(RecordId id) {
+    try {
+      return modify(generation -> {
+        var marker = new Marker(generation.epoch);
+        return generation.cache.asMap().putIfAbsent(new CacheKey(id), marker) == null ? marker
+            : null;
+      });
+    } catch (Throwable failure) {
+      recover(failure);
+      return null;
+    }
+  }
+
+  public boolean store(RecordId id, Marker marker, StorageRecordCacheEntry entry) {
+    try {
+      return Boolean.TRUE.equals(modify(generation -> marker.epoch == generation.epoch
+          && generation.cache.asMap().replace(new CacheKey(id), marker, entry)));
+    } catch (Throwable failure) {
+      recover(failure);
+      return false;
+    }
+  }
+
+  public void removeMarker(RecordId id, Marker marker) {
+    try {
+      modify(generation -> marker.epoch == generation.epoch
+          && generation.cache.asMap().remove(new CacheKey(id), marker));
+    } catch (Throwable failure) {
+      recover(failure);
+    }
+  }
+
+  public void updateContent(RecordId id, long version, byte type, int weight) {
+    try {
+      update(id, entry -> new StorageRecordCacheEntry(version, type, new ConcurrentHashMap<>(),
+          weight));
+    } catch (Throwable failure) {
+      recover(failure);
+    }
+  }
+
+  public void updateVersion(RecordId id, long version) {
+    try {
+      update(id, entry -> new StorageRecordCacheEntry(version, entry.type(), entry.sharedValues(),
+          entry.weight()));
+    } catch (Throwable failure) {
+      recover(failure);
+    }
+  }
+
+  private void update(RecordId id,
+      Function<StorageRecordCacheEntry, StorageRecordCacheEntry> next) {
+    modify(generation -> generation.cache.asMap().computeIfPresent(new CacheKey(id),
+        (key, item) -> item instanceof StorageRecordCacheEntry entry ? next.apply(entry) : null));
+  }
+
+  /** Removes either an entry or a marker. */
+  public void remove(RecordId id) {
+    try {
+      modify(generation -> generation.cache.asMap().computeIfPresent(new CacheKey(id),
+          (key, item) -> null));
+    } catch (Throwable failure) {
+      recover(failure);
+    }
+  }
+
+  private volatile Runnable retireTestHook;
+
+  void setRetireTestHook(@Nullable Runnable hook) {
+    retireTestHook = hook;
+  }
+
+  public void retire() {
+    try {
+      var generation = current.get();
+      if (generation != null) {
+        var hook = retireTestHook;
+        if (hook != null) {
+          hook.run();
+        }
+        // A concurrent retirement or disable already detached this generation if the CAS loses.
+        current.compareAndSet(generation, newGeneration());
+      }
+    } catch (Throwable failure) {
+      disableUntilOpen();
+      logFailure(this, failure);
+    }
+  }
+
+  public void disableUntilOpen() {
+    // The recovery fallback is a single reference write with no allocation or cache call.
+    current.set(null);
+  }
+
+  private <T> T modify(Function<Generation, T> operation) {
+    var generation = current.get();
+    // In-flight operations can reach only the generation they captured.
+    return generation == null ? null : operation.apply(generation);
+  }
+
+  void recover(Throwable failure) {
+    retire();
+    logFailure(this, failure);
+  }
+
+  public static void reportWriteFailure(Throwable failure) {
+    logFailure(StorageRecordCache.class, "Storage record cache writer failed", failure);
+  }
+
+  private static void logFailure(Object source, Throwable failure) {
+    logFailure(source, "Retired storage record cache after failure", failure);
+  }
+
+  @SuppressWarnings("SystemOut") // Best-effort fallback if the log manager is unavailable.
+  private static void logFailure(Object source, String message, Throwable failure) {
+    try {
+      LogManager.instance().error(source, message, failure);
+    } catch (Throwable loggingFailure) {
+      try {
+        System.err.println(message);
+        failure.printStackTrace(System.err);
+      } catch (Throwable ignored) {
+        // Diagnostic failures cannot escape the cache.
+      }
+    }
+  }
+}

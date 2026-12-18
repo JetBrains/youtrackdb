@@ -63,9 +63,7 @@ public class RegisterPageOperationTest {
       throws IOException {
     long nextInternalId = fileIdCounter.getAndIncrement();
     long fullFileId = composeFileId(nextInternalId, STORAGE_ID);
-    when(writeCache.bookFileIdWithOwnership(fileName, null, false))
-        .thenReturn(new WriteCache.FileBooking(fullFileId, () -> {
-        }));
+    when(writeCache.bookFileId(fileName)).thenReturn(fullFileId);
 
     long fileId = op.addFile(fileName);
 

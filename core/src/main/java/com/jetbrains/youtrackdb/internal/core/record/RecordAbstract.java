@@ -65,8 +65,7 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
   @Nonnull
   protected final DatabaseSessionEmbedded session;
 
-  @Nullable
-  public RecordOperation txEntry;
+  @Nullable public RecordOperation txEntry;
   public boolean processingInCallback = false;
 
   public RecordAbstract(@Nonnull RecordIdInternal recordId,
@@ -131,15 +130,19 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
     return this;
   }
 
-
   public boolean isEmbedded() {
     return false;
   }
 
   @Override
   public void setDirty() {
+    session.checkCommitOutcomeListenerAccess();
+    markDirtyAfterAdmission();
+  }
+
+  protected void markDirtyAfterAdmission() {
     assert session.assertIfNotActive() : createNotBoundToSessionMessage();
-    checkForBinding();
+    checkBindingState();
 
     if (status != STATUS.UNMARSHALLING) {
       contentChanged = true;
@@ -151,6 +154,7 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
   }
 
   public void setDirty(long counter) {
+    session.checkCommitOutcomeListenerAccess();
     assert session.assertIfNotActive() : createNotBoundToSessionMessage();
     checkForBinding();
 
@@ -207,9 +211,9 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
     return dirty != 0;
   }
 
-
   @SuppressWarnings("TypeParameterUnusedInFormals")
   public <RET extends DBRecord> RET updateFromJSON(final String iSource, final String iOptions) {
+    session.checkCommitOutcomeListenerAccess();
     JSONSerializerJackson.INSTANCE.fromString(getSession(),
         iSource, this);
     // nothing change
@@ -218,18 +222,21 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
 
   @Override
   public void updateFromJSON(final @Nonnull String iSource) {
+    session.checkCommitOutcomeListenerAccess();
     JSONSerializerJackson.INSTANCE.fromString(getSession(), iSource, this);
   }
 
   // Add New API to load record if rid exist
   @SuppressWarnings("TypeParameterUnusedInFormals")
   public final <RET extends DBRecord> RET updateFromJSON(final String iSource, boolean needReload) {
+    session.checkCommitOutcomeListenerAccess();
     return (RET) JSONSerializerJackson.INSTANCE.fromString(getSession(), iSource, this);
   }
 
   @SuppressWarnings("TypeParameterUnusedInFormals")
   public final <RET extends DBRecord> RET updateFromJSON(final InputStream iContentResult)
       throws IOException {
+    session.checkCommitOutcomeListenerAccess();
     final var out = new ByteArrayOutputStream();
     IOUtils.copyStream(iContentResult, out);
     JSONSerializerJackson.INSTANCE.fromString(getSession(), out.toString(), this);
@@ -264,6 +271,9 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
 
   @Override
   public String toString() {
+    if (source != null) {
+      session.checkCommitOutcomeListenerAccess();
+    }
     return (recordId.isValidPosition() ? recordId : "")
         + (source != null ? Arrays.toString(source) : "[]")
         + " v"
@@ -358,6 +368,7 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
             && recordVersion == recordAbstract.recordVersion;
       }
       case Identifiable identifiable -> {
+        session.checkCommitOutcomeListenerAccess();
         var transaction = session.getActiveTransaction();
         var record = (RecordAbstract) transaction.load(identifiable);
         return recordId.equals(record.recordId) && recordVersion == record.recordVersion;
@@ -386,9 +397,15 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
     this.status = iStatus;
   }
 
+  public final RecordAbstract fill(final long version, final byte[] buffer, boolean dirty) {
+    // Clean hydration only updates the record. Dirty fill can register a transaction operation.
+    if (dirty) {
+      session.checkCommitOutcomeListenerAccess();
+    }
+    return fillAfterAdmission(version, buffer, dirty);
+  }
 
-  public RecordAbstract fill(
-      final long version, final byte[] buffer, boolean dirty) {
+  protected RecordAbstract fillAfterAdmission(long version, byte[] buffer, boolean dirty) {
     var session = getSession();
     if (this.dirty > 0) {
       throw new DatabaseException(session.getDatabaseName(), "Cannot call fill() on dirty records");
@@ -400,7 +417,7 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
     size = buffer != null ? buffer.length : 0;
 
     if (source != null && source.length > 0 && dirty) {
-      setDirty();
+      markDirtyAfterAdmission();
     }
 
     return this;
@@ -431,7 +448,6 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
     return true;
   }
 
-
   public void unsetDirty() {
     contentChanged = false;
     dirty = 0;
@@ -440,6 +456,11 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
   public abstract byte getRecordType();
 
   public void checkForBinding() {
+    session.checkCommitOutcomeListenerAccess();
+    checkBindingState();
+  }
+
+  protected final void checkBindingState() {
     if (status == STATUS.UNMARSHALLING) {
       return;
     }
@@ -478,7 +499,6 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
     this.source = null;
   }
 
-
   @Override
   public void addIdentityChangeListener(IdentityChangeListener identityChangeListeners) {
     if (recordId instanceof ChangeableIdentity changeableIdentity) {
@@ -502,8 +522,7 @@ public abstract class RecordAbstract implements DBRecord, RecordElement, Seriali
     return false;
   }
 
-  @Nullable
-  @Override
+  @Nullable @Override
   public DatabaseSessionEmbedded getBoundedToSession() {
     assert session.assertIfNotActive();
     return session;

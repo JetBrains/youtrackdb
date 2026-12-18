@@ -34,6 +34,7 @@ import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.CommandExecutionException;
 import com.jetbrains.youtrackdb.internal.core.exception.ConfigurationException;
+import com.jetbrains.youtrackdb.internal.core.exception.IndexBuildOwnerRejectedException;
 import com.jetbrains.youtrackdb.internal.core.exception.InvalidIndexEngineIdException;
 import com.jetbrains.youtrackdb.internal.core.exception.StaleIndexEngineException;
 import com.jetbrains.youtrackdb.internal.core.id.ChangeableIdentity;
@@ -41,11 +42,14 @@ import com.jetbrains.youtrackdb.internal.core.id.IdentityChangeListener;
 import com.jetbrains.youtrackdb.internal.core.id.RecordIdInternal;
 import com.jetbrains.youtrackdb.internal.core.index.comparator.AlwaysGreaterKey;
 import com.jetbrains.youtrackdb.internal.core.index.comparator.AlwaysLessKey;
+import com.jetbrains.youtrackdb.internal.core.index.engine.BaseIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.index.engine.EquiDepthHistogram;
 import com.jetbrains.youtrackdb.internal.core.index.engine.HistogramSnapshot;
 import com.jetbrains.youtrackdb.internal.core.index.engine.IndexEngineReference;
 import com.jetbrains.youtrackdb.internal.core.index.engine.IndexStatistics;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
+import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexBuildState;
+import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexLifecycle;
 import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexLifecycleCell;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityHelper;
@@ -66,7 +70,9 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -599,7 +605,10 @@ public abstract class IndexAbstract implements Index {
   }
 
   private IndexHandleState resolveOwnedEngine(boolean stateLockHeld) {
-    final var expected = state();
+    return resolveOwnedEngine(state(), stateLockHeld);
+  }
+
+  private IndexHandleState resolveOwnedEngine(IndexHandleState expected, boolean stateLockHeld) {
     final var descriptorIdentity = expected.descriptorIdentity();
     if (descriptorIdentity == null || !descriptorIdentity.isPersistent()) {
       throw new StaleIndexEngineException(
@@ -613,15 +622,22 @@ public abstract class IndexAbstract implements Index {
           ? storage.resolveIndexEngineByOwnerWithStateLock(descriptorIdentity)
           : storage.resolveIndexEngineByOwner(descriptorIdentity);
     } catch (StaleIndexEngineException exception) {
-      throw new StaleIndexEngineException(
+      final var stale = new StaleIndexEngineException(
           storage.getName(),
           "Cannot recover index '" + getName() + "' for descriptor " + descriptorIdentity
               + ": no registered engine has that owner");
+      stale.initCause(exception);
+      throw stale;
     }
 
+    return publishResolvedEngine(expected, resolved);
+  }
+
+  private IndexHandleState publishResolvedEngine(IndexHandleState expected,
+      AbstractStorage.ResolvedIndexEngine resolved) {
     final var latest = state();
     final var replacement = new IndexHandleState(
-        resolved.engineIdentifier(), resolved.engineReference(), descriptorIdentity,
+        resolved.engineIdentifier(), resolved.engineReference(), expected.descriptorIdentity(),
         latest.lifecycleCell());
     if (handleState.compareAndSet(expected, replacement)) {
       return replacement;
@@ -713,29 +729,29 @@ public abstract class IndexAbstract implements Index {
     throw new AssertionError("Unreachable index engine retry state");
   }
 
-  private <T> T withOwnedEngineAndStateLock(StateOperation<T> operation) {
-    var current = state();
-    for (var attempt = 0; attempt < 3; attempt++) {
-      if (!current.hasEngine()) {
-        if (isNeverBuilt(current)) {
-          throw new StaleIndexEngineException(
-              storage.getName(), "Index '" + getName() + "' has not built its engine yet");
-        }
-      }
-      try {
-        return operation.apply(current);
-      } catch (InvalidIndexEngineIdException exception) {
-        if (attempt == 2) {
-          throw staleAfterOwnerRecovery(current);
-        }
-        final var resolved = resolveOwnedEngineWithStateLock();
-        if (resolved == current) {
-          throw staleAfterOwnerRecovery(current);
-        }
-        current = resolved;
-      }
+  @Override
+  public final void refreshForFreshWork(FrontendTransaction transaction) {
+    // Do not refresh a handle after this transaction has staged work for its name.
+    if (transaction.getIndexChanges(getName()) != null) {
+      return;
     }
-    throw new AssertionError("Unreachable index engine retry state");
+    final var current = state();
+    final var reference = current.engineReference();
+    if (reference == null || !current.isDurablyIdentified()
+        || !current.descriptorIdentity().equals(reference.ownerDescriptorIdentity())) {
+      return;
+    }
+    try {
+      storage.getIndexEngine(current.engineIdentifier(), reference);
+    } catch (InvalidIndexEngineIdException exception) {
+      // Use the checked descriptor even if another thread has since published a new state.
+      final var resolved = storage.findIndexEngineForFreshWork(current.descriptorIdentity());
+      if (resolved == null) {
+        // Commit rejects a stale handle only if this transaction stages work for it.
+        return;
+      }
+      publishResolvedEngine(current, resolved);
+    }
   }
 
   private void publishEngine(int engineIdentifier) {
@@ -1249,17 +1265,19 @@ public abstract class IndexAbstract implements Index {
 
   @Override
   public boolean remove(FrontendTransaction transaction, Object key, final Identifiable rid) {
-    key = getCollatingValue(key);
-    transaction.addIndexEntry(this, getName(), OPERATION.REMOVE, key, rid);
+    refreshForFreshWork(transaction);
+    stageRemove(transaction, key, rid);
     return true;
   }
 
   @Override
   public boolean remove(FrontendTransaction transaction, Object key) {
-    key = getCollatingValue(key);
+    return remove(transaction, key, null);
+  }
 
-    transaction.addIndexEntry(this, getName(), OPERATION.REMOVE, key, null);
-    return true;
+  @Override
+  public final void stageRemove(FrontendTransaction transaction, Object key, Identifiable rid) {
+    transaction.stageIndexEntry(this, getName(), OPERATION.REMOVE, getCollatingValue(key), rid);
   }
 
   @Override
@@ -1390,7 +1408,7 @@ public abstract class IndexAbstract implements Index {
 
           for (var i = 0; i < batchSize && indexIterator.hasNext(); i++) {
             indexEntry = indexIterator.next();
-            remove(deletionTx, indexEntry.first(), indexEntry.second());
+            stageRemove(deletionTx, indexEntry.first(), indexEntry.second());
           }
 
           if (indexIterator.hasNext()) {
@@ -1410,7 +1428,7 @@ public abstract class IndexAbstract implements Index {
             RawPair<Object, RID> indexEntry = null;
             for (var i = 0; i < batchSize && indexIterator.hasNext(); i++) {
               indexEntry = indexIterator.next();
-              remove(deletionTx, indexEntry.first(), indexEntry.second());
+              stageRemove(deletionTx, indexEntry.first(), indexEntry.second());
             }
 
             if (indexIterator.hasNext()) {
@@ -1754,10 +1772,144 @@ public abstract class IndexAbstract implements Index {
   }
 
   @Override
-  public boolean acquireAtomicExclusiveLock(AtomicOperation atomicOperation) {
-    return withOwnedEngineAndStateLock(current -> storage.getIndexEngineWithStateLock(
-        current.engineIdentifier(), current.engineReference()))
-        .acquireAtomicExclusiveLock(atomicOperation);
+  public BaseIndexEngine acquireAtomicExclusiveLock(AtomicOperation atomicOperation) {
+    assert storage.callerOwnsStateProtection();
+    final var current = state();
+    final BaseIndexEngine engine;
+    try {
+      if (current.engineReference() == null) {
+        throw new InvalidIndexEngineIdException("The handle has no engine reference");
+      }
+      engine = storage.getIndexEngineWithStateLock(
+          current.engineIdentifier(), current.engineReference());
+    } catch (InvalidIndexEngineIdException exception) {
+      final var stale = new StaleIndexEngineException(storage.getName(),
+          "Cannot lock stale engine for index '" + getName() + "' and descriptor "
+              + current.descriptorIdentity());
+      stale.initCause(exception);
+      throw stale;
+    }
+    engine.acquireAtomicExclusiveLock(atomicOperation);
+    return engine;
+  }
+
+  /** A short-lived apply binding. It is not a preprocessing identity token. */
+  public record CommitBinding(int engineIdentifier, BaseIndexEngine engine) {
+  }
+
+  /** Reads one live fused carrier and resolves it without lock reentry or owner recovery. */
+  public final CommitBinding bindForCommitWithStateLock(AbstractStorage storage) {
+    assert storage.callerOwnsStateProtection();
+    final var current = state();
+    return new CommitBinding(current.engineIdentifier(), bindEngineWithStateLock(storage, current));
+  }
+
+  /** Identifies a build by its durable descriptor and the UUID for this build of that descriptor. */
+  public record BuildIdentity(RID descriptorIdentity, UUID buildIncarnation) {
+
+    public BuildIdentity {
+      descriptorIdentity = immutableIdentity(descriptorIdentity);
+      Objects.requireNonNull(buildIncarnation, "buildIncarnation");
+    }
+  }
+
+  /**
+   * Checks builder ownership immediately before engine locking. The caller holds the storage
+   * state read lock and the collection locks in collection ID order. Keep that protection
+   * while locking and writing to the returned engine. Do not resolve the handle again.
+   *
+   * <p>This check does not serialize lifecycle changes with engine writes.
+   */
+  public final BaseIndexEngine bindForBuildWithStateLock(AbstractStorage storage,
+      BuildIdentity expected, Set<IndexLifecycle> permittedStates) {
+    assert storage.callerOwnsStateProtection();
+    final var current = state();
+    final var descriptor = current.descriptorIdentity();
+    final var cell = current.lifecycleCell();
+    if (!expected.descriptorIdentity().equals(descriptor)) {
+      throw new IndexBuildOwnerRejectedException(storage.getName(),
+          "Index build descriptor changed for index '" + getName() + "'");
+    }
+    if (cell == null) {
+      throw new IndexBuildOwnerRejectedException(storage.getName(),
+          "No registered build owner for index '" + getName() + "'");
+    }
+
+    final IndexBuildState build;
+    try {
+      build = cell.snapshot().buildState();
+    } catch (IllegalStateException retired) {
+      throw new IndexBuildOwnerRejectedException(storage.getName(),
+          "Build owner retired for index '" + getName() + "'");
+    }
+    // Check registration after the snapshot. A fresh registration never reinstalls a removed
+    // cell, so a match proves that the cell was still registered when we read its snapshot.
+    if (this.storage.getIndexLifecycle(descriptor) != cell) {
+      throw new IndexBuildOwnerRejectedException(storage.getName(),
+          "No registered build owner for index '" + getName() + "'");
+    }
+    if (!expected.buildIncarnation().equals(build.buildIncarnation())) {
+      throw new IndexBuildOwnerRejectedException(storage.getName(),
+          "Build incarnation changed for index '" + getName() + "'");
+    }
+    if (!permittedStates.contains(build.lifecycle())) {
+      throw new IndexBuildOwnerRejectedException(storage.getName(),
+          "Build state " + build.lifecycle() + " is not permitted for index '" + getName() + "'");
+    }
+    return bindEngineWithStateLock(storage, current);
+  }
+
+  private BaseIndexEngine bindEngineWithStateLock(AbstractStorage storage,
+      IndexHandleState current) {
+    validateEngineOwnership(storage, current);
+    final var reference = current.engineReference();
+    final var descriptor = current.descriptorIdentity();
+    try {
+      final var engine = storage.getIndexEngineWithStateLock(
+          current.engineIdentifier(), reference);
+      // Reference identity also enforces the generation. Check the registered engine's slot/API
+      // independently so a torn registration cannot pass through a coherent handle.
+      if (engine.getId() != reference.slot()
+          || engine.getEngineAPIVersion() != reference.apiVersion()) {
+        throw new StaleIndexEngineException(storage.getName(),
+            "Engine slot or API changed for index '" + getName() + "'");
+      }
+      return engine;
+    } catch (InvalidIndexEngineIdException exception) {
+      final var stale = new StaleIndexEngineException(storage.getName(),
+          "Engine became stale for index '" + getName() + "' and descriptor " + descriptor);
+      stale.initCause(exception);
+      throw stale;
+    }
+  }
+
+  private void validateEngineOwnership(AbstractStorage storage, IndexHandleState current) {
+    final var reference = current.engineReference();
+    final var descriptor = current.descriptorIdentity();
+    // Reject absent engines before decoding. The slot decoder requires a nonnegative identifier.
+    if (this.storage != storage || !current.hasEngine() || reference == null
+        || descriptor == null || !descriptor.isPersistent()
+        || !descriptor.equals(reference.ownerDescriptorIdentity())
+        || reference.slot() != AbstractStorage.extractInternalId(current.engineIdentifier())
+        || reference.apiVersion()
+            != AbstractStorage.extractEngineAPIVersion(current.engineIdentifier())) {
+      throw new StaleIndexEngineException(storage.getName(),
+          "Incomplete or foreign ownership for index '" + getName() + "'");
+    }
+  }
+
+  /** Commit-only dispatch. Subtypes keep their existing validation and value semantics. */
+  public abstract void doPut(AbstractStorage storage, CommitBinding binding, Object key, RID rid,
+      AtomicOperation operation);
+
+  public boolean doRemove(AbstractStorage storage, CommitBinding binding, Object key, RID rid,
+      AtomicOperation operation) {
+    return doRemove(storage, binding, key, operation);
+  }
+
+  public final boolean doRemove(AbstractStorage storage, CommitBinding binding, Object key,
+      AtomicOperation operation) {
+    return storage.removeKeyFromIndex(binding.engine(), key, operation);
   }
 
   @Override

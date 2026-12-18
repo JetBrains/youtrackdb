@@ -19,7 +19,6 @@ import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
-import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
@@ -74,7 +73,7 @@ public class CrashRecoveryAuthorizationTest {
         .build();
     try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString())) {
       try (var selection = StorageBirthTestSupport.selectBirthFormat(
-          manager, "source", StorageFormat.LAYOUT_28)) {
+          manager, "source", StorageFormat.LAYOUT_31)) {
         manager.create("source", DatabaseType.DISK, config, "admin", "admin", "admin");
       }
       try (var session = manager.open("source", "admin", "admin")) {
@@ -127,7 +126,7 @@ public class CrashRecoveryAuthorizationTest {
   private void open(Path root) {
     try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString());
         var session = manager.open("copy", "admin", "admin")) {
-      assertEquals(28, session.getStorage().getStorageFormat().layoutVersion());
+      assertEquals(31, session.getStorage().getStorageFormat().layoutVersion());
     }
   }
 
@@ -310,7 +309,7 @@ public class CrashRecoveryAuthorizationTest {
         .build();
     try (var manager = (YouTrackDBImpl) YourTracks.instance(root.toString())) {
       try (var selection = StorageBirthTestSupport.selectBirthFormat(
-          manager, "source", StorageFormat.LAYOUT_28)) {
+          manager, "source", StorageFormat.LAYOUT_31)) {
         manager.create("source", DatabaseType.DISK, config, "admin", "admin", "admin");
       }
       try (var session = manager.open("source", "admin", "admin")) {
@@ -389,7 +388,7 @@ public class CrashRecoveryAuthorizationTest {
     }
     StorageBirthTestSupport.removeNameIdMaps(root.resolve("copy"));
     var path = root.resolve("copy").resolve(DISK_NAME);
-    int payloadOffset = File.HEADER_SIZE + DurablePage.NEXT_FREE_POSITION + 2 * Integer.BYTES;
+    int payloadOffset = DurablePage.NEXT_FREE_POSITION + 2 * Integer.BYTES;
     assertEquals("Present disk page must be stale before recovery", 7,
         ByteBuffer.wrap(Files.readAllBytes(path)).order(ByteOrder.nativeOrder())
             .getInt(payloadOffset));
@@ -459,8 +458,7 @@ public class CrashRecoveryAuthorizationTest {
       end(wal, UNIT);
     });
     // Keep a complete physical page so open-time partial-tail truncation is not involved.
-    byte[] damaged = new byte[com.jetbrains.youtrackdb.internal.core.storage.fs.File.HEADER_SIZE
-        + GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() * 1024];
+    byte[] damaged = new byte[GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() * 1024];
     java.util.Arrays.fill(damaged, (byte) 42);
     Path pageFile = root.resolve("copy").resolve(DISK_NAME);
     Files.write(pageFile, damaged);

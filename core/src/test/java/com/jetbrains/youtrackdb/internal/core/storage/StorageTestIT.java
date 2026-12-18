@@ -17,7 +17,6 @@ import com.jetbrains.youtrackdb.internal.core.metadata.Metadata;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.Schema;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
-import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import java.io.RandomAccessFile;
 import org.apache.commons.configuration2.BaseConfiguration;
@@ -77,7 +76,7 @@ public class StorageTestIT {
 
     // Corrupt a byte in a data page (skip past metadata page at page 0)
     var pageSize = GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() << 10;
-    var position = File.HEADER_SIZE + pageSize + (3 << 10);
+    var position = pageSize + (3 << 10);
 
     try (var file =
         new RandomAccessFile(storagePath.resolve(nativeFileName).toFile(), "rw")) {
@@ -146,7 +145,7 @@ public class StorageTestIT {
 
     // Corrupt magic number of a data page (skip past metadata page at page 0)
     var pageSize = GlobalConfiguration.DISK_CACHE_PAGE_SIZE.getValueAsInteger() << 10;
-    var position = File.HEADER_SIZE + pageSize + DurablePage.MAGIC_NUMBER_OFFSET;
+    var position = pageSize + DurablePage.MAGIC_NUMBER_OFFSET;
 
     try (var file =
         new RandomAccessFile(storagePath.resolve(nativeFileName).toFile(), "rw")) {
@@ -213,7 +212,7 @@ public class StorageTestIT {
     var nativeFileName = wowCache.nativeFileNameById(fileId);
 
     youTrackDB.close();
-    var position = File.HEADER_SIZE + DurablePage.MAGIC_NUMBER_OFFSET;
+    var position = DurablePage.MAGIC_NUMBER_OFFSET;
 
     try (var file =
         new RandomAccessFile(storagePath.resolve(nativeFileName).toFile(), "rw")) {

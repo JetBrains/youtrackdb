@@ -3,6 +3,7 @@ package com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atom
 import static com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.EndAtomicOperationHookTestSupport.primeFreezer;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNotSame;
@@ -17,6 +18,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
@@ -24,15 +26,23 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.google.common.util.concurrent.Uninterruptibles;
 import com.jetbrains.youtrackdb.internal.SequentialTest;
 import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.directmemory.ByteBufferPool;
+import com.jetbrains.youtrackdb.internal.common.directmemory.DirectMemoryAllocator.Intention;
+import com.jetbrains.youtrackdb.internal.common.directmemory.PageFrame;
 import com.jetbrains.youtrackdb.internal.core.YouTrackDBEnginesManager;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ApplyPhaseEpoch;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.CacheEntry;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.CachePointer;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailedException;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailureCounters;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.OptimisticReadFailureCounters.Cause;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.PageView;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTracker;
@@ -50,12 +60,18 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.W
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.memory.DirectMemoryOnlyDiskCache;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.Rule;
@@ -130,14 +146,22 @@ public class CommitPageSetApplyTest {
 
     void change(AtomicOperationBinaryTracking op, long file, long page, boolean nonDurable)
         throws Exception {
+      change(op, file, page, nonDurable, (byte) (page + 21));
+    }
+
+    void change(AtomicOperationBinaryTracking op, long file, long page, boolean nonDurable,
+        byte value) throws Exception {
       var changes = page < write.getFilledUpTo(file)
           ? op.loadPageForWrite(file, page, 1, false) : op.allocatePageForWrite(file, page);
-      changes.getChanges().setByteValue(null, (byte) (page + 21), 100);
-      if (!nonDurable) {
-        op.registerPageOperation(file, page,
-            new TestPageOperation(page, file, 0, new LogSequenceNumber(0, 0), 0));
+      try {
+        changes.getChanges().setByteValue(null, value, 100);
+        if (!nonDurable) {
+          op.registerPageOperation(file, page,
+              new TestPageOperation(page, file, 0, new LogSequenceNumber(0, 0), 0));
+        }
+      } finally {
+        op.releasePageFromWrite(changes);
       }
-      op.releasePageFromWrite(changes);
     }
 
     String key(CacheEntry entry) {
@@ -216,6 +240,331 @@ public class CommitPageSetApplyTest {
       write.delete();
       io.shutdownNow();
       pool.clear();
+    }
+  }
+
+  @FunctionalInterface
+  private interface ReadValue {
+    int get() throws IOException;
+  }
+
+  private static final class ColdReadComponent extends StorageComponent {
+
+    private int sharedLocks;
+    private int fallbacks;
+
+    ColdReadComponent(Fixture fixture) {
+      super(storage(fixture), "cold", ".test", "cold", true);
+    }
+
+    private static AbstractStorage storage(Fixture f) {
+      var storage = mock(AbstractStorage.class);
+      var manager = mock(AtomicOperationsManager.class);
+      when(storage.getReadCache()).thenReturn(f.read);
+      when(storage.getWriteCache()).thenReturn(f.write);
+      when(storage.getAtomicOperationsManager()).thenReturn(manager);
+      when(manager.getApplyPhaseEpoch("cold")).thenReturn(f.epoch);
+      return storage;
+    }
+
+    @Override
+    protected void acquireSharedLock() {
+      sharedLocks++;
+      super.acquireSharedLock();
+    }
+
+    PageView lookup(AtomicOperation op, long file, int page) {
+      return loadPageOptimistic(op, file, page);
+    }
+
+    int read(AtomicOperation op, ReadValue optimistic, ReadValue pinned) throws IOException {
+      return executeOptimisticStorageReadWithNullRecheck(op, optimistic::get, () -> {
+        fallbacks++;
+        return pinned.get();
+      }, Objects::isNull, () -> "cold page");
+    }
+  }
+
+  private static long coldFile(Fixture f, int pages) throws Exception {
+    long file = f.write.addFile("cold");
+    var writer = f.operation(true);
+    for (int page = 0; page < pages; page++) {
+      f.change(writer, file, page, false);
+    }
+    writer.commitChanges(42, f.wal);
+    when(f.wal.getFlushedLsn()).thenReturn(new LogSequenceNumber(7, 100));
+    f.write.flush(file);
+    f.read.clear();
+    assertNull(f.read.getCacheEntryOptimistic(file, 0));
+    return file;
+  }
+
+  @Test
+  public void coldPageReturnsDataWithOneRecordedStampAndNoSharedLockOrPin() throws Exception {
+    try (var f = new Fixture()) {
+      long file = coldFile(f, 1);
+      var op = f.operation(true);
+      var component = new ColdReadComponent(f);
+      var scope = op.getOptimisticReadScope();
+      long misses = OptimisticReadFailureCounters.count(Cause.LOOKUP_MISS);
+      int result = component.read(op, () -> {
+        var view = component.lookup(op, file, 0);
+        assertEquals(1, scope.count());
+        assertTrue(scope.isPinned(0));
+        assertSame(view.cacheEntry(), scope.getEntry(0));
+        assertSame(view.pageFrame(), scope.getFrame(0));
+        assertEquals(scope.getStamp(0), view.stamp());
+        scope.validateLastOrThrow();
+        return (int) view.buffer().get(100);
+      }, () -> -1);
+      assertEquals(misses, OptimisticReadFailureCounters.count(Cause.LOOKUP_MISS));
+      assertEquals(21, result);
+      assertEquals(0, component.sharedLocks);
+      assertEquals(0, component.fallbacks);
+      assertEquals(0, f.read.getCacheEntryOptimistic(file, 0).getUsagesCount());
+      verify(f.read, never()).recordOptimisticAccess(any());
+    }
+  }
+
+  @Test
+  public void coldLoadRejectsNormalizedFileIdAndReleasesPin() throws Exception {
+    try (var f = new Fixture()) {
+      long file = coldFile(f, 1);
+      // The cold load prefixes the internal ID before it records the frame.
+      long internalId = f.write.internalFileId(file);
+      var op = f.operation(true);
+      var component = new ColdReadComponent(f);
+      var causes = Cause.values();
+      var before = Arrays.stream(causes).mapToLong(OptimisticReadFailureCounters::count).toArray();
+
+      assertEquals(-1, component.read(op,
+          () -> (int) component.lookup(op, internalId, 0).buffer().get(100), () -> -1));
+
+      for (var cause : causes) {
+        assertEquals(cause.name(), before[cause.ordinal()] + (cause == Cause.COORDINATES ? 1 : 0),
+            OptimisticReadFailureCounters.count(cause));
+      }
+      assertEquals(1, component.fallbacks);
+      assertEquals(0, f.read.getCacheEntryOptimistic(file, 0).getUsagesCount());
+    }
+  }
+
+  @Test
+  public void pageAtFileEndFallsBackWithOneMissAndNoGrowth() throws Exception {
+    try (var f = new Fixture()) {
+      long file = f.write.addFile("empty");
+      var op = spy(f.operation(true));
+      var component = new ColdReadComponent(f);
+      long misses = OptimisticReadFailureCounters.count(Cause.LOOKUP_MISS);
+      assertEquals(-1,
+          component.read(op, () -> (int) component.lookup(op, file, 0).buffer().get(100),
+              () -> -1));
+      assertEquals(misses + 1, OptimisticReadFailureCounters.count(Cause.LOOKUP_MISS));
+      verify(op).loadPageForRead(file, 0);
+      assertEquals(1, component.fallbacks);
+      assertEquals(0, f.write.getFilledUpTo(file));
+      assertNull(f.read.getCacheEntryOptimistic(file, 0));
+    }
+  }
+
+  @Test
+  public void lookupOutsideAttemptDoesNotStartGrowingLoad() throws Exception {
+    try (var f = new Fixture()) {
+      long file = f.write.addFile("empty");
+      var op = spy(f.operation(true));
+      var component = new ColdReadComponent(f);
+      long misses = OptimisticReadFailureCounters.count(Cause.LOOKUP_MISS);
+      assertThrows(OptimisticReadFailedException.class, () -> component.lookup(op, file, 0));
+      assertEquals(misses + 1, OptimisticReadFailureCounters.count(Cause.LOOKUP_MISS));
+      verify(op, never()).loadPageForRead(file, 0);
+      assertEquals(0, f.write.getFilledUpTo(file));
+      assertNull(f.read.getCacheEntryOptimistic(file, 0));
+    }
+  }
+
+  @Test
+  public void coldLoadWithExclusiveFrameLockFallsBackAndReturnsPin() throws Exception {
+    try (var f = new Fixture()) {
+      long file = coldFile(f, 1);
+      var component = new ColdReadComponent(f);
+      var op = f.operation(true);
+      var frame = new PageFrame[1];
+      var lock = new long[1];
+      doAnswer(call -> {
+        var pointer = (CachePointer) call.callRealMethod();
+        frame[0] = pointer.getPageFrame();
+        lock[0] = frame[0].acquireExclusiveLock();
+        return pointer;
+      }).when(f.write).loadIfPresent(file, 0, true);
+      long stamps = OptimisticReadFailureCounters.count(Cause.STAMP);
+      try {
+        assertEquals(-1,
+            component.read(op, () -> (int) component.lookup(op, file, 0).buffer().get(100),
+                () -> -1));
+        assertEquals(stamps + 1, OptimisticReadFailureCounters.count(Cause.STAMP));
+        assertEquals(1, component.fallbacks);
+        assertEquals(0, f.read.getCacheEntryOptimistic(file, 0).getUsagesCount());
+      } finally {
+        if (frame[0] != null) {
+          frame[0].releaseExclusiveLock(lock[0]);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void evictionAndReuseOfLoadedFrameRejectsSpeculativeResult() throws Exception {
+    try (var f = new Fixture()) {
+      long file = coldFile(f, 1);
+      var component = new ColdReadComponent(f);
+      var pool = f.pool.pageFramePool();
+      long identities = OptimisticReadFailureCounters.count(Cause.FRAME_IDENTITY);
+      var op = f.operation(true);
+      assertEquals(-1, component.read(op, () -> {
+        var view = component.lookup(op, file, 0);
+        int value = view.buffer().get(100);
+        var parked = new ArrayList<PageFrame>();
+        while (pool.getPoolSize() > 0) {
+          parked.add(pool.acquire(false, Intention.TEST));
+        }
+        try {
+          f.read.clear();
+          assertNull(f.read.getCacheEntryOptimistic(file, 0));
+          var reused = pool.acquire(false, Intention.TEST);
+          try {
+            assertSame(view.pageFrame(), reused);
+            reused.publishPageCoordinates(file, 1);
+          } finally {
+            pool.release(reused);
+          }
+        } finally {
+          parked.forEach(pool::release);
+        }
+        return value;
+      }, () -> -1));
+      assertEquals(identities + 1, OptimisticReadFailureCounters.count(Cause.FRAME_IDENTITY));
+      assertEquals(1, component.fallbacks);
+    }
+  }
+
+  @Test
+  public void laterColdLoadKeepsEpochFromBeforeOverlappingFallbackCommit() throws Exception {
+    try (var f = new Fixture()) {
+      long file = coldFile(f, 3);
+      var component = new ColdReadComponent(f);
+      var reader = f.operation(true);
+      long epochs = OptimisticReadFailureCounters.count(Cause.EPOCH);
+      var writerFailure = new AssertionError[1];
+      assertEquals(-1, component.read(reader, () -> {
+        int first = component.lookup(reader, file, 0).buffer().get(100);
+        try {
+          commitOverlappingWrite(f, file);
+        } catch (AssertionError e) {
+          writerFailure[0] = e;
+          throw e;
+        }
+        int second = component.lookup(reader, file, 1).buffer().get(100);
+        assertEquals(99, second);
+        assertNull(f.read.getCacheEntryOptimistic(file, 2));
+        return first + second + component.lookup(reader, file, 2).buffer().get(100);
+      }, () -> {
+        // The optimistic read routes assertions to fallback. Report writer failures here.
+        if (writerFailure[0] != null) {
+          throw writerFailure[0];
+        }
+        return -1;
+      }));
+      assertEquals(epochs + 1, OptimisticReadFailureCounters.count(Cause.EPOCH));
+      assertEquals(1, component.fallbacks);
+    }
+  }
+
+  private static void commitOverlappingWrite(Fixture f, long file) {
+    var task = new FutureTask<Void>(() -> {
+      var writer = f.operation(false);
+      f.change(writer, file, 1, false, (byte) 99);
+      writer.commitChanges(42, f.wal);
+      return null;
+    });
+    // A writer stuck on a frame lock must not keep the test JVM alive.
+    var writerThread = Thread.ofPlatform().daemon().name("overlapping-fallback-commit-writer")
+        .start(task);
+    try {
+      task.get(30, TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new AssertionError("Interrupted while waiting for " + writerThread.getName(), e);
+    } catch (TimeoutException e) {
+      throw new AssertionError(writerThread.getName() + " did not finish within 30 seconds", e);
+    } catch (ExecutionException e) {
+      throw new AssertionError(writerThread.getName() + " failed", e.getCause());
+    } finally {
+      task.cancel(true);
+      // Cancellation does not release a blocked writer's pin. Wait for actual thread exit,
+      // even if the reader was interrupted, before allowing fixture teardown.
+      Uninterruptibles.joinUninterruptibly(writerThread, 20, TimeUnit.SECONDS);
+      assertFalse(writerThread.getName() + " did not exit within 20 seconds after cancellation",
+          writerThread.isAlive());
+    }
+  }
+
+  @Test
+  public void recreatedFileRejectsUncachedPhysicalPageOutsideTransactionExtent() throws Exception {
+    try (var f = new Fixture()) {
+      long file = coldFile(f, 1);
+      var op = spy(f.operation(true));
+      op.deleteFile(file);
+      assertEquals(file, op.addFile("cold", false));
+      var component = new ColdReadComponent(f);
+      assertEquals(-1,
+          component.read(op, () -> (int) component.lookup(op, file, 0).buffer().get(100),
+              () -> {
+                assertNull(op.loadPageForRead(file, 0));
+                return -1;
+              }));
+      verify(op, times(2)).loadPageForRead(file, 0);
+      assertEquals(1, component.fallbacks);
+      assertEquals(1, f.write.getFilledUpTo(file));
+      assertNull(f.read.getCacheEntryOptimistic(file, 0));
+    }
+  }
+
+  @Test
+  public void repeatableColdLoadExceptionUsesPinnedFallback() throws Exception {
+    try (var f = new Fixture()) {
+      long file = coldFile(f, 1);
+      var op = f.operation(true);
+      var component = new ColdReadComponent(f);
+      doThrow(new IllegalStateException("cold load")).when(f.write).loadIfPresent(file, 0, true);
+      long loads = OptimisticReadFailureCounters.count(Cause.LOAD);
+      assertEquals(21,
+          component.read(op, () -> (int) component.lookup(op, file, 0).buffer().get(100),
+              () -> {
+                var entry = op.loadPageForRead(file, 0);
+                try {
+                  return (int) entry.getCachePointer().getBuffer().get(100);
+                } finally {
+                  op.releasePageFromRead(entry);
+                }
+              }));
+      assertEquals(loads + 1, OptimisticReadFailureCounters.count(Cause.LOAD));
+      assertEquals(1, component.fallbacks);
+    }
+  }
+
+  @Test
+  public void coldLoadErrorReachesCallerWithoutPinnedFallback() throws Exception {
+    try (var f = new Fixture()) {
+      long file = coldFile(f, 1);
+      var op = f.operation(true);
+      var component = new ColdReadComponent(f);
+      var error = new OutOfMemoryError("cold load");
+      doThrow(error).when(f.write).loadIfPresent(file, 0, true);
+      assertSame(error, assertThrows(OutOfMemoryError.class, () -> component.read(op,
+          () -> (int) component.lookup(op, file, 0).buffer().get(100), () -> -1)));
+      assertEquals(0, component.fallbacks);
+      assertEquals(0, component.sharedLocks);
+      assertNull(f.read.getCacheEntryOptimistic(file, 0));
     }
   }
 

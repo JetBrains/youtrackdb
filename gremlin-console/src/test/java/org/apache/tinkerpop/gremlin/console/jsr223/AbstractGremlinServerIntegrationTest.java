@@ -20,10 +20,15 @@ package org.apache.tinkerpop.gremlin.console.jsr223;
 
 import org.apache.tinkerpop.gremlin.server.GremlinServer;
 import org.apache.tinkerpop.gremlin.server.Settings;
+import org.apache.tinkerpop.gremlin.structure.io.Storage;
 import org.junit.After;
 import org.junit.Before;
 
+import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 
 /**
@@ -33,6 +38,7 @@ import java.nio.file.Paths;
  */
 public abstract class AbstractGremlinServerIntegrationTest {
     protected GremlinServer server;
+    private Path remoteYaml;
 
     public Settings overrideSettings(final Settings settings) {
         return settings;
@@ -56,9 +62,32 @@ public abstract class AbstractGremlinServerIntegrationTest {
         server.start().join();
     }
 
+    protected String remoteYaml() throws IOException {
+        if (remoteYaml == null) {
+            remoteYaml = Files.createTempFile("gremlin-console-remote-", ".yaml");
+            writeRemoteYaml(remoteYaml, server.getPort());
+        }
+        return Storage.toPath(remoteYaml.toFile());
+    }
+
+    static void writeRemoteYaml(final Path destination, final int port) throws IOException {
+        try (InputStream template = AbstractGremlinServerIntegrationTest.class.getResourceAsStream("remote.yaml")) {
+            final String yaml = new String(template.readAllBytes(), StandardCharsets.UTF_8);
+            Files.writeString(destination, yaml.replace("${port}", Integer.toString(port)));
+        }
+    }
+
     @After
     public void tearDown() throws Exception {
-        stopServer();
+        try {
+            if (server != null) {
+                stopServer();
+            }
+        } finally {
+            if (remoteYaml != null) {
+                Files.deleteIfExists(remoteYaml);
+            }
+        }
     }
 
     public void stopServer() throws Exception {

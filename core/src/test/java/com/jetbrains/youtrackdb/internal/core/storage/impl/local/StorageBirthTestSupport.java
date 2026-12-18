@@ -7,7 +7,7 @@ import java.util.Objects;
 import java.util.function.Consumer;
 
 /**
- * Provides disk birth selection, birth observers and cache-only allocation fixtures.
+ * Opens the two birth completion boundaries of one storage to a test.
  *
  * <p>Storage birth is the creation of a new storage image. Genesis is the creation of the initial
  * database metadata. A durability barrier forces earlier writes to durable media before later

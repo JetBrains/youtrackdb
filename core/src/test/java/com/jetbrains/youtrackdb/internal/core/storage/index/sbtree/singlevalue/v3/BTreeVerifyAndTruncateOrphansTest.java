@@ -108,6 +108,8 @@ public class BTreeVerifyAndTruncateOrphansTest {
         org.mockito.ArgumentMatchers.any(AtomicOperation.class),
         org.mockito.ArgumentMatchers.any(StorageComponent.class),
         org.mockito.ArgumentMatchers.any(TxConsumer.class));
+    when(mockAtomicOperationsManager.getBTreeFileStates())
+        .thenReturn(new BTreeFileStates.Registry(mockWriteCache));
     when(mockStorage.getReadCache()).thenReturn(mockReadCache);
     when(mockStorage.getWriteCache()).thenReturn(mockWriteCache);
     when(mockStorage.getAtomicOperationsManager()).thenReturn(mockAtomicOperationsManager);
@@ -165,6 +167,36 @@ public class BTreeVerifyAndTruncateOrphansTest {
 
     final long expectedTarget = 5L * PAGE_SIZE_BYTES; // (pagesSize=4 + 1) * pageSize
     verify(mockReadCache).shrinkFile(FILE_ID, expectedTarget, mockWriteCache);
+  }
+
+  @Test
+  public void lazyTrimReadsExtentBeforeLogicalAndReusesItForShrink() throws IOException {
+    var lazy = createLazyTree();
+    pageCount = 5;
+    var order = org.mockito.Mockito.inOrder(atomicOperation, mockReadCache);
+    lazy.verifyAndTruncateOrphans(atomicOperation, mockReadCache, mockWriteCache);
+    order.verify(atomicOperation).filledUpTo(FILE_ID);
+    order.verify(atomicOperation).loadPageForRead(FILE_ID, 0);
+    order.verify(mockReadCache).shrinkFile(FILE_ID, 2L * PAGE_SIZE_BYTES, mockWriteCache);
+    verify(atomicOperation).filledUpTo(FILE_ID);
+  }
+
+  @Test
+  public void eagerTrimReadsLogicalBeforeExtentAndDoesNotShortcutZero() throws IOException {
+    pageCount = 0;
+    var order = org.mockito.Mockito.inOrder(atomicOperation, mockReadCache);
+    tree.verifyAndTruncateOrphans(atomicOperation, mockReadCache, mockWriteCache);
+    order.verify(atomicOperation).loadPageForRead(FILE_ID, 0);
+    order.verify(atomicOperation).filledUpTo(FILE_ID);
+    order.verify(mockReadCache).shrinkFile(FILE_ID, 2L * PAGE_SIZE_BYTES, mockWriteCache);
+  }
+
+  private BTree<String> createLazyTree() throws IOException {
+    var lazy = new BTree<String>(TREE_NAME, ".sbt", ".nbt", BTree.FormatPolicy.LAZY_PAGES,
+        mockStorage);
+    lazy.create(atomicOperation, UTF8Serializer.INSTANCE, null, 1);
+    org.mockito.Mockito.clearInvocations(atomicOperation);
+    return lazy;
   }
 
   // ---------------------------------------------------------------------------
@@ -234,6 +266,7 @@ public class BTreeVerifyAndTruncateOrphansTest {
   // contains the "Storage corruption signal" substring + the BTree component anchor.
   @Test
   public void verifyAndTruncateOrphansSkipsOnCorruptionSignal() throws IOException {
+    tree = createLazyTree();
     setPagesSizeOnEntryPoint(0);
     // physical = 3 pages (EP + 2 phantoms), all > 1 page so the second clause of the
     // corruption guard is satisfied.
@@ -311,7 +344,7 @@ public class BTreeVerifyAndTruncateOrphansTest {
   public void propertyBootstrapUsesBothRoleIdentitiesInCreateAndLoad() throws IOException {
     var data = new PageFileIdentity(PageFileRole.PROPERTY_DATA, 0);
     var nullBucket = new PageFileIdentity(PageFileRole.PROPERTY_NULL_BUCKET, 0);
-    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_28);
+    when(mockStorage.getStorageFormat()).thenReturn(StorageFormat.LAYOUT_30);
     when(mockWriteCache.getId()).thenReturn(17);
     for (var identity : new PageFileIdentity[] {data, nullBucket}) {
       var name = PageFileNames.layout28(identity);

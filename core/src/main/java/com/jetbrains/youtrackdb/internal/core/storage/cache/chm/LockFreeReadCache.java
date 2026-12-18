@@ -1033,14 +1033,26 @@ public final class LockFreeReadCache implements ReadCache {
     // when nothing is truncated, instead of paying the O(capacity) removeByFileId
     // sweep on every clean-open dispatch. Invariant: the purge runs iff the
     // write-cache layer truncated (no dropped pages => no stale cache entries).
-    final long targetFileId = fileId;
-    final int minPageIndex = (int) (targetBytes / pageSize);
-    if (writeCache instanceof WOWCache diskCache) {
-      // An accepted disk shrink can finish after interruption. Clean up before it reports
-      // that interruption, with no write-cache filesLock held during the read-cache purge.
-      diskCache.shrinkFile(fileId, targetBytes,
-          () -> clearFile(targetFileId, minPageIndex, writeCache));
-    } else if (writeCache.shrinkFile(fileId, targetBytes)) {
+    if (writeCache.usesLogicalPageFiles()) {
+      if (writeCache instanceof WOWCache diskCache) {
+        final long targetFileId = fileId;
+        final int minPageIndex = (int) (targetBytes / pageSize);
+        // An accepted disk shrink can finish after interruption. Clean up before it reports
+        // that interruption, with no write-cache filesLock held during the read-cache purge.
+        diskCache.shrinkFile(fileId, targetBytes,
+            () -> clearFile(targetFileId, minPageIndex, writeCache));
+        return;
+      }
+    }
+    final boolean truncated = writeCache.shrinkFile(fileId, targetBytes);
+    if (truncated) {
+      // LockFreeReadCache and its WriteCache always share the same page size by
+      // construction (the cache stores pages frame-for-frame), so this.pageSize is
+      // the right divisor. Using the local field avoids depending on the WriteCache
+      // impl returning a non-zero pageSize() — TrackingWriteCache returns 0, and a
+      // test-mock that stubs every method should not need to know the page size to
+      // reach the LFRC range-purge.
+      final int minPageIndex = (int) (targetBytes / pageSize);
       clearFile(fileId, minPageIndex, writeCache);
     }
   }
@@ -1073,9 +1085,10 @@ public final class LockFreeReadCache implements ReadCache {
   public void deleteFile(long fileId, WriteCache writeCache, LogSequenceNumber dropEndLsn)
       throws IOException {
     fileId = AbstractWriteCache.checkFileIdCompatibility(writeCache.getId(), fileId);
-    final boolean hide = dropEndLsn != null && writeCache.supportsCommitDropHide();
-    // The ordered hide purges these pages from the write cache. Do not flush them first.
-    clearFile(fileId, 0, writeCache, !hide);
+    // A commit drop of a logical page file discards its write-cache pages just after this purge.
+    // Skip the overflow check so the purge does not flush pages that the drop discards.
+    final boolean checkOverflow = dropEndLsn == null || !writeCache.usesLogicalPageFiles();
+    clearFile(fileId, 0, writeCache, checkOverflow);
     writeCache.deleteFile(fileId, dropEndLsn);
   }
 
@@ -1100,7 +1113,8 @@ public final class LockFreeReadCache implements ReadCache {
    *       storage's id. Entries from other storages sharing the same JVM cache are left intact.
    *   <li>For each removed entry: {@code freeze()} + {@code policy.onRemove()} +
    *       {@code cacheSize.decrementAndGet()}. If {@code freeze()} fails (entry still pinned),
-   *       reinsert the pinned entry and report the first pinned entry after the sweep.
+   *       throw {@link StorageException} — remaining entries in the batch are left out of the
+   *       map and not yet processed, matching the pre-existing semantics of {@link #clearFile}.
    * </ol>
    *
    * <p>This replaces the per-file {@link #clearFile} loop used by {@code closeStorage} and
@@ -1145,7 +1159,7 @@ public final class LockFreeReadCache implements ReadCache {
    * count and is flushed/discarded only by {@code writeCache.close()}/{@code delete()}. Do not
    * move the {@code writeCache.close()}/{@code delete()} call ahead of this drain.
    */
-  private void drainAllEntries(final WriteCache writeCache) {
+  public void drainAllEntries(final WriteCache writeCache) {
     flushCurrentThreadReadBatch();
     evictionLock.lock();
     try {
@@ -1193,8 +1207,21 @@ public final class LockFreeReadCache implements ReadCache {
     clearFile(fileId, 0, writeCache);
   }
 
+  private void clearFile(long fileId, int minPageIndex, WriteCache writeCache) {
+    clearFile(fileId, minPageIndex, writeCache, true);
+  }
+
+  private void clearFile(long fileId, int minPageIndex, WriteCache writeCache,
+      boolean checkOverflow) {
+    if (writeCache.usesLogicalPageFiles()) {
+      clearLogicalFile(fileId, minPageIndex, writeCache, checkOverflow);
+    } else {
+      clearOrdinaryFile(fileId, minPageIndex, writeCache);
+    }
+  }
+
   /**
-   * Removes cached pages for {@code fileId} at or above {@code minPageIndex}.
+   * Removes cached pages of a logical file for {@code fileId} at or above {@code minPageIndex}.
    *
    * <p>Sweeps the range even if flushing the read batch or draining the buffers fails.
    * Attempts to account for each removed entry once.
@@ -1222,12 +1249,7 @@ public final class LockFreeReadCache implements ReadCache {
    * recovery path — the re-insertion safety net is defensive against future callers
    * (or interleavings) that violate the precondition.
    */
-  private void clearFile(
-      final long fileId, final int minPageIndex, final WriteCache writeCache) {
-    clearFile(fileId, minPageIndex, writeCache, true);
-  }
-
-  private void clearFile(long fileId, int minPageIndex, WriteCache writeCache,
+  private void clearLogicalFile(long fileId, int minPageIndex, WriteCache writeCache,
       boolean checkOverflow) {
     FileCleanupFailures failures = null;
     StorageException pinnedRefusal = null;
@@ -1289,6 +1311,93 @@ public final class LockFreeReadCache implements ReadCache {
     }
     if (pinnedRefusal != null) {
       throw pinnedRefusal;
+    }
+  }
+
+  /**
+   * Drops every cache entry whose {@code (fileId, pageIndex)} pair satisfies
+   * {@code pageIndex >= minPageIndex}; entries below the minimum survive (they belong to
+   * file regions the truncate does NOT drop and must remain reachable for ongoing
+   * readers). With {@code minPageIndex = 0} this is "remove every cache entry for this
+   * fileId" — the shape that {@code closeFile} and {@code deleteFile} use.
+   *
+   * <p>Stops on a release or overflow failure.
+   * Pinned-entry recovery follows
+   * {@link #drainAllEntries(WriteCache)}'s "re-insert un-frozen entries" pattern: on a
+   * freeze failure the loop continues, every un-frozen entry is re-inserted into the
+   * segment map, and the first-pinned exception is thrown only after the tail has been
+   * fully processed. This keeps {@code policy} and {@code cacheSize} in lockstep with
+   * the segment map even on partial failure — an earlier shape that threw on the first
+   * pinned entry orphaned the un-processed tail (removed from the map but never
+   * accounted for in the policy / cacheSize, leaking direct-memory references via the
+   * never-decremented CachePointer referrers).
+   *
+   * <p>Precondition: this method assumes no concurrent {@code doLoad} for the same
+   * fileId. A concurrent {@code doLoad} could re-insert an entry for a page of this
+   * file after {@code removeByFileId} completes. Callers coordinate file lifecycle at
+   * a higher level so no client TX can race the bulk removal:
+   *
+   * <ul>
+   *   <li>{@code closeFile} and {@code deleteFile} hold the
+   *       storage's exclusive lock.</li>
+   *   <li>{@code shrinkFile} is invoked only by the recovery-time orphan-truncation
+   *       pass, which runs under {@code stateLock.writeLock()}.</li>
+   * </ul>
+   *
+   * <p>With no concurrent {@code doLoad}, no pinned entries are expected on the
+   * recovery path — the re-insertion safety net is defensive against future callers
+   * (or interleavings) that violate the precondition.
+   */
+  private void clearOrdinaryFile(
+      final long fileId, final int minPageIndex, final WriteCache writeCache) {
+    flushCurrentThreadReadBatch();
+    evictionLock.lock();
+    try {
+      emptyBuffers();
+
+      // Bulk removal: removeByFileId sweeps each segment linearly under its write lock
+      // with a (fileId, pageIndex >= minPageIndex) match filter. Entries are returned
+      // after the segment lock is released; the freeze / onRemove / checkCacheOverflow
+      // loop below does not run under a segment write lock — avoiding StampedLock
+      // reentrancy deadlock if callbacks re-enter the map.
+      final var removedEntries = data.removeByFileId(fileId, minPageIndex);
+
+      // First entry that freeze() rejected (still pinned). We use it to build the
+      // exception message after re-inserting every un-frozen entry into the segment
+      // map. Null means every entry was frozen.
+      CacheEntry firstUnfrozen = null;
+      for (final var cacheEntry : removedEntries) {
+        if (cacheEntry.freeze()) {
+          policy.onRemove(cacheEntry);
+          cacheSize.decrementAndGet();
+
+          try {
+            writeCache.checkCacheOverflow();
+          } catch (final java.lang.InterruptedException e) {
+            throw BaseException.wrapException(
+                new ThreadInterruptedException("Check of write cache overflow was interrupted"),
+                e, writeCache.getStorageName());
+          }
+        } else {
+          if (firstUnfrozen == null) {
+            firstUnfrozen = cacheEntry;
+          }
+          // Re-insert so policy + cacheSize stay in lockstep with the segment map and
+          // a retry by the caller (after the pin is released) can drain this entry
+          // through the normal path.
+          data.put(cacheEntry.getFileId(), cacheEntry.getPageIndex(), cacheEntry);
+        }
+      }
+      if (firstUnfrozen != null) {
+        throw new StorageException(writeCache.getStorageName(),
+            "Page with index "
+                + firstUnfrozen.getPageIndex()
+                + " for file id "
+                + firstUnfrozen.getFileId()
+                + " is used and cannot be removed");
+      }
+    } finally {
+      evictionLock.unlock();
     }
   }
 

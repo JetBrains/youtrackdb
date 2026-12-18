@@ -275,6 +275,15 @@ final class HistogramStatsPage extends DurablePage {
 
   // ---- Read methods ----
 
+  boolean hasNoStatisticsImage() {
+    for (int offset = NEXT_FREE_POSITION; offset < MAX_PAGE_SIZE_BYTES; offset++) {
+      if (getByteValue(offset) != 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /**
    * Reads the snapshot from page 0.
    *

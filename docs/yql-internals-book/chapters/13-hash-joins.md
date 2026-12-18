@@ -74,8 +74,8 @@ repeated per-row work may be too small to justify a hash build
 (`MatchExecutionPlanner.java:1468–1489`).
 
 The trade-off is memory: the entire build side must fit in a hash structure before the
-first outer row is processed. The planner enforces this through a series of guards
-described next.
+first outer row is processed. The next section describes the guards for plans without
+a forward build request.
 
 ---
 
@@ -83,8 +83,10 @@ described next.
 
 `HashJoinMatchStep` serves detached checks and positive-pattern branches.
 A *detached check* filters positive-pattern rows without adding its internal aliases.
-NOT rejects matching rows. Exists keeps matching rows. Both use the same path-choice rule
-(`MatchExecutionPlanner.java:1128–1181`). Branch costs use a separate rule.
+NOT rejects matching rows. Exists keeps matching rows. Without a forward build request,
+both use the same guards in `MatchExecutionPlanner.canUseHashJoin`.
+Branch costs use a separate rule. A [requested forward build](#requested-forward-build-from-a-fixed-end)
+does not use the guards in the figure.
 
 ```mermaid
 flowchart TB
@@ -103,7 +105,7 @@ flowchart TB
     G4 -->|passes| HJ
 ```
 
-**Figure 13.1 — Hash-join eligibility decision tree.**
+**Figure 13.1 — Hash-join eligibility decision tree without a forward build request.**
 
 ### Guard 1: Context dependency
 
@@ -125,7 +127,7 @@ much heap. The planner rejects hash join and falls back to nested loops
 (`MatchExecutionPlanner.java:1423–1426`, `1995–1999`, `GlobalConfiguration.java:883–891`).
 
 The threshold also limits remembered results for each eligible detached check.
-Setting it to zero disables both new hash selection and result memory.
+Setting it to zero disables selection of an ordinary detached hash build and result memory.
 A positive limit bounds each check separately, not the whole query.
 
 Memory stores true and false answers under tuples of bound record identities.
@@ -294,21 +296,21 @@ of evidence is not evidence of absence — while `SEMI_JOIN` discards it
 
 ## Excluding forbidden rows: the `NOT` variant
 
-Consider the blocking query from the opening. At planning time, `MatchExecutionPlanner`
-calls `canUseHashJoin()` on the `NOT` expression (`MatchExecutionPlanner.java:1138–1154`).
-Eligibility alone does not select hash. The cost guards must also pass unless disabled
-or bypassed by unknown O or W (`MatchExecutionPlanner.java:1442–1489`).
+Consider the blocking query from the opening, which does not request a forward build.
+At planning time, `MatchExecutionPlanner.manageNotPatterns` calls `canUseHashJoin` on
+the NOT expression. Eligibility alone does not select hash. The cost guards in
+`detachedHashCostWins` must also pass unless disabled or bypassed by unknown O or W.
 
-At execution time, `HashJoinMatchStep.internalStart()` runs the build phase before
-opening the outer stream (`HashJoinMatchStep.java:128–143`). LIMIT cannot stop this eager
-build early. The build uses an isolated child context. For an origin-only detached key,
-it scans origins and probes each one until the first match. Wider keys enumerate all
-paths because each path can contribute a different key (`HashJoinMatchStep.java:155–185`).
+For this plan, `HashJoinMatchStep.internalStart` runs the build before opening the outer
+stream. LIMIT cannot stop this eager build early. The build uses an isolated child context.
+For an origin-only detached key, `buildHashSet` scans origins and probes each one until
+the first match. Wider keys enumerate all paths because each path can contribute a
+different key.
 
 The build stores matching keys in a `HashSet<JoinKey>`. If its distinct-key count exceeds
 the positive runtime threshold, the step abandons the set. Detached NOT and exists then use
 `DetachedMatchPatternProbe.matches` on each outer row, rather than repeating the full
-build plan (`HashJoinMatchStep.java:181–184`, `362–365`).
+build plan (`HashJoinMatchStep.internalStart` and `nestedLoopProbe`).
 
 Once the build is complete, the probe phase opens the outer stream and applies a filter
 lambda. For each outer row, `extractKey()` reads the shared alias value. If the value is
@@ -328,8 +330,8 @@ The completed build supports one O(1) lookup per outer row
 (`HashJoinMatchStep.java:141–143`, `294–304`). Its cost includes unsuccessful origin probes.
 
 The eligibility tree above governs `HashJoinMatchStep` in its
-`ANTI_JOIN`, `SEMI_JOIN`, and `INNER_JOIN` modes. The next three variants are not reached
-through that tree. `CorrelatedOptionalHashJoinStep` triggers on OPTIONAL edges whose
+`ANTI_JOIN`, `SEMI_JOIN`, and `INNER_JOIN` modes without a forward build request.
+The next three variants use separate rules. `CorrelatedOptionalHashJoinStep` triggers on OPTIONAL edges whose
 `WHERE` clause contains a `$matched` back-reference — a shape the context-dependency
 guard explicitly rejects for the generic step. `BackRefHashJoinStep` triggers on that
 same back-reference shape when the target is *required* rather than optional, and on the
@@ -338,6 +340,44 @@ threshold. `InvertedWhileHashJoinStep` triggers on `WHILE` patterns that the sch
 has placed in the uninvertible direction. No threshold comparison is involved. When
 reading the next three sections, do not try to map their triggers onto the guards above —
 each variant has its own separate entry path.
+
+### Requested forward build from a fixed end
+
+A *detached pattern* is a NOT or EXISTS pattern of a MATCH plan.
+It checks a row without adding its internal aliases to the result.
+Its *fixed end* is the last node, bound to one record.
+A *forward build* starts at that record and follows the pattern in reverse.
+It collects record identifiers (RIDs) of the first node in a hash set.
+The anti-join then checks each candidate with one lookup and drops it if its RID is in the set
+(`MatchExecutionPlanner.planForwardBuild`, `HashJoinMatchStep.ForwardProbe.filterMap`).
+
+The planner uses this build only on an explicit request, never on a cost estimate.
+Only the [children-link exclusion rule](../../adr/gremlin-to-match-translator-design/_workflow/design.md#children-link-exclusion)
+issues this request in production.
+If the planner refuses the request, the traversal runs natively.
+A native run executes the Gremlin steps rather than the translated plan.
+Existing MATCH statements keep their plan selection, distinct-key limit, and overflow fallback.
+See `MatchExecutionPlanner.createExecutionPlan` and `GremlinToMatchStrategy.apply`.
+
+The requested forward build completes the set before the plan reads the first candidate.
+The build has no distinct-key limit. It never falls back to checking candidates one by one.
+Memory for the set grows with the number of distinct targets of the current parent.
+See `HashJoinMatchStep.internalStart` and `buildHashSet`.
+
+The build reads the parent, children, and targets in the caller's transaction.
+The caller's read rights apply to those reads.
+See `RuntimeFixedEndFetchStep.internalStart` and `MatchReverseEdgeTraverser.traversePatternEdge`.
+For differences from native Gremlin reads and errors, see the
+[result and effect contract][exclusion-effects].
+
+[exclusion-effects]: ../../adr/gremlin-to-match-translator-design/_workflow/design.md#children-link-exclusion-result-and-effect-boundaries
+
+The fixed end takes the parent RID as a run-time record parameter.
+Within a database, calls that differ only by parent can share a cached plan.
+The plan holds the parameter slot, not the parent RID
+(`FixedEndMatchRequest.physicalKey` and `RuntimeFixedEndFetchStep.internalStart`).
+In the printed MATCH plan, look for `+ HASH ANTI_JOIN on [c] (FORWARD BUILD)`.
+The build plan appears beneath that step (`HashJoinMatchStep.prettyPrint`).
 
 ---
 
@@ -452,7 +492,7 @@ correlated step.
 The step shares the generic build-side threshold rather than owning one of its own. It
 reads `QUERY_MATCH_HASH_JOIN_THRESHOLD` through `getHashJoinThreshold()` while building
 each table (`BackRefHashJoinStep.java:566`). Setting that threshold to zero disables the
-step, exactly as it disables the other three variants. If a link bag exceeds the
+step. If a link bag exceeds the
 threshold at runtime, the build returns null and the step falls back to per-row
 evaluation — correctness holds, only speed degrades. For the two semi-join variations
 that fallback is a nested-loop traversal through `nestedLoopFallback()`
@@ -589,7 +629,8 @@ explore the full hierarchy.
 ## The nested-loop fallback: `FilterNotMatchPatternStep`
 
 The per-row path uses `FilterNotMatchPatternStep` for NOT and
-`FilterExistsMatchPatternStep` for exists (`MatchExecutionPlanner.java:1149–1154`, `1176–1179`).
+`FilterExistsMatchPatternStep` for exists. See `MatchExecutionPlanner.manageNotPatterns`
+and `MatchExecutionPlanner.manageExistsPatterns`.
 Both call `DetachedMatchPatternProbe.matches`. The helper copies the outer row into a
 fresh plan and runs the check's traversal steps. It asks only whether the stream has a
 first result, then closes the stream (`DetachedMatchPatternProbe.java:20–63`).
@@ -598,9 +639,11 @@ NOT discards a row on a match. Exists keeps it once, including each duplicate in
 row (`FilterNotMatchPatternStep.java:70–83`, `FilterExistsMatchPatternStep.java:38–39`).
 
 An unsuccessful probe walks the full reachable check. A successful probe stops early.
-LIMIT can stop further outer pulls on this path. In contrast, `HashJoinMatchStep` with
-an origin-only detached key performs one probe per scanned origin before opening the outer stream
-(`HashJoinMatchStep.java:128–185`, `LimitedExecutionStream.java:18–23`).
+LIMIT can stop further outer pulls on this path (`LimitedExecutionStream.hasNext`).
+Without a forward build request, an origin-only detached hash build probes each scanned
+origin once before opening the outer stream (`HashJoinMatchStep.buildHashSet`).
+A [requested forward build](#requested-forward-build-from-a-fixed-end) starts at the fixed
+record instead.
 
 ---
 
@@ -748,7 +791,7 @@ This is the same visited-record rule used by index and known-RID starts.
 
 | Property key | `GlobalConfiguration` constant | Default | Effect |
 |---|---|---|---|
-| `youtrackdb.query.match.hashJoinThreshold` | `QUERY_MATCH_HASH_JOIN_THRESHOLD` | `10000` | Planning cap on estimated build rows. Detached ANTI/SEMI_JOIN runtime overflow counts distinct keys. Set to `0` to disable hash selection. (`MatchExecutionPlanner.java:383–385`, `1423–1426`, `HashJoinMatchStep.java:181–184`) |
+| `youtrackdb.query.match.hashJoinThreshold` | `QUERY_MATCH_HASH_JOIN_THRESHOLD` | `10000` | Planning cap on estimated build rows. Without a forward build request, detached ANTI/SEMI_JOIN runtime overflow counts distinct keys. Set to `0` to disable threshold-based hash selection. (`MatchExecutionPlanner.canUseHashJoin`, `HashJoinMatchStep.buildHashSet`) |
 | `youtrackdb.query.match.hashJoinUpstreamMin` | `QUERY_MATCH_HASH_JOIN_UPSTREAM_MIN` | `5` | Minimum full positive output O for detached checks. Non-positive values disable both cost guards, but retain eligibility and the build cap. (`MatchExecutionPlanner.java:393–404`, `1468–1489`) |
 | `youtrackdb.query.match.correlatedCacheSize` | `QUERY_MATCH_CORRELATED_CACHE_SIZE` | `16` | LRU cache entries in `CorrelatedOptionalHashJoinStep`. Increase if upstream rows interleave many distinct correlated vertices. |
 
@@ -758,9 +801,9 @@ materialising full `ResultInternal` rows and lightweight `JoinKey` entries, and 
 expected to change with query shape.
 
 Hash path selection reads the current settings when planning. Reusing a cached plan keeps
-its chosen path (`MatchExecutionPlanner.java:383–404`, `626–630`). Each `HashJoinMatchStep`
-execution builds a fresh hash structure and reads the runtime threshold
-(`HashJoinMatchStep.java:151–231`, `475–479`).
+its chosen path (`MatchExecutionPlanner.createExecutionPlan`). Each `HashJoinMatchStep`
+execution builds a fresh hash structure. It reads the runtime threshold unless it runs a
+requested forward build (`buildHashSet` and `buildHashMap`).
 
 When diagnosing a slow MATCH that involves `NOT`, `OPTIONAL`, a `$matched` back-reference,
 or a `WHILE` edge, the first diagnostic step is to verify whether the planner chose a

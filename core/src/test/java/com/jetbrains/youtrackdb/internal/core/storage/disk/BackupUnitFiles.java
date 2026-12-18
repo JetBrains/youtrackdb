@@ -59,13 +59,13 @@ public final class BackupUnitFiles {
 
   /** Returns the database feature format that this build accepts. */
   public static int supportedFeatureFormat() {
-    return DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_27)
+    return DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29)
         .featureFormatVersion();
   }
 
-  /** Returns layout 27, the default for synthetic fixtures, not the supported set. */
+  /** Returns layout 29, the default for synthetic fixtures, not the supported set. */
   public static int supportedLayoutVersion() {
-    return DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_27)
+    return DiskStorage.supportedBackupSemanticIdentity(StorageFormat.LAYOUT_29)
         .storageLayoutVersion();
   }
 

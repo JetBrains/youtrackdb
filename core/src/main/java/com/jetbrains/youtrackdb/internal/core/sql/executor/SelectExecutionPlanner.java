@@ -43,6 +43,7 @@ import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLIsNullCondition;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLetClause;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLetItem;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLikeOperator;
+import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLLimit;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLMetadataIdentifier;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLNotBlock;
 import com.jetbrains.youtrackdb.internal.core.sql.parser.SQLOrBlock;
@@ -132,7 +133,7 @@ import javax.annotation.Nullable;
  *      UNWIND, ORDER BY,        |
  *      SKIP, LIMIT, DISTINCT)   |
  *  10. Timeout                  | AccumulatingTimeoutStep
- *  11. Cache plan (optional)    | YqlExecutionPlanCache.put()
+ *  11. Cache plan (optional)    | YqlExecutionPlanCache.put() or putLookup()
  * </pre>.
  *
  * <h2>Projection splitting for aggregation</h2>
@@ -382,10 +383,28 @@ public class SelectExecutionPlanner {
         && result.canBeCached()) {
       // Stamp the plan with the placement this build read, still inside the scope. A build that read
       // none stamps nothing, so a lookup of that plan does no placement work.
-      YqlExecutionPlanCache.put(
-          cacheKey, result, session, buildGeneration, session.getPlanNullPlacements().recorded());
+      publishPlan(cacheKey, result, session, buildGeneration,
+          session.getPlanNullPlacements().recorded());
     }
     return result;
+  }
+
+  protected void publishPlan(String key, SelectExecutionPlan plan, DatabaseSessionEmbedded session,
+      long generation, @Nullable ResolvedOrderByNullsPlacement placements) {
+    YqlExecutionPlanCache.put(key, plan, session, generation, placements);
+  }
+
+  /** Publishes a candidate whose source shape the built-in SELECT publisher has checked. */
+  protected final void publishLookupPlan(String key, SelectExecutionPlan plan,
+      DatabaseSessionEmbedded session, long generation,
+      @Nullable ResolvedOrderByNullsPlacement placements, SQLIdentifier target, String property,
+      SQLBinaryCondition equality, @Nullable SQLLimit limit) {
+    if (!(this instanceof SQLSelectStatement.LookupPublishingPlanner publisher)) {
+      throw new IllegalStateException("Only the built-in SELECT planner can publish a lookup");
+    }
+    var binder = SharedLookupPlan.prepare(plan, target, property, equality, limit);
+    YqlExecutionPlanCache.instance(session).putLookup(
+        publisher, key, plan, session, generation, placements, binder);
   }
 
   /**

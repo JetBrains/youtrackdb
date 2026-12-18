@@ -16,6 +16,7 @@ import static org.mockito.Mockito.when;
 
 import com.jetbrains.youtrackdb.internal.common.profiler.Ticker;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.QueryMonitoringMode;
+import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.TransactionMonitoringSettings;
 import com.jetbrains.youtrackdb.internal.common.profiler.monitoring.YTDBQueryMetricsStep;
 import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
@@ -123,8 +124,10 @@ public class MultiPlanMatchStepTest {
       when(traversal.getSteps()).thenReturn(List.of(step));
       var reported = new ArrayList<com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan>();
       when(tx.getQueryMonitoringMode()).thenReturn(QueryMonitoringMode.EXACT);
-      when(tx.getQueryMetricsListener())
-          .thenReturn((details, started, duration) -> reported.add(details.getExecutionPlan()));
+      var settings = new TransactionMonitoringSettings();
+      settings.addQueryListener(
+          (details, started, duration) -> reported.add(details.getExecutionPlan()));
+      when(tx.monitoringSettings()).thenReturn(settings);
       var metrics = new YTDBQueryMetricsStep<Vertex>(traversal, tx, null, mock(Ticker.class));
       metrics.setPreviousStep(step);
       assertThatExceptionOfType(IllegalStateException.class).isThrownBy(metrics::hasNext);
@@ -334,6 +337,36 @@ public class MultiPlanMatchStepTest {
     verify(c1.plan, times(1)).close();
     verify(c2.plan, times(1)).close();
     verify(c3.plan, times(1)).close();
+  }
+
+  @Test
+  public void dedupDeliversLeftRowBeforeOpeningFailingRightPlanAndClosesBoth() {
+    var raw = rawVertex();
+    var left = child(ListStream.of(identityRow(raw, RID.of(1, 1))));
+    var right = child(ListStream.of());
+    when(right.plan.start()).thenThrow(new IllegalStateException("right load failed"));
+    var step = elementStepWithOps(List.of(new PostConcatOp.Dedup()), left, right);
+
+    assertThat(rawEntityOf(step.processNextStart().get())).isSameAs(raw);
+    verify(right.plan, never()).start();
+    assertThatExceptionOfType(IllegalStateException.class)
+        .isThrownBy(step::processNextStart).withMessage("right load failed");
+    verify(left.plan).close();
+    verify(right.plan).close();
+  }
+
+  @Test
+  public void dedupKeepsRowsAtTheSamePositionInDifferentCollections() {
+    var leftVertex = rawVertex();
+    var rightVertex = rawVertex();
+    var left = child(ListStream.of(identityRow(leftVertex, RID.of(1, 7))));
+    var right = child(ListStream.of(identityRow(rightVertex, RID.of(2, 7))));
+    var step = elementStepWithOps(List.of(new PostConcatOp.Dedup()), left, right);
+
+    assertThat(rawEntityOf(step.processNextStart().get())).isSameAs(leftVertex);
+    assertThat(rawEntityOf(step.processNextStart().get())).isSameAs(rightVertex);
+    assertThatExceptionOfType(NoSuchElementException.class).isThrownBy(step::processNextStart);
+    step.close();
   }
 
   // ---- Close lifecycle ----
