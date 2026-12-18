@@ -5,7 +5,7 @@ The repository does not need machine-local model overrides to enable routing.
 
 ## Model routing
 
-The project requires Pi 1.6.0 or later and configures `anthropic/claude-fable-5-2` at `high`
+The project requires Pi 1.10.0 or later and configures `anthropic/claude-fable-5-2` at `high`
 as Pi's startup default. Slate supplies the ordinary model pool and the worker-summary
 compressor unless home Slate settings override them. Completed worker content goes to the
 configured compressor, OpenAI by default.
