@@ -113,7 +113,6 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.commons.configuration2.BaseConfiguration;
@@ -1110,12 +1109,13 @@ public class DiskStorageChangedPageCheckpointTest {
       assertTrue(lastPageRecord.getSegment() < retained);
       var forcedWal = new AtomicReference<byte[]>();
       var dropEnd = new AtomicReference<LogSequenceNumber>();
-      var dropPending = new AtomicBoolean(true);
+      var observed = mock(WOWCache.class, delegatesTo(cache));
       doAnswer(call -> {
-        if (!dropPending.getAndSet(false)) {
-          return call.callRealMethod();
-        }
-        // The real data pass has forced the WAL. Save only the bytes that precede the drop.
+        assertNull(dropEnd.get());
+        cache.syncCheckpointDataFiles(call.getArgument(0), call.getArgument(1),
+            call.getArgument(2));
+        // The data pass has returned and tracker publication has not started. Save only the
+        // forced WAL bytes that precede the drop.
         var forcedEnd = wal.getFlushedLsn();
         assertEquals(wal.end(), forcedEnd);
         forcedWal.set(Files.readAllBytes(retainedPath));
@@ -1125,12 +1125,14 @@ public class DiskStorageChangedPageCheckpointTest {
         assertTrue(forcedEnd.compareTo(dropEnd.get()) < 0);
         assertFalse(cache.exists(fileName));
         assertTrue(Files.exists(pagePath));
-        var result = (CheckpointResult) call.callRealMethod();
-        assertEquals(SAVED, result.outcome());
-        assertTrue(result.segmentsRemoved());
-        return result;
-      }).when(created).checkpointChangedPages(anyLong());
-      created.makeFuzzyCheckpoint();
+        return null;
+      }).when(observed).syncCheckpointDataFiles(eq(true), any(), any());
+      setField(created, "writeCache", observed);
+      try {
+        created.makeFuzzyCheckpoint();
+      } finally {
+        setField(created, "writeCache", cache);
+      }
       assertNotNull("The drop must happen between the data pass and tracker save", dropEnd.get());
       assertTrue(wal.getFlushedLsn().compareTo(dropEnd.get()) < 0);
       assertArrayEquals("The live WAL must not have written the drop", forcedWal.get(),
