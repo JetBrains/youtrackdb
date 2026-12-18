@@ -618,7 +618,8 @@ public class BTreeForwardRefillTest {
       var engine = (BTreeSingleValueIndexEngine) storage.getIndexEngine(indexId);
       operations.executeInsideAtomicOperation(op -> engine.put(op, "Z", new RecordId(5, 0)));
       operations.executeInsideAtomicOperation(op -> {
-        try (var keys = engine.rawKeyStreamForHistogram(op)) {
+        try (var keys = engine.rawKeyStreamForHistogram(op, new HistogramScan(() -> {
+        }))) {
           assertEquals(List.of("Z"), keys.toList());
         }
       });
@@ -671,7 +672,8 @@ public class BTreeForwardRefillTest {
         }
       }
       operations.executeInsideAtomicOperation(op -> {
-        try (var keys = engine.rawKeyStreamForHistogram(op)) {
+        try (var keys = engine.rawKeyStreamForHistogram(op, new HistogramScan(() -> {
+        }))) {
           assertEquals(List.of(), keys.toList());
         }
       });
@@ -699,14 +701,17 @@ public class BTreeForwardRefillTest {
         var engine = storage.getIndexEngine(indexId);
         operations.executeInsideAtomicOperation(op -> {
           long[] before = counts();
+          var scan = new HistogramScan(() -> {
+          });
           try (var keys = switch (engine) {
-            case BTreeSingleValueIndexEngine single -> single.rawKeyStreamForHistogram(op);
-            case BTreeMultiValueIndexEngine multi -> multi.rawKeyStreamForHistogram(op);
+            case BTreeSingleValueIndexEngine single -> single.rawKeyStreamForHistogram(op, scan);
+            case BTreeMultiValueIndexEngine multi -> multi.rawKeyStreamForHistogram(op, scan);
             default -> throw new AssertionError(engine);
           }) {
             assertEquals(List.of(name + " value"), keys.toList());
           }
-          assertEquals(2L, delta(before, Outcome.LOCKED_SCAN_POLICY));
+          // A short rebuild refill finds exhaustion while it still holds the tree lock.
+          assertEquals(1L, delta(before, Outcome.LOCKED_SCAN_POLICY));
           assertEquals(0L, delta(before, Outcome.SUCCESS));
 
           if (engine instanceof BTreeMultiValueIndexEngine multi) {

@@ -25,6 +25,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
@@ -41,6 +42,9 @@ import com.jetbrains.youtrackdb.internal.common.serialization.types.IntegerSeria
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
+import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
+import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
 import com.jetbrains.youtrackdb.internal.core.index.IndexAbstract;
 import com.jetbrains.youtrackdb.internal.core.index.IndexEngineTestSupport;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
@@ -59,6 +63,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -69,10 +74,12 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -924,10 +931,11 @@ public class IndexHistogramDurabilityTest {
     var buildThread = new AtomicReference<Thread>();
     try {
       // Close the tree stream before the commit takes the tree locks.
-      manager.setKeyStreamSupplier(op -> engine.rawKeyStreamForHistogram(op).onClose(() -> {
-        scanClosed.countDown();
-        await(finishScan, 45);
-      }));
+      manager.setRebuildKeyStreamSupplier(
+          (op, scan) -> engine.rawKeyStreamForHistogram(op, scan).onClose(() -> {
+            scanClosed.countDown();
+            await(finishScan, 45);
+          }));
       manager.setPrePublicationTestHook(() -> {
         if (Thread.currentThread() == commitThread.get()) {
           commitPublishing.countDown();
@@ -992,8 +1000,285 @@ public class IndexHistogramDurabilityTest {
       finishPublishing.countDown();
       release.countDown();
       manager.setPrePublicationTestHook(null);
-      manager.setKeyStreamSupplier(engine::rawKeyStreamForHistogram);
+      manager.setRebuildKeyStreamSupplier(engine::rawKeyStreamForHistogram);
       ops.clearTestActions();
+    }
+  }
+
+  @Test
+  public void deleteEndsRebuildWaitingForItsNextTreeRefill() throws Exception {
+    assertTeardownEndsRefillWait(true, false);
+  }
+
+  @Test
+  public void deleteEndsBackgroundRebuildWaitingForItsNextTreeRefill() throws Exception {
+    assertTeardownEndsRefillWait(true, true);
+  }
+
+  @Test
+  public void closeEndsRebuildWaitingForItsNextTreeRefill() throws Exception {
+    assertTeardownEndsRefillWait(false, false);
+  }
+
+  private void assertTeardownEndsRefillWait(boolean delete, boolean background) throws Exception {
+    var dbName = "teardownRefill";
+    ytdb.create(dbName, DatabaseType.DISK, ADMIN, ADMIN_PWD, "admin");
+    try (var session = ytdb.open(dbName, ADMIN, ADMIN_PWD)) {
+      createSchemaAndData(session, 0);
+      var engine = (BTreeMultiValueIndexEngine) IndexEngineTestSupport.engine(session,
+          "TestClassvalIdx");
+      var manager = engine.getHistogramManager();
+      manager.setBackgroundExecutor(null);
+      createSchemaAndData(session, 1_001);
+      var before = manager.getSnapshot();
+      var storage = session.getStorage();
+      var indexId = IndexEngineTestSupport.externalIdentifier(
+          session.getSharedContext().getIndexManager().getIndex("TestClassvalIdx"));
+      var treeField = BTreeMultiValueIndexEngine.class.getDeclaredField("svTree");
+      treeField.setAccessible(true);
+      var tree = (StorageComponent) treeField.get(engine);
+      var buffered = new CountDownLatch(1);
+      var nextRefill = new CountDownLatch(1);
+      var locked = new CountDownLatch(1);
+      var startTeardown = new CountDownLatch(1);
+      var release = new CountDownLatch(1);
+      var reachedPublication = new AtomicBoolean();
+      manager.setPrePublicationTestHook(() -> reachedPublication.set(true));
+      manager.setRebuildKeyStreamSupplier(
+          (op, state) -> engine.rawKeyStreamForHistogram(op, state).peek(key -> {
+            if (key.equals(999)) {
+              buffered.countDown();
+              await(nextRefill);
+            }
+          }));
+      var scan = background ? startBackgroundRefill(manager) : start("scan awaiting refill", () -> {
+        var failure = assertThrows(StorageException.class, manager::analyzeIndex);
+        assertTrue(failure.getMessage(), failure.getMessage().contains(
+            delete ? "the index is being dropped" : "the index is closing"));
+        return null;
+      });
+      Worker holder = null;
+      Worker close = null;
+      try {
+        await(buffered);
+        assertNotNull(manager.activeHistogramScan());
+        assertFalse(manager.activeHistogramScan().position().finished());
+        holder = start("tree writer", () -> {
+          tree.lockExclusive();
+          try {
+            locked.countDown();
+            if (delete) {
+              await(startTeardown);
+              storage.deleteIndexEngine(indexId);
+            } else {
+              await(release, 30);
+            }
+          } finally {
+            tree.unlockExclusive();
+          }
+          return null;
+        });
+        await(locked);
+        nextRefill.countDown();
+        var waiting = awaitStack(scan, "fetchNextForwardCachePortion", "ReentrantReadWriteLock",
+            "LockSupport.park");
+        try {
+          if (delete) {
+            startTeardown.countDown();
+            holder.result().get(10, TimeUnit.SECONDS);
+          } else {
+            close = start("index close", () -> {
+              engine.close();
+              return null;
+            });
+            // The scan must end while the writer still owns the tree.
+            scan.result().get(10, TimeUnit.SECONDS);
+            release.countDown();
+            holder.result().get(10, TimeUnit.SECONDS);
+            close.result().get(10, TimeUnit.SECONDS);
+          }
+        } catch (java.util.concurrent.TimeoutException timeout) {
+          var error = new AssertionError("Teardown did not end the refill wait: " + waiting,
+              timeout);
+          if (delete) {
+            holder.thread().interrupt();
+            try {
+              error.addSuppressed(new AssertionError(
+                  "Interrupted delete result: " + holder.result().get(10, TimeUnit.SECONDS)));
+            } catch (java.util.concurrent.ExecutionException
+                | java.util.concurrent.TimeoutException e) {
+              error.addSuppressed(e);
+            } finally {
+              holder.thread().join(TimeUnit.SECONDS.toMillis(10));
+              removeFixtureEngine(storage, engine);
+            }
+          }
+          throw error;
+        }
+        scan.result().get(10, TimeUnit.SECONDS);
+        assertFalse(reachedPublication.get());
+        assertEquals(0L, manager.getLastRebalanceFailureNanos());
+        assertNull(manager.activeHistogramScan());
+        if (manager.getSnapshot() != null) {
+          assertSame(before, manager.getSnapshot());
+        }
+      } catch (Exception | AssertionError failure) {
+        // An interrupted drain can finish even if the test detects a leaked scan slot.
+        if (close != null) {
+          close.thread().interrupt();
+        }
+        if (holder != null && delete) {
+          holder.thread().interrupt();
+        }
+        scan.thread().interrupt();
+        try {
+          removeFixtureEngine(storage, engine);
+        } catch (ReflectiveOperationException cleanup) {
+          failure.addSuppressed(cleanup);
+        }
+        throw failure;
+      } finally {
+        startTeardown.countDown();
+        nextRefill.countDown();
+        release.countDown();
+      }
+      if (close != null) {
+        removeFixtureEngine(storage, engine);
+      }
+    }
+  }
+
+  private Worker startBackgroundRefill(IndexHistogramManager manager) {
+    var executor = mock(ExecutorService.class);
+    var submitted = new AtomicReference<Runnable>();
+    when(executor.submit(any(Runnable.class))).thenAnswer(call -> {
+      assertTrue(submitted.compareAndSet(null, call.getArgument(0)));
+      return CompletableFuture.completedFuture(null);
+    });
+    manager.setBackgroundExecutor(executor);
+    assertNotNull("Expected planner work for the unbuilt histogram", submitted.get());
+    return start("background scan awaiting refill", () -> {
+      submitted.get().run();
+      return null;
+    });
+  }
+
+  @Test
+  public void uniqueCompositeFillAndRebuildKeepTheNullLeadingRowOutOfBuckets() throws Exception {
+    assertCompositeFillAndRebuild(true);
+  }
+
+  @Test
+  public void multiValueCompositeFillAndRebuildKeepTheNullLeadingRowOutOfBuckets()
+      throws Exception {
+    assertCompositeFillAndRebuild(false);
+  }
+
+  private void assertCompositeFillAndRebuild(boolean unique) throws Exception {
+    var dbName = "compositeFill";
+    var indexName = "compositeIndex";
+    ytdb.create(dbName, DatabaseType.DISK, ADMIN, ADMIN_PWD, "admin");
+    try (var session = ytdb.open(dbName, ADMIN, ADMIN_PWD)) {
+      var type = session.createClass("CompositeHistogram");
+      type.createProperty("first", PropertyType.INTEGER);
+      type.createProperty("second", PropertyType.INTEGER);
+      type.createIndex(indexName, unique ? "UNIQUE" : "NOTUNIQUE", null,
+          Map.of("ignoreNullValues", false), new String[] {"first", "second"});
+      var engine = (BTreeIndexEngine) IndexEngineTestSupport.engine(session, indexName);
+      var manager = engine.getHistogramManager();
+      manager.setBackgroundExecutor(null);
+      manager.setBulkLoading(true);
+      try {
+        session.begin();
+        session.newEntity("CompositeHistogram").setProperty("second", 0);
+        for (int i = 1; i <= 1_000; i++) {
+          insertCompositeRow(session, i, i);
+        }
+        session.commit();
+      } finally {
+        manager.setBulkLoading(false);
+      }
+
+      var main = countTree(engine, unique ? "sbTree" : "svTree");
+      var nullTree = unique ? null : countTree(engine, "nullTree");
+      var operations = session.getStorage().getAtomicOperationsManager();
+      // Seed stale persisted counts so the assertions require both recalibration writes.
+      operations.executeInsideAtomicOperation(op -> {
+        main.setApproximateEntriesCount(op, 17);
+        if (nullTree != null) {
+          // Materialize the lazy null tree without leaving a visible row.
+          var rid = new RecordId(10, 0);
+          var key = new CompositeKey(rid, 0L);
+          nullTree.put(op, key, rid);
+          nullTree.remove(op, key);
+          nullTree.setApproximateEntriesCount(op, 17);
+        }
+      });
+      operations.executeInsideAtomicOperation(engine::buildInitialHistogram);
+      assertEquals(1, manager.getStatistics().nullCount());
+      assertBucketPopulation(manager.getSnapshot().histogram(), 1_000);
+      assertCompositeTreeCounts(operations, engine, main, nullTree, 1_001);
+
+      session.begin();
+      // Reuse a leading field but keep the full key unique.
+      insertCompositeRow(session, 501, -1);
+      session.commit();
+      assertBucketPopulation(manager.getSnapshot().histogram(), 1_001);
+
+      var scan = new AtomicReference<IndexHistogramManager.RebuildScan>();
+      manager.setRebuildScanListener((analyze, record) -> {
+        assertTrue(analyze);
+        scan.set(record);
+      });
+      assertBucketPopulation(manager.analyzeIndex().histogram(), 1_001);
+      assertEquals(1_001, scan.get().beforeCount());
+      assertEquals(1_001, scan.get().scannedCount());
+      assertCompositeTreeCounts(operations, engine, main, nullTree, 1_002);
+    }
+  }
+
+  private static void insertCompositeRow(DatabaseSessionEmbedded session, int first, int second) {
+    var row = session.newEntity("CompositeHistogram");
+    row.setProperty("first", first);
+    row.setProperty("second", second);
+  }
+
+  @SuppressWarnings("unchecked")
+  private static BTree<CompositeKey> countTree(BTreeIndexEngine engine, String name)
+      throws ReflectiveOperationException {
+    var field = engine.getClass().getDeclaredField(name);
+    field.setAccessible(true);
+    return (BTree<CompositeKey>) field.get(engine);
+  }
+
+  private static void assertBucketPopulation(EquiDepthHistogram histogram, long expected) {
+    assertNotNull(histogram);
+    assertEquals(expected, histogram.nonNullCount());
+    assertEquals(expected, Arrays.stream(histogram.frequencies()).sum());
+    assertFalse(Arrays.asList(histogram.boundaries()).contains(null));
+  }
+
+  private static void assertCompositeTreeCounts(AtomicOperationsManager operations,
+      BTreeIndexEngine engine, BTree<?> main, BTree<?> nullTree, long expected) throws IOException {
+    operations.executeInsideAtomicOperation(op -> {
+      assertEquals(expected, main.getApproximateEntriesCount(op));
+      assertEquals(expected, engine.getTotalCount(op));
+      assertEquals(0, engine.getNullCount(op));
+      if (nullTree != null) {
+        assertEquals(0, nullTree.getApproximateEntriesCount(op));
+      }
+    });
+  }
+
+  private static void removeFixtureEngine(AbstractStorage storage, BTreeIndexEngine engine)
+      throws ReflectiveOperationException {
+    // Direct engine close or a failed delete can leave a blocked manager in the fixture.
+    var engines = AbstractStorage.class.getDeclaredField("indexEngines");
+    engines.setAccessible(true);
+    var registered = (List<?>) engines.get(storage);
+    int slot = registered.indexOf(engine);
+    if (slot >= 0) {
+      registered.set(slot, null);
     }
   }
 
@@ -1326,13 +1611,13 @@ public class IndexHistogramDurabilityTest {
     }
   }
 
-  private static void awaitStack(Worker worker, String caller, String lock, String waitSite)
+  private static String awaitStack(Worker worker, String caller, String lock, String waitSite)
       throws Exception {
     long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
     do {
       var stack = Arrays.toString(worker.thread().getStackTrace());
       if (stack.contains(caller) && stack.contains(lock) && stack.contains(waitSite)) {
-        return;
+        return stack;
       }
       if (worker.result().isDone()) {
         worker.result().get(0, TimeUnit.SECONDS);

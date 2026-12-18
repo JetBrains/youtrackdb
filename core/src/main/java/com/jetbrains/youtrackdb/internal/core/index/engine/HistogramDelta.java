@@ -54,7 +54,7 @@ public final class HistogramDelta {
    */
   long snapshotVersion;
 
-  /** Number of put/remove ops in this transaction (both inserts and updates). */
+  /** Number of entries that became live or stopped being live in this transaction. */
   long mutationCount;
 
   /**
