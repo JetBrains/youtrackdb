@@ -1087,7 +1087,7 @@ public class AbstractStorageWALCutDiskTest {
     }
   }
 
-  private static java.lang.reflect.Field field(Class<?> type, String name)
+  static java.lang.reflect.Field field(Class<?> type, String name)
       throws ReflectiveOperationException {
     var field = type.getDeclaredField(name);
     field.setAccessible(true);
@@ -4291,7 +4291,7 @@ public class AbstractStorageWALCutDiskTest {
     }
   }
 
-  private static AutoCloseable observeCloseDirectory(
+  static AutoCloseable observeCloseDirectory(
       java.util.function.BooleanSupplier windows, IoAction onForce, IoAction afterForce) {
     return ChangedPageTrackerCheckpointTest.observeFilesystem(call -> {
       if (call.getMethod().getName().equals("windows")) {
@@ -5053,7 +5053,7 @@ public class AbstractStorageWALCutDiskTest {
     }
   }
 
-  private static void withWalForceFault(WriteAheadLog wal, IoAction force, TestAction action)
+  static void withWalForceFault(WriteAheadLog wal, IoAction force, TestAction action)
       throws Exception {
     var fileField = field(CASDiskWriteAheadLog.class, "walFile");
     var futureField = field(CASDiskWriteAheadLog.class, "writeFuture");
@@ -5080,13 +5080,13 @@ public class AbstractStorageWALCutDiskTest {
   }
 
   @FunctionalInterface
-  private interface IoAction {
+  interface IoAction {
 
     void run() throws IOException;
   }
 
   @FunctionalInterface
-  private interface TestAction {
+  interface TestAction {
 
     void run() throws Exception;
   }
@@ -6133,7 +6133,7 @@ public class AbstractStorageWALCutDiskTest {
     }
   }
 
-  private static void await(CountDownLatch latch, String description) {
+  static void await(CountDownLatch latch, String description) {
     try {
       assertTrue(description, latch.await(30, TimeUnit.SECONDS));
     } catch (InterruptedException e) {
