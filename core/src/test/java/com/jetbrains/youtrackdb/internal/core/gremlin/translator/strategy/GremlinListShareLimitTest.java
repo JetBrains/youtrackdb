@@ -134,7 +134,7 @@ public class GremlinListShareLimitTest extends DbTestBase {
     var cache = new GremlinPlanCache(10);
     var initial = scope(cache, session);
     var currentTemplate = listTemplate(mock(InternalExecutionPlan.class));
-    class Key {
+    class Key extends RetainedProbeKey {
 
       private boolean refreshOnHash = true;
 
@@ -175,7 +175,7 @@ public class GremlinListShareLimitTest extends DbTestBase {
     var cache = new GremlinPlanCache(9);
     var scope = scope(cache, session);
     var list = listTemplate(mock(InternalExecutionPlan.class));
-    class Key {
+    class Key extends RetainedProbeKey {
 
       private int hashes;
 

@@ -30,6 +30,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.util.FastNoSuchElementExce
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalProduct;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalUtil;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
 import org.javatuples.Pair;
 
@@ -49,6 +50,8 @@ import java.util.stream.Stream;
  */
 public class BranchStep<S, E, M> extends ComputerAwareStep<S, E> implements TraversalOptionParent<M, S, E> {
 
+    private static final long serialVersionUID = -5603108733694785176L;
+
     protected Traversal.Admin<S, M> branchTraversal;
     protected Map<Pick, List<Traversal.Admin<S, E>>> traversalPickOptions = new HashMap<>();
     protected List<Pair<Traversal.Admin<M, ?>, Traversal.Admin<S, E>>> traversalOptions = new ArrayList<>();
@@ -66,27 +69,34 @@ public class BranchStep<S, E, M> extends ComputerAwareStep<S, E> implements Trav
 
     @Override
     public void addChildOption(final M pickToken, final Traversal.Admin<S, E> traversalOption) {
+        final Traversal.Admin<?, ?> predicate = pickToken instanceof Traversal
+                ? ((Traversal<?, ?>) pickToken).asAdmin() : null;
+        try (final ChildAdmission admission = ChildAdmission.reserve(predicate, traversalOption)) {
+            this.addAdmittedOption(pickToken, predicate, traversalOption, admission);
+        }
+    }
+
+    final void addAdmittedOption(final M pickToken, final Traversal.Admin<?, ?> predicate,
+                                 final Traversal.Admin<S, E> option, final ChildAdmission admission) {
         if (pickToken instanceof Pick) {
-            if (this.traversalPickOptions.containsKey(pickToken))
-                this.traversalPickOptions.get(pickToken).add(traversalOption);
-            else
-                this.traversalPickOptions.put((Pick) pickToken, new ArrayList<>(Collections.singletonList(traversalOption)));
+            admission.publish(option);
+            this.traversalPickOptions.computeIfAbsent((Pick) pickToken, key -> new ArrayList<>()).add(option);
         } else {
-            final Traversal.Admin pickOptionTraversal;
-            if (pickToken instanceof Traversal) {
-                pickOptionTraversal = ((Traversal) pickToken).asAdmin();
-            } else {
-                pickOptionTraversal = new PredicateTraversal(pickToken);
-            }
-            this.traversalOptions.add(Pair.with(pickOptionTraversal, traversalOption));
-            this.integrateChild(pickOptionTraversal);
+            final Traversal.Admin<M, ?> test = predicate == null
+                    ? new PredicateTraversal<>(pickToken) : (Traversal.Admin<M, ?>) predicate;
+            final Pair<Traversal.Admin<M, ?>, Traversal.Admin<S, E>> pair = Pair.with(test, option);
+            admission.publish(test);
+            admission.publish(option);
+            this.traversalOptions.add(pair);
+            this.integrateChild(test, admission);
         }
 
-        traversalOption.addStep(new EndStep(traversalOption));
+        option.addStep(new EndStep(option));
 
-        if (!this.hasBarrier && !TraversalHelper.getStepsOfAssignableClassRecursively(Barrier.class, traversalOption).isEmpty())
+        if (!this.hasBarrier && !TraversalHelper.getStepsOfAssignableClassRecursively(Barrier.class, option).isEmpty()) {
             this.hasBarrier = true;
-        this.integrateChild(traversalOption);
+        }
+        this.integrateChild(option, admission);
     }
 
     public List<Pair<Traversal.Admin<M, ?>, Traversal.Admin<S, E>>> getTraversalOptions() {

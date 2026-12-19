@@ -5,6 +5,7 @@ import com.jetbrains.youtrackdb.internal.core.command.BasicCommandContext;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.AbstractMetadataUpdateCache;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.metadata.PrivatePreparationSchemaScope;
 import com.jetbrains.youtrackdb.internal.core.query.ExecutionPlan;
 import com.jetbrains.youtrackdb.internal.core.sql.ResolvedOrderByNullsPlacement;
 import com.jetbrains.youtrackdb.internal.core.sql.executor.InternalExecutionPlan;
@@ -149,7 +150,9 @@ public class YqlExecutionPlanCache
   /** Checks the publication bypasses before the planner prepares a shared template. */
   boolean canPublishPlan(String statement, DatabaseSessionEmbedded db) {
     // Plans built against a transaction-local schema must not reach other sessions.
-    return statement != null && cacheEnabled() && db.getTxSchemaState() == null;
+    // Private preparation must not export plans shaped by its pinned schema.
+    return statement != null && cacheEnabled() && db.getTxSchemaState() == null
+        && !PrivatePreparationSchemaScope.isActive(db);
   }
 
   /** Accepts lookup publications only from the parser's built-in publisher. */
@@ -208,7 +211,8 @@ public class YqlExecutionPlanCache
     if (statement == null || !cacheEnabled()) {
       return null;
     }
-    if (db.getTxSchemaState() != null) {
+    if (db.getTxSchemaState() != null || PrivatePreparationSchemaScope.isActive(db)) {
+      // Private preparation must not import plans shaped by another schema view.
       // An open schema- or index-changing transaction plans against its tx-local schema view
       // (tx-created classes with provisional collection ids, tx-dropped classes and indexes).
       // A plan cached from committed state can be stale against that view (for example a

@@ -167,6 +167,108 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     GlobalConfiguration.QUERY_ORDER_BY_NULLS_PLACEMENT_DESC.setValue(previousDescending);
   }
 
+  @Test
+  public void generatedFullHitsWithPartialOnAndOffRebindWithoutRecognising() throws Exception {
+    var a = graph.addVertex(T.label, "CacheSource", "rank", 1);
+    var b = graph.addVertex(T.label, "CacheSource", "rank", 2);
+    a.addEdge("cacheLink", graph.addVertex(T.label, "CacheTarget", "name", "first"));
+    b.addEdge("cacheLink", graph.addVertex(T.label, "CacheTarget", "name", "second"));
+    graph.tx().commit();
+    var cache = GremlinPlanCache.instance(graphSession());
+    var settings = graphSession().getConfiguration();
+    var flag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var raw = settings.setValue(flag, true);
+    try {
+      assertThat(generatedFullQuery(1).toList()).containsExactly("first");
+      for (boolean enabled : List.of(true, false)) {
+        settings.setValue(flag, enabled);
+        long hits = cache.getTranslationHits();
+        var query = generatedFullQuery(2);
+        var work = new ArrayList<GremlinTranslationMetrics.Work>();
+        var route = "warm-full-partial-" + enabled;
+        try (var observation = GremlinTranslationMetrics.observeWork(work::add)) {
+          PartialMatchExecutionTest.tracePreparation(route, query.asAdmin()::applyStrategies);
+        }
+        // The slot is read before the bind mark, so a list scope can go stale first.
+        assertThat(work).containsExactly(GremlinTranslationMetrics.Work.EXTRACT,
+            GremlinTranslationMetrics.Work.LOOKUP, GremlinTranslationMetrics.Work.HARVEST,
+            GremlinTranslationMetrics.Work.BIND, GremlinTranslationMetrics.Work.INSTALL);
+        assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+        assertThat(query.asAdmin().getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
+        // The boundary opens its live copy, not the shared template exposed before the pull.
+        assertThat(PartialMatchExecutionTest.tracePlanStarts(route + "-pull", 1, false,
+            query::toList))
+            .containsExactly("second");
+      }
+    } finally {
+      settings.setValue(flag, raw);
+    }
+  }
+
+  private GraphTraversal<Vertex, String> generatedFullQuery(int rank) {
+    return graph.traversal().V().hasLabel("CacheSource").has("rank", rank)
+        .out("cacheLink").values("name");
+  }
+
+  @Test
+  public void generatedLongLateDeclineCachesNativeIndependentlyOfPartialSwitch() throws Exception {
+    graph.addVertex(T.label, "CacheSource", "name", "start");
+    graph.tx().commit();
+    var cache = GremlinPlanCache.instance(graphSession());
+    var settings = graphSession().getConfiguration();
+    var flag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var raw = settings.setValue(flag, false);
+    try {
+      for (int attempt = 0; attempt < 3; attempt++) {
+        settings.setValue(flag, attempt == 1);
+        long hits = cache.getTranslationHits();
+        long misses = cache.getTranslationMisses();
+        var query = graph.traversal().V().hasLabel("CacheSource");
+        for (int hop = 0; hop < 12; hop++) {
+          query.out("cacheLink");
+        }
+        var root = query.select("missing").asAdmin();
+        var work = new ArrayList<GremlinTranslationMetrics.Work>();
+        try (var observation = GremlinTranslationMetrics.observeWork(work::add)) {
+          root.applyStrategies();
+        }
+        assertThat(TranslatorEquivalenceSupport.countBoundarySteps(root)).isZero();
+        if (attempt == 0) {
+          assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
+          assertThat(work).contains(GremlinTranslationMetrics.Work.RECOGNISE)
+              .doesNotContain(GremlinTranslationMetrics.Work.BUILD,
+                  GremlinTranslationMetrics.Work.INSTALL, GremlinTranslationMetrics.Work.ADMIT);
+          assertThat(java.util.Collections.frequency(work, GremlinTranslationMetrics.Work.DISPATCH))
+              .isGreaterThanOrEqualTo(14);
+          assertThat(java.util.Collections.frequency(work, GremlinTranslationMetrics.Work.EXTRACT))
+              .isOne();
+        } else {
+          assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+          assertThat(work).containsExactly(GremlinTranslationMetrics.Work.EXTRACT,
+              GremlinTranslationMetrics.Work.LOOKUP);
+        }
+      }
+    } finally {
+      settings.setValue(flag, raw);
+    }
+  }
+
+  @Test
+  public void abortedBufferedExtractionCountsBeforeTheCompleteFallbackStarts() throws Exception {
+    var a = graph.addVertex(T.label, "CacheSource", "rank", 1);
+    a.addEdge("cacheLink", graph.addVertex(T.label, "CacheTarget", "name", "target"));
+    graph.tx().commit();
+    var query = graph.traversal().V().hasLabel("CacheSource").order().by("rank")
+        .out("cacheLink").limit(1);
+    var work = new ArrayList<GremlinTranslationMetrics.Work>();
+    try (var observation = GremlinTranslationMetrics.observeWork(work::add)) {
+      query.asAdmin().applyStrategies();
+    }
+    assertThat(work.subList(0, 3)).containsExactly(GremlinTranslationMetrics.Work.EXTRACT,
+        GremlinTranslationMetrics.Work.EXTRACT, GremlinTranslationMetrics.Work.LOOKUP);
+    assertThat(query.toList()).extracting(Vertex::label).containsExactly("CacheTarget");
+  }
+
   /** A barrier(0) never reuses the positive-capacity barrier plan, in children or at top level. */
   @Test
   public void zeroCapacityBarrier_afterCachedPositiveBarrier_declinesInBothPositions() {
@@ -342,9 +444,15 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
                 .as("traversal not closed before the view change").isFalse();
             assertThat(query.getParent()).as("parent before the view change")
                 .isSameAs(originalParent);
-            assertThat(query.getStrategies()).as("strategies before the view change")
+            // Admission wraps the strategy list so the safety result stays on this
+            // traversal. The wrap is not a new strategy set: the delegate and every
+            // instance must still be the ones captured before apply.
+            var strategiesNow = query.getStrategies();
+            var admitted = strategiesNow instanceof QuerySafetyAdmission.Evidence evidence
+                ? evidence.delegate : strategiesNow;
+            assertThat(admitted).as("strategies before the view change")
                 .isSameAs(originalStrategies);
-            var strategiesBeforeRefresh = query.getStrategies().toList();
+            var strategiesBeforeRefresh = strategiesNow.toList();
             assertThat(strategiesBeforeRefresh).as("strategy count before the view change")
                 .hasSize(originalStrategyOrder.size());
             for (int i = 0; i < originalStrategyOrder.size(); i++) {
@@ -872,7 +980,7 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
         assertThat(extraction.nativeOperands()).hasSize(2);
         assertThat(extraction.hasContributions().get(1).slots()).isEmpty();
         var missing = new GremlinShapeExtractor.Extraction(extraction.key(), extraction.bindings(),
-            true, extraction.hasContributions(), List.of(), false, 0);
+            true, extraction.hasContributions(), List.of(), false, 0, null, extraction.rootEnds());
         assertThat(OrderedFilterBinding.fromExtraction(walk.shaping(), missing)).isNull();
         assertThat(OrderedFilterBinding.fromExtraction(walk.shaping(), extraction)).isNotNull();
         assertThat(runCountedHop(shape, strategy)).containsExactlyElementsOf(runNativeHop(shape));
@@ -1393,7 +1501,7 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
         .has("name", TextP.startingWith(prefix))).values("name");
   }
 
-  /** An overridden regex operator keeps its native instance on both cold and warm walks. */
+  /** An overridden regex operator keeps its native instance on repeated native attempts. */
   @Test
   public void customRegexPredicate_doesNotRebuildOrCacheAnOverriddenTest() {
     var source = graph.addVertex(T.label, "UnsafeHopSource", "rank", 1);
@@ -1420,9 +1528,10 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
             org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal<?, ?>> shape =
                 () -> unsafeHop("name", predicate, sourceSlice);
         assertThat(runNativeHop(shape)).containsExactly("hit");
-        assertThat(runCountedHop(shape, strategy)).containsExactly("hit");
+        assertThat(runVetoed(shape, strategy).stream().map(String::valueOf).toList())
+            .containsExactly("hit");
       }
-      assertThat(walks.get()).isEqualTo(4);
+      assertThat(walks.get()).isZero();
       assertThat(cache.getTranslationHits()).isEqualTo(hits);
     }
   }
@@ -1447,7 +1556,8 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
               }, sourceSlice);
           var nativeCustom = runNativeHop(custom);
           assertThat(nativeCustom).containsExactlyElementsOf(unsafe ? List.of("hit") : List.of());
-          assertThat(runCountedHop(custom, countingStrategy(new AtomicInteger())))
+          assertThat(runVetoed(custom, countingStrategy(new AtomicInteger())).stream()
+              .map(String::valueOf).toList())
               .isEqualTo(nativeCustom);
           var operand = unsafe ? new ArrayDeque<>(List.of("red", "blue"))
               : new ArrayList<>(List.of("red", "blue"));
@@ -1475,7 +1585,14 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
         .containsExactly("B1", "B2");
     assertThat(first.toList().stream().map(String::valueOf).toList())
         .containsExactly("A1", "A2");
-    first.reset();
+    var resetSettings = graphSession().getConfiguration();
+    var partialFlag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var previousPartial = resetSettings.setValue(partialFlag, false);
+    try {
+      first.reset();
+    } finally {
+      resetSettings.setValue(partialFlag, previousPartial);
+    }
     assertThat(first.toList().stream().map(String::valueOf).toList())
         .containsExactly("A1", "A2");
   }
@@ -1489,7 +1606,14 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     assertThat(red.toList().stream().map(String::valueOf).toList())
         .containsExactly("A1", "A2");
     red.close();
-    red.reset();
+    var resetSettings = graphSession().getConfiguration();
+    var partialFlag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var previousPartial = resetSettings.setValue(partialFlag, false);
+    try {
+      red.reset();
+    } finally {
+      resetSettings.setValue(partialFlag, previousPartial);
+    }
     assertThat(red.toList().stream().map(String::valueOf).toList())
         .containsExactly("A1", "A2");
   }
@@ -1787,6 +1911,23 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
       admin.applyStrategies();
       assertThat(TranslatorEquivalenceSupport.countBoundarySteps(admin)).isZero();
       return admin.toList().stream().map(String::valueOf).toList();
+    } finally {
+      support.setTranslatorEnabled(previous);
+    }
+  }
+
+  private List<?> runVetoed(Supplier<
+      org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal<?, ?>> shape,
+      GremlinToMatchStrategy strategy) {
+    var previous = support.translatorEnabled();
+    support.setTranslatorEnabled(true);
+    try {
+      var admin = shape.get().asAdmin();
+      strategy.apply(admin);
+      assertThat(TranslatorEquivalenceSupport.countBoundarySteps(admin)).isZero();
+      assertThat(QuerySafetyAdmission.stored(admin).reason())
+          .isEqualTo(QuerySafetyAdmission.Reason.USER_FUNCTION);
+      return admin.toList();
     } finally {
       support.setTranslatorEnabled(previous);
     }
@@ -2222,7 +2363,7 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     }
   }
 
-  /** An op with an unbound custom predicate literal cannot use an earlier op's literal. */
+  /** Custom predicate literals stay native and never consult or populate either cache. */
   @Test
   public void orderedHopCustomPredicate_twoDifferentLiterals_areNotCached() {
     var hub = graph.addVertex(T.label, "Person", "name", "Hub");
@@ -2246,23 +2387,25 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
         graphSession());
     assertThat(firstShape.key()).isEqualTo(secondShape.key());
     assertThat(cache.containsTranslation(firstShape.key())).isFalse();
-    assertThat(sortedNames(apply(() -> graph.traversal().V().order().by("name")
-        .out("knows").has("name", new P<>(same, "Alice")).limit(1))))
+    assertThat(sortedNames(runVetoed(() -> graph.traversal().V().order().by("name")
+        .out("knows").has("name", new P<>(same, "Alice")).limit(1),
+        GremlinToMatchStrategy.instance())))
         .containsExactly("Alice");
-    assertThat(sortedNames(apply(() -> graph.traversal().V().order().by("name")
-        .out("knows").has("name", new P<>(same, "Bob")).limit(1))))
+    assertThat(sortedNames(runVetoed(() -> graph.traversal().V().order().by("name")
+        .out("knows").has("name", new P<>(same, "Bob")).limit(1),
+        GremlinToMatchStrategy.instance())))
         .containsExactly("Bob");
     assertThat(cache.getTranslationHits()).isEqualTo(hits);
     assertThat(cache.getTranslationMisses())
-        .isEqualTo(misses + (firstShape.complete() ? 2 : 0));
+        .isEqualTo(misses);
     assertThat(cache.containsTranslation(firstShape.key()))
         .as("the walk must not store a reusable op containing Alice's literal")
         .isFalse();
-    support.assertEquivalent("first custom literal", Recognition.RECOGNIZED,
+    support.assertEquivalent("first custom literal", Recognition.DECLINED,
         Cardinality.NON_EMPTY, TranslatorEquivalenceSupport::sortedIds,
         () -> graph.traversal().V().order().by("name").out("knows")
             .has("name", new P<>(same, "Alice")).limit(1));
-    support.assertEquivalent("second custom literal", Recognition.RECOGNIZED,
+    support.assertEquivalent("second custom literal", Recognition.DECLINED,
         Cardinality.NON_EMPTY, TranslatorEquivalenceSupport::sortedIds,
         () -> graph.traversal().V().order().by("name").out("knows")
             .has("name", new P<>(same, "Bob")).limit(1));
@@ -3237,10 +3380,12 @@ public class GremlinTranslationCacheTest extends GraphBaseTest {
     assertThat(invalid.getStartStep()).isNotInstanceOf(YTDBMatchPlanStep.class);
     assertThat(cache.getTranslationHits()).isEqualTo(hits);
     assertThat(cache.getTranslationMisses()).isEqualTo(misses + 1);
-    // Draining applies provider strategies again and may hit the new cached decline, not the
-    // warmed Employee translation. The native exception must still reach the caller.
+    // A non-scalar label is not a retained translation. The drain looks the shape up again,
+    // misses, and still must not use the warmed Employee entry. The native exception reaches
+    // the caller.
     assertThatThrownBy(invalid::toList).isInstanceOf(ClassCastException.class);
-    assertThat(cache.getTranslationHits()).isEqualTo(hits + 1);
+    assertThat(cache.getTranslationHits()).isEqualTo(hits);
+    assertThat(cache.getTranslationMisses()).isEqualTo(misses + 2);
     assertThat(shapeKey(() -> graph.traversal().V().hasLabel("Employee")))
         .isNotEqualTo(shapeKey(() -> graph.traversal().V().has(T.label, P.eq(fakeLabel))));
   }

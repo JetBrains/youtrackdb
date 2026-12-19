@@ -219,7 +219,7 @@ public class GremlinCacheSchemaViewTest extends DbTestBase {
     var cache = cache();
     var initial = new CacheScope(cache.getGeneration(), true, session);
     var currentTranslation = new GremlinTranslationTemplate.Decline();
-    class Key {
+    class Key extends RetainedProbeKey {
 
       private boolean refreshOnHash = true;
 

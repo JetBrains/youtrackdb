@@ -15,7 +15,6 @@ import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.tools.JavaFileObject;
-
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Rule;
@@ -223,7 +222,8 @@ public class GremlinDslProcessorTest {
     var sentinel = generatedDir.resolve(DSL_PACKAGE_PATH).resolve("__.java");
     Files.createDirectories(sentinel.getParent());
     Files.writeString(sentinel,
-        "// " + GremlinDslDigestHelper.DSL_SOURCE_DIGEST_PREFIX + digest + "\npackage p;\nclass __ {}");
+        "// " + GremlinDslDigestHelper.DSL_SOURCE_DIGEST_PREFIX + digest
+            + "\npackage p;\nclass __ {}");
     var sentinelModifiedBefore = Files.getLastModifiedTime(sentinel);
 
     var compilation = javac()
@@ -231,7 +231,8 @@ public class GremlinDslProcessorTest {
         .withOptions(
             "-Agremlin.dsl.generatedDir=" + generatedDir.toAbsolutePath(),
             "-Agremlin.dsl.sourceDir=" + sourceDir.toAbsolutePath())
-        .compile(JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
+        .compile(
+            JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
 
     assertThat(compilation).succeeded();
     var genPkgDir = generatedDir.resolve(DSL_PACKAGE_PATH);
@@ -264,7 +265,8 @@ public class GremlinDslProcessorTest {
         .withOptions(
             "-Agremlin.dsl.generatedDir=" + generatedDir.toAbsolutePath(),
             "-Agremlin.dsl.sourceDir=" + sourceDir.toAbsolutePath())
-        .compile(JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
+        .compile(
+            JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
 
     assertThat(compilation).succeeded();
     var genPkgDir = generatedDir.resolve(DSL_PACKAGE_PATH);
@@ -274,6 +276,63 @@ public class GremlinDslProcessorTest {
         GremlinDslDigestHelper.getStoredDigestFromGeneratedFile(genPkgDir.resolve("__.java"));
     Assert.assertEquals("Generated __.java should contain the DSL source digest",
         digest, storedDigest);
+  }
+
+  @Test
+  public void vertexHookRequiresExactContractAndTracksSourceOnlyEdits() throws IOException {
+    var sourceDir = temp.newFolder("src").toPath();
+    var generatedDir = temp.newFolder("gen").toPath();
+    var pkg = "fixture";
+    var pkgDir = Files.createDirectories(sourceDir.resolve(pkg));
+    var traversal = Files.writeString(pkgDir.resolve("HookTraversalDsl.java"), """
+        package fixture;
+        import com.jetbrains.youtrackdb.internal.annotations.gremlin.dsl.GremlinDsl;
+        import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
+        @GremlinDsl(traversalSource = "fixture.HookSource")
+        public interface HookTraversalDsl<S, E> extends GraphTraversal.Admin<S, E> {}
+        """);
+    var source = pkgDir.resolve("HookSource.java");
+    var sourceTemplate = """
+        package fixture;
+        import org.apache.tinkerpop.gremlin.process.remote.RemoteConnection;
+        import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategies;
+        import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
+        import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
+        import org.apache.tinkerpop.gremlin.structure.Graph;
+        public class HookSource extends GraphTraversalSource {
+          public HookSource(Graph graph) { super(graph); }
+          public HookSource(Graph graph, TraversalStrategies strategies) {
+            super(graph, strategies);
+          }
+          public HookSource(RemoteConnection connection) { super(connection); }
+          %s
+        }
+        """;
+    var generatedSource = generatedDir.resolve(pkg).resolve("HookTraversalSource.java");
+    var sentinel = generatedDir.resolve(pkg).resolve("__.java");
+    var traversalDigest = GremlinDslDigestHelper.computeSourceDigest(traversal);
+    var call = "clone.bindGeneratedVertexStart(traversal);";
+    var exact = "protected final void bindGeneratedVertexStart(DefaultTraversal<?, ?> root) {}";
+
+    // Put the colliding overload first so it must generate output, not just hit an old sentinel.
+    for (var hook : List.of("protected void bindGeneratedVertexStart(Object root) {}",
+        exact, exact + " // source-only edit", "")) {
+      Files.writeString(source, sourceTemplate.formatted(hook));
+      assertThat(javac()
+          .withProcessors(new GremlinDslProcessor())
+          .withOptions("-Agremlin.dsl.generatedDir=" + generatedDir,
+              "-Agremlin.dsl.sourceDir=" + sourceDir)
+          .compile(JavaFileObjects.forSourceString("fixture.HookTraversalDsl",
+              Files.readString(traversal)),
+              JavaFileObjects.forSourceString("fixture.HookSource", Files.readString(source))))
+          .succeeded();
+      var optedIn = hook.startsWith(exact);
+      Assert.assertEquals(hook, optedIn, Files.readString(generatedSource).contains(call));
+      Assert.assertEquals(hook,
+          optedIn ? traversalDigest + ":" + GremlinDslDigestHelper.computeSourceDigest(source)
+              : traversalDigest,
+          GremlinDslDigestHelper.getStoredDigestFromGeneratedFile(sentinel));
+    }
   }
 
   /**
@@ -292,14 +351,16 @@ public class GremlinDslProcessorTest {
     var sentinel = generatedDir.resolve(DSL_PACKAGE_PATH).resolve("__.java");
     Files.createDirectories(sentinel.getParent());
     Files.writeString(sentinel,
-        "// " + GremlinDslDigestHelper.DSL_SOURCE_DIGEST_PREFIX + "wrongDigest\npackage p;\nclass __ {}");
+        "// " + GremlinDslDigestHelper.DSL_SOURCE_DIGEST_PREFIX
+            + "wrongDigest\npackage p;\nclass __ {}");
 
     var compilation = javac()
         .withProcessors(new GremlinDslProcessor())
         .withOptions(
             "-Agremlin.dsl.generatedDir=" + generatedDir.toAbsolutePath(),
             "-Agremlin.dsl.sourceDir=" + sourceDir.toAbsolutePath())
-        .compile(JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
+        .compile(
+            JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
 
     assertThat(compilation).succeeded();
     var genPkgDir = generatedDir.resolve(DSL_PACKAGE_PATH);
@@ -328,7 +389,8 @@ public class GremlinDslProcessorTest {
         .withOptions(
             "-Agremlin.dsl.generatedDir=",
             "-Agremlin.dsl.sourceDir=" + sourceDir.toAbsolutePath())
-        .compile(JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
+        .compile(
+            JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
 
     assertThat(compilation).succeeded();
     assertThat(compilation).generatedSourceFile(
@@ -340,7 +402,8 @@ public class GremlinDslProcessorTest {
    * empty, so canSkipByDigest returns false and generation proceeds with an empty digest.
    */
   @Test
-  public void withOptions_emptySourceDir_generatesBecauseGetDslSourcePathReturnsNull() throws IOException {
+  public void withOptions_emptySourceDir_generatesBecauseGetDslSourcePathReturnsNull()
+      throws IOException {
     var generatedDir = temp.newFolder("gen").toPath();
 
     var compilation = javac()
@@ -348,7 +411,8 @@ public class GremlinDslProcessorTest {
         .withOptions(
             "-Agremlin.dsl.generatedDir=" + generatedDir.toAbsolutePath(),
             "-Agremlin.dsl.sourceDir=")
-        .compile(JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
+        .compile(
+            JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
 
     assertThat(compilation).succeeded();
     var genPkgDir = generatedDir.resolve(DSL_PACKAGE_PATH);
@@ -365,7 +429,8 @@ public class GremlinDslProcessorTest {
    * digest (because source path is null, so no digest can be computed).
    */
   @Test
-  public void withOptions_dslSourceFileAbsent_generatesBecausePathNotRegularFile() throws IOException {
+  public void withOptions_dslSourceFileAbsent_generatesBecausePathNotRegularFile()
+      throws IOException {
     var sourceDir = temp.newFolder("src").toPath();
     var generatedDir = temp.newFolder("gen").toPath();
     Files.createDirectories(sourceDir.resolve(DSL_PACKAGE_PATH));
@@ -375,7 +440,8 @@ public class GremlinDslProcessorTest {
         .withOptions(
             "-Agremlin.dsl.generatedDir=" + generatedDir.toAbsolutePath(),
             "-Agremlin.dsl.sourceDir=" + sourceDir.toAbsolutePath())
-        .compile(JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
+        .compile(
+            JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
 
     assertThat(compilation).succeeded();
     var genPkgDir = generatedDir.resolve(DSL_PACKAGE_PATH);
@@ -393,7 +459,8 @@ public class GremlinDslProcessorTest {
    */
   @Test
   @SuppressWarnings("ResultOfMethodCallIgnored")
-  public void withOptions_dslSourceUnreadable_generatesBecauseCurrentDigestEmpty() throws IOException {
+  public void withOptions_dslSourceUnreadable_generatesBecauseCurrentDigestEmpty()
+      throws IOException {
     var sourceDir = temp.newFolder("src").toPath();
     var generatedDir = temp.newFolder("gen").toPath();
     var dslSource = sourceDir.resolve(DSL_PACKAGE_PATH).resolve("SocialTraversalDsl.java");
@@ -409,22 +476,26 @@ public class GremlinDslProcessorTest {
 
     var digest = GremlinDslDigestHelper.computeSourceDigest(dslSource);
     Files.writeString(sentinel,
-        "// " + GremlinDslDigestHelper.DSL_SOURCE_DIGEST_PREFIX + digest + "\npackage p;\nclass __ {}");
+        "// " + GremlinDslDigestHelper.DSL_SOURCE_DIGEST_PREFIX + digest
+            + "\npackage p;\nclass __ {}");
 
     var wasSetSuccessful = dslSource.toFile().setReadable(false, false);
     var canRead = dslSource.toFile().canRead();
 
     dslSource.toFile().setReadable(true, false);
-    Assume.assumeTrue("Platform does not support making files unreadable", wasSetSuccessful && !canRead);
+    Assume.assumeTrue("Platform does not support making files unreadable",
+        wasSetSuccessful && !canRead);
 
-    Assert.assertTrue("Failed to make file unreadable", dslSource.toFile().setReadable(false, false));
+    Assert.assertTrue("Failed to make file unreadable",
+        dslSource.toFile().setReadable(false, false));
     try {
       var compilation = javac()
           .withProcessors(new GremlinDslProcessor())
           .withOptions(
               "-Agremlin.dsl.generatedDir=" + generatedDir.toAbsolutePath(),
               "-Agremlin.dsl.sourceDir=" + sourceDir.toAbsolutePath())
-          .compile(JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
+          .compile(
+              JavaFileObjects.forResource(GremlinDsl.class.getResource("SocialTraversalDsl.java")));
 
       assertThat(compilation).succeeded();
       Assert.assertTrue("SocialTraversal.java should be generated in generatedDir",
@@ -459,7 +530,6 @@ public class GremlinDslProcessorTest {
         Files.isRegularFile(filePath));
     return Files.readString(filePath);
   }
-
 
   static class JavaFileObjectClassLoader extends ClassLoader {
 

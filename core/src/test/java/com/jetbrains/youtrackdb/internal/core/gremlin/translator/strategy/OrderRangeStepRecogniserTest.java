@@ -1702,16 +1702,16 @@ public class OrderRangeStepRecogniserTest extends GraphBaseTest {
     }
   }
 
-  /** Unsupported MATCH predicates still use native ordered-expand filtering at either cut. */
+  /** User predicates keep both deferred-hop routes native without changing their results. */
   @Test
-  public void deferredCustomPredicate_keepsBothOrderedExpandRoutes() {
+  public void deferredCustomPredicate_keepsBothRoutesNative() {
     seedNativeNeighbourFilters();
     PBiPredicate<Object, Object> same = Object::equals;
-    assertNeighbourFilterResult("custom hop cut", List.of("Child"),
+    assertNeighbourFilterDeclines("custom hop cut", List.of("Child"),
         () -> graph.traversal().V().has("name", "Source").order().by("name")
             .out("knows").has("name", new P<>(same, "Child"))
             .limit(1).values("name"));
-    assertNeighbourFilterResult("custom source cut", List.of("Child"),
+    assertNeighbourFilterDeclines("custom source cut", List.of("Child"),
         () -> graph.traversal().V().has("name", "Source").order().by("name")
             .limit(1).out("knows").has("name", new P<>(same, "Child"))
             .values("name"));
@@ -1916,7 +1916,11 @@ public class OrderRangeStepRecogniserTest extends GraphBaseTest {
             .asAdmin();
         traversal.applyStrategies();
         assertThat(countBoundarySteps(traversal.getSteps()))
-            .as("translated=" + translated).isEqualTo(translated ? 1 : 0);
+            .as("translated=" + translated).isZero();
+        if (translated) {
+          assertThat(QuerySafetyAdmission.stored(traversal).reason())
+              .isEqualTo(QuerySafetyAdmission.Reason.USER_FUNCTION);
+        }
         assertThatThrownBy(traversal::toList).isInstanceOf(IllegalStateException.class)
             .hasMessage("second neighbour pulled");
         assertThat(calls.get()).isEqualTo(2);
@@ -1986,7 +1990,11 @@ public class OrderRangeStepRecogniserTest extends GraphBaseTest {
             .out("knows").has("name", predicate).asAdmin();
         traversal.applyStrategies();
         assertThat(countBoundarySteps(traversal))
-            .as("translator on=" + translated).isEqualTo(translated ? 1 : 0);
+            .as("translator on=" + translated).isZero();
+        if (translated) {
+          assertThat(QuerySafetyAdmission.stored(traversal).reason())
+              .isEqualTo(QuerySafetyAdmission.Reason.USER_FUNCTION);
+        }
         assertThat(traversal.toList()).isEmpty();
       });
       assertThat(calls.get()).as("post-hop predicate calls, translator on=" + translated)
@@ -2271,18 +2279,19 @@ public class OrderRangeStepRecogniserTest extends GraphBaseTest {
   }
 
   /**
-   * {@code dedup()} captures {@code RETURN DISTINCT}, which MATCH also applies after the pattern, so
-   * a hop after it reads a stream the {@code DISTINCT} has not collapsed yet:
-   * {@code g.V().in("knows").dedup().out("knows")} returned two rows against native's three, the
-   * duplicate being the shared target reached from both of its in-neighbours.
+   * {@code dedup()} stays in the MATCH prefix and the following hop stays native. Putting both in
+   * one plan applies {@code RETURN DISTINCT} after the hop, so
+   * {@code g.V().in("knows").dedup().out("knows")} would return two rows against native's three.
+   * The prefix cut keeps native's three, and that result still differs from dedup-last.
    */
   @Test
-  public void dedupThenHop_declinesAndReturnsNativeRows() {
+  public void dedupThenHop_installsThePrefixAndReturnsNativeRows() {
     seedSharedTargetWithDuplicateNames();
-    assertClauseThenStepDeclines(
+    assertClauseThenStep(
         "g.V().in(knows).dedup().out(knows)",
         () -> graph.traversal().V().in("knows").dedup().out("knows"),
-        () -> graph.traversal().V().in("knows").out("knows").dedup());
+        () -> graph.traversal().V().in("knows").out("knows").dedup(),
+        1);
   }
 
   /**
@@ -2958,6 +2967,14 @@ public class OrderRangeStepRecogniserTest extends GraphBaseTest {
       String scenario,
       Supplier<GraphTraversal<?, ?>> shape,
       Supplier<GraphTraversal<?, ?>> clauseLastSpelling) {
+    assertClauseThenStep(scenario, shape, clauseLastSpelling, 0);
+  }
+
+  private void assertClauseThenStep(
+      String scenario,
+      Supplier<GraphTraversal<?, ?>> shape,
+      Supplier<GraphTraversal<?, ?>> clauseLastSpelling,
+      int expectedBoundary) {
     var original = translatorEnabled();
     try {
       setTranslatorEnabled(true);
@@ -2987,8 +3004,8 @@ public class OrderRangeStepRecogniserTest extends GraphBaseTest {
           .as(scenario + ": translator-on and translator-off multisets must match")
           .isEqualTo(offIds);
       assertThat(boundaryOn)
-          .as(scenario + ": a step after a captured slice must decline the whole walk")
-          .isEqualTo(0);
+          .as(scenario + ": boundary steps")
+          .isEqualTo(expectedBoundary);
     } finally {
       setTranslatorEnabled(original);
     }

@@ -19,8 +19,11 @@
 package org.apache.tinkerpop.gremlin.process.traversal.step.map;
 
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
+import org.apache.tinkerpop.gremlin.process.traversal.TraversalSideEffects;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.step.StepTest;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
+import org.junit.Test;
 
 import java.util.Arrays;
 import java.util.List;
@@ -28,11 +31,38 @@ import java.util.List;
 import static org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__.both;
 import static org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__.in;
 import static org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__.out;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 /**
  * @author Daniel Kuppitz (http://gremlin.guru)
  */
 public class CoalesceStepTest extends StepTest {
+
+    @Test
+    public void constructorKeepsItsOwnSlotsDuringIntegrationAndAfterReturn() {
+        final Traversal.Admin<String, String>[] supplied = new Traversal.Admin[2];
+        final var second = new DefaultTraversal<String, String>();
+        final var substitute = new DefaultTraversal<String, String>();
+        final var first = new DefaultTraversal<String, String>() {
+            @Override
+            public void setSideEffects(final TraversalSideEffects sideEffects) {
+                supplied[1] = substitute;
+                super.setSideEffects(sideEffects);
+            }
+        };
+        supplied[0] = first;
+        supplied[1] = second;
+
+        final var coalesce = new CoalesceStep<>(new DefaultTraversal<>(), supplied);
+        assertSame(substitute, supplied[1]);
+        supplied[0] = substitute;
+
+        assertSame(first, coalesce.getLocalChildren().get(0));
+        assertSame(second, coalesce.getLocalChildren().get(1));
+        assertSame(coalesce, second.getParent());
+        assertTrue(substitute.isRoot());
+    }
 
     @Override
     protected List<Traversal> getTraversals() {

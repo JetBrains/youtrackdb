@@ -50,8 +50,8 @@ public abstract class AbstractMergeElementStepPlaceholder<S, E> extends FlatMapS
 
     public AbstractMergeElementStepPlaceholder(Traversal.Admin traversal, final Traversal.Admin<?, Map<Object, Object>> mergeTraversal, final boolean isStart) {
         super(traversal);
-        this.mergeTraversal = mergeTraversal;
         this.integrateChild(mergeTraversal);
+        this.mergeTraversal = mergeTraversal;
         this.isStart = isStart;
     }
 
@@ -205,29 +205,29 @@ public abstract class AbstractMergeElementStepPlaceholder<S, E> extends FlatMapS
 
     @Override
     public void setOnMatch(final Traversal.Admin<?, Map<Object, Object>> onMatchTraversal) {
-        this.onMatchTraversal = onMatchTraversal;
         if (onMatchTraversal instanceof GValueConstantTraversal && ((GValueConstantTraversal<?, Map<Object, Object>>) onMatchTraversal).isParameterized()) {
             traversal.getGValueManager().register(((GValueConstantTraversal<?, Map<Object, Object>>) onMatchTraversal).getGValue());
         }
         this.integrateChild(onMatchTraversal);
+        this.onMatchTraversal = onMatchTraversal;
     }
 
     @Override
     public void setOnCreate(final Traversal.Admin<?, Map<Object, Object>> onCreateTraversal) {
-        this.onCreateTraversal = onCreateTraversal;
         if (onCreateTraversal instanceof GValueConstantTraversal && ((GValueConstantTraversal<?, Map<Object, Object>>) onCreateTraversal).isParameterized()) {
             traversal.getGValueManager().register(((GValueConstantTraversal<?, Map<Object, Object>>) onCreateTraversal).getGValue());
         }
         this.integrateChild(onCreateTraversal);
+        this.onCreateTraversal = onCreateTraversal;
     }
 
     @Override
     public void setMerge(Traversal.Admin<?, Map<Object, Object>> mergeTraversal) {
-        this.mergeTraversal = mergeTraversal;
         if (mergeTraversal instanceof GValueConstantTraversal && ((GValueConstantTraversal<?, Map<Object, Object>>) mergeTraversal).isParameterized()) {
             traversal.getGValueManager().register(((GValueConstantTraversal<?, Map<Object, Object>>) mergeTraversal).getGValue());
         }
         this.integrateChild(mergeTraversal);
+        this.mergeTraversal = mergeTraversal;
     }
 
     @Override

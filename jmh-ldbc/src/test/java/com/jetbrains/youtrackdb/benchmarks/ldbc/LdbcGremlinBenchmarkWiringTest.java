@@ -398,10 +398,14 @@ public class LdbcGremlinBenchmarkWiringTest {
     }
   }
 
-  /** All five RID methods need preparation, while the 43 other methods must skip it. */
+  /**
+   * All five RID methods need preparation. The partial page and hop methods, and the other
+   * 43 methods, must skip it.
+   */
   @Test
   public void trialPreparationRuleSelectsOnlyRidBenchmarks() {
     var ridNames = new HashSet<String>();
+    int partial = 0;
     int existing = 0;
     for (var method : LdbcGremlinTranslatorBenchmark.class.getDeclaredMethods()) {
       if (method.isAnnotationPresent(Benchmark.class)) {
@@ -411,6 +415,8 @@ public class LdbcGremlinBenchmarkWiringTest {
                 LdbcGremlinTranslatorBenchmark.class.getName() + "." + method.getName()));
         if (isRid) {
           ridNames.add(method.getName());
+        } else if (method.getName().startsWith("gremlin_partial_")) {
+          partial++;
         } else {
           existing++;
         }
@@ -419,8 +425,9 @@ public class LdbcGremlinBenchmarkWiringTest {
     assertEquals(Set.of("gremlin_ridCount", "gremlin_ridValues", "gremlin_ridOrder",
         "gremlin_ridFirstNameCount", "gremlin_ridWorkFromCount"), ridNames);
     assertEquals(5, ridNames.size());
+    assertEquals(3, partial);
     assertEquals(43, existing);
-    assertEquals(48, ridNames.size() + existing);
+    assertEquals(51, ridNames.size() + partial + existing);
   }
 
   private static void assertBenchmarkAnnotation(String methodName) throws NoSuchMethodException {

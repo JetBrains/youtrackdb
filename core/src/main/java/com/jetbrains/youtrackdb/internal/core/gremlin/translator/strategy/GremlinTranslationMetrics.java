@@ -31,11 +31,49 @@ public final class GremlinTranslationMetrics {
   /** Cap on distinct step-shape keys retained for frequency reporting. */
   static final int MAX_TRACKED_SHAPES = 256;
 
+  /**
+   * Fixed structural reason for a partial prefix whose plan could not be built. No step list,
+   * record content or predicate value belongs in this text. It is not a second decline attempt:
+   * the full-translation decline was already counted.
+   */
+  static final String PARTIAL_PREFIX_PLAN_BUILD_REASON = "partial-prefix-plan-build";
+
+  // Scoped test observation of structural work. No production counter, traversal or value is kept.
+  enum Work {
+    EXTRACT, LOOKUP, ADMIT, RECOGNISE, DISPATCH, RESCAN, HARVEST, COPY, BIND, BUILD, INSTALL
+  }
+
+  private static final java.util.concurrent.atomic.AtomicInteger WORK_OBSERVERS =
+      new java.util.concurrent.atomic.AtomicInteger();
+  private static final ThreadLocal<java.util.function.Consumer<Work>> WORK = new ThreadLocal<>();
+
+  static AutoCloseable observeWork(java.util.function.Consumer<Work> observer) {
+    if (WORK.get() != null) {
+      throw new IllegalStateException("A work observer is already active on this thread");
+    }
+    WORK.set(observer);
+    WORK_OBSERVERS.incrementAndGet();
+    return () -> {
+      WORK.remove();
+      WORK_OBSERVERS.decrementAndGet();
+    };
+  }
+
+  static void work(Work work) {
+    if (WORK_OBSERVERS.get() != 0) {
+      var observer = WORK.get();
+      if (observer != null) {
+        observer.accept(work);
+      }
+    }
+  }
+
   private final LongAdder successes = new LongAdder();
   private final LongAdder declines = new LongAdder();
   private final LongAdder errors = new LongAdder();
   private final LongAdder ruleNative = new LongAdder();
   private final LongAdder nativeProofErrors = new LongAdder();
+  private final LongAdder partialPrefixPlanBuildRefusals = new LongAdder();
 
   private final ConcurrentHashMap<DeclineSignature, LongAdder> declineShapes =
       new ConcurrentHashMap<>();
@@ -75,8 +113,8 @@ public final class GremlinTranslationMetrics {
 
   /**
    * Records a decline (walker returned null, or a cached decline template was reused). {@code
-   * shape} is the step-class list (no literal values); null/blank shapes are counted but not
-   * tracked in the frequency map.
+   * shape} is a step-class list or a structural safety reason, without literal values. Null or
+   * blank shapes are counted but not tracked in the frequency map.
    */
   public void recordDecline(@Nullable String shape) {
     recordDeclineSignature(shape == null || shape.isBlank() ? null : DeclineSignature.text(shape));
@@ -88,7 +126,7 @@ public final class GremlinTranslationMetrics {
     recordDeclineSignature(DeclineSignature.traversal(traversal));
   }
 
-  private void recordDeclineSignature(@Nullable DeclineSignature shape) {
+  void recordDeclineSignature(@Nullable DeclineSignature shape) {
     declines.increment();
     successRatio.record(0, 1);
     declineRatio.record(1, 1);
@@ -116,6 +154,19 @@ public final class GremlinTranslationMetrics {
     declineRatio.record(0, 1);
     errorRatio.record(0, 1);
     ruleNativeRatio.record(1, 1);
+  }
+
+  /**
+   * Counts a partial prefix that declined because its MATCH plan could not be built. Does not
+   * increment declines or attempts, and does not retain the failure text.
+   */
+  void recordPartialPrefixPlanBuildRefusal() {
+    partialPrefixPlanBuildRefusals.increment();
+  }
+
+  /** Lifetime partial prefix plan-build refusals. A repeated execution counts again. */
+  public long getPartialPrefixPlanBuildRefusals() {
+    return partialPrefixPlanBuildRefusals.sum();
   }
 
   /** Counts failed optional proofs separately from final routing outcomes and safety-net errors. */

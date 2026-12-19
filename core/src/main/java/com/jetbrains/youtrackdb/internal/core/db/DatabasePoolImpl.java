@@ -23,11 +23,13 @@ import static com.jetbrains.youtrackdb.api.config.GlobalConfiguration.DB_POOL_AC
 import static com.jetbrains.youtrackdb.api.config.GlobalConfiguration.DB_POOL_MAX;
 import static com.jetbrains.youtrackdb.api.config.GlobalConfiguration.DB_POOL_MIN;
 
+import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
 import com.jetbrains.youtrackdb.internal.common.concur.resource.ResourcePool;
 import com.jetbrains.youtrackdb.internal.common.concur.resource.ResourcePoolListener;
 import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.core.exception.AcquireTimeoutException;
 import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 
@@ -199,5 +201,54 @@ public class DatabasePoolImpl implements DatabasePoolInternal {
   @Override
   public boolean isClosed() {
     return pool.get() == null;
+  }
+
+  /**
+   * An uninstalled root only rewinds its steps. Installed partial boundaries are refused
+   * before this check. Refuse when a stable sample shows both translation switches on.
+   * An unreadable sample allows the reset: there is no partial plan to protect, and the
+   * check does not wait on configuration or lifecycle work.
+   */
+  boolean permitsVertexReset(YouTrackDBInternal manager,
+      java.util.function.Supplier<AbstractStorage> borrowedStorage) {
+    var currentPool = pool.get();
+    if (currentPool == null || factory != manager
+        || !(manager instanceof YouTrackDBInternalEmbedded embedded)) {
+      return true;
+    }
+    long revision = embedded.resetLifecycleRevision();
+    if (revision == -1) {
+      return true;
+    }
+    var borrowed = borrowedStorage.get();
+    var storage = embedded.storageForReset(databaseName);
+    // No registration under this pool's exact name, and this graph holds no session.
+    // A database that was opened earlier and then unloaded qualifies.
+    if (storage == null) {
+      return true;
+    }
+    var ready = embedded.readyContextForReset(databaseName, storage);
+    if (ready == null || (borrowed != null && borrowed != storage)
+        || embedded.resetLifecycleRevision() != revision) {
+      return true;
+    }
+    var context = storage.tryContextConfigurationForReset();
+    if (context == null || embedded.resetLifecycleRevision() != revision) {
+      return true;
+    }
+    // Full switch first. The partial switch is read only when full translation is on.
+    boolean bothOn = context.getValueAsBoolean(
+        GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_TRANSLATOR_ENABLED)
+        && context.getValueAsBoolean(GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED);
+    if (!bothOn) {
+      return true;
+    }
+    if (context != storage.tryContextConfigurationForReset()
+        || ready != embedded.readyContextForReset(databaseName, storage)
+        || pool.get() != currentPool || borrowedStorage.get() != borrowed
+        || embedded.resetLifecycleRevision() != revision) {
+      return true;
+    }
+    return false;
   }
 }

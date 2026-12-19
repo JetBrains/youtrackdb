@@ -2,11 +2,14 @@ package com.jetbrains.youtrackdb.internal.core.gremlin.translator.step;
 
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded.PartialQueryRegistration;
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded.PartialQueryStartup;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Entity;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBEdgeImpl;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphInternal;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBVertexImpl;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
 import com.jetbrains.youtrackdb.internal.core.query.Result;
 import com.jetbrains.youtrackdb.internal.core.query.StreamQueryHandle;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
@@ -24,6 +27,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
@@ -95,10 +99,9 @@ import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
  *       of rewinding it — see {@link #replaceClosedPlanWithCopy()}. Most re-iterations take this
  *       path: {@code toList()} closes the traversal in a {@code finally}, so every {@code
  *       traversal.toList(); admin.reset(); traversal.toList()} sequence arrives closed. A close
- *       that arrived before the step ever opened is the one exception: it released nothing, so the
- *       re-arm starts the original plan rather than a copy of it. A plan start that threw does not
- *       qualify — its own handler already closed the plan — so that step re-arms through the copy
- *       path like any other closed step.
+ *       that reached CLOSED_UNSTARTED is the exception: it released nothing, so the re-arm starts
+ *       the original plan rather than a copy of it. An installed partial root cannot reset.
+ *       A failed start already closed the plan, so it re-arms through the copy path.
  * </ul>
  *
  * <h2>The whole state machine</h2>
@@ -109,7 +112,9 @@ import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
  *   <caption>State transitions and their effect on the plan</caption>
  *   <tr><th>From</th><th>Trigger</th><th>To</th><th>Effect on the plan</th></tr>
  *   <tr><td>NEW</td><td>open</td><td>OPEN</td><td>started, not rewound (it is pristine)</td></tr>
- *   <tr><td>NEW</td><td>{@code close()}</td><td>CLOSED_UNSTARTED</td><td>nothing released</td></tr>
+ *   <tr><td>NEW</td><td>close before first use, installed private partial</td><td>CLOSED</td><td>
+ *       pristine plan released</td></tr>
+ *   <tr><td>NEW</td><td>other close before open</td><td>CLOSED_UNSTARTED</td><td>nothing released</td></tr>
  *   <tr><td>NEW</td><td>start threw</td><td>CLOSED</td><td>released by the failure handler</td></tr>
  *   <tr><td>OPEN</td><td>stream drained</td><td>DRAINED</td><td>cursor closed, plan left open</td></tr>
  *   <tr><td>OPEN / DRAINED</td><td>{@code reset()}</td><td>REARMED</td><td>untouched; the next open rewinds</td></tr>
@@ -281,8 +286,8 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
      * iterating: {@code Traversal.close()} still closes every {@link AutoCloseable} step.
      *
      * <p>Only a {@link #NEW} step can arrive here, and {@link #NEW} is trustworthy as "the plan is
-     * pristine" because the one route that closes a plan while the step has yet to open — a {@link
-     * #startPlanStream()} that throws — records {@link #CLOSED} as it releases the plan.
+     * pristine" because both failed {@link #startPlanStream()} and retirement of an installed
+     * private plan before first use record {@link #CLOSED} before releasing the plan.
      */
     CLOSED_UNSTARTED,
     /**
@@ -295,6 +300,111 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
   }
 
   private State state = State.NEW;
+
+  // A mixed boundary supplies only the current element, once per logical row.
+  private final boolean mixed;
+
+  public final boolean isMixedBoundary() {
+    return mixed;
+  }
+
+  private enum FirstUse {
+    PENDING, START_CLAIMED, CLOSED_BEFORE_START, RELEASE_CLAIMED
+  }
+
+  // Clones retain provenance but own a fresh first-use claim and plan.
+  private @Nullable PartialQueryStartup partialStartup;
+  private @Nullable AtomicReference<FirstUse> firstUse;
+  private @Nullable Throwable retryableStartupFailure;
+  private @Nullable PartialQueryRegistration partialRegistration;
+  private @Nullable MixedQueryOwnerStep<?> partialOwner;
+
+  /** Registers this exact plan before a traversal can pull it. */
+  public final void registerPartialOwnership() {
+    if (partialStartup == null) {
+      return;
+    }
+    synchronized (this) {
+      partialRegistration = partialStartup.register(this::endPartialOwnership);
+      if (partialRegistration != null) {
+        return;
+      }
+    }
+    close();
+  }
+
+  final synchronized void attachPartialOwner(MixedQueryOwnerStep<?> owner) {
+    partialOwner = owner;
+  }
+
+  private void endPartialOwnership() {
+    MixedQueryOwnerStep<?> owner;
+    synchronized (this) {
+      owner = partialOwner;
+    }
+    if (owner == null) {
+      close();
+    } else {
+      owner.endTransaction();
+    }
+  }
+
+  final void requireLivePartialOwnership() {
+    if (partialStartup != null && !partialStartup.isLive()) {
+      throw new IllegalStateException(
+          "The original transaction for the partial MATCH is not active");
+    }
+  }
+
+  /**
+   * True while the transaction captured at installation is still the session's current one.
+   * A sessionless request must not roll that transaction back before the first pull.
+   */
+  public final boolean retainsLivePartialTransaction() {
+    return partialStartup != null && partialStartup.isLive();
+  }
+
+  /** Gives the installed eager boundary ownership of its pristine plan. */
+  public final void bindPartialStartup(PartialQueryStartup startup) {
+    if (!mixed || partialStartup != null || state != State.NEW) {
+      throw new IllegalStateException("Expected a new unbound mixed MATCH boundary");
+    }
+    partialStartup = java.util.Objects.requireNonNull(startup);
+    firstUse = new AtomicReference<>(FirstUse.PENDING);
+  }
+
+  /** Releases a spliced boundary when traversal preparation cannot complete. */
+  public final void abortMixedInstallation() {
+    if (firstUse == null) {
+      closePlan();
+    } else {
+      close();
+    }
+  }
+
+  final boolean takeRetryableStartupFailure(Throwable failure) {
+    boolean retryable = retryableStartupFailure == failure;
+    retryableStartupFailure = null;
+    return retryable;
+  }
+
+  private void requirePartialStartup(PartialQueryStartup startup) {
+    if (!startup.isActive()) {
+      var failure =
+          new IllegalStateException("The original transaction for the partial MATCH is not active");
+      if (startup.isLive()) {
+        // Rejection on another thread need not retire a still-live original.
+        retryableStartupFailure = failure;
+      }
+      throw failure;
+    }
+  }
+
+  private void rememberStartupFailure(PartialQueryStartup startup, Throwable failure) {
+    if (startup.isActive()) {
+      retryableStartupFailure = failure;
+    }
+  }
 
   // Monitoring must not inspect a template or a copy before transaction admission and binding.
   private boolean executionPlanBound;
@@ -330,7 +440,15 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
       @Nonnull BoundaryOutputType outputType,
       @Nonnull Map<Object, Object> inputParameters,
       @Nonnull ResultShaping shaping) {
+    this(traversal, returnClass, boundaryAlias, outputType, inputParameters, shaping, false);
+  }
+
+  protected AbstractMatchPlanStep(
+      Traversal.Admin<S, E> traversal, Class<E> returnClass, String boundaryAlias,
+      BoundaryOutputType outputType, Map<Object, Object> inputParameters, ResultShaping shaping,
+      boolean mixed) {
     super(traversal);
+    this.mixed = mixed;
     this.returnClass = returnClass;
     this.boundaryAlias = boundaryAlias;
     this.outputType = outputType;
@@ -420,6 +538,7 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
   @Override
   @SuppressWarnings({"unchecked", "rawtypes"})
   protected Traverser.Admin<E> processNextStart() {
+    requireLivePartialOwnership();
     if (state == State.DRAINED || state == State.CLOSED || state == State.CLOSED_UNSTARTED) {
       // Exhausted or closed: no more payloads until a reset() re-arms the step.
       throw FastNoSuchElementException.instance();
@@ -463,8 +582,11 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
         releaseStream();
         throw FastNoSuchElementException.instance();
       }
-      return getTraversal().getTraverserGenerator().generate(shapedPayloads.next(), (Step) this,
-          1L);
+      var payload = shapedPayloads.next();
+      if (mixed && !returnClass.isInstance(payload)) {
+        throw wrongMixedElement();
+      }
+      return getTraversal().getTraverserGenerator().generate(payload, (Step) this, 1L);
     } catch (FastNoSuchElementException e) {
       throw e;
     } catch (RuntimeException | Error e) {
@@ -648,15 +770,9 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
   }
 
   private void openArming() {
-    var graph =
-        (YTDBGraphInternal) getTraversal()
-            .getGraph()
-            .orElseThrow(
-                () -> new IllegalStateException(
-                    "MATCH boundary step cannot iterate: the host traversal has no attached"
-                        + " graph. The boundary step is only installed on YTDB-backed"
-                        + " traversals, so this indicates the step was driven after being"
-                        + " detached from its graph."));
+    var startup = partialStartup;
+    var partialGraph = startup == null ? null : admitPartialFirstUse(startup);
+    var graph = partialGraph == null ? resolveArmingGraph() : partialGraph;
     var tx = graph.tx();
     tx.checkCommitOutcomeListenerAccess();
     executionPlanBound = false;
@@ -695,9 +811,11 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
     // execution-safe. Unconditional (every arming): a re-iteration after reset() may run on a
     // different thread than the first pass.
     // Transaction admission has not started execution. A MANUAL-mode rejection stays retryable.
-    tx.readWrite();
+    if (startup == null) {
+      tx.readWrite();
+    }
     try {
-      var session = tx.getDatabaseSession();
+      var session = startup == null ? tx.getDatabaseSession() : startup.session();
       ctx.setDatabaseSession(session);
       if (!inputParameters.isEmpty()) {
         ctx.setInputParameters(inputParameters);
@@ -708,28 +826,31 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
       if (state == State.REARMED) {
         rewindPlan(ctx);
       }
+      requireLivePartialOwnership();
       openStream = startPlanStream();
+      requireLivePartialOwnership();
       // Decorate before publishing a fully close-capable owner.
       var rowDedupAlias = shaping.rowDedupAlias();
       if (rowDedupAlias != null) {
+        if (mixed) {
+          openStream = openStream.map(this::validateMixedDedupRow);
+        }
         openStream = PostConcatStreams.dedup(openStream, rowDedupAlias);
       }
       state = State.OPEN;
-      registration = new StreamQueryHandle(session,
-          this::closeFromRegistry, this::executionDescription);
-      registration.register();
+      // Installed partial plans already have one end callback for the whole execution.
+      if (startup == null) {
+        registration = new StreamQueryHandle(session,
+            this::closeFromRegistry, this::executionDescription);
+        registration.register();
+      }
     } catch (RuntimeException | Error e) {
       // A partial start may have claimed cursors before throwing — release the plan before
       // propagating so nothing leaks. The original failure stays primary.
       //
       // Record CLOSED first, so a closePlan() that itself throws still leaves the state honest.
-      // The write matters beyond bookkeeping: this is the one path that closes the plan
-      // while the step is still NEW, and NEW is read everywhere else as "this plan is pristine"
-      // — the first open skips the rewind, and close() maps it to CLOSED_UNSTARTED, whose reset
-      // returns the step to NEW to start that plan. Leaving the state NEW here would send a
-      // later close() + reset() + pull down that path and start a chain that is already closed,
-      // which yields no rows because the steps' close guard is sticky. CLOSED sends the same
-      // sequence down the copy path instead, which is the only way a closed plan runs again.
+      // NEW means the plan is pristine. Leaving it NEW would let a later close() + reset()
+      // try to start the same closed chain. CLOSED makes a supported reset use a copy instead.
       state = State.CLOSED;
       try {
         releaseStreamAndClosePlan();
@@ -740,6 +861,45 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
       }
       throw e;
     }
+  }
+
+  private YTDBGraphInternal resolveArmingGraph() {
+    return (YTDBGraphInternal) getTraversal().getGraph()
+        .orElseThrow(() -> new IllegalStateException(
+            "MATCH boundary step cannot iterate: the host traversal has no attached"
+                + " graph. The boundary step is only installed on YTDB-backed"
+                + " traversals, so this indicates the step was driven after being"
+                + " detached from its graph."));
+  }
+
+  private YTDBGraphInternal admitPartialFirstUse(PartialQueryStartup startup) {
+    if (firstUse.get() == FirstUse.CLOSED_BEFORE_START) {
+      throw FastNoSuchElementException.instance();
+    }
+    requirePartialStartup(startup);
+    var graph = resolveArmingGraph();
+    var tx = graph.tx();
+    if (tx.getDatabaseSession() != startup.session()) {
+      throw new IllegalStateException("The graph is not using the original partial MATCH session");
+    }
+    requirePartialStartup(startup);
+    try {
+      tx.readWrite();
+    } catch (NoSuchElementException failure) {
+      // A startup callback failure must not look like prefix or suffix exhaustion.
+      var reported = new IllegalStateException("Partial MATCH startup callback failed", failure);
+      rememberStartupFailure(startup, reported);
+      throw reported;
+    } catch (RuntimeException | Error failure) {
+      rememberStartupFailure(startup, failure);
+      throw failure;
+    }
+    requirePartialStartup(startup);
+    // No plan is touched before the claim. Explicit close can release it while the callback runs.
+    if (!firstUse.compareAndSet(FirstUse.PENDING, FirstUse.START_CLAIMED)) {
+      throw FastNoSuchElementException.instance();
+    }
+    return graph;
   }
 
   /**
@@ -767,6 +927,11 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
    * re-run.
    */
   private void releaseStreamAndClosePlan() {
+    // Explicit close can reach the boundary directly, before the owner step.
+    if (firstUse != null && firstUse.getAndSet(FirstUse.RELEASE_CLAIMED)
+        == FirstUse.RELEASE_CLAIMED) {
+      return;
+    }
     Throwable first = null;
     try {
       releaseStream();
@@ -787,6 +952,7 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
       }
     }
     try {
+      retirePartialRegistration();
       retireRegistration();
     } catch (RuntimeException | Error failure) {
       if (first == null) {
@@ -800,6 +966,17 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
     }
     if (first instanceof RuntimeException runtime) {
       throw runtime;
+    }
+  }
+
+  private void retirePartialRegistration() {
+    PartialQueryRegistration token;
+    synchronized (this) {
+      token = partialRegistration;
+      partialRegistration = null;
+    }
+    if (token != null) {
+      partialStartup.session().retirePartialQuery(token);
     }
   }
 
@@ -872,6 +1049,21 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
    */
   @Override
   public void close() {
+    var claim = firstUse;
+    if (claim != null) {
+      if (claim.compareAndSet(FirstUse.PENDING, FirstUse.CLOSED_BEFORE_START)) {
+        state = State.CLOSED;
+        try {
+          releaseStreamAndClosePlan();
+        } catch (NoSuchElementException failure) {
+          throw new IllegalStateException("Could not close the mixed query", failure);
+        }
+        return;
+      }
+      if (claim.get() == FirstUse.CLOSED_BEFORE_START) {
+        return;
+      }
+    }
     if (state == State.CLOSED || state == State.CLOSED_UNSTARTED) {
       return;
     }
@@ -898,6 +1090,12 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
    */
   protected final void resetLifecycleForClone() {
     executionPlanBound = false;
+    retryableStartupFailure = null;
+    partialRegistration = null;
+    partialOwner = null;
+    if (firstUse != null) {
+      firstUse = new AtomicReference<>(FirstUse.PENDING);
+    }
     // The shallow clone aliases the source handle. Drop it without retirement.
     this.registration = null;
     this.planReleased = false;
@@ -1387,9 +1585,43 @@ public abstract class AbstractMatchPlanStep<S, E extends Element> extends Abstra
       return new YTDBEdgeImpl(graph, entity.asEdge());
     }
     if (raw instanceof RID rid) {
+      if (mixed && shaping.rowDedupAlias() == null) {
+        var schemaClass = collectionClass(rid, planContext());
+        if (schemaClass == null || !schemaClass.isEdgeType()) {
+          throw wrongMixedElement();
+        }
+      }
       return new YTDBEdgeImpl(graph, rid);
     }
     return null;
+  }
+
+  private Result validateMixedDedupRow(Result row, CommandContext context) {
+    // Check the element before the filter can discard it. Do not resolve a duplicate record.
+    Object raw = row.getProperty(boundaryAlias);
+    boolean edge = Edge.class.isAssignableFrom(returnClass);
+    boolean valid = switch (raw) {
+      case Entity entity -> edge ? entity.isEdge() : entity.isVertex();
+      case RID rid -> {
+        var schemaClass = collectionClass(rid, context);
+        yield schemaClass != null && (edge ? schemaClass.isEdgeType() : schemaClass.isVertexType());
+      }
+      case null, default -> false;
+    };
+    if (!valid || !returnClass.isAssignableFrom(edge ? YTDBEdgeImpl.class : YTDBVertexImpl.class)) {
+      throw wrongMixedElement();
+    }
+    return row;
+  }
+
+  private static @Nullable SchemaClass collectionClass(RID rid, CommandContext context) {
+    var session = (DatabaseSessionEmbedded) context.getDatabaseSession();
+    var schema = session.getMetadata().getImmutableSchemaSnapshot();
+    return schema == null ? null : schema.getClassByCollectionId(rid.getCollectionId());
+  }
+
+  private static IllegalStateException wrongMixedElement() {
+    return new IllegalStateException("Mixed MATCH row lacks the expected element");
   }
 
   /**

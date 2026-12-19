@@ -19,7 +19,6 @@
 package org.apache.tinkerpop.gremlin.process.traversal.step.map;
 
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
-import org.apache.tinkerpop.gremlin.process.traversal.lambda.GValueConstantTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.step.GValue;
 
 public class AddVertexStepPlaceholder<S> extends AbstractAddVertexStepPlaceholder<S> {
@@ -38,15 +37,16 @@ public class AddVertexStepPlaceholder<S> extends AbstractAddVertexStepPlaceholde
 
     @Override
     public AddVertexStep<S> asConcreteStep() {
-        AddVertexStep<S> step;
-        if (label instanceof Traversal) {
-            step = new AddVertexStep<>(traversal, ((Traversal<S, String>) label).asAdmin());
-        } else if (label instanceof GValue) {
-            step = new AddVertexStep<>(traversal, ((GValue<String>) label).get());
-        } else {
-            step = new AddVertexStep<>(traversal, (String) label);
+        return convert(false,
+                (label, values, admission) -> new AddVertexStep<>(traversal, label, values, admission));
+    }
+
+    @Override
+    public void reduce() {
+        if (getClass() != AddVertexStepPlaceholder.class) {
+            super.reduce();
+            return;
         }
-        super.configureConcreteStep(step);
-        return step;
+        convert(true, (label, values, admission) -> new AddVertexStep<>(traversal, label, values, admission));
     }
 }

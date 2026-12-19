@@ -31,6 +31,8 @@ import javax.annotation.Nullable;
  * Bounded physical-plan and translation caches for Gremlin-to-MATCH compilation. Both maps share
  * the base metadata generation. Reads also match the session's schema view. Only the current
  * committed view can publish. Stale cleanup removes only its own identity holder.
+ * Production translations replace equal-generation residents. Private candidates keep the first
+ * holder unless the publisher rejected that exact holder.
  *
  * <p>Physical entries own closed templates. Boundaries copy before execution and never run or close
  * a shared template. Schema transactions bypass both maps without recording hits or misses.
@@ -240,18 +242,42 @@ public final class GremlinPlanCache
     return instance(db).getTranslationInternal(shapeKey, db);
   }
 
+  /** Production publication: an equal-or-newer generation replaces the resident holder. */
   @Nullable static GremlinTranslationTemplate putTranslation(
       Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
       CacheScope scope) {
+    return putTranslation(shapeKey, template, db, scope, null);
+  }
+
+  /**
+   * Production publication that can also retain an empty-class guard. A null guard is the
+   * ordinary translation.
+   */
+  @Nullable static GremlinTranslationTemplate putTranslation(
+      Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
+      CacheScope scope, @Nullable EmptyClassGuard guard) {
     if (db != null && shapeKey != null && template != null) {
-      return instance(db).putTranslationInternal(shapeKey, template, db, scope);
+      return instance(db).putTranslationInternal(shapeKey, template, db, scope, guard);
     }
     return null;
   }
 
-  /** Normalize timeout before capturing the generation, not after shape extraction. */
-  void prepare(DatabaseSessionEmbedded db) {
-    invalidateIfTimeoutChanged(db);
+  /**
+   * Private candidate publication: the first holder wins unless this caller rejected that exact
+   * holder. Valid concurrent winners are preserved.
+   */
+  @Nullable static GremlinTranslationTemplate putTranslation(
+      Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
+      long walkGeneration, @Nullable Entry<GremlinTranslationTemplate> rejected) {
+    return instance(db).putTranslationInternal(shapeKey, template, db, walkGeneration, rejected);
+  }
+
+  /**
+   * Normalize timeout before shape extraction. Returns whether this call performed the timeout
+   * invalidation itself.
+   */
+  boolean prepare(DatabaseSessionEmbedded db) {
+    return invalidateIfTimeoutChanged(db);
   }
 
   void putInternal(
@@ -370,6 +396,28 @@ public final class GremlinPlanCache
 
   @Nullable GremlinTranslationTemplate getTranslationInternal(
       Object shapeKey, DatabaseSessionEmbedded db, CacheScope scope) {
+    var entry = getTranslationEntry(shapeKey, db, scope);
+    return entry == null ? null : entry.value;
+  }
+
+  /** Returns the current identity holder, so a caller can later name it as rejected. */
+  @Nullable Entry<GremlinTranslationTemplate> getTranslationEntry(
+      Object shapeKey, DatabaseSessionEmbedded db) {
+    prepare(db);
+    return getTranslationEntry(shapeKey, db, new CacheScope(getGeneration(), true, db));
+  }
+
+  /** Generation-only lookup for a private candidate captured before extraction. */
+  @Nullable Entry<GremlinTranslationTemplate> getTranslationEntry(
+      Object shapeKey, DatabaseSessionEmbedded db, long captured) {
+    if (captured != getInvalidationCounter()) {
+      return null;
+    }
+    return getTranslationEntry(shapeKey, db, new CacheScope(captured, true, db));
+  }
+
+  @Nullable Entry<GremlinTranslationTemplate> getTranslationEntry(
+      Object shapeKey, DatabaseSessionEmbedded db, CacheScope scope) {
     if (db.getTxSchemaState() != null) {
       return null;
     }
@@ -377,13 +425,26 @@ public final class GremlinPlanCache
     if (shapeKey == null || translationCache == null) {
       return null;
     }
+    GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.LOOKUP);
     var entry = translationCache.getIfPresent(shapeKey);
     if (valid(entry, db, scope) && acceptsEmptyClass(entry.emptyClassGuard, db, scope)) {
       translationHits.increment();
-      return entry.value;
+      return entry;
     }
     translationMisses.increment();
     return null;
+  }
+
+  /**
+   * Production shapes, private candidates, root-union keys, test strings and probe keys may be
+   * retained. A leased buffer is lookup-only and must never become a retained key.
+   */
+  private static boolean retainableKey(Object shapeKey) {
+    return shapeKey instanceof GremlinShapeKey
+        || shapeKey instanceof PrivateCandidatePreparation.CandidateKey
+        || shapeKey instanceof RootRidUnionRecogniser.Key
+        || shapeKey instanceof String
+        || shapeKey instanceof RetainedProbeKey;
   }
 
   private boolean acceptsEmptyClass(@Nullable EmptyClassGuard guard, DatabaseSessionEmbedded db,
@@ -418,6 +479,16 @@ public final class GremlinPlanCache
     }
   }
 
+  /** Generation publication used by private-candidate fixtures and older call sites. */
+  @Nullable GremlinTranslationTemplate putTranslationInternal(
+      Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
+      long generation) {
+    if (generation != getInvalidationCounter()) {
+      return null;
+    }
+    return putTranslationInternal(shapeKey, template, db, new CacheScope(generation, true, db));
+  }
+
   @Nullable GremlinTranslationTemplate putTranslationInternal(
       Object shapeKey, GremlinTranslationTemplate template, DatabaseSessionEmbedded db,
       CacheScope scope) {
@@ -433,7 +504,7 @@ public final class GremlinPlanCache
         hook.run();
       }
     }
-    if (shapeKey == null || translationCache == null || !scope.currentView(db)) {
+    if (!retainableKey(shapeKey) || translationCache == null || !scope.currentView(db)) {
       return null;
     }
     var list = template instanceof GremlinTranslationTemplate.Translate translated
@@ -469,6 +540,38 @@ public final class GremlinPlanCache
     return valid(resident, db, scope) && resident.emptyClassGuard == null ? resident.value : null;
   }
 
+  @Nullable GremlinTranslationTemplate putTranslationInternal(Object shapeKey,
+      GremlinTranslationTemplate template, DatabaseSessionEmbedded db, long walkGeneration,
+      @Nullable Entry<GremlinTranslationTemplate> rejected) {
+    if (db.getTxSchemaState() != null || !retainableKey(shapeKey) || translationCache == null
+        || walkGeneration != getInvalidationCounter()) {
+      return null;
+    }
+    var scope = new CacheScope(walkGeneration, true, db);
+    if (!canUse(db, scope)) {
+      return null;
+    }
+    var entry = new Entry<GremlinTranslationTemplate>(template, walkGeneration, scope.view, false);
+    // Cold proofs do not hold a lock. First publication wins unless this caller rejected
+    // that exact holder. Identity prevents a delayed repair from replacing another winner.
+    translationCache.asMap().compute(shapeKey, (key, previous) -> {
+      if (walkGeneration != getInvalidationCounter()) {
+        return previous;
+      }
+      return previous == null || previous.generation < walkGeneration
+          || (previous == rejected && previous.generation == walkGeneration) ? entry : previous;
+    });
+    var hook = afterTranslationPublication;
+    if (hook != null) {
+      hook.run();
+    }
+    if (!canUse(db, scope)) {
+      translationCache.asMap().remove(shapeKey, entry);
+    }
+    var winner = translationCache.getIfPresent(shapeKey);
+    return valid(winner, db, scope) ? winner.value : null;
+  }
+
   @Override
   protected void afterGenerationAdvanced() {
     var hook = afterCounterIncrement;
@@ -488,13 +591,15 @@ public final class GremlinPlanCache
     }
   }
 
-  private void invalidateIfTimeoutChanged(DatabaseSessionEmbedded db) {
+  private boolean invalidateIfTimeoutChanged(DatabaseSessionEmbedded db) {
     var currentGlobalTimeout =
         db.getConfiguration().getValueAsLong(GlobalConfiguration.COMMAND_TIMEOUT);
     if (currentGlobalTimeout != this.lastGlobalTimeout) {
       invalidate();
       this.lastGlobalTimeout = currentGlobalTimeout;
+      return true;
     }
+    return false;
   }
 
   private static void recordProfilerRate(MetricDefinition<Global, TimeRate> definition) {

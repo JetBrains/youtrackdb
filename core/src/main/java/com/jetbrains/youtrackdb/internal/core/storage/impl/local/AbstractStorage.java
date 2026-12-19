@@ -723,8 +723,19 @@ public abstract class AbstractStorage
     return url;
   }
 
+  /** Read-only readiness check for sampling a live traversal setting. */
+  public boolean isReadyForResetSettings() {
+    return status == STATUS.OPEN && !isInError() && !stateLock.isWriteLocked();
+  }
+
   public ContextConfiguration getContextConfiguration() {
     return configuration.getContextConfiguration();
+  }
+
+  /** Observes the live configuration reference without waiting for write mode to end. */
+  @Nullable public ContextConfiguration tryContextConfigurationForReset() {
+    return configuration instanceof CollectionBasedStorageConfiguration current
+        ? current.tryContextConfigurationForReset() : null;
   }
 
   public String getSchemaRecordId() {

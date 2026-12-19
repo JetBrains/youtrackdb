@@ -1022,11 +1022,25 @@ public class ChildrenExclusionTranslationTest extends GraphBaseTest {
     child.addEdge("SecondLink", unseen);
     var expected = ids(query(nativeSource(source), parent.id()));
     assertThat(expected).containsExactly(missingTarget.id());
-    query.asAdmin().reset();
-    var clone = query.asAdmin().clone();
-    assertThat(ids(query)).containsExactlyElementsOf(expected);
-    assertThat(clone.toList().stream().map(Vertex::id).toList())
-        .containsExactlyElementsOf(expected);
+    // Both switches on refuses reset before it touches the plan. Children exclusion does
+    // not need the partial switch, so turning that switch off still has to replay the
+    // prepared order against the edge added after the first pull.
+    assertThat(catchThrowable(() -> query.asAdmin().reset()))
+        .isExactlyInstanceOf(IllegalStateException.class)
+        .hasMessage(
+            "Cannot reset traversal while both translation switches are on. Use a fresh traversal.");
+    var settings = database().getStorage().getContextConfiguration();
+    var partial = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var previousPartial = settings.setValue(partial, false);
+    try {
+      query.asAdmin().reset();
+      var clone = query.asAdmin().clone();
+      assertThat(ids(query)).containsExactlyElementsOf(expected);
+      assertThat(clone.toList().stream().map(Vertex::id).toList())
+          .containsExactlyElementsOf(expected);
+    } finally {
+      settings.setValue(partial, previousPartial);
+    }
   }
 
   @Test

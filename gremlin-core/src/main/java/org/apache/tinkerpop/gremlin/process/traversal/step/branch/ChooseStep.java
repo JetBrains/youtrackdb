@@ -23,6 +23,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.DefaultGraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.HasNextStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.IdentityStep;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 
 import java.util.List;
 
@@ -61,12 +62,7 @@ public final class ChooseStep<S, E, M> extends BranchStep<S, E, M> {
      */
     private boolean hasDefaultNone = true;
 
-    private ChooseStep(final Traversal.Admin traversal, final Traversal.Admin<S, M> choiceTraversal,
-                       final ChooseSemantics chooseSemantics) {
-        super(traversal);
-        this.chooseSemantics = chooseSemantics;
-        this.setBranchTraversal(choiceTraversal);
-
+    private void addDefaultOptions(final Traversal.Admin traversal) {
         // defaults Pick.unproductive/none options are just identity()
         final Traversal.Admin<S,E> unproductivePassthrough = new DefaultGraphTraversal<>();
         unproductivePassthrough.addStep(new IdentityStep<>(traversal));
@@ -79,14 +75,30 @@ public final class ChooseStep<S, E, M> extends BranchStep<S, E, M> {
     }
 
     public ChooseStep(final Traversal.Admin traversal, final Traversal.Admin<S, M> choiceTraversal) {
-        this(traversal, choiceTraversal, ChooseSemantics.SWITCH);
+        super(traversal);
+        this.chooseSemantics = ChooseSemantics.SWITCH;
+        this.setBranchTraversal(choiceTraversal);
+        this.addDefaultOptions(traversal);
     }
 
     public ChooseStep(final Traversal.Admin traversal, final Traversal.Admin<S, ?> predicateTraversal,
                       final Traversal.Admin<S, E> trueChoice, final Traversal.Admin<S, E> falseChoice) {
-        this(traversal, (Traversal.Admin<S, M>) predicateTraversal.addStep(new HasNextStep<>(predicateTraversal)), ChooseSemantics.IF_THEN);
-        this.addChildOption((M) Boolean.TRUE, trueChoice);
-        this.addChildOption((M) Boolean.FALSE, falseChoice);
+        super(traversal);
+        this.chooseSemantics = ChooseSemantics.IF_THEN;
+        try (final ChildAdmission admission = ChildAdmission.reserve(predicateTraversal, trueChoice, falseChoice)) {
+            predicateTraversal.addStep(new HasNextStep<>(predicateTraversal));
+            if (admission.hasReservations()) {
+                this.branchTraversal = this.integrateChild(predicateTraversal, admission);
+                this.addDefaultOptions(traversal);
+                this.addAdmittedOption((M) Boolean.TRUE, null, trueChoice, admission);
+                this.addAdmittedOption((M) Boolean.FALSE, null, falseChoice, admission);
+            } else {
+                this.setBranchTraversal((Traversal.Admin<S, M>) predicateTraversal);
+                this.addDefaultOptions(traversal);
+                this.addChildOption((M) Boolean.TRUE, trueChoice);
+                this.addChildOption((M) Boolean.FALSE, falseChoice);
+            }
+        }
     }
 
     /**
@@ -110,13 +122,17 @@ public final class ChooseStep<S, E, M> extends BranchStep<S, E, M> {
             // have to get rid of the default one added in the constructor, but not add future ones. for
             // none that means we only add the first but not the future ones.
             if (Pick.unproductive.equals(pickToken) && hasDefaultUnproductive) {
-                this.hasDefaultUnproductive = false;
-                this.traversalPickOptions.remove(pickToken);
-                super.addChildOption(pickToken, traversalOption);
+                try (final ChildAdmission admission = ChildAdmission.reserve(traversalOption)) {
+                    this.hasDefaultUnproductive = false;
+                    this.traversalPickOptions.remove(pickToken);
+                    this.addAdmittedOption(pickToken, null, traversalOption, admission);
+                }
             } else if (Pick.none.equals(pickToken) && hasDefaultNone) {
-                this.hasDefaultNone = false;
-                this.traversalPickOptions.remove(pickToken);
-                super.addChildOption(pickToken, traversalOption);
+                try (final ChildAdmission admission = ChildAdmission.reserve(traversalOption)) {
+                    this.hasDefaultNone = false;
+                    this.traversalPickOptions.remove(pickToken);
+                    this.addAdmittedOption(pickToken, null, traversalOption, admission);
+                }
             } else if (pickToken == Pick.none && !this.traversalPickOptions.containsKey(Pick.none)) {
                 super.addChildOption(pickToken, traversalOption);
             }

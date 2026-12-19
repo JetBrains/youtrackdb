@@ -32,6 +32,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.CallbackRe
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.Event;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.decoration.PartitionStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.structure.Direction;
 import org.apache.tinkerpop.gremlin.structure.Edge;
@@ -133,11 +134,17 @@ public class MergeEdgeStepPlaceholder<S> extends AbstractMergeElementStepPlaceho
             setOnCreate(traversalOption);
         } else if (token == Merge.onMatch) {
             setOnMatch(traversalOption);
-        } else if (token == Merge.outV) {
-            this.outVTraversal = traversalOption;
-        } else if (token == Merge.inV) {
-            this.inVTraversal = traversalOption;
-        }else {
+        } else if (token == Merge.outV || token == Merge.inV) {
+            // Endpoint children are retained here, before concrete-step conversion parents them.
+            try (final ChildAdmission admission = ChildAdmission.reserve(traversalOption)) {
+                admission.publish(traversalOption);
+                if (token == Merge.outV) {
+                    this.outVTraversal = traversalOption;
+                } else {
+                    this.inVTraversal = traversalOption;
+                }
+            }
+        } else {
             throw new UnsupportedOperationException(String.format("Option %s for Merge is not supported", token.name()));
         }
     }

@@ -8,6 +8,7 @@ import com.jetbrains.youtrackdb.api.gremlin.YTDBGraphTraversalSource;
 import com.jetbrains.youtrackdb.internal.core.db.SessionListener;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.RID;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.step.YTDBMatchPlanStep;
 import com.jetbrains.youtrackdb.internal.core.tx.Transaction;
 import com.jetbrains.youtrackdb.internal.remote.RemoteProtocolConstants;
 import io.dropwizard.metrics5.Meter;
@@ -15,7 +16,6 @@ import io.dropwizard.metrics5.Timer;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.util.AttributeKey;
 import java.lang.reflect.UndeclaredThrowableException;
-import java.util.Locale;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -23,6 +23,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -78,8 +79,9 @@ import org.slf4j.LoggerFactory;
 public abstract class YTDBAbstractOpProcessor implements OpProcessor {
 
   private static final Logger logger = LoggerFactory.getLogger(YTDBAbstractOpProcessor.class);
-  private static final AttributeKey<YTDBGraphTraversalSource> currentTraversalSource = AttributeKey.valueOf(
-      "ytdb-traversal-source");
+  private static final AttributeKey<YTDBGraphTraversalSource> currentTraversalSource =
+      AttributeKey.valueOf(
+          "ytdb-traversal-source");
 
   /// Length of time to pause writes in milliseconds when the high watermark is exceeded.
   public static final long WRITE_PAUSE_TIME_MS = 10;
@@ -105,7 +107,6 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
 
   public static final Timer traversalOpTimer =
       MetricManager.INSTANCE.getTimer(name(GremlinServer.class, "op", "traversal"));
-
 
   /// This may or may not be the full set of invalid binding keys.  It is dependent on the static
   /// imports made to Gremlin Server.  This should get rid of the worst offenders though and provide
@@ -157,7 +158,6 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
 
   protected int maxParameters = DEFAULT_MAX_PARAMETERS;
 
-
   protected YTDBAbstractOpProcessor(final boolean manageTransactions) {
     this.manageTransactions = manageTransactions;
   }
@@ -207,7 +207,6 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
   /// Provides an operation for evaluating a Gremlin script.
   public abstract ThrowingConsumer<Context> getEvalOp(YTDBGraphTraversalSource traversalSource);
 
-
   /// Provides a generic way of iterating a result set back to the client.
   ///
   /// @param context The Gremlin Server [Context] object containing settings, request message, etc.
@@ -231,7 +230,9 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
     final var manageTransactions =
         this.manageTransactions || (Boolean) args.getOrDefault(Tokens.ARGS_MANAGE_TRANSACTION,
             false);
-    if (manageTransactions) {
+    // Compilation can open a transaction that iteration is meant to replace. A mixed boundary is
+    // already bound to that transaction, so rolling it back makes the first pull fail.
+    if (manageTransactions && !retainsLivePartialTransaction(itty)) {
       var tx = traversalSource.tx();
       if (tx.isOpen()) {
         tx.rollback();
@@ -393,6 +394,15 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
     }
   }
 
+  private static boolean retainsLivePartialTransaction(Iterator<?> itty) {
+    if (!(itty instanceof TraverserIterator traversers)) {
+      return false;
+    }
+    var start = traversers.getTraversal().getStartStep();
+    return start instanceof YTDBMatchPlanStep<?, ?> boundary
+        && boundary.retainsLivePartialTransaction();
+  }
+
   private static void commitAndUpdateMetadata(YTDBGraphTraversalSource traversalSource,
       Map<String, Object> metadata) {
     var tx = (YTDBTransaction) traversalSource.tx();
@@ -409,7 +419,6 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
       traversalSource.tx().commit();
     }
   }
-
 
   /**
    * Generates response status meta-data to put on a {@link ResponseMessage}.
@@ -429,7 +438,6 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
 
     return Collections.unmodifiableMap(metaData);
   }
-
 
   protected static Frame makeFrame(final Context ctx, final RequestMessage msg,
       final MessageSerializer<?> serializer, final boolean useBinary, final List<Object> aggregate,
@@ -469,7 +477,6 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
       throw ex;
     }
   }
-
 
   protected static Map<String, String> validatedAliases(final RequestMessage message)
       throws OpProcessorException {
@@ -520,7 +527,6 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
     return youTrackDB.openTraversalNoAuthenticate(dbName, user.getName());
   }
 
-
   protected Optional<ThrowingConsumer<Context>> validateEvalMessage(final RequestMessage message)
       throws OpProcessorException {
     if (message.optionalArgs(Tokens.ARGS_GREMLIN).isEmpty()) {
@@ -543,7 +549,8 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
             .create());
       }
 
-      @SuppressWarnings("unchecked") final var badBindings = IteratorUtils.set(
+      @SuppressWarnings("unchecked")
+      final var badBindings = IteratorUtils.set(
           IteratorUtils.filter(((Map<String, ?>) bindings).keySet().iterator(),
               INVALID_BINDINGS_KEYS::contains));
       if (!badBindings.isEmpty()) {
@@ -600,8 +607,9 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
 
     // timeout override - handle both deprecated and newly named configuration. earlier logic should prevent
     // both configurations from being submitted at the same time
-    final var seto = args.containsKey(Tokens.ARGS_EVAL_TIMEOUT) ?
-        ((Number) args.get(Tokens.ARGS_EVAL_TIMEOUT)).longValue() : settings.getEvaluationTimeout();
+    final var seto = args.containsKey(Tokens.ARGS_EVAL_TIMEOUT)
+        ? ((Number) args.get(Tokens.ARGS_EVAL_TIMEOUT)).longValue()
+        : settings.getEvaluationTimeout();
 
     final var lifeCycle = GremlinExecutor.LifeCycle.build()
         .evaluationTimeoutOverride(seto)
@@ -627,7 +635,7 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
           if (settings.enableAuditLog) {
             var user = ctx.getChannelHandlerContext().channel().attr(StateKey.AUTHENTICATED_USER)
                 .get();
-            if (null == user) {    // This is expected when using the AllowAllAuthenticator
+            if (null == user) { // This is expected when using the AllowAllAuthenticator
               user = AuthenticatedUser.ANONYMOUS_USER;
             }
             var address = ctx.getChannelHandlerContext().channel().remoteAddress().toString();
@@ -668,14 +676,13 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
           final var possibleSpecialException = determineIfSpecialException(t);
           if (possibleSpecialException.isPresent()) {
             final var special = possibleSpecialException.get();
-            final var specialResponseMsg = ResponseMessage.build(msg).
-                statusMessage(special.getMessage()).
-                statusAttributeException(special);
+            final var specialResponseMsg = ResponseMessage.build(msg)
+                .statusMessage(special.getMessage()).statusAttributeException(special);
             if (special instanceof TemporaryException) {
               specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_TEMPORARY);
             } else if (special instanceof Failure failure) {
-              specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_FAIL_STEP).
-                  statusAttribute(Tokens.STATUS_ATTRIBUTE_FAIL_STEP_MESSAGE, failure.format());
+              specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_FAIL_STEP)
+                  .statusAttribute(Tokens.STATUS_ATTRIBUTE_FAIL_STEP_MESSAGE, failure.format());
             }
             ctx.writeAndFlush(specialResponseMsg.create());
           } else if (t instanceof OpProcessorException ope) {
@@ -737,7 +744,6 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
     }
   }
 
-
   /// Used to decrease the size of a Gremlin script that triggered a "method too large" exception so
   /// that it doesn't log a massive text string nor return a large error message.
   private static RequestMessage trimMessage(final RequestMessage msg) {
@@ -753,8 +759,8 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
   /// Check if any exception in the chain is [TemporaryException] or [Failure] then respond with the
   /// right error code so that the client knows to retry.
   protected static Optional<Throwable> determineIfSpecialException(final Throwable ex) {
-    return Stream.of(ExceptionUtils.getThrowables(ex)).
-        filter(i -> i instanceof TemporaryException || i instanceof Failure).findFirst();
+    return Stream.of(ExceptionUtils.getThrowables(ex))
+        .filter(i -> i instanceof TemporaryException || i instanceof Failure).findFirst();
   }
 
   private void iterateBytecodeTraversal(final Context context)
@@ -771,8 +777,8 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
     // timeout override - handle both deprecated and newly named configuration. earlier logic should prevent
     // both configurations from being submitted at the same time
     final var args = msg.getArgs();
-    final var seto = args.containsKey(Tokens.ARGS_EVAL_TIMEOUT) ?
-        ((Number) args.get(Tokens.ARGS_EVAL_TIMEOUT)).longValue()
+    final var seto = args.containsKey(Tokens.ARGS_EVAL_TIMEOUT)
+        ? ((Number) args.get(Tokens.ARGS_EVAL_TIMEOUT)).longValue()
         : context.getSettings().getEvaluationTimeout();
 
     try {
@@ -794,7 +800,7 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
     if (settings.enableAuditLog) {
       var user = context.getChannelHandlerContext().channel().attr(StateKey.AUTHENTICATED_USER)
           .get();
-      if (null == user) {    // This is expected when using the AllowAllAuthenticator
+      if (null == user) { // This is expected when using the AllowAllAuthenticator
         user = AuthenticatedUser.ANONYMOUS_USER;
       }
       var address = context.getChannelHandlerContext().channel().remoteAddress().toString();
@@ -836,14 +842,13 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
               ex);
           if (possibleSpecialException.isPresent()) {
             final var special = possibleSpecialException.get();
-            final var specialResponseMsg = ResponseMessage.build(msg).
-                statusMessage(special.getMessage()).
-                statusAttributeException(special);
+            final var specialResponseMsg = ResponseMessage.build(msg)
+                .statusMessage(special.getMessage()).statusAttributeException(special);
             if (special instanceof TemporaryException) {
               specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_TEMPORARY);
             } else if (special instanceof Failure failure) {
-              specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_FAIL_STEP).
-                  statusAttribute(Tokens.STATUS_ATTRIBUTE_FAIL_STEP_MESSAGE, failure.format());
+              specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_FAIL_STEP)
+                  .statusAttribute(Tokens.STATUS_ATTRIBUTE_FAIL_STEP_MESSAGE, failure.format());
             }
             context.writeAndFlush(specialResponseMsg.create());
           } else if (t instanceof InterruptedException
@@ -860,7 +865,8 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
           } else {
             logger.warn(
                 String.format("Exception processing a Traversal on iteration for request [%s].",
-                    msg.getRequestId()), ex);
+                    msg.getRequestId()),
+                ex);
             context.writeAndFlush(ResponseMessage.build(msg).code(ResponseStatusCode.SERVER_ERROR)
                 .statusMessage(ex.getMessage())
                 .statusAttributeException(ex).create());
@@ -879,14 +885,13 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
         final var possibleSpecialException = YTDBAbstractOpProcessor.determineIfSpecialException(t);
         if (possibleSpecialException.isPresent()) {
           final var special = possibleSpecialException.get();
-          final var specialResponseMsg = ResponseMessage.build(msg).
-              statusMessage(special.getMessage()).
-              statusAttributeException(special);
+          final var specialResponseMsg = ResponseMessage.build(msg)
+              .statusMessage(special.getMessage()).statusAttributeException(special);
           if (special instanceof TemporaryException) {
             specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_TEMPORARY);
           } else if (special instanceof Failure failure) {
-            specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_FAIL_STEP).
-                statusAttribute(Tokens.STATUS_ATTRIBUTE_FAIL_STEP_MESSAGE, failure.format());
+            specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_FAIL_STEP)
+                .statusAttribute(Tokens.STATUS_ATTRIBUTE_FAIL_STEP_MESSAGE, failure.format());
           }
           context.writeAndFlush(specialResponseMsg.create());
         } else {
@@ -954,14 +959,13 @@ public abstract class YTDBAbstractOpProcessor implements OpProcessor {
           final var possibleSpecialException = determineIfSpecialException(t);
           if (possibleSpecialException.isPresent()) {
             final var special = possibleSpecialException.get();
-            final var specialResponseMsg = ResponseMessage.build(msg).
-                statusMessage(special.getMessage()).
-                statusAttributeException(special);
+            final var specialResponseMsg = ResponseMessage.build(msg)
+                .statusMessage(special.getMessage()).statusAttributeException(special);
             if (special instanceof TemporaryException) {
               specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_TEMPORARY);
             } else if (special instanceof Failure failure) {
-              specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_FAIL_STEP).
-                  statusAttribute(Tokens.STATUS_ATTRIBUTE_FAIL_STEP_MESSAGE, failure.format());
+              specialResponseMsg.code(ResponseStatusCode.SERVER_ERROR_FAIL_STEP)
+                  .statusAttribute(Tokens.STATUS_ATTRIBUTE_FAIL_STEP_MESSAGE, failure.format());
             }
             context.writeAndFlush(specialResponseMsg.create());
           } else {

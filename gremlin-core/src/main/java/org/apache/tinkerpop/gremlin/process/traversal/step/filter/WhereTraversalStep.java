@@ -30,6 +30,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.StartStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.ProfileStep;
 import org.apache.tinkerpop.gremlin.process.traversal.strategy.decoration.ConnectiveStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalUtil;
 import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
@@ -50,11 +51,15 @@ public final class WhereTraversalStep<S> extends FilterStep<S> implements Traver
 
     public WhereTraversalStep(final Traversal.Admin traversal, final Traversal<?, ?> whereTraversal) {
         super(traversal);
-        this.whereTraversal = whereTraversal.asAdmin();
-        this.configureStartAndEndSteps(this.whereTraversal);
-        if (this.scopeKeys.isEmpty())
-            throw new IllegalArgumentException("A where()-traversal must have at least a start or end label (i.e. variable): " + whereTraversal);
-        this.whereTraversal = this.integrateChild(this.whereTraversal);
+        final Traversal.Admin<?, ?> child = whereTraversal.asAdmin();
+        try (final ChildAdmission admission = ChildAdmission.reserve(child)) {
+            this.configureStartAndEndSteps(child);
+            if (this.scopeKeys.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "A where()-traversal must have at least a start or end label (i.e. variable): " + whereTraversal);
+            }
+            this.whereTraversal = this.integrateChild(child, admission);
+        }
     }
 
     private void configureStartAndEndSteps(final Traversal.Admin<?, ?> whereTraversal) {

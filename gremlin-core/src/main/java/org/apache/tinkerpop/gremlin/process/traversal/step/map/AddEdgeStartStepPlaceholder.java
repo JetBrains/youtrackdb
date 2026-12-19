@@ -20,7 +20,6 @@ package org.apache.tinkerpop.gremlin.process.traversal.step.map;
 
 import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.lambda.ConstantTraversal;
-import org.apache.tinkerpop.gremlin.process.traversal.lambda.GValueConstantTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.step.GValue;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 
@@ -41,22 +40,23 @@ public class AddEdgeStartStepPlaceholder extends AbstractAddEdgeStepPlaceholder<
     }
 
     @Override
+    public void reduce() {
+        if (getClass() != AddEdgeStartStepPlaceholder.class) {
+            super.reduce();
+            return;
+        }
+        this.<AddEdgeStartStep>reduceEdge(
+                (label, values, admission) -> new AddEdgeStartStep(traversal, label, values, admission),
+                AddEdgeStartStep::configureEndpoints);
+    }
+
+    @Override
     public AddEdgeStartStep asConcreteStep() {
-        AddEdgeStartStep step;
-        if (label instanceof Traversal) {
-            step = new AddEdgeStartStep(traversal, ((Traversal<?, String>) label).asAdmin());
-        } else if (label instanceof GValue) {
-            step = new AddEdgeStartStep(traversal, ((GValue<String>) label).get());
-        } else {
-            step = new AddEdgeStartStep(traversal, (String) label);
-        }
-        super.configureConcreteStep(step);
-        if (from != null) {
-            step.addFrom(from instanceof GValueConstantTraversal ? ((GValueConstantTraversal<?, String>) from).getConstantTraversal() : from);
-        }
-        if (to != null) {
-            step.addTo(to instanceof GValueConstantTraversal ? ((GValueConstantTraversal<?, String>) to).getConstantTraversal() : to);
-        }
-        return step;
+        final var concreteFrom = concreteEndpoint(from);
+        final var concreteTo = concreteEndpoint(to);
+        return this.<AddEdgeStartStep>convert(false,
+                (label, values, admission) -> new AddEdgeStartStep(traversal, label, values, admission),
+                (step, admission) -> step.configureEndpoints(admission, concreteFrom, concreteTo),
+                concreteFrom, concreteTo);
     }
 }

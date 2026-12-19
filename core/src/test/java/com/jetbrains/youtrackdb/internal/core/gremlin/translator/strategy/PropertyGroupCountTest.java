@@ -188,7 +188,16 @@ public class PropertyGroupCountTest extends GraphBaseTest {
     var map = admin.next();
     assertThat(map).isEqualTo(expected);
     map.put("consumer-before-reset", 9L);
-    admin.reset();
+    var resetSettings =
+        ((com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction) graph.tx())
+            .getDatabaseSession().getConfiguration();
+    var partialFlag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var previousPartial = resetSettings.setValue(partialFlag, false);
+    try {
+      admin.reset();
+    } finally {
+      resetSettings.setValue(partialFlag, previousPartial);
+    }
     assertThat(map).containsExactlyInAnyOrderEntriesOf(
         Map.of("same", 1L, "consumer-before-reset", 9L));
     var restartedMap = admin.next();
@@ -206,7 +215,16 @@ public class PropertyGroupCountTest extends GraphBaseTest {
 
     admin.close();
     assertThat(restartedMap).containsEntry("consumer-before-clone", 7L);
-    admin.reset();
+    var resetSettingsAgain =
+        ((com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction) graph.tx())
+            .getDatabaseSession().getConfiguration();
+    var partialFlagAgain = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var previousPartialAgain = resetSettingsAgain.setValue(partialFlagAgain, false);
+    try {
+      admin.reset();
+    } finally {
+      resetSettingsAgain.setValue(partialFlagAgain, previousPartialAgain);
+    }
     var copiedPlanResults = admin.toList();
     assertThat(copiedPlanResults).containsExactly(expected);
     assertThat(copiedPlanResults.getFirst()).isNotSameAs(map).isNotSameAs(restartedMap)

@@ -401,6 +401,11 @@ The Maven launcher excludes the seven `gremlin_bulking` benchmarks by default.
 This exclusion also applies to benchmark lists and LDBC JMH compare runs.
 Clear it with `-Djmh.defaultExcludes=` to include these benchmarks.
 Direct `java -jar` runs do not use this Maven default.
+The comparison workflow excludes `LdbcSingleThreadBothEBenchmark`.
+The nightly workflow excludes that class and the whole `LdbcGremlinTranslatorBenchmark`
+class. Both workflows also exclude the `com.jetbrains.youtrackdb.benchmarks.pagelock`
+package when it is present. These exclusions apply to each workflow's warmup, inventory
+listing when used, and measured run.
 
 ```bash
 # Run the default benchmarks (compiles core + jmh-ldbc, then launches JMH)

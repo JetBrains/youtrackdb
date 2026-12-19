@@ -38,6 +38,18 @@ import static org.junit.Assert.assertTrue;
  */
 public class FoldStepTest extends StepTest {
 
+    /** Only the built-in supplier and reducer prove a pure default fold. */
+    @org.junit.Test
+    public void shouldIdentifyOnlyUnmodifiedDefaultFold() {
+        FoldStep<?, ?> standard = (FoldStep<?, ?>) __.fold().asAdmin().getEndStep();
+        org.junit.Assert.assertTrue(standard.isDefaultFold());
+        FoldStep<?, ?> seeded = (FoldStep<?, ?>) __.fold(0, (a, b) -> a).asAdmin().getEndStep();
+        org.junit.Assert.assertFalse(seeded.isDefaultFold());
+        FoldStep<Object, Object> replaced = new FoldStep<>(__.identity().asAdmin());
+        replaced.setReducingBiOperator((a, b) -> a);
+        org.junit.Assert.assertFalse(replaced.isDefaultFold());
+    }
+
     @Test
     public void plainListFoldRequiresTheDefaultSeedAndTheDefaultReducer() {
         final FoldStep<Object, List<Object>> fold = new FoldStep<>(__.start().asAdmin());
@@ -62,6 +74,7 @@ public class FoldStepTest extends StepTest {
         scalar.setReducingBiOperator(new FoldStep.FoldBiOperator<>(Operator.addAll));
         assertFalse(scalar.isPlainListFold());
     }
+
 
     @Override
     protected List<Traversal> getTraversals() {

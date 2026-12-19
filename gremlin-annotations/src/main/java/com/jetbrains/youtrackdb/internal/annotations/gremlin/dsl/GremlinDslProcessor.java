@@ -1,6 +1,5 @@
 package com.jetbrains.youtrackdb.internal.annotations.gremlin.dsl;
 
-
 import com.jetbrains.youtrackdb.internal.annotations.gremlin.dsl.GremlinDsl.SkipAsAnonymousMethod;
 import com.palantir.javapoet.ArrayTypeName;
 import com.palantir.javapoet.ClassName;
@@ -25,13 +24,13 @@ import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+import javax.annotation.Nullable;
 import javax.annotation.processing.AbstractProcessor;
 import javax.annotation.processing.Messager;
 import javax.annotation.processing.ProcessingEnvironment;
 import javax.annotation.processing.RoundEnvironment;
 import javax.annotation.processing.SupportedAnnotationTypes;
 import javax.annotation.processing.SupportedSourceVersion;
-import javax.annotation.Nullable;
 import javax.lang.model.SourceVersion;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
@@ -108,8 +107,7 @@ public class GremlinDslProcessor extends AbstractProcessor {
   }
 
   /** Returns path to the DSL source file, or null if the source dir option is not set. */
-  @Nullable
-  private Path getDslSourcePath(final TypeElement dslElement, final Context ctx) {
+  @Nullable private Path getDslSourcePath(final TypeElement dslElement, final Context ctx) {
     var sourceDir = processingEnv.getOptions().get(OPTION_SOURCE_DIR);
     if (sourceDir == null || sourceDir.isEmpty()) {
       return null;
@@ -129,7 +127,7 @@ public class GremlinDslProcessor extends AbstractProcessor {
     if (dslPath == null) {
       return false;
     }
-    var currentDigest = GremlinDslDigestHelper.computeSourceDigest(dslPath);
+    var currentDigest = sourceDigest(ctx, dslPath);
     if (currentDigest.isEmpty()) {
       return false;
     }
@@ -145,8 +143,7 @@ public class GremlinDslProcessor extends AbstractProcessor {
    * Reads the stored digest from the sentinel file. Uses the filesystem path when
    * {@link #OPTION_GENERATED_DIR} is set, otherwise reads from Filer's SOURCE_OUTPUT.
    */
-  @Nullable
-  private String readStoredDigest(final Context ctx) {
+  @Nullable private String readStoredDigest(final Context ctx) {
     if (filesystemOutputPath != null) {
       var packagePath = ctx.packageName.replace('.', '/');
       var sentinelPath = filesystemOutputPath.resolve(packagePath).resolve("__.java");
@@ -162,6 +159,31 @@ public class GremlinDslProcessor extends AbstractProcessor {
     }
   }
 
+  private boolean hasVertexStartHook(Context ctx) {
+    var traversal = elementUtils.getTypeElement(DefaultTraversal.class.getCanonicalName());
+    var wildcard = typeUtils.getWildcardType(null, null);
+    var rootType = typeUtils.getDeclaredType(traversal, wildcard, wildcard);
+    return findMethodsOfElement(ctx.traversalSourceDslType, null).stream()
+        .anyMatch(method -> method.getSimpleName().contentEquals("bindGeneratedVertexStart")
+            && method.getModifiers().contains(Modifier.PROTECTED)
+            && !method.getModifiers().contains(Modifier.STATIC)
+            && method.getReturnType().getKind() == TypeKind.VOID
+            && method.getTypeParameters().isEmpty()
+            && method.getParameters().size() == 1
+            && typeUtils.isSameType(method.getParameters().getFirst().asType(), rootType));
+  }
+
+  private String sourceDigest(Context ctx, Path dslPath) {
+    var digest = GremlinDslDigestHelper.computeSourceDigest(dslPath);
+    if (digest.isEmpty() || !hasVertexStartHook(ctx)) {
+      return digest;
+    }
+    // The source DSL opts into a different generated V() body.
+    var sourceDsl = getDslSourcePath(ctx.traversalSourceDslType, ctx);
+    return sourceDsl == null ? ""
+        : digest + ":" + GremlinDslDigestHelper.computeSourceDigest(sourceDsl);
+  }
+
   @Override
   public boolean process(final Set<? extends TypeElement> annotations,
       final RoundEnvironment roundEnv) {
@@ -175,8 +197,7 @@ public class GremlinDslProcessor extends AbstractProcessor {
         }
 
         var dslPath = getDslSourcePath((TypeElement) dslElement, ctx);
-        var sourceDigest = dslPath != null
-            ? GremlinDslDigestHelper.computeSourceDigest(dslPath) : "";
+        var sourceDigest = dslPath != null ? sourceDigest(ctx, dslPath) : "";
 
         generateTraversalInterface(ctx, sourceDigest);
         generateDefaultTraversal(ctx, sourceDigest);
@@ -223,10 +244,10 @@ public class GremlinDslProcessor extends AbstractProcessor {
       // either use the direct return type of the DSL specification or override it with specification from
       // GremlinDsl.AnonymousMethod
       final var returnType =
-          methodAnnotation.isPresent() && methodAnnotation.get().returnTypeParameters().length > 0 ?
-              getOverridenReturnTypeDefinition(ctx.traversalClassName,
-                  methodAnnotation.get().returnTypeParameters()) :
-              getReturnTypeDefinition(ctx.traversalClassName, templateMethod);
+          methodAnnotation.isPresent() && methodAnnotation.get().returnTypeParameters().length > 0
+              ? getOverridenReturnTypeDefinition(ctx.traversalClassName,
+                  methodAnnotation.get().returnTypeParameters())
+              : getReturnTypeDefinition(ctx.traversalClassName, templateMethod);
 
       final var methodToAdd = MethodSpec.methodBuilder(methodName)
           .addModifiers(Modifier.STATIC, Modifier.PUBLIC)
@@ -237,8 +258,8 @@ public class GremlinDslProcessor extends AbstractProcessor {
       // either use the method type parameter specified from the GremlinDsl.AnonymousMethod or just infer them
       // from the DSL specification. "inferring" relies on convention and sometimes doesn't work for all cases.
       final var startGeneric =
-          methodAnnotation.isPresent() && methodAnnotation.get().methodTypeParameters().length > 0 ?
-              methodAnnotation.get().methodTypeParameters()[0] : "S";
+          methodAnnotation.isPresent() && methodAnnotation.get().methodTypeParameters().length > 0
+              ? methodAnnotation.get().methodTypeParameters()[0] : "S";
       if (methodAnnotation.isPresent()
           && methodAnnotation.get().methodTypeParameters().length > 0) {
         Stream.of(methodAnnotation.get().methodTypeParameters()).map(TypeVariableName::get)
@@ -334,10 +355,10 @@ public class GremlinDslProcessor extends AbstractProcessor {
     // override methods to return the DSL TraversalSource. find GraphTraversalSource class somewhere in the hierarchy
     final var tinkerPopsGraphTraversalSource = findClassAsElement(graphTraversalSourceElement,
         GraphTraversalSource.class);
-    final Predicate<ExecutableElement> notGraphTraversalSourceReturnValues = e -> !(
-        e.getReturnType().getKind() == TypeKind.DECLARED
+    final Predicate<ExecutableElement> notGraphTraversalSourceReturnValues =
+        e -> !(e.getReturnType().getKind() == TypeKind.DECLARED
             && ((DeclaredType) e.getReturnType()).asElement().getSimpleName()
-            .contentEquals(GraphTraversalSource.class.getSimpleName()));
+                .contentEquals(GraphTraversalSource.class.getSimpleName()));
     for (var elementOfGraphTraversalSource : findMethodsOfElement(
         tinkerPopsGraphTraversalSource, notGraphTraversalSourceReturnValues)) {
       // first copy/override methods that return a GraphTraversalSource so that we can instead return
@@ -350,14 +371,14 @@ public class GremlinDslProcessor extends AbstractProcessor {
     // override methods that return GraphTraversal that come from the user defined extension of GraphTraversal
     if (!graphTraversalSourceElement.getSimpleName()
         .contentEquals(GraphTraversalSource.class.getSimpleName())) {
-      final Predicate<ExecutableElement> notGraphTraversalReturnValues = e -> !(
-          e.getReturnType().getKind() == TypeKind.DECLARED
+      final Predicate<ExecutableElement> notGraphTraversalReturnValues =
+          e -> !(e.getReturnType().getKind() == TypeKind.DECLARED
               && ((DeclaredType) e.getReturnType()).asElement().getSimpleName()
-              .contentEquals(GraphTraversal.class.getSimpleName()));
+                  .contentEquals(GraphTraversal.class.getSimpleName()));
       for (var templateMethod : findMethodsOfElement(graphTraversalSourceElement,
           notGraphTraversalReturnValues)) {
         final var methodToAdd = MethodSpec.methodBuilder(
-                templateMethod.getSimpleName().toString())
+            templateMethod.getSimpleName().toString())
             .addModifiers(Modifier.PUBLIC)
             .addAnnotation(Override.class);
 
@@ -445,7 +466,7 @@ public class GremlinDslProcessor extends AbstractProcessor {
           .returns(ParameterizedTypeName.get(ctx.traversalClassName, ClassName.get(Edge.class),
               ClassName.get(Edge.class)))
           .build());
-      traversalSourceClass.addMethod(MethodSpec.methodBuilder("V")
+      var vertexStart = MethodSpec.methodBuilder("V")
           .addModifiers(Modifier.PUBLIC)
           .addAnnotation(Override.class)
           .addParameter(Object[].class, "vertexIds")
@@ -457,12 +478,15 @@ public class GremlinDslProcessor extends AbstractProcessor {
               GraphTraversal.Symbols.class)
           .addStatement("$N traversal = new $N(clone)", ctx.defaultTraversalClazz,
               ctx.defaultTraversalClazz)
-          .addStatement(
-              "return ($T) traversal.asAdmin().addStep(new $T(traversal, $T.class, true, ids))",
-              ctx.traversalClassName, GraphStep.class, Vertex.class)
+          .addStatement("traversal.asAdmin().addStep(new $T(traversal, $T.class, true, ids))",
+              GraphStep.class, Vertex.class)
           .returns(ParameterizedTypeName.get(ctx.traversalClassName, ClassName.get(Vertex.class),
-              ClassName.get(Vertex.class)))
-          .build());
+              ClassName.get(Vertex.class)));
+      // Only a source DSL opting in gets this exact generated start hook.
+      if (hasVertexStartHook(ctx)) {
+        vertexStart.addStatement("clone.bindGeneratedVertexStart(traversal)");
+      }
+      traversalSourceClass.addMethod(vertexStart.addStatement("return traversal").build());
       traversalSourceClass.addMethod(MethodSpec.methodBuilder("E")
           .addModifiers(Modifier.PUBLIC)
           .addAnnotation(Override.class)
@@ -723,11 +747,9 @@ public class GremlinDslProcessor extends AbstractProcessor {
     final var returnTypeArguments = getTypeArguments(templateMethod);
 
     // build a return type with appropriate generic declarations (if such declarations are present)
-    return returnTypeArguments.isEmpty() ?
-        returnClazz :
-        ParameterizedTypeName.get(returnClazz,
-            returnTypeArguments.stream().map(TypeName::get).toList()
-                .toArray(new TypeName[returnTypeArguments.size()]));
+    return returnTypeArguments.isEmpty() ? returnClazz : ParameterizedTypeName.get(returnClazz,
+        returnTypeArguments.stream().map(TypeName::get).toList()
+            .toArray(new TypeName[returnTypeArguments.size()]));
   }
 
   private static void validateDSL(final Element dslElement) throws ProcessorException {
@@ -745,7 +767,8 @@ public class GremlinDslProcessor extends AbstractProcessor {
 
   private static List<ExecutableElement> findMethodsOfElement(final Element element,
       final Predicate<ExecutableElement> ignore) {
-    @SuppressWarnings("RedundantExplicitVariableType") final Predicate<ExecutableElement> test =
+    @SuppressWarnings("RedundantExplicitVariableType")
+    final Predicate<ExecutableElement> test =
         null == ignore ? ee -> false : ignore;
     return element.getEnclosedElements().stream()
         .filter(ee -> ee.getKind() == ElementKind.METHOD)
@@ -798,9 +821,9 @@ public class GremlinDslProcessor extends AbstractProcessor {
     }
 
     private String getPackageName(final Element dslElement, final GremlinDsl gremlinDslAnnotation) {
-      return gremlinDslAnnotation.packageName().isEmpty() ?
-          elementUtils.getPackageOf(dslElement).getQualifiedName().toString() :
-          gremlinDslAnnotation.packageName();
+      return gremlinDslAnnotation.packageName().isEmpty()
+          ? elementUtils.getPackageOf(dslElement).getQualifiedName().toString()
+          : gremlinDslAnnotation.packageName();
     }
   }
 

@@ -474,7 +474,14 @@ public class YTDBQueryMetricsStrategyTest extends YTDBAbstractGremlinTest {
         .isEqualTo(1);
 
     // Reset the traversal to re-arm it for re-execution
-    admin.reset();
+    var resetSettings = ((YTDBTransaction) g.tx()).getDatabaseSession().getConfiguration();
+    var partialFlag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var previousPartial = resetSettings.setValue(partialFlag, false);
+    try {
+      admin.reset();
+    } finally {
+      resetSettings.setValue(partialFlag, previousPartial);
+    }
 
     // Second execution: iterate to exhaustion and close
     while (traversal.hasNext()) {
@@ -716,7 +723,14 @@ public class YTDBQueryMetricsStrategyTest extends YTDBAbstractGremlinTest {
                   () -> new AssertionError("this test must exercise the MATCH boundary path"));
       assertThat(matchStep.getPlan()).as("the first run has a compiled MATCH plan").isNotNull();
 
-      admin.reset();
+      var resetSettings = ((YTDBTransaction) g.tx()).getDatabaseSession().getConfiguration();
+      var partialFlag = GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+      var previousPartial = resetSettings.setValue(partialFlag, false);
+      try {
+        admin.reset();
+      } finally {
+        resetSettings.setValue(partialFlag, previousPartial);
+      }
       assertThat(matchStep.getPlan())
           .as("the MATCH boundary keeps its plan across reset()")
           .isNotNull();

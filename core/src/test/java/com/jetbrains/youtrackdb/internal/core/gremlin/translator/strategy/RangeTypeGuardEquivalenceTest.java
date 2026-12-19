@@ -20,6 +20,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.__;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.AndStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.HasStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.TraversalFilterStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.WhereTraversalStep;
 import org.apache.tinkerpop.gremlin.structure.T;
@@ -558,9 +559,21 @@ public class RangeTypeGuardEquivalenceTest extends GraphBaseTest {
         () -> typesRange(P.gt(27)),
         List.of("t_decimal", "t_double", "t_float", "t_long"));
 
-    assertDeclinesAndMatchesNative(
-        "v > Instant — no block can be named",
-        () -> typesRange(P.gt(java.time.Instant.ofEpochMilli(1000))));
+    // The hop is a MATCH prefix. The Instant comparison has no comparability block, so it stays a
+    // native HasStep instead of an unguarded SQL predicate. Native rejects every stored value.
+    support.withTranslatorRestored(() -> {
+      var instant = P.gt(java.time.Instant.ofEpochMilli(1000));
+      support.setTranslatorEnabled(false);
+      var nativeTags = tagsOf(typesRange(instant).toList());
+      support.setTranslatorEnabled(true);
+      var admin = typesRange(instant).asAdmin();
+      admin.applyStrategies();
+      assertThat(admin.getStartStep()).isInstanceOf(YTDBMatchPlanStep.class);
+      assertThat(((YTDBMatchPlanStep<?, ?>) admin.getStartStep()).isMixedBoundary()).isTrue();
+      assertThat(admin.getSteps().stream().anyMatch(step -> step instanceof HasStep<?> has
+          && "v".equals(has.getHasContainers().get(0).getKey()))).isTrue();
+      assertThat(tagsOf(admin.toList())).isEqualTo(nativeTags).isEmpty();
+    });
   }
 
   // ---------------------------------------------------------------------------

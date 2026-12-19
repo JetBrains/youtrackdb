@@ -41,6 +41,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.strategy.optimization.Path
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.util.TraverserSet;
 import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.PathUtil;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
@@ -88,9 +89,13 @@ public final class MatchStep<S, E> extends ComputerAwareStep<S, Map<String, E>> 
     public MatchStep(final Traversal.Admin traversal, final ConnectiveStep.Connective connective, final Traversal... matchTraversals) {
         super(traversal);
         this.connective = connective;
-        this.matchTraversals = (List) Stream.of(matchTraversals).map(Traversal::asAdmin).collect(Collectors.toList());
-        this.matchTraversals.forEach(this::configureStartAndEndSteps); // recursively convert to MatchStep, MatchStartStep, or MatchEndStep
-        this.matchTraversals.forEach(this::integrateChild);
+        final List<Traversal.Admin<Object, Object>> children =
+                (List) Stream.of(matchTraversals).map(Traversal::asAdmin).collect(Collectors.toList());
+        try (final ChildAdmission admission = ChildAdmission.reserveAll(children)) {
+            children.forEach(this::configureStartAndEndSteps);
+            children.forEach(child -> this.integrateChild(child, admission));
+            this.matchTraversals = children;
+        }
         this.standardAlgorithmBarrier = (TraverserSet<S>) this.traversal.getTraverserSetSupplier().get();
         this.computedStartLabel = Helper.computeStartLabel(this.matchTraversals);
     }
@@ -167,8 +172,10 @@ public final class MatchStep<S, E> extends ComputerAwareStep<S, Map<String, E>> 
     }
 
     public void addGlobalChild(final Traversal.Admin<?, ?> globalChildTraversal) {
-        this.configureStartAndEndSteps(globalChildTraversal);
-        this.matchTraversals.add(this.integrateChild(globalChildTraversal));
+        try (final ChildAdmission admission = ChildAdmission.reserve(globalChildTraversal)) {
+            this.configureStartAndEndSteps(globalChildTraversal);
+            this.matchTraversals.add(this.integrateChild(globalChildTraversal, admission));
+        }
     }
 
     @Override

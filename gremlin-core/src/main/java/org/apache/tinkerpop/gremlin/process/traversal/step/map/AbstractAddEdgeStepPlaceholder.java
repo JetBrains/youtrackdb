@@ -22,10 +22,15 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
 import org.apache.tinkerpop.gremlin.process.traversal.lambda.ConstantTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.lambda.GValueConstantTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.step.GValue;
+import org.apache.tinkerpop.gremlin.process.traversal.step.util.Parameters;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.Event;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
+import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalHelper;
 import org.apache.tinkerpop.gremlin.structure.Edge;
+import org.apache.tinkerpop.gremlin.structure.T;
 import org.apache.tinkerpop.gremlin.structure.util.reference.ReferenceVertex;
 
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
@@ -165,6 +170,62 @@ public abstract class AbstractAddEdgeStepPlaceholder<S> extends AbstractAddEleme
             clone.addTo(to.clone());
         }
         return clone;
+    }
+
+    @FunctionalInterface
+    interface EndpointPublisher<C> {
+        void publish(C step, ChildAdmission admission, Traversal.Admin<?, ?> from, Traversal.Admin<?, ?> to);
+    }
+
+    final <C extends AddEdgeStepContract<S>> void reduceEdge(final ConcreteFactory<C> factory,
+            final EndpointPublisher<C> endpoints) {
+        final var projection = new Parameters.Conversion(traversal.getGValueManager().getGValues());
+        final Object concreteLabel = label instanceof Traversal<?, ?> t
+                ? t.asAdmin() : (String) projection.resolve(label);
+        final Object[] values = projection.properties(properties);
+        final Object[] parameters = elementId == null ? values : Arrays.copyOf(values, values.length + 2);
+        if (elementId != null) {
+            parameters[values.length] = T.id;
+            parameters[values.length + 1] = projection.resolve(elementId);
+        }
+        final Object[] configuration = withConfiguration.snapshotPairs();
+
+        final var fromUpdate = prepareEndpoint(projection, from);
+        // If both directions share a wrapper, they must publish the same replacement child.
+        final var toUpdate = from == to ? fromUpdate : prepareEndpoint(projection, to);
+        final var concreteFrom = fromUpdate == null ? concreteEndpoint(from) : fromUpdate.child();
+        final var concreteTo = toUpdate == null ? concreteEndpoint(to) : toUpdate.child();
+
+        final C step;
+        try (final ChildAdmission admission = Parameters.reserveConversion(
+                new Object[] { concreteLabel, concreteFrom, concreteTo }, parameters, configuration)) {
+            // Apply holder updates without regenerating the endpoint children we just reserved.
+            updateProjectedVariables(projection, admission);
+            if (fromUpdate != null) {
+                fromUpdate.commit();
+            }
+            if (toUpdate != null && toUpdate != fromUpdate) {
+                toUpdate.commit();
+            }
+            step = factory.create(concreteLabel, parameters, admission);
+            step.getParameters().setReserved(step, admission, configuration);
+            TraversalHelper.copyLabels(this, step, false);
+            endpoints.publish(step, admission, concreteFrom, concreteTo);
+        }
+        step.setId(getId());
+        TraversalHelper.replaceStep(this, step, traversal);
+    }
+
+    private static GValueConstantTraversal<?, ?>.PreparedUpdate prepareEndpoint(
+            final Parameters.Conversion projection, final Traversal.Admin<?, ?> endpoint) {
+        if (endpoint instanceof GValueConstantTraversal<?, ?> wrapper && projection.hasUpdate(wrapper.getGValue())) {
+            return wrapper.prepareUpdate(projection.resolve(wrapper.getGValue()));
+        }
+        return null;
+    }
+
+    static Traversal.Admin<?, ?> concreteEndpoint(final Traversal.Admin<?, ?> endpoint) {
+        return endpoint instanceof GValueConstantTraversal<?, ?> wrapper ? wrapper.getConstantTraversal() : endpoint;
     }
 
     /**

@@ -502,6 +502,23 @@ public final class CollectionBasedStorageConfiguration implements StorageConfigu
     }
   }
 
+  /** Observes the reference under read protection, or returns null if read mode is unavailable. */
+  @Nullable public ContextConfiguration tryContextConfigurationForReset() {
+    // The lock is not reentrant. Never reacquire or release a caller-owned read hold.
+    if (lock.isReadLockedByCurrentThread()) {
+      return configuration;
+    }
+    var read = lock.readLock();
+    if (!read.tryLock()) {
+      return null;
+    }
+    try {
+      return configuration;
+    } finally {
+      read.unlock();
+    }
+  }
+
   /**
    * Added a version used for managed Network Versioning.
    */

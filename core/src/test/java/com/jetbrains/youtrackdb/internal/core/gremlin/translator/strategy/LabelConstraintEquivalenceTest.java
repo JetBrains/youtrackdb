@@ -51,12 +51,16 @@ public class LabelConstraintEquivalenceTest extends GraphBaseTest {
         .hasLabel("Employee", "Contractor").values("name"), List.of("c", "e", "m"), List.of());
   }
 
-  /** D4 also keeps both conditions after navigation, including the plain User decoy. */
+  /**
+   * D4 keeps both label conditions after navigation, including the plain User decoy. Partial may
+   * translate the hop. The two {@code hasLabel} steps stay native, so the names still match.
+   */
   @Test
   public void singleThenMultipleAfterOut_declinesAndMatchesNative() {
-    assertDeclined(() -> graph.traversal().V().hasLabel("Hub").out("follows")
+    assertResult(() -> graph.traversal().V().hasLabel("Hub").out("follows")
         .hasLabel("User").hasLabel("Employee", "Contractor").values("name"),
-        List.of("c", "e", "m"), List.of());
+        List.of("c", "e", "m"), List.of(),
+        TranslatorEquivalenceSupport.Recognition.RECOGNIZED);
   }
 
   /** D5 must not widen an Employee scan to User across a transparent barrier. */

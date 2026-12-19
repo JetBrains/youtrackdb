@@ -34,6 +34,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.CallbackRe
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.Event;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.EventUtil;
 import org.apache.tinkerpop.gremlin.process.traversal.step.util.event.ListCallbackRegistry;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.process.traversal.util.FastNoSuchElementException;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.Graph;
@@ -65,6 +66,23 @@ public class AddEdgeStartStep extends AbstractStep<Edge, Edge> implements AddEdg
     public AddEdgeStartStep(final Traversal.Admin traversal, final Traversal<?, String> edgeLabelTraversal) {
         super(traversal);
         this.internalParameters.set(this, T.label, edgeLabelTraversal);
+    }
+
+    AddEdgeStartStep(final Traversal.Admin traversal, final Object label,
+            final Object[] parameters, final ChildAdmission admission) {
+        super(traversal);
+        this.internalParameters.setReserved(this, admission, T.label, label);
+        this.internalParameters.setReserved(this, admission, parameters);
+    }
+
+    void configureEndpoints(final ChildAdmission admission,
+            final Traversal.Admin<?, ?> from, final Traversal.Admin<?, ?> to) {
+        if (from != null) {
+            this.internalParameters.setReserved(this, admission, FROM, from);
+        }
+        if (to != null) {
+            this.internalParameters.setReserved(this, admission, TO, to);
+        }
     }
 
     @Override

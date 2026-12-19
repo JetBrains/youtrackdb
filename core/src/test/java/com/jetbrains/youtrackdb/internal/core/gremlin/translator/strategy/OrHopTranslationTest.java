@@ -204,7 +204,7 @@ public class OrHopTranslationTest extends GraphBaseTest {
   @Test
   public void booleanAfterDedupRemainsDeclined() {
     seed();
-    check("boolean after dedup", Recognition.DECLINED,
+    check("boolean after dedup", Recognition.RECOGNIZED,
         // Keep the filter after dedup so this test reaches the walker's continuation gate.
         // FilterRankingStrategy would otherwise commute these pure filters before dedup.
         () -> graph.traversal().withoutStrategies(FilterRankingStrategy.class)
@@ -652,14 +652,14 @@ public class OrHopTranslationTest extends GraphBaseTest {
     check("where forwards tree", Recognition.RECOGNIZED, where);
     check("filter forwards tree", Recognition.RECOGNIZED, filter);
     check("and forwards complete child", Recognition.RECOGNIZED, and);
-    check("wrapped tree before outer hop", Recognition.DECLINED,
+    check("wrapped tree before outer hop", Recognition.RECOGNIZED,
         () -> graph.traversal().withoutStrategies(InlineFilterStrategy.class)
             .V().hasLabel("Article")
             .where(__.or(__.out("category"), __.has("slug", "yes"))).out("category"));
     check("tree before positive hop", Recognition.DECLINED,
         () -> graph.traversal().V().hasLabel("Article")
             .where(__.or(__.out("category"), __.has("slug", "yes")).out("category")));
-    check("top-level hop after tree", Recognition.DECLINED,
+    check("top-level hop after tree", Recognition.RECOGNIZED,
         () -> graph.traversal().V().hasLabel("Article")
             .or(__.out("category"), __.has("slug", "yes")).out("category"));
     check("union after tree", Recognition.DECLINED,

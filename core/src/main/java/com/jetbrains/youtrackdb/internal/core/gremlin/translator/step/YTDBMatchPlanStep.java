@@ -106,7 +106,23 @@ public final class YTDBMatchPlanStep<S, E extends Element> extends AbstractMatch
       @Nonnull Map<Object, Object> inputParameters,
       @Nonnull ResultShaping shaping,
       boolean copyOnOpen) {
-    super(traversal, returnClass, boundaryAlias, outputType, inputParameters, shaping);
+    this(traversal, returnClass, plan, boundaryAlias, outputType, inputParameters, shaping,
+        copyOnOpen, false);
+  }
+
+  /** Creates an eager boundary for an owned element plan followed by native steps. */
+  public static <E extends Element> YTDBMatchPlanStep<Object, E> mixedBoundary(
+      Traversal.Admin<Object, E> traversal, Class<E> returnClass, InternalExecutionPlan plan,
+      String boundaryAlias, Map<Object, Object> inputParameters, ResultShaping shaping) {
+    return new YTDBMatchPlanStep<>(traversal, returnClass, plan, boundaryAlias,
+        BoundaryOutputType.ELEMENT, inputParameters, shaping, false, true);
+  }
+
+  private YTDBMatchPlanStep(
+      Traversal.Admin<S, E> traversal, Class<E> returnClass, InternalExecutionPlan plan,
+      String boundaryAlias, BoundaryOutputType outputType, Map<Object, Object> inputParameters,
+      ResultShaping shaping, boolean copyOnOpen, boolean mixed) {
+    super(traversal, returnClass, boundaryAlias, outputType, inputParameters, shaping, mixed);
     this.template = plan;
     this.copyOnOpen = copyOnOpen;
     this.plan = copyOnOpen ? null : plan;

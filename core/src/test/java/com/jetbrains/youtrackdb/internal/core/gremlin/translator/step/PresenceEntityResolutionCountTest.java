@@ -153,7 +153,17 @@ public class PresenceEntityResolutionCountTest extends GraphBaseTest {
 
     assertThat(admin.toList()).hasSize(2);
     assertThat(step.entityColumnResolutions()).isEqualTo(4L);
-    admin.reset();
+    var resetSettings =
+        ((com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction) graph.tx())
+            .getDatabaseSession().getConfiguration();
+    var partialFlag =
+        com.jetbrains.youtrackdb.api.config.GlobalConfiguration.QUERY_GREMLIN_TO_MATCH_PARTIAL_ENABLED;
+    var previousPartial = resetSettings.setValue(partialFlag, false);
+    try {
+      admin.reset();
+    } finally {
+      resetSettings.setValue(partialFlag, previousPartial);
+    }
     assertThat(step.entityColumnResolutions())
         .as("reset clears observations before the next arming")
         .isZero();

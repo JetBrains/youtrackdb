@@ -78,11 +78,14 @@ class GremlinShapeEncoder {
   // Set while emitting a requested shape, before harvesting its RID binding.
   @Nullable FixedEndMatchRequest fixedEndRequest;
   int propertyMapBulkingCapacity;
+  // Only private extraction supplies deferred checkpoints. Production keeps the shared empty list.
+  List<GremlinShapeExtractor.BindingEnd> rootEnds = List.of();
 
   GremlinShapeExtractor.Extraction extraction() {
     GremlinShapeBuffer.count(counters -> counters.extractions++);
     return new GremlinShapeExtractor.Extraction(buffer == null ? compactKey() : null, Map.of(),
-        complete, List.of(), nativeOperands, orderedExpandAbsent, propertyMapBulkingCapacity, this);
+        complete, List.of(), nativeOperands, orderedExpandAbsent, propertyMapBulkingCapacity, this,
+        rootEnds);
   }
 
   private List<NativeHasOperands> frozenNativeOperands;
@@ -110,6 +113,7 @@ class GremlinShapeEncoder {
   void harvest() {
     requireLease();
     if (!harvested) {
+      GremlinTranslationMetrics.work(GremlinTranslationMetrics.Work.HARVEST);
       harvested = true;
       if (buffer == null) {
         harvest.forEach(Runnable::run);
@@ -174,6 +178,14 @@ class GremlinShapeEncoder {
 
   HasBindingContext hasBindingContext() {
     return hasBindingContext;
+  }
+
+  int bindingCount() {
+    return bindings == null ? 0 : bindings.size();
+  }
+
+  int contributionCount() {
+    return hasContributions == null ? 0 : hasContributions.size();
   }
 
   int hasSlotCount() {
@@ -367,6 +379,11 @@ class GremlinShapeEncoder {
 
   int runtimeRidSlot() {
     harvest();
+    return runtimeRidSlot;
+  }
+
+  /** Slot stored so far. Deferred binds stay at -1 until {@link #harvest()}. */
+  int visibleRuntimeRidSlot() {
     return runtimeRidSlot;
   }
 

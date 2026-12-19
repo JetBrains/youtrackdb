@@ -23,6 +23,7 @@ import org.apache.tinkerpop.gremlin.process.traversal.Traverser;
 import org.apache.tinkerpop.gremlin.process.traversal.step.TraversalParent;
 import org.apache.tinkerpop.gremlin.process.traversal.traverser.TraverserRequirement;
 import org.apache.tinkerpop.gremlin.process.traversal.util.TraversalUtil;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal.ChildAdmission;
 import org.apache.tinkerpop.gremlin.structure.util.StringFactory;
 
 import java.util.ArrayList;
@@ -31,7 +32,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
@@ -60,11 +60,18 @@ public final class ConcatStep<S> extends ScalarMapStep<S, String> implements Tra
 
     public ConcatStep(final Traversal.Admin traversal, final Traversal<?, String> concatTraversal, final Traversal<?, String>... otherConcatTraversals) {
         super(traversal);
-        this.concatTraversals = null == concatTraversal? new ArrayList<>() : new ArrayList<>(Collections.singletonList((Traversal.Admin<S, String>) concatTraversal.asAdmin()));
-        if (null != otherConcatTraversals) {
-            this.concatTraversals.addAll(Stream.of(otherConcatTraversals).filter(Objects::nonNull).map(ct -> (Traversal.Admin<S, String>) ct.asAdmin()).collect(Collectors.toList()));
+        final List<Traversal.Admin<S, String>> children = new ArrayList<>();
+        if (concatTraversal != null) {
+            children.add((Traversal.Admin<S, String>) concatTraversal.asAdmin());
         }
-        this.concatTraversals.forEach(this::integrateChild);
+        if (otherConcatTraversals != null) {
+            Stream.of(otherConcatTraversals).filter(Objects::nonNull)
+                    .map(ct -> (Traversal.Admin<S, String>) ct.asAdmin()).forEach(children::add);
+        }
+        try (final ChildAdmission admission = ChildAdmission.reserveAll(children)) {
+            children.forEach(child -> this.integrateChild(child, admission));
+            this.concatTraversals = children;
+        }
     }
 
     @Override

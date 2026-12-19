@@ -64,6 +64,27 @@ Before a restore or a downgrade, consider these limits:
   Its drops do not raise the minimum position. Its new collections start at 0.
   An application with a stale record ID can then read, change, or delete a later record.
 
+### Partial Gremlin-to-MATCH translation
+
+The embedded translator tries full translation first. If full translation declines,
+an eligible generated local `V()` traversal can run a MATCH prefix followed by native Gremlin.
+Both `youtrackdb.query.gremlin.toMatchTranslator.enabled` and
+`youtrackdb.query.gremlin.toMatchTranslator.partial.enabled` default to `true`.
+Turning the first setting off bypasses both modes. Turning only the second off leaves full
+translation available. When a database has no override for a setting, the check uses the live
+global value.
+
+For an idle, uninstalled generated local `V()` root, reset is refused only when a stable
+sample shows both switches on. No storage under that pool name, an unloaded database, a
+database that is not ready, and an open or close still in progress all allow the reset.
+The same applies when the live settings cannot be read without waiting. Reset samples the
+full switch first and reads the partial switch only when full translation is on. These
+reads are sequential, not atomic. An unstable sample allows the reset instead of using a
+torn value. Preparation samples its own settings when it runs, even if reset previously
+succeeded. A root with an installed partial plan refuses reset even if a switch is now off
+or the database is no longer registered. The check uses the pool's exact name. It does not
+look for the same files under another name. Build a fresh traversal to retry.
+
 ### Storage record cache
 
 YouTrackDB maintains an in-memory record cache for each storage.

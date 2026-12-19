@@ -3,12 +3,14 @@ package com.jetbrains.youtrackdb.api.gremlin;
 import com.jetbrains.youtrackdb.api.gremlin.tokens.YTDBQueryConfigParam;
 import com.jetbrains.youtrackdb.internal.core.exception.BaseException;
 import com.jetbrains.youtrackdb.internal.core.exception.DatabaseException;
+import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBGraphEmbedded;
 import com.jetbrains.youtrackdb.internal.core.gremlin.YTDBTransaction;
 import com.jetbrains.youtrackdb.internal.core.gremlin.service.GqlService;
 import com.jetbrains.youtrackdb.internal.core.gremlin.service.YTDBCommandService;
 import com.jetbrains.youtrackdb.internal.core.gremlin.service.YTDBFullBackupService;
 import com.jetbrains.youtrackdb.internal.core.gremlin.service.YTDBGraphUuidService;
 import com.jetbrains.youtrackdb.internal.core.gremlin.service.YTDBIncrementalBackupService;
+import com.jetbrains.youtrackdb.internal.core.gremlin.translator.strategy.GremlinToMatchStrategy;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
@@ -16,12 +18,15 @@ import java.util.UUID;
 import javax.annotation.Nonnull;
 import org.apache.commons.lang3.function.FailableConsumer;
 import org.apache.commons.lang3.function.FailableFunction;
+import org.apache.tinkerpop.gremlin.process.computer.traversal.strategy.decoration.VertexProgramStrategy;
 import org.apache.tinkerpop.gremlin.process.remote.RemoteConnection;
+import org.apache.tinkerpop.gremlin.process.remote.traversal.strategy.decoration.RemoteStrategy;
 import org.apache.tinkerpop.gremlin.process.traversal.TraversalStrategies;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversal;
 import org.apache.tinkerpop.gremlin.process.traversal.dsl.graph.GraphTraversalSource;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.CallStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.sideEffect.IoStep;
+import org.apache.tinkerpop.gremlin.process.traversal.util.DefaultTraversal;
 import org.apache.tinkerpop.gremlin.structure.Graph;
 
 @SuppressWarnings("unused")
@@ -39,6 +44,15 @@ public class YTDBGraphTraversalSourceDSL extends GraphTraversalSource {
   public YTDBGraphTraversalSourceDSL(
       RemoteConnection connection) {
     super(connection);
+  }
+
+  /** Called only by the generated vertex start before the traversal escapes. */
+  protected final void bindGeneratedVertexStart(DefaultTraversal<?, ?> root) {
+    if (connection == null && getGraph() instanceof YTDBGraphEmbedded embedded
+        && getStrategies().getStrategy(VertexProgramStrategy.class).isEmpty()
+        && getStrategies().getStrategy(RemoteStrategy.class).isEmpty()) {
+      GremlinToMatchStrategy.bindGeneratedVertexRoot(root, embedded);
+    }
   }
 
   public YTDBGraphTraversalSource with(final YTDBQueryConfigParam key, final Object value) {
