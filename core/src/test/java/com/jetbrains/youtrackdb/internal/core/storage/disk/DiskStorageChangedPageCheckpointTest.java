@@ -60,6 +60,8 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTra
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.StartupPerformanceFixture;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.TrackerPerformanceProbe;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
+import com.jetbrains.youtrackdb.internal.core.storage.collection.PaginatedCollection;
+import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
 import com.jetbrains.youtrackdb.internal.core.storage.fs.File;
@@ -71,6 +73,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageStartupMetadata;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AbstractPageWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
@@ -163,6 +166,11 @@ public class DiskStorageChangedPageCheckpointTest {
     config.setProperty(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT.getKey(), false);
     config.setProperty(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL.getKey(), 3600);
     config.setProperty(GlobalConfiguration.STORAGE_COLLECTION_GC_PAUSE_INTERVAL.getKey(), 3600);
+    if ("unforcedDropCannotLoseTrustedCandidates".equals(testName.getMethodName())) {
+      config.setProperty(GlobalConfiguration.STORAGE_CALL_FSYNC.getKey(), true);
+      config.setProperty(GlobalConfiguration.STORAGE_USE_DOUBLE_WRITE_LOG.getKey(), true);
+      config.setProperty(GlobalConfiguration.WAL_COMMIT_TIMEOUT.getKey(), 3_600_000);
+    }
     manager = (YouTrackDBImpl) YourTracks.instance(folder.getRoot().toString(), config);
     manager.create("bridge", DatabaseType.DISK, "admin", "admin", "admin");
     session = manager.open("bridge", "admin", "admin");
@@ -1031,6 +1039,139 @@ public class DiskStorageChangedPageCheckpointTest {
     realWal = storage.getWALInstance();
     var selected = assertSharedUntrustedTracker(storage);
     assertNull(field(ChangedPageTracker.class, selected, "lastCompleted"));
+  }
+
+  /** Restart before the drop was forced must keep the witness page in trusted backup history. */
+  @Test(timeout = 90_000)
+  public void unforcedDropCannotLoseTrustedCandidates() throws Exception {
+    var created = createLayout31Storage("drop-window");
+    var cache = (WOWCache) created.getWriteCache();
+    cache.pauseBackgroundFlush();
+    var selected = (ChangedPageTracker) field(DiskStorage.class, created, "changedPageTracker");
+    var wal = (CASDiskWriteAheadLog) created.getWALInstance();
+    assertTrue((boolean) field(WOWCache.class, cache, "callFsync"));
+    assertTrue((boolean) field(CASDiskWriteAheadLog.class, wal, "callFsync"));
+    var directory = cache.getRootDirectory();
+    var trackerPath = directory.resolve(ChangedPageTrackerFile.FILE_NAME);
+
+    try (var opened = manager.open(created.getName(), "admin", "admin")) {
+      assertNotNull(created.fullBackup(folder.newFolder("drop-window-backup").toPath()));
+      assertTrue(selected.isTrusted());
+      var previousTracker = Files.readAllBytes(trackerPath);
+      var before = wal.end();
+      int collectionId = opened.addCollection("witness");
+      var collection = (PaginatedCollection) created.getCollectionInstances().stream()
+          .filter(candidate -> candidate.getId() == collectionId).findFirst().orElseThrow();
+      long fileId = collection.getFileId();
+      var operations = created.getAtomicOperationsManager();
+      // Registration leaves the record-data file empty. Commit a real change to its state page.
+      operations.executeInsideAtomicOperation(op -> {
+        var page = op.allocatePageForWrite(fileId, 0);
+        try {
+          var state = new PaginatedCollectionStateV2(page);
+          state.setFileSize(0);
+          state.setApproximateRecordsCount(0);
+        } finally {
+          op.releasePageFromWrite(page);
+        }
+      });
+      int internalId = cache.internalFileId(fileId);
+      String fileName = cache.fileNameById(fileId);
+      var pagePath = directory.resolve(PageFileNames.layout28DiskName(
+          PageFileIdentity.decode(internalId)));
+      // Drain pending statistics before rolling the WAL. The fuzzy checkpoint also flushes them.
+      var flushHistograms = AbstractStorage.class.getDeclaredMethod(
+          "flushDirtyHistograms", boolean.class);
+      flushHistograms.setAccessible(true);
+      flushHistograms.invoke(created, true);
+      cache.flush();
+      cache.syncDataFiles();
+      assertTrue(Files.exists(pagePath));
+      assertTrue(candidates(selected, internalId).contains(0L));
+      var records = wal.next(before, 1000);
+      assertEquals("The scan must reach the last pre-drop record", wal.end(),
+          records.getLast().getLsn());
+      var lastPageRecord = records.stream()
+          .filter(AbstractPageWALRecord.class::isInstance)
+          .map(AbstractPageWALRecord.class::cast)
+          .filter(page -> cache.internalFileId(page.getFileId()) == internalId
+              && page.getPageIndex() == 0)
+          .map(AbstractPageWALRecord::getLsn).max(LogSequenceNumber::compareTo).orElseThrow();
+
+      // The next segment must already be written for the cut preflight to select it.
+      assertTrue(wal.appendNewSegment());
+      long retained = wal.activeSegment();
+      wal.flush();
+      String walBase = (String) field(CASDiskWriteAheadLog.class, wal, "walBaseName");
+      var retainedPath = directory.resolve(walBase + "." + retained + ".wal");
+      var witnessWal = directory.resolve(walBase + "." + lastPageRecord.getSegment() + ".wal");
+      assertTrue(Files.exists(witnessWal));
+      assertTrue(lastPageRecord.getSegment() < retained);
+      var forcedWal = new AtomicReference<byte[]>();
+      var dropEnd = new AtomicReference<LogSequenceNumber>();
+      var observed = mock(WOWCache.class, delegatesTo(cache));
+      doAnswer(call -> {
+        assertNull(dropEnd.get());
+        cache.syncCheckpointDataFiles(call.getArgument(0), call.getArgument(1),
+            call.getArgument(2));
+        // The data pass has returned and tracker publication has not started. Save only the
+        // forced WAL bytes that precede the drop.
+        var forcedEnd = wal.getFlushedLsn();
+        assertEquals(wal.end(), forcedEnd);
+        forcedWal.set(Files.readAllBytes(retainedPath));
+        operations.executeInsideAtomicOperation(op -> op.deleteFile(fileId));
+        dropEnd.set(wal.end());
+        assertEquals(retained, dropEnd.get().getSegment());
+        assertTrue(forcedEnd.compareTo(dropEnd.get()) < 0);
+        assertFalse(cache.exists(fileName));
+        assertTrue(Files.exists(pagePath));
+        return null;
+      }).when(observed).syncCheckpointDataFiles(eq(true), any(), any());
+      setField(created, "writeCache", observed);
+      try {
+        created.makeFuzzyCheckpoint();
+      } finally {
+        setField(created, "writeCache", cache);
+      }
+      assertNotNull("The drop must happen between the data pass and tracker save", dropEnd.get());
+      assertTrue(wal.getFlushedLsn().compareTo(dropEnd.get()) < 0);
+      assertArrayEquals("The live WAL must not have written the drop", forcedWal.get(),
+          Files.readAllBytes(retainedPath));
+      assertEquals(retained, wal.begin().getSegment());
+      assertFalse("Recovery must not be able to mark the witness from WAL",
+          Files.exists(witnessWal));
+      assertFalse("The checkpoint must publish new tracker bytes",
+          Arrays.equals(previousTracker, Files.readAllBytes(trackerPath)));
+      assertTrue(created.isDirty());
+
+      var restartRoot = folder.newFolder("drop-window-restart").toPath();
+      var image = Files.createDirectory(restartRoot.resolve(created.getName()));
+      // Copy the saved tracker and dirty data files, but discard WAL beyond the forced image.
+      try (var paths = Files.list(directory)) {
+        for (var path : paths.filter(Files::isRegularFile).toList()) {
+          var name = path.getFileName().toString();
+          if (name.equals("dirty.fl")) {
+            Files.write(image.resolve(name), created.readStartupMetadataForTesting());
+          } else if (!name.endsWith(".wal")) {
+            Files.copy(path, image.resolve(name));
+          }
+        }
+      }
+      Files.write(image.resolve(retainedPath.getFileName()), forcedWal.get());
+      try (var restart = (YouTrackDBImpl) YourTracks.instance(restartRoot.toString());
+          var recovered = restart.open(created.getName(), "admin", "admin")) {
+        var recoveredStorage = (DiskStorage) recovered.getStorage();
+        assertEquals(StorageFormat.LAYOUT_31, recoveredStorage.getStorageFormat());
+        assertTrue("The dropped file must be admitted again",
+            recoveredStorage.getWriteCache().exists(fileName));
+        var recoveredTracker =
+            (ChangedPageTracker) field(DiskStorage.class, recoveredStorage, "changedPageTracker");
+        assertTrue("The saved tracker must remain trusted after recovery",
+            recoveredTracker.isTrusted());
+        assertTrue("The recovered trusted candidates must include the witness page",
+            candidates(recoveredTracker, internalId).contains(0L));
+      }
+    }
   }
 
   /** Real committed deletion reaches redo with preserved marks and removes the registered file. */
