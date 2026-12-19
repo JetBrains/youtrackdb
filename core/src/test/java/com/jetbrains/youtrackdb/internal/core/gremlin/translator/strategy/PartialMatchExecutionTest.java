@@ -1427,6 +1427,25 @@ public class PartialMatchExecutionTest extends GraphBaseTest {
     }
   }
 
+  /**
+   * Only a generated root whose last step can host a suffix enters the ordered partial loop.
+   * An order/select tail and a start with concrete ids stay on the ordinary strategy loop.
+   */
+  @Test
+  public void needsOrderedPreparationOnlyForPrefixCapableGeneratedTails() {
+    GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.remove();
+    var prefixCapable = graph.traversal().V().hasLabel("MixedStart").out("mixedLink")
+        .values("name").asAdmin();
+    var orderTail = graph.traversal().V().hasLabel("MixedStart").order().by("rank").asAdmin();
+    var selectTail = graph.traversal().V().hasLabel("MixedStart").as("s").select("s").asAdmin();
+    var withIds = graph.traversal().V(graph.traversal().V().hasLabel("MixedStart").next().id())
+        .out("mixedLink").values("name").asAdmin();
+    assertThat(GremlinToMatchStrategy.needsOrderedPreparation(prefixCapable)).isTrue();
+    assertThat(GremlinToMatchStrategy.needsOrderedPreparation(orderTail)).isFalse();
+    assertThat(GremlinToMatchStrategy.needsOrderedPreparation(selectTail)).isFalse();
+    assertThat(GremlinToMatchStrategy.needsOrderedPreparation(withIds)).isFalse();
+  }
+
   @Test
   public void onlyFreshGeneratedEmbeddedVertexRootsCanTakeOrderedPartialRoute() throws Exception {
     GremlinToMatchStrategy.FORCE_MATCH_FOR_TESTS.remove();
