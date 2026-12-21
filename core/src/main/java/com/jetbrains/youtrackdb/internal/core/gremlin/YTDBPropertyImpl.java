@@ -34,10 +34,8 @@ public class YTDBPropertyImpl<V> implements YTDBProperty<V> {
   /** Converts a filtered property value to the graph provider's native key or payload type. */
   public static Object wrapIntoGraphElement(YTDBGraphInternal graph, Object value) {
     Object result = value;
-    var graphTx = graph.tx();
-
     if (result instanceof RID rid) {
-      var session = graphTx.getDatabaseSession();
+      var session = graph.tx().getDatabaseSession();
 
       var immutableSchema = session.getMetadata().getImmutableSchemaSnapshot();
       var cls = immutableSchema.getClassByCollectionId(rid.getCollectionId());

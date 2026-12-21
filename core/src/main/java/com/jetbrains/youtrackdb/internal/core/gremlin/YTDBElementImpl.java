@@ -4,6 +4,7 @@ import static com.google.common.base.Preconditions.checkNotNull;
 
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBElement;
 import com.jetbrains.youtrackdb.api.gremlin.embedded.YTDBProperty;
+import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Edge;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Entity;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Identifiable;
@@ -111,9 +112,11 @@ public abstract class YTDBElementImpl implements YTDBElement {
   /// [[YTDBEdge]] implementations with corresponding [[YTDBPropertyFactory]] instances.
   protected <V, P extends YTDBProperty<V>> P readProperty(
       YTDBPropertyFactory<V, P> propFactory, String key) {
-    graph.tx().readWrite();
+    var tx = graph.tx();
+    tx.readWrite();
 
-    return readFromEntity(propFactory, key, (EntityImpl) getRawEntity(), propFactory.empty());
+    return readFromEntity(propFactory, key, (EntityImpl) getRawEntity(tx.getDatabaseSession()),
+        propFactory.empty());
   }
 
   /// Common logic for reading the values of multiple element properties. Called from [[YTDBVertex]]
@@ -136,7 +139,7 @@ public abstract class YTDBElementImpl implements YTDBElement {
       String key,
       EntityImpl source,
       @Nullable P emptyValue) {
-    if (keyIgnored(source, key)) {
+    if (readKeyIgnored(source, key)) {
       return emptyValue;
     }
     final var valueAndType = source.<V>getPropertyAndType(key);
@@ -189,27 +192,40 @@ public abstract class YTDBElementImpl implements YTDBElement {
     var graphTx = graph.tx();
     var session = graphTx.getDatabaseSession();
 
-    if (fastPathEntity == null || fastPathEntity.isNotBound(session)) {
-      var tx = session.getActiveTransaction();
-
-      var infrastructure = holderInfrastructure();
-      cleanCollectedThreadHolders(infrastructure);
-
-      var holderReference = infrastructure.threadLocalHolder.get();
-      var holder = holderReference == null ? null : holderReference.get();
-      if (holder == null) {
-        holder = new EntityHolder(tx.loadEntity(rid));
-        infrastructure.entityHolders.put(
-            new ThreadReference(Thread.currentThread(), infrastructure.collectedThreads), holder);
-        infrastructure.threadLocalHolder.set(new WeakReference<>(holder));
-      } else if (holder.entity.isNotBound(session)) {
-        holder.entity = tx.load(holder.entity);
-      }
-
-      return holder.entity;
-    } else {
-      return fastPathEntity;
+    var entity = fastPathEntity;
+    if (entity != null && !entity.isNotBound(session)) {
+      return entity;
     }
+    return resolveFallbackEntity(session);
+  }
+
+  // Both entry points keep the holder-free direct test in the resolver itself.
+  Entity getRawEntity(DatabaseSessionEmbedded session) {
+    var entity = fastPathEntity;
+    if (entity != null && !entity.isNotBound(session)) {
+      return entity;
+    }
+    return resolveFallbackEntity(session);
+  }
+
+  private Entity resolveFallbackEntity(DatabaseSessionEmbedded session) {
+    var tx = session.getActiveTransaction();
+
+    var infrastructure = holderInfrastructure();
+    cleanCollectedThreadHolders(infrastructure);
+
+    var holderReference = infrastructure.threadLocalHolder.get();
+    var holder = holderReference == null ? null : holderReference.get();
+    if (holder == null) {
+      holder = new EntityHolder(tx.loadEntity(rid));
+      infrastructure.entityHolders.put(
+          new ThreadReference(Thread.currentThread(), infrastructure.collectedThreads), holder);
+      infrastructure.threadLocalHolder.set(new WeakReference<>(holder));
+    } else if (holder.entity.isNotBound(session)) {
+      holder.entity = tx.load(holder.entity);
+    }
+
+    return holder.entity;
   }
 
   private HolderInfrastructure holderInfrastructure() {
@@ -262,6 +278,18 @@ public abstract class YTDBElementImpl implements YTDBElement {
 
   private static boolean keyExists(Entity entity, String key) {
     return !keyIgnored(entity, key) && entity.hasProperty(key);
+  }
+
+  private static boolean readKeyIgnored(EntityImpl entity, String key) {
+    if (key == null || key.isEmpty() || key.charAt(0) == INTERNAL_PREFIX) {
+      return true;
+    }
+    if (Edge.DIRECTION_IN.equals(key) || Edge.DIRECTION_OUT.equals(key)) {
+      return entity.isEdge();
+    }
+    // The iterator can reach this guard after the transaction that resolved its owner ends.
+    entity.checkForBinding();
+    return false;
   }
 
   /** Property names hidden by the graph provider, including internal attributes and edge links. */

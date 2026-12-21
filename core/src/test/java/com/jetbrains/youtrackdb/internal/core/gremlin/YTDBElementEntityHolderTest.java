@@ -9,6 +9,7 @@ import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Entity;
+import com.jetbrains.youtrackdb.internal.core.db.record.record.RecordHook;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
@@ -16,9 +17,12 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.tinkerpop.gremlin.structure.Edge;
 import org.apache.tinkerpop.gremlin.structure.T;
@@ -81,18 +85,113 @@ public class YTDBElementEntityHolderTest extends GraphBaseTest {
 
     var workersReady = new CountDownLatch(2);
     var releaseWorkers = new CountDownLatch(1);
-    try (var executor = Executors.newFixedThreadPool(2)) {
-      var first = executor.submit(
-          () -> loadEntityAfterRelease(wrapper, workersReady, releaseWorkers));
-      var second = executor.submit(
-          () -> loadEntityAfterRelease(wrapper, workersReady, releaseWorkers));
-
+    // Use daemon threads so a stuck reader cannot keep the test process alive.
+    var executor = Executors.newFixedThreadPool(2, Thread.ofPlatform().daemon().factory());
+    var results = new ExecutorCompletionService<Entity>(executor);
+    try {
+      for (int i = 0; i < 2; i++) {
+        results.submit(() -> loadEntityAfterRelease(wrapper, workersReady, releaseWorkers));
+      }
       assertTrue(workersReady.await(10, TimeUnit.SECONDS));
       releaseWorkers.countDown();
-      assertNotSame(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
+      var first = results.poll(10, TimeUnit.SECONDS);
+      assertNotNull("The first reader did not finish", first);
+      var firstEntity = first.get();
+      var second = results.poll(10, TimeUnit.SECONDS);
+      assertNotNull("The second reader did not finish", second);
+      assertNotSame(firstEntity, second.get());
       assertEquals(2, entityHolders((YTDBElementImpl) wrapper).size());
     } finally {
       releaseWorkers.countDown();
+      executor.shutdownNow();
+      assertTrue("Readers did not stop", executor.awaitTermination(10, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  public void warmReaderKeepsItsEntityDuringAndAfterAnotherReadersFirstLoad() throws Exception {
+    createVertexFixture();
+    var wrapper = (YTDBElementImpl) projectedVertex();
+    graph.tx().rollback();
+
+    var warmEntity = new CompletableFuture<Entity>();
+    var readWhileColdLoads = new CompletableFuture<Entity>();
+    var coldLoading = new CountDownLatch(1);
+    var releaseColdLoad = new CountDownLatch(1);
+    var coldLookupFinished = new CountDownLatch(1);
+    var executor = Executors.newFixedThreadPool(2, Thread.ofPlatform().daemon().factory());
+    try {
+      var warmReader = executor.submit(() -> {
+        var tx = wrapper.getGraph().tx();
+        try {
+          tx.readWrite();
+          var original = wrapper.getRawEntity();
+          warmEntity.complete(original);
+          assertTrue("The cold reader did not enter its load",
+              coldLoading.await(20, TimeUnit.SECONDS));
+          readWhileColdLoads.complete(wrapper.getRawEntity());
+          assertTrue("The cold reader did not finish its lookup",
+              coldLookupFinished.await(30, TimeUnit.SECONDS));
+          assertSame("The cold lookup changed the warm reader's entity",
+              original, wrapper.getRawEntity());
+          return null;
+        } finally {
+          if (tx.isOpen()) {
+            tx.rollback();
+          }
+        }
+      });
+
+      var original = warmEntity.get(10, TimeUnit.SECONDS);
+      var coldReader = executor.submit(() -> loadWithPause(wrapper, coldLoading, releaseColdLoad));
+      assertTrue("The cold reader did not reach the record read hook",
+          coldLoading.await(10, TimeUnit.SECONDS));
+      try {
+        assertSame("The warm read returned a different entity during the cold load",
+            original, readWhileColdLoads.get(10, TimeUnit.SECONDS));
+      } catch (TimeoutException timeout) {
+        throw new AssertionError("The warm read did not finish while the cold load was paused",
+            timeout);
+      }
+
+      releaseColdLoad.countDown();
+      assertNotSame(original, coldReader.get(10, TimeUnit.SECONDS));
+      coldLookupFinished.countDown();
+      warmReader.get(10, TimeUnit.SECONDS);
+      assertEquals(2, entityHolders(wrapper).size());
+    } finally {
+      releaseColdLoad.countDown();
+      coldLoading.countDown();
+      coldLookupFinished.countDown();
+      executor.shutdownNow();
+      assertTrue("Readers did not stop", executor.awaitTermination(10, TimeUnit.SECONDS));
+    }
+  }
+
+  private static Entity loadWithPause(YTDBElementImpl wrapper, CountDownLatch coldLoading,
+      CountDownLatch releaseColdLoad) {
+    var tx = wrapper.getGraph().tx();
+    try {
+      tx.readWrite();
+      var session = tx.getDatabaseSession();
+      // Pause inside the record load, before the resolver can install the cold reader's holder.
+      var rid = wrapper.id();
+      RecordHook hook = (type, record) -> {
+        if (type == RecordHook.TYPE.READ && rid.equals(record.getIdentity())) {
+          coldLoading.countDown();
+          await(releaseColdLoad);
+        }
+      };
+      session.registerHook(hook);
+      try {
+        return wrapper.getRawEntity();
+      } finally {
+        session.unregisterHook(hook);
+      }
+    } finally {
+      if (tx.isOpen()) {
+        tx.rollback();
+      }
     }
   }
 
@@ -164,9 +263,10 @@ public class YTDBElementEntityHolderTest extends GraphBaseTest {
   public void collectedThreadCleanupIsIncrementalAndBounded() throws Exception {
     createVertexFixture();
     var wrapper = (YTDBElementImpl) projectedVertex();
-    wrapper.getRawEntity();
+    var entity = wrapper.getRawEntity();
     var holders = entityHolders(wrapper);
-    var holder = holders.values().iterator().next();
+    var liveReference = holders.keySet().iterator().next();
+    var holder = holders.get(liveReference);
     var threadReferenceConstructor = threadReferenceConstructor();
     var queue = collectedThreads(wrapper);
     var collectedReferences = new ArrayList<Reference<Thread>>();
@@ -179,11 +279,11 @@ public class YTDBElementEntityHolderTest extends GraphBaseTest {
       collectedReferences.add(reference);
     }
 
-    var initialSize = holders.size();
-    wrapper.getRawEntity();
-    assertEquals(initialSize - 16, holders.size());
-    wrapper.getRawEntity();
-    assertEquals(initialSize - 32, holders.size());
+    for (int remaining : new int[] {25, 9, 1, 1}) {
+      assertSame(entity, wrapper.getRawEntity());
+      assertSame(holder, holders.get(liveReference));
+      assertEquals(remaining, holders.size());
+    }
     assertEquals(40, collectedReferences.size());
     graph.tx().rollback();
   }
