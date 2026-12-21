@@ -20,6 +20,7 @@
 
 package com.jetbrains.youtrackdb.internal.core.index.engine;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
@@ -189,25 +190,20 @@ public class CompositeIndexHistogramTest {
   }
 
   @Test
-  public void onPut_compositeKey_wasInsertFalse_noCounterChange() {
-    // Given a composite index with a histogram (single-value: wasInsert=false
-    // means an update, not a new entry)
+  public void onPut_compositeKey_liveReplacementLeavesExistingDeltaUnchanged() {
     var fixture = new Fixture(2);
     installTwoFieldHistogram(fixture);
 
-    // When updating an existing CompositeKey
     var holder = new HistogramDeltaHolder();
     var op = mockOp(holder);
-    fixture.manager.onPut(
-        op, new CompositeKey("Alice", "Jones"), true, false);
+    fixture.manager.onPut(op, new CompositeKey("Alice", "Smith"), true, true);
+    fixture.manager.onPut(op, new CompositeKey("Alice", "Jones"), true, false);
 
-    // Then no counter or frequency changes (only mutation count)
     var delta = holder.getDeltas().get(fixture.engineId);
     assertNotNull(delta);
-    assertEquals("totalCountDelta should be 0 for update",
-        0, delta.totalCountDelta);
-    assertNull("frequencyDeltas should be null for update",
-        delta.frequencyDeltas);
+    assertEquals(1, delta.totalCountDelta);
+    assertArrayEquals(new int[] {1, 0}, delta.frequencyDeltas);
+    assertEquals(1, delta.mutationCount);
   }
 
   @Test

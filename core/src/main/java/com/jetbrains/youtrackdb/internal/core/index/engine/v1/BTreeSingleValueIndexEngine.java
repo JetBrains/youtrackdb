@@ -29,9 +29,9 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.CellBTreeSingleValue;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.HistogramScan;
 import java.io.IOException;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
@@ -278,6 +278,10 @@ public final class BTreeSingleValueIndexEngine
     approximateNullCount.set(countNulls(atomicOperation));
   }
 
+  /**
+   * The caller holds the exclusive lock of each engine tree for the atomic operation, as
+   * commit and index creation do. The live-entry sign is correct only under that lock.
+   */
   @Override
   public boolean remove(@Nonnull AtomicOperation atomicOperation, Object key) {
     try {
@@ -289,7 +293,7 @@ public final class BTreeSingleValueIndexEngine
       if (removed) {
         var mgr = histogramManager;
         if (mgr != null) {
-          mgr.onRemove(atomicOperation, key, true);
+          mgr.onRemove(atomicOperation, key, true, compositeKey, sbTree);
         }
       }
       return removed;
@@ -473,104 +477,58 @@ public final class BTreeSingleValueIndexEngine
     return stream(null, atomicOperation).map(RawPair::first).filter(Objects::nonNull);
   }
 
+  /**
+   * The caller holds the exclusive lock of each engine tree for the atomic operation, as
+   * commit and index creation do. The live-entry sign is correct only under that lock.
+   */
   @Override
   public boolean put(@Nonnull AtomicOperation atomicOperation, Object key, RID value) {
-    try {
-      var compositeKey = convertToCompositeKeyDefensive(key);
-      boolean wasInserted =
-          doPutSingleValue(atomicOperation, compositeKey, value, key);
-
-      var mgr = histogramManager;
-      if (mgr != null) {
-        mgr.onPut(atomicOperation, key, true, wasInserted);
-      }
-      return wasInserted;
-    } catch (IOException e) {
-      throw BaseException.wrapException(
-          new IndexException(storage.getName(),
-              "Error during insertion of key " + key + " into index " + name),
-          e, storage.getName());
-    }
+    return putWithOptionalValidation(atomicOperation, key, value, null);
   }
 
+  /**
+   * The caller holds the exclusive lock of each engine tree for the atomic operation, as
+   * commit and index creation do. The live-entry sign is correct only under that lock.
+   */
   @Override
   public boolean validatedPut(
       @Nonnull AtomicOperation atomicOperation,
       Object key,
       RID value,
       IndexEngineValidator<Object, RID> validator) {
+    return putWithOptionalValidation(atomicOperation, key, value, validator);
+  }
+
+  private boolean putWithOptionalValidation(
+      @Nonnull AtomicOperation atomicOperation, Object key, RID value,
+      @Nullable IndexEngineValidator<Object, RID> validator) {
     try {
       var compositeKey = convertToCompositeKeyDefensive(key);
-
-      // Validate at engine level before mutation, keeping the scan result
-      // to avoid a second B-tree descent inside doPutSingleValue.
-      boolean wasInserted;
-      if (validator != null) {
-        Optional<RawPair<CompositeKey, RID>> prefetched;
-        try (var stream = sbTree.iterateEntriesBetween(
-            compositeKey, true, compositeKey, true, true, atomicOperation)) {
-          prefetched = stream.findAny();
+      var existing = VersionedIndexOps.findExistingForWrite(sbTree, atomicOperation, compositeKey);
+      if (validator != null && existing.isPresent()) {
+        var oldValue = existing.get().second();
+        // A tombstone has no live occupant for the validator to check.
+        if (!(oldValue instanceof TombstoneRID)
+            && validator.validate(key, oldValue.getIdentity(), value)
+                == IndexEngineValidator.IGNORE) {
+          return false;
         }
-        if (prefetched.isPresent()) {
-          var removedRID = prefetched.get().second();
-          // Tombstone means logically deleted — treat as no occupant
-          if (!(removedRID instanceof TombstoneRID)) {
-            var result = validator.validate(key, removedRID.getIdentity(), value);
-            if (result == IndexEngineValidator.IGNORE) {
-              return false;
-            }
-          }
-        }
-        wasInserted =
-            doPutSingleValue(atomicOperation, compositeKey, value, key, prefetched);
-      } else {
-        wasInserted =
-            doPutSingleValue(atomicOperation, compositeKey, value, key);
       }
+      var result = VersionedIndexOps.doVersionedPut(
+          sbTree, indexesSnapshot, atomicOperation, compositeKey, value, id, key == null, existing);
 
       var mgr = histogramManager;
       if (mgr != null) {
-        mgr.onPut(atomicOperation, key, true, wasInserted);
+        mgr.onPut(atomicOperation, key, true, result == VersionedIndexOps.PutResult.ADDED,
+            compositeKey, sbTree);
       }
-      return wasInserted;
+      return result.wroteEntry();
     } catch (IOException e) {
       throw BaseException.wrapException(
           new IndexException(storage.getName(),
               "Error during insertion of key " + key + " into index " + name),
           e, storage.getName());
     }
-  }
-
-  /**
-   * Called by put() — always performs its own B-tree scan.
-   */
-  private boolean doPutSingleValue(
-      @Nonnull AtomicOperation atomicOperation,
-      CompositeKey compositeKey,
-      RID value,
-      Object key) throws IOException {
-    Optional<RawPair<CompositeKey, RID>> existing;
-    try (var stream = sbTree.iterateEntriesBetween(
-        compositeKey, true, compositeKey, true, true, atomicOperation)) {
-      existing = stream.findAny();
-    }
-    return VersionedIndexOps.doVersionedPut(
-        sbTree, indexesSnapshot, atomicOperation, compositeKey, value,
-        id, key == null, existing);
-  }
-
-  /**
-   * Called by validatedPut() — reuses the prefetched scan result.
-   */
-  private boolean doPutSingleValue(
-      @Nonnull AtomicOperation atomicOperation,
-      CompositeKey compositeKey,
-      RID value,
-      Object key,
-      @Nonnull Optional<RawPair<CompositeKey, RID>> prefetched) throws IOException {
-    return VersionedIndexOps.doVersionedPut(
-        sbTree, indexesSnapshot, atomicOperation, compositeKey, value,
-        id, key == null, prefetched);
   }
 
   @Override
@@ -694,14 +652,21 @@ public final class BTreeSingleValueIndexEngine
    * eliminates the drift between the scanned count and the scalar counters
    * that caused flaky stress-test failures (nonNullCount deviation).
    */
-  public Stream<Object> rawKeyStreamForHistogram(
-      @Nonnull AtomicOperation atomicOperation) {
+  public Stream<Object> rawKeyStreamForHistogram(AtomicOperation op, HistogramScan scan) {
+    return histogramKeys(sbTree.scanForHistogram(op, scan));
+  }
+
+  private Stream<Object> fillHistogramKeys(AtomicOperation atomicOperation) {
     final var firstKey = sbTree.firstKey(atomicOperation);
     if (firstKey == null) {
       return Stream.empty();
     }
-    return sbTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation)
-        .filter(pair -> !(pair.second() instanceof TombstoneRID))
+    return histogramKeys(
+        sbTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation));
+  }
+
+  private static Stream<Object> histogramKeys(Stream<RawPair<CompositeKey, RID>> entries) {
+    return entries.filter(pair -> !(pair.second() instanceof TombstoneRID))
         .map(pair -> extractKey(pair.first()))
         .filter(Objects::nonNull);
   }
@@ -724,7 +689,7 @@ public final class BTreeSingleValueIndexEngine
     // SI filtering is unnecessary here because the histogram tolerates the
     // tiny error from uncommitted/phantom entries (< 0.01% of index size),
     // and skipping it avoids drift between scanned counts and scalar counters.
-    try (var keyStream = rawKeyStreamForHistogram(atomicOperation)) {
+    try (var keyStream = fillHistogramKeys(atomicOperation)) {
       prepared = mgr.prepareHistogram(keyStream, approxTotal, exactNullCount,
           mgr.getKeyFieldCount());
     }

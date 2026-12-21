@@ -22,7 +22,26 @@ import javax.annotation.Nullable;
  */
 final class VersionedIndexOps {
 
+  enum PutResult {
+    ADDED, REPLACED, UNCHANGED;
+
+    boolean wroteEntry() {
+      return this != UNCHANGED;
+    }
+  }
+
   private VersionedIndexOps() {
+  }
+
+  /**
+   * The caller holds the exclusive lock of each engine tree for the atomic operation, as
+   * commit and index creation do. The live-entry sign is correct only under that lock.
+   */
+  static Optional<RawPair<CompositeKey, RID>> findExistingForWrite(
+      CellBTreeSingleValue<CompositeKey> tree, AtomicOperation op, CompositeKey key) {
+    try (var stream = tree.iterateEntriesBetween(key, true, key, true, true, op)) {
+      return stream.findAny();
+    }
   }
 
   /**
@@ -36,10 +55,10 @@ final class VersionedIndexOps {
    * @param value the RID to insert
    * @param engineId engine ID for delta accumulation
    * @param isNullKey true if this is a null-key entry (for null-count delta)
-   * @param existing the result of scanning for an existing entry
-   * @return true if a new B-tree entry was inserted
+   * @param existing the result of {@link #findExistingForWrite} under the exclusive tree lock
+   * @return whether the write added a live entry, replaced one or did not write
    */
-  static boolean doVersionedPut(
+  static PutResult doVersionedPut(
       CellBTreeSingleValue<CompositeKey> tree,
       IndexesSnapshot snapshot,
       @Nonnull AtomicOperation atomicOperation,
@@ -61,7 +80,7 @@ final class VersionedIndexOps {
           && oldVersion == version
           && removedRID.getIdentity().equals(value)) {
         // Same TX re-put with identical value — entry is already correct, skip.
-        return false;
+        return PutResult.UNCHANGED;
       }
 
       tree.remove(atomicOperation, oldKey);
@@ -72,15 +91,19 @@ final class VersionedIndexOps {
       }
       if (removedRID instanceof TombstoneRID) {
         IndexCountDelta.accumulate(atomicOperation, engineId, +1, isNullKey);
+        return PutResult.ADDED;
       }
-      return true;
+      return PutResult.REPLACED;
     } else {
       assert !(value instanceof TombstoneRID) && !(value instanceof SnapshotMarkerRID)
           : "doVersionedPut fresh insert: value must not be a marker RID, got "
               + value.getClass().getSimpleName();
       compositeKey.addKey(version);
+      if (!tree.put(atomicOperation, compositeKey, value)) {
+        return PutResult.UNCHANGED;
+      }
       IndexCountDelta.accumulate(atomicOperation, engineId, +1, isNullKey);
-      return tree.put(atomicOperation, compositeKey, value);
+      return PutResult.ADDED;
     }
   }
 
@@ -104,11 +127,7 @@ final class VersionedIndexOps {
       int engineId,
       boolean isNullKey) throws IOException {
 
-    Optional<RawPair<CompositeKey, RID>> res;
-    try (var stream = tree.iterateEntriesBetween(
-        compositeKey, true, compositeKey, true, true, atomicOperation)) {
-      res = stream.findAny();
-    }
+    var res = findExistingForWrite(tree, atomicOperation, compositeKey);
 
     if (res.isEmpty()) {
       return false;
