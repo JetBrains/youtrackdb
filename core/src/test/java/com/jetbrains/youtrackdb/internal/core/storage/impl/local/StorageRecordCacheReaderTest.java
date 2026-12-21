@@ -5,18 +5,38 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockConstruction;
 import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.mockingDetails;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
+import com.github.benmanes.caffeine.cache.AsyncCache;
+import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.LoadingCache;
+import com.github.benmanes.caffeine.cache.Scheduler;
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
@@ -27,15 +47,21 @@ import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.id.ChangeableRecordId;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import com.jetbrains.youtrackdb.internal.core.record.impl.RecordBytes;
 import com.jetbrains.youtrackdb.internal.core.storage.RawBuffer;
 import com.jetbrains.youtrackdb.internal.core.storage.Storage;
+import com.jetbrains.youtrackdb.internal.core.storage.StorageCollection;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionV2;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation.CommitResult;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import java.io.IOException;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -47,6 +73,7 @@ import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.MockedStatic;
 
 public class StorageRecordCacheReaderTest {
 
@@ -63,6 +90,7 @@ public class StorageRecordCacheReaderTest {
   private YouTrackDBImpl databases;
   private DatabaseSessionEmbedded db;
   private AbstractStorage storage;
+  private StorageRecordCache observedRecordCache;
   private Storage ordinary;
   private int collectionId;
   private final AtomicReference<Throwable> checkpointFailure = new AtomicReference<>();
@@ -82,6 +110,9 @@ public class StorageRecordCacheReaderTest {
   @After
   public void close() {
     try {
+      if (observedRecordCache != null) {
+        observedRecordCache.setGenerationTestHook(null);
+      }
       if (storage != null) {
         storage.setRecordCacheReaderTestHooks(null, null);
       }
@@ -379,7 +410,7 @@ public class StorageRecordCacheReaderTest {
       assertEquals(record.version(), entry.version());
       assertEquals(TYPE, entry.type());
       assertTrue(entry.sharedValues().isEmpty());
-      assertEquals(64, entry.weight());
+      assertEquals(StorageRecordCache.EMPTY_ENTRY_WEIGHT, entry.weight());
     }
   }
 
@@ -687,12 +718,590 @@ public class StorageRecordCacheReaderTest {
     assertEquals(record.version(), lookup(record).version());
   }
 
+  @Test
+  public void loadHitReturnsTheCachedEntryWithoutReadingTheCollection() throws Exception {
+    open(true);
+    var record = createEntity();
+    var library = observeCacheLibrary();
+    var stored = storeEntity(record);
+    library.clearCalls();
+    withObservedCollection(collection -> read(operation -> {
+      var hit = library.load(record.id(), operation);
+      library.verifyLoad(false, false);
+      assertSame(stored, library.activeContents().values().iterator().next());
+      assertSame(stored, hit.entry());
+      assertNull(hit.readResult());
+      verify(collection, never()).readRecord(anyLong(), any());
+      verify(collection, never()).readRecordForCache(anyLong(), any(), any());
+      return null;
+    }));
+  }
+
+  @Test
+  public void loadWithOwnMarkerReadsOnceAndReturnsTheEntryByIdentity() throws Exception {
+    open(true);
+    var record = createEntity();
+    var placed = new Checkpoint();
+    var library = observeCacheLibrary();
+    withObservedCollection(collection -> read(operation -> {
+      storage.setRecordCacheReaderTestHooks(id -> placed.hit(() -> {
+        assertEquals(record.id(), id);
+        assertTrue(
+            library.contents().values().iterator().next() instanceof StorageRecordCache.Marker);
+        verifyNoInteractions(collection);
+      }), null);
+      var miss = library.load(record.id(), operation);
+      placed.assertCompleted();
+      library.verifyLoad(true, false);
+      assertRead(record.version(), ORIGINAL, miss);
+      assertNotNull(miss.entry());
+      assertEquals(EntityImpl.RECORD_TYPE, miss.entry().type());
+      assertEquals(record.version(), miss.entry().version());
+      assertTrue(miss.entry().sharedValues().isEmpty());
+      assertEquals(StorageRecordCache.EMPTY_ENTRY_WEIGHT, miss.entry().weight());
+      verify(collection).readRecordForCache(eq(record.id().collectionPosition()),
+          same(operation), any());
+      verify(collection, never()).readRecord(anyLong(), any());
+      assertSame(miss.entry(), library.activeContents().values().iterator().next());
+      assertSame(miss.entry(), library.load(record.id(), operation).entry());
+      library.verifyLoad(false, false);
+      library.activeContents();
+      return null;
+    }));
+  }
+
+  @Test
+  public void loadWithForeignMarkerReadsWithoutReplacingOrRemovingIt() throws Exception {
+    open(true);
+    var record = createEntity();
+    var library = observeCacheLibrary();
+    var marker = cache().placeMarker(record.id());
+    assertNotNull(marker);
+    library.clearCalls();
+    var miss = read(operation -> library.load(record.id(), operation));
+    library.verifyLoad(false, false);
+    assertRead(record.version(), ORIGINAL, miss);
+    assertNull(miss.entry());
+    assertSame(marker, library.activeContents().values().iterator().next());
+  }
+
+  @Test
+  public void loadReadsNonEntityAndLeavesItsKeyVacant() throws Exception {
+    open(true);
+    var record = create();
+    var library = observeCacheLibrary();
+    var miss = read(operation -> library.load(record.id(), operation));
+    library.verifyLoad(false, true);
+    assertTrue(library.activeContents().isEmpty());
+    assertRead(record.version(), ORIGINAL, miss);
+    assertEquals(TYPE, miss.readResult().recordType());
+    assertNull(miss.entry());
+  }
+
+  @Test
+  public void loadReadsThroughAnExistingNonEntityEntryWithoutReplacingIt() throws Exception {
+    open(true);
+    var record = create();
+    var library = observeCacheLibrary();
+    readAndCache(record);
+    var entry = lookup(record);
+    assertNotNull(entry);
+    assertEquals(TYPE, entry.type());
+    library.clearCalls();
+
+    var miss = read(operation -> library.load(record.id(), operation));
+    assertRead(record.version(), ORIGINAL, miss);
+    assertNull(miss.entry());
+    library.verifyLoad(false, false);
+    assertSame(entry, library.activeContents().values().iterator().next());
+  }
+
+  @Test
+  public void loadDoesNotStoreAVisibleCurrentHeadAboveTheCutoff() throws Exception {
+    open(true);
+    var record = createEntity();
+    var library = observeCacheLibrary();
+    read(real -> {
+      var operation = spy(real);
+      long later = record.version() + 1;
+      var snapshot = new AtomicOperationsSnapshot(later, later,
+          new LongOpenHashSet(new long[] {later}), record.version() - 1);
+      doReturn(snapshot).when(operation).getAtomicOperationsSnapshot();
+      assertTrue(snapshot.isEntryVisible(record.version()));
+      assertTrue(record.version() > snapshot.snapshotTs());
+      var miss = library.load(record.id(), operation);
+      library.verifyLoad(false, true);
+      assertTrue(library.activeContents().isEmpty());
+      assertRead(record.version(), ORIGINAL, miss);
+      assertNull(miss.entry());
+      return null;
+    });
+  }
+
+  @Test
+  public void loadDoesNotStoreAnOldSnapshotVersionEvenAtOrBelowItsCutoff() throws Exception {
+    open(true);
+    var record = createEntity();
+    var library = observeCacheLibrary();
+    read(old -> {
+      long newer = write(operation -> updateEntity(operation, record));
+      assertFalse(old.getAtomicOperationsSnapshot().isEntryVisible(newer));
+      assertTrue(record.version() <= old.getAtomicOperationsSnapshot().snapshotTs());
+      library.clearCalls();
+      var miss = library.load(record.id(), old);
+      library.verifyLoad(false, true);
+      assertTrue(library.activeContents().isEmpty());
+      assertRead(record.version(), ORIGINAL, miss);
+      assertNull(miss.entry());
+      return null;
+    });
+  }
+
+  @Test
+  public void loadPropagatesTheReadFailureAndRemovesItsMarker() throws Exception {
+    open(true);
+    var missing = new RecordId(collectionId, Long.MAX_VALUE);
+    var library = observeCacheLibrary();
+    read(operation -> {
+      var expected = assertThrows(RecordNotFoundException.class,
+          () -> ordinary.readRecord(missing, operation));
+      var failure = assertThrows(RecordNotFoundException.class,
+          () -> library.load(missing, operation));
+      library.verifyLoad(false, true);
+      assertTrue(library.activeContents().isEmpty());
+      assertEquals(expected.getMessage(), failure.getMessage());
+      return null;
+    });
+  }
+
+  @Test
+  public void loadSurvivesEntryConstructionFailureAndRetiresTheGeneration() throws Exception {
+    open(true);
+    var record = createEntity();
+    var library = observeCacheLibrary();
+    storeEntity(createEntity());
+    library.clearCalls();
+    var failure = new LinkageError("entry construction failed");
+    storage.setRecordCacheReaderTestHooks(null, id -> {
+      throw failure;
+    });
+    assertLoadRecovers(record, failure, library, false);
+  }
+
+  @Test
+  public void loadSurvivesLibraryStoreFailureAndRetiresTheGeneration() throws Exception {
+    open(true);
+    var record = createEntity();
+    var library = observeCacheLibrary();
+    storeEntity(createEntity());
+    library.clearCalls();
+    var failure = new LinkageError("marker replacement failed");
+    doThrow(failure).when(library.map()).replace(any(), any(), any());
+    assertLoadRecovers(record, failure, library, true);
+  }
+
+  private void assertLoadRecovers(Probe record, Throwable failure, LibraryProbe library,
+      boolean replacesMarker) throws Exception {
+    assertFalse(library.activeContents().isEmpty());
+    var log = mock(LogManager.class);
+    try (var logging = mockStatic(LogManager.class)) {
+      logging.when(LogManager::instance).thenReturn(log);
+      var miss = read(operation -> library.load(record.id(), operation));
+      library.verifyLoad(replacesMarker, false);
+      library.verifyEmptySuccessor();
+      assertRead(record.version(), ORIGINAL, miss);
+      assertNull(miss.entry());
+      verify(log).error(cache(), "Retired storage record cache after failure", failure);
+    }
+  }
+
+  @Test
+  public void loadDoesNotReturnAnEntryWhenACommitTookAwayItsMarker() throws Exception {
+    open(true);
+    var record = createEntity();
+    var library = observeCacheLibrary();
+    var beforeStore = new Checkpoint();
+    storage.setRecordCacheReaderTestHooks(null, id -> beforeStore.hit(() -> {
+      assertEquals(record.id(), id);
+      beforeStore.awaitRelease();
+    }));
+    var threads = executor(2);
+    try {
+      var reader = threads.submit(() -> read(operation -> library.load(record.id(), operation)));
+      beforeStore.awaitWaiting();
+      assertTrue(
+          library.contents().values().iterator().next() instanceof StorageRecordCache.Marker);
+      // Count the old load in two parts to exclude the commit's cache operations.
+      library.verifyLoad(false, false);
+      long newer = threads.submit(() -> write(operation -> updateEntity(operation, record)))
+          .get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      assertTrue(library.activeContents().isEmpty());
+      library.clearCalls();
+      storage.setRecordCacheReaderTestHooks(null, null);
+      beforeStore.release();
+      var old = reader.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      beforeStore.assertCompleted();
+      assertRead(record.version(), ORIGINAL, old);
+      assertNull(old.entry());
+      library.verifyReplacement();
+      verify(library.backing()).asMap();
+      library.verifyNoMoreCalls();
+      assertTrue(library.activeContents().isEmpty());
+      library.clearCalls();
+
+      var now = read(operation -> library.load(record.id(), operation));
+      assertRead(newer, UPDATE, now);
+      assertNotNull(now.entry());
+      assertEquals(newer, now.entry().version());
+      library.verifyLoad(true, false);
+      assertSame(now.entry(), library.activeContents().values().iterator().next());
+    } finally {
+      beforeStore.release();
+      stop(threads);
+    }
+  }
+
+  @Test
+  public void loadDoesNotReturnAnEntryReplacedOnlyInARetiredGeneration() throws Exception {
+    open(true);
+    var record = createEntity();
+    var library = observeCacheLibrary();
+    var replacing = new Checkpoint();
+    doAnswer(call -> {
+      replacing.hit(replacing::awaitRelease);
+      return library.contents().replace(call.getArgument(0), call.getArgument(1),
+          call.getArgument(2));
+    }).when(library.map()).replace(any(), any(), any());
+    var threads = executor(2);
+    try {
+      var reader = threads.submit(() -> read(operation -> library.load(record.id(), operation)));
+      replacing.awaitWaiting();
+      assertTrue(
+          library.contents().values().iterator().next() instanceof StorageRecordCache.Marker);
+      var retirement = threads.submit(() -> {
+        try (var caffeine = library.observeBuilders()) {
+          cache().retire();
+        }
+      });
+      retirement.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      var successor = caffeineCache();
+      assertNotSame(library.backing(), successor);
+      replacing.release();
+      var result = reader.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
+      replacing.assertCompleted();
+      assertRead(record.version(), ORIGINAL, result);
+      assertNull("A replacement in a retired generation must not be reported", result.entry());
+      library.verifyLoad(true, false);
+      library.verifyEmptySuccessor();
+      assertSame(successor, caffeineCache());
+      assertTrue(library.contents().values().iterator().next() instanceof StorageRecordCacheEntry);
+    } finally {
+      replacing.release();
+      stop(threads);
+    }
+  }
+
+  @Test
+  public void disabledLoadDoesNotAllocateACacheKeyOrUseTheCache() throws Exception {
+    open(false);
+    var record = createEntity();
+    assertNull(storage.getRecordCache());
+    var library = new LibraryProbe();
+    var miss = read(operation -> loadWithoutCacheAllocation(library, record.id(), operation));
+    assertTrue(library.caches.isEmpty());
+    assertRead(record.version(), ORIGINAL, miss);
+    assertNull(miss.entry());
+  }
+
+  @Test
+  public void writerLoadDoesNotAllocateACacheKeyOrTouchTheLibrary() throws Exception {
+    open(true);
+    var record = createEntity();
+    var library = observeCacheLibrary();
+    storeEntity(record);
+    var observed = spy(cache());
+    setRecordCache(observed);
+    write(operation -> {
+      long pending = updateEntity(operation, record);
+      library.clearCalls();
+      clearInvocations(observed);
+      var miss = loadWithoutCacheAllocation(library, record.id(), operation);
+      verifyNoInteractions(observed);
+      library.activeContents();
+      assertRead(pending, UPDATE, miss);
+      assertNull(miss.entry());
+      operation.rollbackInProgress();
+      return null;
+    });
+  }
+
+  @Test
+  public void loadUsesOnlyTheRequiredKeyedOperationsAtTheLibraryBoundary() throws Exception {
+    open(true);
+    var entity = createEntity();
+    var bytes = create();
+    var foreign = createEntity();
+    var missing = new RecordId(collectionId, Long.MAX_VALUE);
+    var library = observeCacheLibrary();
+    cache().placeMarker(foreign.id());
+    clearInvocations(library.backing(), library.map());
+    read(operation -> {
+      var store = library.load(entity.id(), operation);
+      library.verifyLoad(true, false);
+      var active = library.activeContents();
+      assertSame(store.entry(), active.get(cacheKey(entity.id())));
+      var hit = library.load(entity.id(), operation);
+      library.verifyLoad(false, false);
+      assertSame(hit.entry(), library.activeContents().get(cacheKey(entity.id())));
+      var marker = active.get(cacheKey(foreign.id()));
+      library.load(foreign.id(), operation);
+      library.verifyLoad(false, false);
+      assertSame(marker, library.activeContents().get(cacheKey(foreign.id())));
+      library.load(bytes.id(), operation);
+      library.verifyLoad(false, true);
+      assertFalse(library.activeContents().containsKey(cacheKey(bytes.id())));
+      assertThrows(RecordNotFoundException.class, () -> library.load(missing, operation));
+      library.verifyLoad(false, true);
+      assertFalse(library.activeContents().containsKey(cacheKey(missing)));
+      return null;
+    });
+  }
+
+  private static Object cacheKey(RecordId id) throws ReflectiveOperationException {
+    var type = Class.forName(StorageRecordCache.class.getName() + "$CacheKey");
+    var constructor = type.getDeclaredConstructor(RecordId.class);
+    constructor.setAccessible(true);
+    return constructor.newInstance(id);
+  }
+
+  private AbstractStorage.RecordLoadResult loadWithoutCacheAllocation(LibraryProbe library,
+      RecordId id, AtomicOperation operation) throws ClassNotFoundException {
+    var keyType = Class.forName(StorageRecordCache.class.getName() + "$CacheKey");
+    try (var copies = mockConstruction(RecordId.class);
+        var keys = mockConstruction(keyType);
+        var markers = mockConstruction(StorageRecordCache.Marker.class);
+        var caffeine = library.observeBuilders()) {
+      var result = storage.loadRecord(id, operation);
+      library.verifyNoMoreCalls();
+      caffeine.verifyNoInteractions();
+      assertTrue("Bypass must not copy the record ID for the cache",
+          copies.constructed().isEmpty());
+      assertTrue("Bypass must not allocate a cache key", keys.constructed().isEmpty());
+      assertTrue("Bypass must not allocate a marker", markers.constructed().isEmpty());
+      return result;
+    }
+  }
+
+  private Probe createEntity() throws IOException {
+    var rid = new ChangeableRecordId(collectionId, -1);
+    long version = write(operation -> storage.createRecordInsideAtomicOperation(operation, rid,
+        ORIGINAL, EntityImpl.RECORD_TYPE));
+    return new Probe(new RecordId(rid), version);
+  }
+
+  private long updateEntity(AtomicOperation operation, Probe record) throws IOException {
+    return storage.updateRecordInsideAtomicOperation(operation, record.id(), UPDATE,
+        record.version(), EntityImpl.RECORD_TYPE);
+  }
+
+  private StorageRecordCacheEntry storeEntity(Probe record) {
+    var entry = new StorageRecordCacheEntry(record.version(), EntityImpl.RECORD_TYPE,
+        SharedRecordValues.empty(), StorageRecordCache.EMPTY_ENTRY_WEIGHT);
+    var marker = cache().placeMarker(record.id());
+    assertTrue(cache().store(record.id(), marker, entry));
+    return entry;
+  }
+
+  private static void assertRead(long version, byte[] contents,
+      AbstractStorage.RecordLoadResult miss) {
+    assertNotNull(miss.readResult());
+    assertEquals(version, miss.readResult().recordVersion());
+    assertArrayEquals(contents, miss.readResult().toRawBuffer().buffer());
+  }
+
+  @FunctionalInterface
+  private interface CollectionCheck {
+
+    void run(StorageCollection collection) throws Exception;
+  }
+
+  @SuppressWarnings("unchecked")
+  private void withObservedCollection(CollectionCheck check) throws Exception {
+    // Count reads at the collection boundary while the disk collection still reads the pages.
+    var field = AbstractStorage.class.getDeclaredField("collections");
+    field.setAccessible(true);
+    var collections = (List<StorageCollection>) field.get(storage);
+    var original = collections.get(collectionId);
+    var observed = mock(StorageCollection.class, delegatesTo(original));
+    collections.set(collectionId, observed);
+    try {
+      check.run(observed);
+    } finally {
+      collections.set(collectionId, original);
+    }
+  }
+
+  private record ObservedCache(Cache<?, ?> backing,
+      ConcurrentMap<Object, StorageRecordCache.Item> map,
+      ConcurrentMap<Object, StorageRecordCache.Item> contents) {
+  }
+
+  private final class LibraryProbe {
+
+    private final List<ObservedCache> caches = new CopyOnWriteArrayList<>();
+    private final List<Object> asyncViews = new CopyOnWriteArrayList<>();
+
+    MockedStatic<Caffeine> observeBuilders() {
+      // Install on each calling thread. Keep the real builder settings and delegate cache work.
+      return mockStatic(Caffeine.class, call -> {
+        var result = call.callRealMethod();
+        if (!(result instanceof Caffeine<?, ?> real) || mockingDetails(real).isMock()) {
+          return result;
+        }
+        var delegate = delegatesTo(real);
+        return mock(Caffeine.class, step -> {
+          var built = delegate.answer(step);
+          if (built == real) {
+            return step.getMock();
+          }
+          if (built instanceof AsyncCache<?, ?> async) {
+            return observeAsync(async);
+          }
+          if (built instanceof Cache<?, ?> backing) {
+            return registerOnce(backing);
+          }
+          return built;
+        });
+      });
+    }
+
+    @SuppressWarnings("unchecked")
+    private Object observeAsync(AsyncCache<?, ?> real) {
+      var type =
+          real instanceof AsyncLoadingCache<?, ?> ? AsyncLoadingCache.class : AsyncCache.class;
+      var backing = registerOnce(real.synchronous());
+      var delegate = delegatesTo(real);
+      var asyncMap = mock(ConcurrentMap.class, delegatesTo(real.asMap()));
+      var observed = mock(type, call -> switch (call.getMethod().getName()) {
+        case "synchronous" -> backing;
+        case "asMap" -> asyncMap;
+        default -> delegate.answer(call);
+      });
+      asyncViews.add(observed);
+      asyncViews.add(asyncMap);
+      return observed;
+    }
+
+    @SuppressWarnings("unchecked")
+    private <K, V> Cache<K, V> registerOnce(Cache<K, V> real) {
+      // The generation hook can receive a wrapper from the builder observer.
+      for (var observed : caches) {
+        if (observed.backing() == real) {
+          return real;
+        }
+      }
+      var type = real instanceof LoadingCache<?, ?> ? LoadingCache.class : Cache.class;
+      var contents = (ConcurrentMap<Object, StorageRecordCache.Item>) real.asMap();
+      var map = (ConcurrentMap<Object, StorageRecordCache.Item>) mock(ConcurrentMap.class,
+          delegatesTo(contents));
+      var delegate = delegatesTo(real);
+      var backing = mock(type,
+          call -> call.getMethod().getName().equals("asMap") ? map : delegate.answer(call));
+      caches.add(new ObservedCache(backing, map, contents));
+      return (Cache<K, V>) backing;
+    }
+
+    AbstractStorage.RecordLoadResult load(RecordId id, AtomicOperation operation) {
+      try (var caffeine = observeBuilders()) {
+        return storage.loadRecord(id, operation);
+      }
+    }
+
+    Cache<?, ?> backing() {
+      return caches.getFirst().backing();
+    }
+
+    ConcurrentMap<Object, StorageRecordCache.Item> map() {
+      return caches.getFirst().map();
+    }
+
+    ConcurrentMap<Object, StorageRecordCache.Item> contents() {
+      return caches.getFirst().contents();
+    }
+
+    ConcurrentMap<Object, StorageRecordCache.Item> activeContents()
+        throws ReflectiveOperationException {
+      assertEquals("Load must not build another cache", 1, caches.size());
+      assertSame(backing(), caffeineCache());
+      return contents();
+    }
+
+    void verifyEmptySuccessor() throws ReflectiveOperationException {
+      assertEquals("Expected exactly one successor", 2, caches.size());
+      var successor = caches.get(1);
+      assertNotSame(backing(), successor.backing());
+      assertSame(successor.backing(), caffeineCache());
+      assertTrue(successor.contents().isEmpty());
+    }
+
+    void verifyLoad(boolean stores, boolean removes) {
+      verify(map()).putIfAbsent(any(), any(StorageRecordCache.Marker.class));
+      if (stores) {
+        verifyReplacement();
+      }
+      if (removes) {
+        verify(map()).remove(any(), any(StorageRecordCache.Marker.class));
+      }
+      verify(backing(), times(stores || removes ? 2 : 1)).asMap();
+      verifyNoMoreCalls();
+      clearCalls();
+    }
+
+    void verifyReplacement() {
+      verify(map()).replace(any(), any(StorageRecordCache.Marker.class),
+          any(StorageRecordCacheEntry.class));
+    }
+
+    void verifyNoMoreCalls() {
+      caches.forEach(cache -> verifyNoMoreInteractions(cache.backing(), cache.map()));
+      asyncViews.forEach(view -> verifyNoMoreInteractions(view));
+    }
+
+    void clearCalls() {
+      caches.forEach(cache -> clearInvocations(cache.backing(), cache.map()));
+      asyncViews.forEach(view -> clearInvocations(view));
+    }
+  }
+
+  private LibraryProbe observeCacheLibrary() throws ReflectiveOperationException {
+    var library = new LibraryProbe();
+    try (var caffeine = library.observeBuilders()) {
+      var cache = new StorageRecordCache(10000, Duration.ofMinutes(1), () -> 0,
+          Runnable::run, Scheduler.disabledScheduler());
+      setRecordCache(cache);
+      cache.setGenerationTestHook(library::registerOnce);
+    }
+    library.clearCalls();
+    return library;
+  }
+
+  private void setRecordCache(StorageRecordCache cache) throws ReflectiveOperationException {
+    var field = AbstractStorage.class.getDeclaredField("recordCache");
+    field.setAccessible(true);
+    field.set(storage, cache);
+    if (observedRecordCache != null) {
+      observedRecordCache.setGenerationTestHook(null);
+    }
+    observedRecordCache = cache;
+  }
+
   private final class Checkpoint {
 
     private final AtomicInteger calls = new AtomicInteger();
     private final CountDownLatch arrived = new CountDownLatch(1);
     private final CountDownLatch released = new CountDownLatch(1);
     private final CountDownLatch completed = new CountDownLatch(1);
+    private volatile Thread waiter;
 
     void hit(Runnable action) {
       try {
@@ -711,7 +1320,22 @@ public class StorageRecordCacheReaderTest {
     }
 
     void awaitRelease() {
+      waiter = Thread.currentThread();
       await(released, TIMEOUT_SECONDS);
+    }
+
+    void awaitWaiting() {
+      awaitArrival();
+      long start = System.nanoTime();
+      while (System.nanoTime() - start < TimeUnit.SECONDS.toNanos(TIMEOUT_SECONDS)) {
+        var thread = waiter;
+        if (thread != null && thread.getState() == Thread.State.TIMED_WAITING) {
+          return;
+        }
+        assertNoCheckpointFailure();
+        Thread.yield();
+      }
+      throw new AssertionError("The checkpoint worker did not wait for release");
     }
 
     boolean isReleased() {
