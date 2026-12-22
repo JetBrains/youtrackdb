@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.sql.executor.match;
 
+import com.jetbrains.youtrackdb.api.exception.RecordNotFoundException;
 import com.jetbrains.youtrackdb.internal.core.command.CommandContext;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.record.record.Identifiable;
@@ -258,8 +259,15 @@ public class MatchEdgeTraverser implements ExecutionStream {
       return null;
     }
 
-    // Build the output row: layer the new alias on top of the upstream row
-    var result = new MatchResultRow(session, sourceRecord, endPointAlias, nextR);
+    // Build the output row: layer the new alias on top of the upstream row.
+    // A target the reader cannot load is not a visible hop. Gremlin skips that record,
+    // so the candidate is rejected and the traverser continues.
+    MatchResultRow result;
+    try {
+      result = new MatchResultRow(session, sourceRecord, endPointAlias, nextR);
+    } catch (RecordNotFoundException missing) {
+      return null;
+    }
 
     // Propagate WHILE-traversal metadata if the user declared depth/path aliases
     if (edge.edge.item.getFilter().getDepthAlias() != null) {

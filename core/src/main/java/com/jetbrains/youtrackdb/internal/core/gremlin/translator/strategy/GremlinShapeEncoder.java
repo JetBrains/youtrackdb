@@ -19,7 +19,11 @@ import org.apache.tinkerpop.gremlin.process.traversal.NotP;
 import org.apache.tinkerpop.gremlin.process.traversal.P;
 import org.apache.tinkerpop.gremlin.process.traversal.Step;
 import org.apache.tinkerpop.gremlin.process.traversal.Text;
+import org.apache.tinkerpop.gremlin.process.traversal.Traversal;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.AndStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.HasStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.NotStep;
+import org.apache.tinkerpop.gremlin.process.traversal.step.filter.OrStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.filter.TraversalFilterStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.GraphStep;
 import org.apache.tinkerpop.gremlin.process.traversal.step.map.NoOpBarrierStep;
@@ -244,8 +248,7 @@ class GremlinShapeEncoder {
     }
     var child = step.getTraversal();
     if (runtimeRidStart != null || containerCount != 1
-        || !(child.getParent() instanceof TraversalFilterStep<?> filter)
-        || !filter.getTraversal().isRoot() || !isLinkTargetPath(step)) {
+        || !admittedLinkTargetParent(child) || !isLinkTargetPath(step)) {
       unboundId = true;
       return false;
     }
@@ -265,6 +268,32 @@ class GremlinShapeEncoder {
     linkTargets.add(new LinkTarget(container, snapshot));
     linkTargetTokens.add(tokens.size());
     appendRaw("boundLinkTarget");
+    return true;
+  }
+
+  /**
+   * Admits a link path under a root {@code where} or {@code filter}, and the same path when
+   * {@code and}, {@code or} or {@code not} wraps it. A {@code where} that is itself inside
+   * {@code not} stays refused, because that spelling does not translate.
+   */
+  private static boolean admittedLinkTargetParent(Traversal.Admin<?, ?> child) {
+    var parent = child.getParent();
+    if (parent instanceof TraversalFilterStep<?> filter) {
+      return filter.getTraversal().isRoot();
+    }
+    if (!(parent instanceof AndStep || parent instanceof OrStep || parent instanceof NotStep)) {
+      return false;
+    }
+    var current = ((Step<?, ?>) parent).getTraversal();
+    while (!current.isRoot()) {
+      var wrapper = current.getParent();
+      if (wrapper instanceof AndStep || wrapper instanceof OrStep || wrapper instanceof NotStep
+          || wrapper instanceof TraversalFilterStep) {
+        current = ((Step<?, ?>) wrapper).getTraversal();
+      } else {
+        return false;
+      }
+    }
     return true;
   }
 
