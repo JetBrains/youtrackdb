@@ -37,16 +37,16 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
           new LocalUserCredential("admin", "admin", PredefinedLocalRole.ADMIN));
 
       int collectionId;
-      long expectedCommittedId;
       LinkBagPointer committed;
       try (var session = tracks.open(databaseName, "admin", "admin")) {
         collectionId = session.getMetadata().getSchema().createClass("AllocatorOwner")
             .getCollectionIds()[0];
         var storage = (AbstractStorage) session.getStorage();
         var manager = session.getBTreeCollectionManager();
-        expectedCommittedId = -allocatorCounter(storage) - 1;
+        var expectedCommittedId = -allocatorCounter(storage) - 1;
         committed = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
             operation -> manager.createBTree(collectionId, operation, session));
+        assertEquals(expectedCommittedId, committed.linkBagId());
 
         try {
           storage.getAtomicOperationsManager().executeInsideAtomicOperation(operation -> {
@@ -71,7 +71,6 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
             operation -> session.getBTreeCollectionManager()
                 .createBTree(collectionId, operation, session));
 
-        assertEquals(expectedCommittedId, committed.linkBagId());
         assertEquals(committed.linkBagId() - 1, reopened.linkBagId());
         assertNotEquals(committed, reopened);
       }
@@ -155,8 +154,10 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
         try (var session = activeTracks.open(databaseName, "admin", "admin")) {
           var storage = (AbstractStorage) session.getStorage();
           storage.getAtomicOperationsManager().calculateInsideAtomicOperation(operation -> {
-            firstPointer.set(session.getBTreeCollectionManager()
-                .createBTree(firstCollectionId, operation, session));
+            var pointer = session.getBTreeCollectionManager()
+                .createBTree(firstCollectionId, operation, session);
+            assertEquals(expectedFirstId, pointer.linkBagId());
+            firstPointer.set(pointer);
             firstAllocated.countDown();
             try {
               secondCommitted.await();
@@ -172,26 +173,29 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
         }
       });
       firstThread.start();
-      firstAllocated.await();
-      if (threadFailure.get() != null) {
-        throw new AssertionError("First allocation failed", threadFailure.get());
-      }
-
       LinkBagPointer secondPointer;
-      try (var session = tracks.open(databaseName, "admin", "admin")) {
-        var storage = (AbstractStorage) session.getStorage();
-        secondPointer = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
-            operation -> session.getBTreeCollectionManager()
-                .createBTree(secondCollectionId, operation, session));
+      try {
+        firstAllocated.await();
+        if (threadFailure.get() != null) {
+          throw new AssertionError("First allocation failed", threadFailure.get());
+        }
+
+        try (var session = tracks.open(databaseName, "admin", "admin")) {
+          var storage = (AbstractStorage) session.getStorage();
+          var expectedSecondId = -allocatorCounter(storage) - 1;
+          secondPointer = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
+              operation -> session.getBTreeCollectionManager()
+                  .createBTree(secondCollectionId, operation, session));
+          assertEquals(expectedSecondId, secondPointer.linkBagId());
+        }
       } finally {
         secondCommitted.countDown();
+        firstThread.join();
       }
-      firstThread.join();
       if (threadFailure.get() != null) {
         throw new AssertionError("First allocation failed", threadFailure.get());
       }
 
-      assertEquals(expectedFirstId, firstPointer.get().linkBagId());
       assertEquals(firstPointer.get().linkBagId() - 1, secondPointer.linkBagId());
 
       tracks.close();

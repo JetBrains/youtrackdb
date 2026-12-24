@@ -282,9 +282,11 @@ public class SharedLinkBagBTreePagelessTest {
 
   @Test
   public void reusingTheSlotInTheDeletionOperationInitializesBothPages() throws Exception {
+    var expectedLinkBagId = -allocatorCounter(storage) - 1;
     operations.executeInsideAtomicOperation(op -> {
       tree.put(op, KEY, VALUE);
       var pointer = manager().createBTree(SLOT, op, null);
+      assertThat(pointer.linkBagId()).isEqualTo(expectedLinkBagId);
       assertThat(tree.getRidBagIdCounter(op)).isEqualTo(-pointer.linkBagId());
     });
     assertBothPagesOnDisk();
@@ -510,6 +512,7 @@ public class SharedLinkBagBTreePagelessTest {
   public void initializedOperationsKeepTheSingleLeafAccessCounts() throws Exception {
     operations.executeInsideAtomicOperation(op -> tree.put(op, KEY, VALUE));
     operations.executeInsideAtomicOperation(op -> assertThat(tree.getRidBagIdCounter(op)).isZero());
+    var expectedLinkBagId = -allocatorCounter(storage) - 1;
     var probe = new AccessProbe(storage, tree);
     operations.executeInsideAtomicOperation(operation -> {
       var op = probe.observe(operation);
@@ -536,6 +539,7 @@ public class SharedLinkBagBTreePagelessTest {
       assertThat(tree.remove(op, KEY)).isEqualTo(VALUE);
       probe.assertPages("read:1", "read:1", "read:1", "write:1", "write:0");
       var pointer = manager().createBTree(SLOT, op, null);
+      assertThat(pointer.linkBagId()).isEqualTo(expectedLinkBagId);
       probe.assertPages("write:0");
       assertThat(tree.getRidBagIdCounter(op)).isEqualTo(-pointer.linkBagId());
       probe.assertPages("read:0");

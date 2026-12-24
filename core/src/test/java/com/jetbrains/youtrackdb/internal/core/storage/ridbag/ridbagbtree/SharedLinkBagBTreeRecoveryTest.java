@@ -160,7 +160,9 @@ public class SharedLinkBagBTreeRecoveryTest {
                 tree.put(op, KEY, VALUE);
                 return 0L;
               }
-              return manager(storage).createBTree(SLOT, op, null).linkBagId();
+              var pointer = manager(storage).createBTree(SLOT, op, null);
+              assertThat(pointer.linkBagId()).isEqualTo(-priorCounter - 1);
+              return pointer.linkBagId();
             });
           }
           copiedFixture[0] = new Fixture(config, copyRoot, copyDirectory.resolve(fileName),
@@ -538,10 +540,13 @@ public class SharedLinkBagBTreeRecoveryTest {
   }
 
   private static long writeLinkAndIdentifier(AbstractStorage storage, SharedLinkBagBTree tree)
-      throws IOException {
+      throws IOException, ReflectiveOperationException {
+    var priorCounter = allocatorCounter(storage);
     return storage.getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
       tree.put(op, KEY, VALUE);
-      return manager(storage).createBTree(SLOT, op, null).linkBagId();
+      var pointer = manager(storage).createBTree(SLOT, op, null);
+      assertThat(pointer.linkBagId()).isEqualTo(-priorCounter - 1);
+      return pointer.linkBagId();
     });
   }
 
@@ -631,7 +636,9 @@ public class SharedLinkBagBTreeRecoveryTest {
           var created = manager.getComponentByCollectionId(SLOT, op);
           if (initialized) {
             created.put(op, KEY, VALUE);
-            return new TreeAllocation(created, manager.createBTree(SLOT, op, null).linkBagId());
+            var pointer = manager.createBTree(SLOT, op, null);
+            assertThat(pointer.linkBagId()).isEqualTo(-priorCounter - 1);
+            return new TreeAllocation(created, pointer.linkBagId());
           }
           return new TreeAllocation(created, 0);
         });
