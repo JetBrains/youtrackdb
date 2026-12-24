@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree;
 
+import static com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkCollectionsBTreeManagerSharedAllocatorTest.allocatorCounter;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
@@ -134,6 +135,7 @@ public class SharedLinkBagBTreePagelessTest {
 
   @Test
   public void rolledBackFirstCounterWriteDoesNotPublishPagesOrCounter() throws Exception {
+    var expectedLinkBagId = -allocatorCounter(storage) - 1;
     operations.executeInsideAtomicOperation(op -> {
       tree.updateRidBagIdCounter(op, 4);
       assertThat(tree.getRidBagIdCounter(op)).isEqualTo(4);
@@ -143,8 +145,8 @@ public class SharedLinkBagBTreePagelessTest {
     operations.executeInsideAtomicOperation(op -> {
       assertThat(tree.getRidBagIdCounter(op)).isZero();
       var pointer = manager().createBTree(SLOT, op, null);
-      assertThat(pointer.linkBagId()).isEqualTo(-1);
-      assertThat(tree.getRidBagIdCounter(op)).isEqualTo(1);
+      assertThat(pointer.linkBagId()).isEqualTo(expectedLinkBagId);
+      assertThat(tree.getRidBagIdCounter(op)).isEqualTo(-pointer.linkBagId());
     });
     assertBothPagesOnDisk();
   }
@@ -282,8 +284,8 @@ public class SharedLinkBagBTreePagelessTest {
   public void reusingTheSlotInTheDeletionOperationInitializesBothPages() throws Exception {
     operations.executeInsideAtomicOperation(op -> {
       tree.put(op, KEY, VALUE);
-      manager().createBTree(SLOT, op, null);
-      assertThat(tree.getRidBagIdCounter(op)).isEqualTo(1);
+      var pointer = manager().createBTree(SLOT, op, null);
+      assertThat(tree.getRidBagIdCounter(op)).isEqualTo(-pointer.linkBagId());
     });
     assertBothPagesOnDisk();
     var oldId = tree.getFileId();
@@ -533,9 +535,9 @@ public class SharedLinkBagBTreePagelessTest {
       probe.assertPages("read:1", "read:1", "read:1", "write:1");
       assertThat(tree.remove(op, KEY)).isEqualTo(VALUE);
       probe.assertPages("read:1", "read:1", "read:1", "write:1", "write:0");
-      manager().createBTree(SLOT, op, null);
+      var pointer = manager().createBTree(SLOT, op, null);
       probe.assertPages("write:0");
-      assertThat(tree.getRidBagIdCounter(op)).isEqualTo(1);
+      assertThat(tree.getRidBagIdCounter(op)).isEqualTo(-pointer.linkBagId());
       probe.assertPages("read:0");
     });
   }

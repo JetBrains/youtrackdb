@@ -1,5 +1,6 @@
 package com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree;
 
+import static com.jetbrains.youtrackdb.internal.core.storage.ridbag.LinkCollectionsBTreeManagerSharedAllocatorTest.allocatorCounter;
 import static com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.SharedLinkBagBTreePagelessTest.hasPublishedPages;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -95,7 +96,7 @@ public class SharedLinkBagBTreeRecoveryTest {
     withReopenedTree(fixture, (storage, tree) -> {
       fixture.assertPagesOnDisk(2);
       storage.getAtomicOperationsManager().executeInsideAtomicOperation(
-          op -> assertThat(tree.getRidBagIdCounter(op)).isEqualTo(1));
+          op -> assertThat(tree.getRidBagIdCounter(op)).isEqualTo(-fixture.linkBagId()));
     });
   }
 
@@ -109,7 +110,7 @@ public class SharedLinkBagBTreeRecoveryTest {
       fixture.assertPagesOnDisk(2);
       storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
         assertThat(tree.get(KEY, op)).isEqualTo(VALUE);
-        assertThat(tree.getRidBagIdCounter(op)).isEqualTo(1);
+        assertThat(tree.getRidBagIdCounter(op)).isEqualTo(-fixture.linkBagId());
       });
     });
   }
@@ -141,7 +142,8 @@ public class SharedLinkBagBTreeRecoveryTest {
         var sourceDirectory = root.resolve(NAME);
         var copyDirectory = copyRoot.resolve(NAME);
         var pageSize = storage.getWriteCache().pageSize();
-        var copiedFile = new Path[1];
+        var priorCounter = allocatorCounter(storage);
+        var copiedFixture = new Fixture[1];
         WalTestUtils.withWalProtection(session, () -> {
           // Keep the data files from before the selected unit and the log from after it.
           if (firstWrite == null) {
@@ -149,18 +151,20 @@ public class SharedLinkBagBTreeRecoveryTest {
           }
           var tree = createComponent(storage);
           var fileName = storage.getWriteCache().nativeFileNameById(tree.getFileId());
-          copiedFile[0] = copyDirectory.resolve(fileName);
+          long linkBagId = 0;
           assertThat(Files.size(sourceDirectory.resolve(fileName))).isZero();
           if (firstWrite != null) {
             WalTestUtils.copyDirtyStorage(sourceDirectory, copyDirectory);
-            storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
+            linkBagId = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
               if (firstWrite == FirstWrite.LINK) {
                 tree.put(op, KEY, VALUE);
-              } else {
-                manager(storage).createBTree(SLOT, op, null);
+                return 0L;
               }
+              return manager(storage).createBTree(SLOT, op, null).linkBagId();
             });
           }
+          copiedFixture[0] = new Fixture(config, copyRoot, copyDirectory.resolve(fileName),
+              pageSize, linkBagId, priorCounter);
           storage.getWALInstance().flush();
           try (var files = Files.list(sourceDirectory)) {
             for (var file : files.filter(path -> path.toString().endsWith(".wal")).toList()) {
@@ -169,7 +173,7 @@ public class SharedLinkBagBTreeRecoveryTest {
             }
           }
         });
-        copy = new Fixture(config, copyRoot, copiedFile[0], pageSize);
+        copy = copiedFixture[0];
       }
     }
     if (firstWrite == null) {
@@ -185,7 +189,7 @@ public class SharedLinkBagBTreeRecoveryTest {
       } else {
         copy.assertPagesOnDisk(2);
         assertTreeContents(storage, tree, firstWrite == FirstWrite.LINK ? VALUE : null,
-            firstWrite == FirstWrite.IDENTIFIER ? 1 : 0);
+            firstWrite == FirstWrite.IDENTIFIER ? -copy.linkBagId() : 0);
         copy.assertPagesOnDisk(2);
       }
     });
@@ -204,8 +208,8 @@ public class SharedLinkBagBTreeRecoveryTest {
       fixture.assertPagesOnDisk(0);
       assertEmptyWithoutPageRequests(storage, tree);
       fixture.assertPagesOnDisk(0);
-      writeLinkAndIdentifier(storage, tree);
-      assertTreeContents(storage, tree, VALUE, 1);
+      var linkBagId = writeLinkAndIdentifier(storage, tree);
+      assertTreeContents(storage, tree, VALUE, -linkBagId);
     }
     fixture.assertPagesOnDisk(2);
   }
@@ -220,7 +224,7 @@ public class SharedLinkBagBTreeRecoveryTest {
       var storage = session.getStorage();
       assertThat(storage.wereDataRestoredAfterOpen()).isFalse();
       fixture.assertPagesOnDisk(2);
-      assertTreeContents(storage, loadedTree(storage), VALUE, 1);
+      assertTreeContents(storage, loadedTree(storage), VALUE, -fixture.linkBagId());
       fixture.assertPagesOnDisk(2);
     }
   }
@@ -242,6 +246,7 @@ public class SharedLinkBagBTreeRecoveryTest {
     var target = "restored";
     try (var db =
         (YouTrackDBImpl) YourTracks.instance(fixture.root().toString(), fixture.config())) {
+      long linkBagId = 0;
       try (var source = db.open(NAME, "admin", "admin")) {
         var storage = source.getStorage();
         fixture.assertPagesOnDisk(0);
@@ -249,7 +254,7 @@ public class SharedLinkBagBTreeRecoveryTest {
         fixture.assertPagesOnDisk(0);
         if (incremental) {
           var tree = loadedTree(storage);
-          writeLinkAndIdentifier(storage, tree);
+          linkBagId = writeLinkAndIdentifier(storage, tree);
           storage.getWriteCache().flush(tree.getFileId());
           fixture.assertPagesOnDisk(2);
           assertThat(storage.backup(backup)).isNotNull();
@@ -265,10 +270,10 @@ public class SharedLinkBagBTreeRecoveryTest {
         if (!incremental) {
           assertEmptyWithoutPageRequests(storage, tree);
           restored.assertPagesOnDisk(0);
-          writeLinkAndIdentifier(storage, tree);
+          linkBagId = writeLinkAndIdentifier(storage, tree);
           storage.getWriteCache().flush(tree.getFileId());
         }
-        assertTreeContents(storage, tree, VALUE, 1);
+        assertTreeContents(storage, tree, VALUE, -linkBagId);
         restored.assertPagesOnDisk(2);
       }
     }
@@ -282,7 +287,7 @@ public class SharedLinkBagBTreeRecoveryTest {
         (YouTrackDBImpl) YourTracks.instance(fixture.root().toString(), fixture.config());
         var session = db.open(NAME, "admin", "admin")) {
       var storage = session.getStorage();
-      assertTreeContents(storage, loadedTree(storage), VALUE, 1);
+      assertTreeContents(storage, loadedTree(storage), VALUE, -fixture.linkBagId());
       deleteComponent(storage);
       assertThat(fixture.file()).doesNotExist();
     }
@@ -309,7 +314,7 @@ public class SharedLinkBagBTreeRecoveryTest {
       try (var source = db.open(NAME, "admin", "admin")) {
         var storage = source.getStorage();
         fixture.assertPagesOnDisk(2);
-        assertTreeContents(storage, loadedTree(storage), VALUE, 1);
+        assertTreeContents(storage, loadedTree(storage), VALUE, -fixture.linkBagId());
         assertThat(storage.fullBackup(backup)).isNotNull();
         fixture.assertPagesOnDisk(2);
         deleteComponent(storage);
@@ -355,9 +360,9 @@ public class SharedLinkBagBTreeRecoveryTest {
         var tree = loadedTree(storage);
         assertEmptyWithoutPageRequests(storage, tree);
         restored.assertPagesOnDisk(0);
-        writeLinkAndIdentifier(storage, tree);
+        var linkBagId = writeLinkAndIdentifier(storage, tree);
         storage.getWriteCache().flush(tree.getFileId());
-        assertTreeContents(storage, tree, VALUE, 1);
+        assertTreeContents(storage, tree, VALUE, -linkBagId);
         restored.assertPagesOnDisk(2);
       }
     }
@@ -532,11 +537,11 @@ public class SharedLinkBagBTreeRecoveryTest {
         op -> manager(storage).getComponentByCollectionId(SLOT, op));
   }
 
-  private static void writeLinkAndIdentifier(AbstractStorage storage, SharedLinkBagBTree tree)
+  private static long writeLinkAndIdentifier(AbstractStorage storage, SharedLinkBagBTree tree)
       throws IOException {
-    storage.getAtomicOperationsManager().executeInsideAtomicOperation(op -> {
+    return storage.getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
       tree.put(op, KEY, VALUE);
-      manager(storage).createBTree(SLOT, op, null);
+      return manager(storage).createBTree(SLOT, op, null).linkBagId();
     });
   }
 
@@ -571,12 +576,14 @@ public class SharedLinkBagBTreeRecoveryTest {
       fixture.assertPagesOnDisk(0);
 
       var operations = storage.getAtomicOperationsManager();
-      operations.executeInsideAtomicOperation(op -> {
+      var linkBagId = operations.calculateInsideAtomicOperation(op -> {
         if (firstWrite == FirstWrite.LINK) {
           tree.put(op, KEY, VALUE);
-        } else {
-          assertThat(manager(storage).createBTree(SLOT, op, null).linkBagId()).isEqualTo(-1);
+          return 0L;
         }
+        var pointer = manager(storage).createBTree(SLOT, op, null);
+        assertThat(pointer.linkBagId()).isEqualTo(-fixture.allocatorCounter() - 1);
+        return pointer.linkBagId();
       });
       operations.executeInsideAtomicOperation(op -> {
         if (firstWrite == FirstWrite.LINK) {
@@ -584,7 +591,7 @@ public class SharedLinkBagBTreeRecoveryTest {
           assertThat(tree.getRidBagIdCounter(op)).isZero();
         } else {
           assertThat(tree.get(KEY, op)).isNull();
-          assertThat(tree.getRidBagIdCounter(op)).isEqualTo(1);
+          assertThat(tree.getRidBagIdCounter(op)).isEqualTo(-linkBagId);
         }
       });
       storage.getWriteCache().flush(tree.getFileId());
@@ -617,19 +624,22 @@ public class SharedLinkBagBTreeRecoveryTest {
       createDatabase(db);
       try (var session = db.open(NAME, "admin", "admin")) {
         var storage = session.getStorage();
-        var tree = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
+        var priorCounter = allocatorCounter(storage);
+        var allocation = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
           var manager = manager(storage);
           manager.createComponent(op, SLOT);
           var created = manager.getComponentByCollectionId(SLOT, op);
           if (initialized) {
             created.put(op, KEY, VALUE);
-            manager.createBTree(SLOT, op, null);
+            return new TreeAllocation(created, manager.createBTree(SLOT, op, null).linkBagId());
           }
-          return created;
+          return new TreeAllocation(created, 0);
         });
         var cache = storage.getWriteCache();
-        var file = root.resolve(NAME).resolve(cache.nativeFileNameById(tree.getFileId()));
-        fixture = new Fixture(config, root, file, cache.pageSize());
+        var fileName = cache.nativeFileNameById(allocation.tree().getFileId());
+        var file = root.resolve(NAME).resolve(fileName);
+        fixture = new Fixture(config, root, file, cache.pageSize(), allocation.linkBagId(),
+            priorCounter);
       }
     }
     fixture.assertPagesOnDisk(initialized ? 2 : 0);
@@ -677,11 +687,15 @@ public class SharedLinkBagBTreeRecoveryTest {
     page.putLong(DurablePage.MAGIC_NUMBER_OFFSET, WOWCache.MAGIC_NUMBER_WITH_CHECKSUM);
   }
 
-  private record Fixture(BaseConfiguration config, Path root, Path file, int pageSize) {
+  private record TreeAllocation(SharedLinkBagBTree tree, long linkBagId) {
+  }
+
+  private record Fixture(BaseConfiguration config, Path root, Path file, int pageSize,
+      long linkBagId, long allocatorCounter) {
 
     Fixture forDatabase(String database) {
       return new Fixture(config, root, root.resolve(database).resolve(file.getFileName()),
-          pageSize);
+          pageSize, linkBagId, allocatorCounter);
     }
 
     void assertPagesOnDisk(int pages) throws IOException {
