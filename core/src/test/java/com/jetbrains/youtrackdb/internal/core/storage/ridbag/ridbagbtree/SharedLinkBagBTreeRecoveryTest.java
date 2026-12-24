@@ -210,7 +210,7 @@ public class SharedLinkBagBTreeRecoveryTest {
       fixture.assertPagesOnDisk(0);
       assertEmptyWithoutPageRequests(storage, tree);
       fixture.assertPagesOnDisk(0);
-      var linkBagId = writeLinkAndIdentifier(storage, tree);
+      var linkBagId = writeLinkAndIdentifier(storage, tree, fixture.allocatorCounter());
       assertTreeContents(storage, tree, VALUE, -linkBagId);
     }
     fixture.assertPagesOnDisk(2);
@@ -256,7 +256,7 @@ public class SharedLinkBagBTreeRecoveryTest {
         fixture.assertPagesOnDisk(0);
         if (incremental) {
           var tree = loadedTree(storage);
-          linkBagId = writeLinkAndIdentifier(storage, tree);
+          linkBagId = writeLinkAndIdentifier(storage, tree, fixture.allocatorCounter());
           storage.getWriteCache().flush(tree.getFileId());
           fixture.assertPagesOnDisk(2);
           assertThat(storage.backup(backup)).isNotNull();
@@ -272,7 +272,7 @@ public class SharedLinkBagBTreeRecoveryTest {
         if (!incremental) {
           assertEmptyWithoutPageRequests(storage, tree);
           restored.assertPagesOnDisk(0);
-          linkBagId = writeLinkAndIdentifier(storage, tree);
+          linkBagId = writeLinkAndIdentifier(storage, tree, fixture.allocatorCounter());
           storage.getWriteCache().flush(tree.getFileId());
         }
         assertTreeContents(storage, tree, VALUE, -linkBagId);
@@ -362,7 +362,7 @@ public class SharedLinkBagBTreeRecoveryTest {
         var tree = loadedTree(storage);
         assertEmptyWithoutPageRequests(storage, tree);
         restored.assertPagesOnDisk(0);
-        var linkBagId = writeLinkAndIdentifier(storage, tree);
+        var linkBagId = writeLinkAndIdentifier(storage, tree, fixture.allocatorCounter());
         storage.getWriteCache().flush(tree.getFileId());
         assertTreeContents(storage, tree, VALUE, -linkBagId);
         restored.assertPagesOnDisk(2);
@@ -539,13 +539,12 @@ public class SharedLinkBagBTreeRecoveryTest {
         op -> manager(storage).getComponentByCollectionId(SLOT, op));
   }
 
-  private static long writeLinkAndIdentifier(AbstractStorage storage, SharedLinkBagBTree tree)
-      throws IOException, ReflectiveOperationException {
-    var priorCounter = allocatorCounter(storage);
+  private static long writeLinkAndIdentifier(AbstractStorage storage, SharedLinkBagBTree tree,
+      long baseline) throws IOException {
     return storage.getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
       tree.put(op, KEY, VALUE);
       var pointer = manager(storage).createBTree(SLOT, op, null);
-      assertThat(pointer.linkBagId()).isEqualTo(-priorCounter - 1);
+      assertThat(pointer.linkBagId()).isEqualTo(-(baseline + 1));
       return pointer.linkBagId();
     });
   }

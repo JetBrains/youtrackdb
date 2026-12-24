@@ -54,6 +54,7 @@ public class SharedLinkBagBTreePagelessTest {
   public TemporaryFolder directory = new TemporaryFolder();
   private YouTrackDBImpl db;
   private AbstractStorage storage;
+  private long allocatorBaseline;
   private AtomicOperationsManager operations;
   private SharedLinkBagBTree tree;
 
@@ -66,6 +67,7 @@ public class SharedLinkBagBTreePagelessTest {
     }
     try (var session = db.open(NAME, "admin", "admin")) {
       storage = session.getStorage();
+      allocatorBaseline = allocatorCounter(storage);
     }
     operations = storage.getAtomicOperationsManager();
     tree = operations.calculateInsideAtomicOperation(op -> {
@@ -135,7 +137,7 @@ public class SharedLinkBagBTreePagelessTest {
 
   @Test
   public void rolledBackFirstCounterWriteDoesNotPublishPagesOrCounter() throws Exception {
-    var expectedLinkBagId = -allocatorCounter(storage) - 1;
+    var expectedLinkBagId = -(allocatorBaseline + 1);
     operations.executeInsideAtomicOperation(op -> {
       tree.updateRidBagIdCounter(op, 4);
       assertThat(tree.getRidBagIdCounter(op)).isEqualTo(4);
@@ -282,7 +284,7 @@ public class SharedLinkBagBTreePagelessTest {
 
   @Test
   public void reusingTheSlotInTheDeletionOperationInitializesBothPages() throws Exception {
-    var expectedLinkBagId = -allocatorCounter(storage) - 1;
+    var expectedLinkBagId = -(allocatorBaseline + 1);
     operations.executeInsideAtomicOperation(op -> {
       tree.put(op, KEY, VALUE);
       var pointer = manager().createBTree(SLOT, op, null);
@@ -512,7 +514,7 @@ public class SharedLinkBagBTreePagelessTest {
   public void initializedOperationsKeepTheSingleLeafAccessCounts() throws Exception {
     operations.executeInsideAtomicOperation(op -> tree.put(op, KEY, VALUE));
     operations.executeInsideAtomicOperation(op -> assertThat(tree.getRidBagIdCounter(op)).isZero());
-    var expectedLinkBagId = -allocatorCounter(storage) - 1;
+    var expectedLinkBagId = -(allocatorBaseline + 1);
     var probe = new AccessProbe(storage, tree);
     operations.executeInsideAtomicOperation(operation -> {
       var op = probe.observe(operation);

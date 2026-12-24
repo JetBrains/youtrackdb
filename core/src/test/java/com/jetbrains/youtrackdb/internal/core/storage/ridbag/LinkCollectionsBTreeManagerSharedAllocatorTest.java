@@ -38,19 +38,21 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
 
       int collectionId;
       LinkBagPointer committed;
+      long baseline;
       try (var session = tracks.open(databaseName, "admin", "admin")) {
         collectionId = session.getMetadata().getSchema().createClass("AllocatorOwner")
             .getCollectionIds()[0];
         var storage = (AbstractStorage) session.getStorage();
+        baseline = allocatorCounter(storage);
         var manager = session.getBTreeCollectionManager();
-        var expectedCommittedId = -allocatorCounter(storage) - 1;
         committed = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
             operation -> manager.createBTree(collectionId, operation, session));
-        assertEquals(expectedCommittedId, committed.linkBagId());
+        assertEquals(-(baseline + 1), committed.linkBagId());
 
         try {
           storage.getAtomicOperationsManager().executeInsideAtomicOperation(operation -> {
-            manager.createBTree(collectionId, operation, session);
+            var pointer = manager.createBTree(collectionId, operation, session);
+            assertEquals(-(baseline + 2), pointer.linkBagId());
             throw new ExpectedRollbackException();
           });
           fail("The allocation operation must roll back");
@@ -71,6 +73,7 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
             operation -> session.getBTreeCollectionManager()
                 .createBTree(collectionId, operation, session));
 
+        assertEquals(-(baseline + 2), reopened.linkBagId());
         assertEquals(committed.linkBagId() - 1, reopened.linkBagId());
         assertNotEquals(committed, reopened);
       }
@@ -136,13 +139,13 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
 
       int firstCollectionId;
       int secondCollectionId;
-      long expectedFirstId;
+      long baseline;
       try (var session = tracks.open(databaseName, "admin", "admin")) {
         firstCollectionId = session.getMetadata().getSchema().createClass("FirstOwner")
             .getCollectionIds()[0];
         secondCollectionId = session.getMetadata().getSchema().createClass("SecondOwner")
             .getCollectionIds()[0];
-        expectedFirstId = -allocatorCounter((AbstractStorage) session.getStorage()) - 1;
+        baseline = allocatorCounter((AbstractStorage) session.getStorage());
       }
 
       var firstAllocated = new CountDownLatch(1);
@@ -156,7 +159,7 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
           storage.getAtomicOperationsManager().calculateInsideAtomicOperation(operation -> {
             var pointer = session.getBTreeCollectionManager()
                 .createBTree(firstCollectionId, operation, session);
-            assertEquals(expectedFirstId, pointer.linkBagId());
+            assertEquals(-(baseline + 1), pointer.linkBagId());
             firstPointer.set(pointer);
             firstAllocated.countDown();
             try {
@@ -182,11 +185,10 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
 
         try (var session = tracks.open(databaseName, "admin", "admin")) {
           var storage = (AbstractStorage) session.getStorage();
-          var expectedSecondId = -allocatorCounter(storage) - 1;
           secondPointer = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
               operation -> session.getBTreeCollectionManager()
                   .createBTree(secondCollectionId, operation, session));
-          assertEquals(expectedSecondId, secondPointer.linkBagId());
+          assertEquals(-(baseline + 2), secondPointer.linkBagId());
         }
       } finally {
         secondCommitted.countDown();
@@ -205,6 +207,7 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
         var next = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
             operation -> session.getBTreeCollectionManager()
                 .createBTree(firstCollectionId, operation, session));
+        assertEquals(-(baseline + 3), next.linkBagId());
         assertEquals(secondPointer.linkBagId() - 1, next.linkBagId());
       }
     } finally {
