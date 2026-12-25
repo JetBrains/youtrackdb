@@ -123,11 +123,11 @@ final class WalkerContext implements RecognitionContext {
   private boolean ridBearing;
 
   @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart;
-  @Nullable GremlinShapeEncoder.LinkTarget linkTarget;
+  List<GremlinShapeEncoder.LinkTarget> linkTargets = List.of();
 
   @Override
-  public GremlinShapeEncoder.LinkTarget linkTarget() {
-    return linkTarget;
+  public List<GremlinShapeEncoder.LinkTarget> linkTargets() {
+    return linkTargets;
   }
 
   @Nullable String runtimeStartAlias;
