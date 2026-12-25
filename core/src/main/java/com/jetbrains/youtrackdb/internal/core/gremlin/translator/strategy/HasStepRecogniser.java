@@ -313,8 +313,8 @@ final class HasStepRecogniser implements StepRecogniser {
           ctx.bindRuntimeRidStart(ctx.boundaryAlias());
           continue;
         }
-        var target = ctx.linkTarget();
-        if (!deferred && target != null && target.container() == container) {
+        var target = ctx.linkTargetFor(container);
+        if (!deferred && target != null) {
           slots
               .add(new HasBindingContext.Slot(index, GremlinPredicateAdapter.SlotRole.LINK_TARGET));
           var parameter = MatchLiteralBuilder.toInputParameter(sink.bindParam(target.rid()));
@@ -722,8 +722,11 @@ final class HasStepRecogniser implements StepRecogniser {
         if (runtimeStart != null && runtimeStart.idContainer() == container) {
           // Replay in container order, exactly as the walker allocates positional slots.
           encoder.bindRuntimeRidStart();
-        } else if (encoder.linkTarget() != null && encoder.linkTarget().container() == container) {
-          encoder.bindLinkTarget(index);
+        } else {
+          var target = encoder.linkTargetFor(container);
+          if (target != null) {
+            encoder.bindLinkTarget(index, target);
+          }
         }
         continue;
       }

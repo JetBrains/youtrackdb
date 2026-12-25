@@ -15,6 +15,7 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import java.io.File;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Test;
 
@@ -37,17 +38,21 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
 
       int collectionId;
       LinkBagPointer committed;
+      long baseline;
       try (var session = tracks.open(databaseName, "admin", "admin")) {
         collectionId = session.getMetadata().getSchema().createClass("AllocatorOwner")
             .getCollectionIds()[0];
         var storage = (AbstractStorage) session.getStorage();
+        baseline = allocatorCounter(storage);
         var manager = session.getBTreeCollectionManager();
         committed = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
             operation -> manager.createBTree(collectionId, operation, session));
+        assertEquals(-(baseline + 1), committed.linkBagId());
 
         try {
           storage.getAtomicOperationsManager().executeInsideAtomicOperation(operation -> {
-            manager.createBTree(collectionId, operation, session);
+            var pointer = manager.createBTree(collectionId, operation, session);
+            assertEquals(-(baseline + 2), pointer.linkBagId());
             throw new ExpectedRollbackException();
           });
           fail("The allocation operation must roll back");
@@ -68,8 +73,8 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
             operation -> session.getBTreeCollectionManager()
                 .createBTree(collectionId, operation, session));
 
-        assertEquals(-1L, committed.linkBagId());
-        assertEquals(-2L, reopened.linkBagId());
+        assertEquals(-(baseline + 2), reopened.linkBagId());
+        assertEquals(committed.linkBagId() - 1, reopened.linkBagId());
         assertNotEquals(committed, reopened);
       }
     } finally {
@@ -134,11 +139,13 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
 
       int firstCollectionId;
       int secondCollectionId;
+      long baseline;
       try (var session = tracks.open(databaseName, "admin", "admin")) {
         firstCollectionId = session.getMetadata().getSchema().createClass("FirstOwner")
             .getCollectionIds()[0];
         secondCollectionId = session.getMetadata().getSchema().createClass("SecondOwner")
             .getCollectionIds()[0];
+        baseline = allocatorCounter((AbstractStorage) session.getStorage());
       }
 
       var firstAllocated = new CountDownLatch(1);
@@ -150,8 +157,10 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
         try (var session = activeTracks.open(databaseName, "admin", "admin")) {
           var storage = (AbstractStorage) session.getStorage();
           storage.getAtomicOperationsManager().calculateInsideAtomicOperation(operation -> {
-            firstPointer.set(session.getBTreeCollectionManager()
-                .createBTree(firstCollectionId, operation, session));
+            var pointer = session.getBTreeCollectionManager()
+                .createBTree(firstCollectionId, operation, session);
+            assertEquals(-(baseline + 1), pointer.linkBagId());
+            firstPointer.set(pointer);
             firstAllocated.countDown();
             try {
               secondCommitted.await();
@@ -167,27 +176,29 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
         }
       });
       firstThread.start();
-      firstAllocated.await();
-      if (threadFailure.get() != null) {
-        throw new AssertionError("First allocation failed", threadFailure.get());
-      }
-
       LinkBagPointer secondPointer;
-      try (var session = tracks.open(databaseName, "admin", "admin")) {
-        var storage = (AbstractStorage) session.getStorage();
-        secondPointer = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
-            operation -> session.getBTreeCollectionManager()
-                .createBTree(secondCollectionId, operation, session));
+      try {
+        firstAllocated.await();
+        if (threadFailure.get() != null) {
+          throw new AssertionError("First allocation failed", threadFailure.get());
+        }
+
+        try (var session = tracks.open(databaseName, "admin", "admin")) {
+          var storage = (AbstractStorage) session.getStorage();
+          secondPointer = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
+              operation -> session.getBTreeCollectionManager()
+                  .createBTree(secondCollectionId, operation, session));
+          assertEquals(-(baseline + 2), secondPointer.linkBagId());
+        }
       } finally {
         secondCommitted.countDown();
+        firstThread.join();
       }
-      firstThread.join();
       if (threadFailure.get() != null) {
         throw new AssertionError("First allocation failed", threadFailure.get());
       }
 
-      assertEquals(-1L, firstPointer.get().linkBagId());
-      assertEquals(-2L, secondPointer.linkBagId());
+      assertEquals(firstPointer.get().linkBagId() - 1, secondPointer.linkBagId());
 
       tracks.close();
       tracks = (YouTrackDBImpl) YourTracks.instance(directory);
@@ -196,7 +207,8 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
         var next = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(
             operation -> session.getBTreeCollectionManager()
                 .createBTree(firstCollectionId, operation, session));
-        assertEquals(-3L, next.linkBagId());
+        assertEquals(-(baseline + 3), next.linkBagId());
+        assertEquals(secondPointer.linkBagId() - 1, next.linkBagId());
       }
     } finally {
       if (tracks != null) {
@@ -204,6 +216,13 @@ public class LinkCollectionsBTreeManagerSharedAllocatorTest {
       }
       FileUtils.deleteRecursively(new File(directory));
     }
+  }
+
+  // Read the storage counter without allocating an identifier or reading the test tree.
+  public static long allocatorCounter(AbstractStorage storage) throws ReflectiveOperationException {
+    var counter = LinkCollectionsBTreeManagerShared.class.getDeclaredField("ridBagIdCounter");
+    counter.setAccessible(true);
+    return ((AtomicLong) counter.get(storage.getLinkCollectionsBtreeCollectionManager())).get();
   }
 
   private static final class ExpectedRollbackException extends RuntimeException {
