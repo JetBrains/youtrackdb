@@ -166,7 +166,7 @@ final class StartStepRecogniser implements StepRecogniser {
     var ids = graphStep.getIds();
     encoder.appendToken("ids", Integer.toString(ids == null ? 0 : ids.length));
     if (encoder.admitLinkTarget && ids != null && ids.length != 0) {
-      encoder.noteId();
+      encoder.refuseLinkTargets();
     }
     int hasContainers = 0;
     if (step instanceof HasContainerHolder<?, ?> holder) {

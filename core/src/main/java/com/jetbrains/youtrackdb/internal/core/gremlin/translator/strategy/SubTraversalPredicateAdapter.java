@@ -541,8 +541,8 @@ final class SubTraversalPredicateAdapter implements RecognitionContext {
   }
 
   @Override
-  public GremlinShapeEncoder.LinkTarget linkTarget() {
-    return parent.linkTarget();
+  public List<GremlinShapeEncoder.LinkTarget> linkTargets() {
+    return parent.linkTargets();
   }
 
   @Override

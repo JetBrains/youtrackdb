@@ -351,6 +351,100 @@ public class LostFileCreationWALRecoveryTest {
     field.set(manager.internal, engine);
   }
 
+  /** A fuzzy checkpoint cuts older WAL, but dirty open can still recreate the unwritten file. */
+  @Test(timeout = 120_000)
+  public void layout31RecoversUnwrittenPageZeroAfterFuzzyCheckpointCutsOlderWal() throws Exception {
+    var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12025);
+    var name = PageFileNames.layout28(identity);
+    var diskName = PageFileNames.layout28DiskName(identity);
+    var source = directory.resolve("source");
+    var image = directory.resolve("recovered");
+    var imageFile = image.resolve(diskName);
+    int committedValue = 0x12345678;
+    var config = YouTrackDBConfig.builder()
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT, false)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL, 3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_SEGMENTS_INTERVAL, 3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_COLLECTION_GC_PAUSE_INTERVAL,
+            3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.DISK_WRITE_CACHE_PAGE_FLUSH_INTERVAL,
+            0)
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_CALL_FSYNC, true)
+        .build();
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      try (var selection = StorageBirthTestSupport.selectBirthFormat(
+          manager, "source", StorageFormat.LAYOUT_31)) {
+        manager.create("source", DatabaseType.DISK, config, "admin", "admin", "admin");
+      }
+      try (var session = manager.open("source", "admin", "admin", config)) {
+        var storage = (DiskStorage) session.getStorage();
+        assertMapFreeDiskOwner(storage, source);
+        assertPeriodicFlushDisabled(storage);
+        var cache = (WOWCache) storage.getWriteCache();
+        assertTrue("The fixture must enable storage forces", cache.callsFsync());
+        assertTrue("The fixture must use the default double-write log",
+            storage.getContextConfiguration().getValueAsBoolean(
+                GlobalConfiguration.STORAGE_USE_DOUBLE_WRITE_LOG));
+        checkpointRecoverySource(storage);
+        var wal = storage.getWALInstance();
+        var olderSegment = source.resolve(walSegmentName(storage, wal.begin().getSegment()));
+        // Drain background writes without installing a WAL cut limit. The fuzzy checkpoint
+        // can force existing files, but it does not submit a write for this new page.
+        try {
+          cache.pauseBackgroundFlush();
+          wal.appendNewSegment();
+          var creatingSegment = wal.activeSegment();
+          var before = wal.end();
+          long id = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            long fileId = op.addFile(name, false);
+            writeRecoveryPage(op, fileId, 0, committedValue);
+            return fileId;
+          });
+          assertTrue("The creating unit must register the file", cache.exists(id));
+          assertEquals("The creating unit must fit in one segment",
+              creatingSegment, wal.end().getSegment());
+          // Make the creating segment inactive, so it is not kept merely because it is current.
+          wal.appendNewSegment();
+          wal.flush();
+          var creatingRecords = wal.next(before, 1_000);
+
+          assertTrue("The older segment must physically exist before the checkpoint",
+              Files.isRegularFile(olderSegment));
+          storage.makeFuzzyCheckpoint();
+          assertTrue("The fuzzy checkpoint must physically delete the older segment",
+              Files.notExists(olderSegment, LinkOption.NOFOLLOW_LINKS));
+          assertTrue("The new page must not have been written before the copy",
+              Files.notExists(source.resolve(diskName), LinkOption.NOFOLLOW_LINKS));
+          copyRecoveryImage(storage, source, image);
+          assertCopiedCreatingUnit(storage, source, image, creatingRecords, name, 1);
+        } finally {
+          cache.resumeBackgroundFlush();
+        }
+      }
+    }
+
+    assertTrue("The image must lack the new file before open",
+        Files.notExists(imageFile, LinkOption.NOFOLLOW_LINKS));
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString());
+        var session = manager.open("recovered", "admin", "admin", config)) {
+      var storage = (DiskStorage) session.getStorage();
+      assertMapFreeDiskOwner(storage, image);
+      assertTrue("Opening the dirty image must enter WAL recovery",
+          storage.wereDataRestoredAfterOpen());
+      assertTrue("Recovery must recreate the missing physical file",
+          Files.isRegularFile(imageFile));
+      assertTrue("Recovery must register the recreated file", storage.getWriteCache().exists(name));
+      int recoveredValue = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+        try (var page = op.loadPageForRead(op.loadFile(name), 0)) {
+          assertNotNull("Recovery must recreate page 0", page);
+          return new PaginatedCollectionStateV2(page).getFileSize();
+        }
+      });
+      assertEquals("Page 0 must contain the committed value from WAL replay",
+          committedValue, recoveredValue);
+    }
+  }
+
   private void assertPendingFileRecovery(int writtenPages) throws Exception {
     var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, 12020);
     var name = PageFileNames.layout28(identity);
@@ -1136,7 +1230,7 @@ public class LostFileCreationWALRecoveryTest {
         readValidStartupMetadata(storage)[STARTUP_DIRTY_OFFSET]);
   }
 
-  private static void copyRecoveryImage(DiskStorage storage, Path source, Path image)
+  public static void copyRecoveryImage(DiskStorage storage, Path source, Path image)
       throws IOException {
     var main = readValidStartupMetadata(storage);
     assertTrue("The committed source must persist a dirty flag at capture",
@@ -1317,16 +1411,20 @@ public class LostFileCreationWALRecoveryTest {
 
   private static void assertCopiedWalSegments(DiskStorage storage, Path source, Path image,
       Set<Long> unitSegments) throws IOException {
-    var walName = storage.getContextConfiguration().getValueAsString(
-        ContextConfiguration.WAL_BASE_NAME, ContextConfiguration.WAL_DEFAULT_NAME);
     for (long segment : unitSegments) {
-      var segmentName = walName + "." + segment + WriteAheadLog.WAL_SEGMENT_EXTENSION;
+      var segmentName = walSegmentName(storage, segment);
       var copiedSegment = image.resolve(segmentName);
       assertTrue("The image must contain the WAL segment " + segmentName,
           Files.isRegularFile(copiedSegment));
       assertEquals("The image must retain every byte of " + segmentName,
           -1, Files.mismatch(source.resolve(segmentName), copiedSegment));
     }
+  }
+
+  private static String walSegmentName(DiskStorage storage, long segment) {
+    var walName = storage.getContextConfiguration().getValueAsString(
+        ContextConfiguration.WAL_BASE_NAME, ContextConfiguration.WAL_DEFAULT_NAME);
+    return walName + "." + segment + WriteAheadLog.WAL_SEGMENT_EXTENSION;
   }
 
   private void runRecoveryScenario(boolean replaceIndex) throws Exception {

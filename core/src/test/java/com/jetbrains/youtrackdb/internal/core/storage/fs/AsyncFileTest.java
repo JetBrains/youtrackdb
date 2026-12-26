@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.mockingDetails;
@@ -18,6 +19,7 @@ import com.jetbrains.youtrackdb.internal.common.util.RawPairLongObject;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import java.io.File;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -1015,6 +1017,97 @@ public class AsyncFileTest {
       realChannel.close();
     }
     Assert.assertFalse(file.isOpen());
+  }
+
+  @Test
+  public void physicalShrinkDefersOneForceUntilSynchronization() throws Exception {
+    assertTruncationForce(false, true, false);
+  }
+
+  @Test
+  public void incompletePageTrimOnOpenDefersOneForceUntilSynchronization() throws Exception {
+    assertTruncationForce(true, true, false);
+  }
+
+  @Test
+  public void failedShrinkPropagatesErrorWithoutAddingPendingForce() throws Exception {
+    assertTruncationForce(false, true, true);
+  }
+
+  @Test
+  public void failedTrimOnOpenPropagatesErrorWithoutAddingPendingForce() throws Exception {
+    assertTruncationForce(true, true, true);
+  }
+
+  @Test
+  public void shrinkAddsNoForceWithTruncationTrackingDisabled() throws Exception {
+    assertTruncationForce(false, false, false);
+  }
+
+  @Test
+  public void trimOnOpenAddsNoForceWithTruncationTrackingDisabled() throws Exception {
+    assertTruncationForce(true, false, false);
+  }
+
+  private void assertTruncationForce(boolean trimOnOpen, boolean trackTruncations,
+      boolean failTruncate) throws Exception {
+    final int pageSize = 512;
+    final int initialSize = trimOnOpen ? pageSize + 1 : 2 * pageSize;
+    // Seed the file outside AsyncFile so truncation is its only change.
+    Files.write(buildDirectoryPath, new byte[initialSize]);
+
+    final var file = new AsyncFile(buildDirectoryPath, pageSize, false, executor, STORAGE_NAME,
+        true, () -> {
+        }, false, trackTruncations);
+    final var options = Set.of(StandardOpenOption.READ, StandardOpenOption.WRITE);
+    try (var realChannel = AsynchronousFileChannel.open(buildDirectoryPath, options, executor)) {
+      final var channel = mock(AsynchronousFileChannel.class, delegatesTo(realChannel));
+      final var truncateFailure = new IOException("injected truncate failure");
+      if (failTruncate) {
+        doThrow(truncateFailure).when(channel).truncate(pageSize);
+      }
+
+      // Install the probe at channel open so it sees the truncate inside initSize.
+      try (var opens = mockStatic(AsynchronousFileChannel.class, CALLS_REAL_METHODS)) {
+        opens.when(() -> AsynchronousFileChannel.open(buildDirectoryPath, options, executor))
+            .thenReturn(channel);
+        if (!trimOnOpen) {
+          file.open();
+        }
+        Assert.assertFalse("the fixture must start without a pending force",
+            file.needsSynchronizationOnClose());
+
+        if (failTruncate) {
+          if (trimOnOpen) {
+            final var failure = Assert.assertThrows(StorageException.class, file::open);
+            Assert.assertSame(truncateFailure, failure.getCause());
+          } else {
+            Assert.assertSame(truncateFailure,
+                Assert.assertThrows(IOException.class, () -> file.shrink(pageSize)));
+          }
+        } else if (trimOnOpen) {
+          file.open();
+        } else {
+          file.shrink(pageSize);
+        }
+
+        verify(channel).truncate(pageSize);
+        Assert.assertEquals(failTruncate ? initialSize : pageSize, Files.size(buildDirectoryPath));
+        Assert.assertEquals("truncation must not force the file", 0,
+            countInvocations(channel, "force"));
+        final boolean expectForce = trackTruncations && !failTruncate;
+        Assert.assertEquals("only successful tracked truncations leave a pending force",
+            expectForce, file.needsSynchronizationOnClose());
+        if (!failTruncate) {
+          file.synch();
+          Assert.assertEquals("synchronization must force only a tracked truncation",
+              expectForce ? 1 : 0, countInvocations(channel, "force"));
+          Assert.assertFalse(file.needsSynchronizationOnClose());
+        }
+      } finally {
+        file.closeWithoutSynchronization();
+      }
+    }
   }
 
   /** A failed force reaches the caller and leaves the dirty file pending for another force. */

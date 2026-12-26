@@ -3310,9 +3310,10 @@ public final class WOWCache extends AbstractWriteCache
         && !pendingCreationHandles.containsKey(internalId)
         && Files.notExists(path, LinkOption.NOFOLLOW_LINKS);
     doRemoveCachePages(internalId, 0);
-    changedPageTracker.deleteFile(internalId);
     final var name = PageFileNames.layout28(identity);
     if (absent) {
+      // No file bytes can survive this drop. Keep marks for hidden files until covered removal.
+      changedPageTracker.deleteFile(internalId);
       logicalFiles.finalizeAbsentDrop(name, internalId, dropEndLsn);
     } else {
       // The hidden inventory owns shutdown of this handle, even if admission failed.
@@ -5134,6 +5135,7 @@ public final class WOWCache extends AbstractWriteCache
 
   private AsyncFile createFileInstance(final String fileName, final int fileId) {
     final var internalFileName = createInternalFileName(fileName, fileId);
+    final var logicalPageFiles = usesLogicalPageFiles();
     return new AsyncFile(
         storagePath.resolve(internalFileName),
         pageSize,
@@ -5142,7 +5144,8 @@ public final class WOWCache extends AbstractWriteCache
         storageName,
         callFsync,
         () -> physicalFileCreated(fileId),
-        logicalFiles != null);
+        logicalPageFiles,
+        logicalPageFiles);
   }
 
   private static String createInternalFileName(final String fileName, final int fileId) {
@@ -8265,6 +8268,10 @@ public final class WOWCache extends AbstractWriteCache
     files.remove(fileId, () -> {
       pendingCreationHandles.remove(internalId);
       final var refusal = unlinkHiddenFile(path);
+      if (refusal == null) {
+        // The WAL covers the drop and the bytes are gone. Clear marks before the ID can be reused.
+        changedPageTracker.deleteFile(internalId);
+      }
       // Publish before retention or logging, which can fail independently of unlink.
       logicalFiles.finalizeHiddenDrop(internalId, hidden);
       if (refusal == null) {

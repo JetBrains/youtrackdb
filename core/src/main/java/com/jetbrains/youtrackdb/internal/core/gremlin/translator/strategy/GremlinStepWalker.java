@@ -570,7 +570,7 @@ final class GremlinStepWalker {
       @Nullable Boolean polymorphicSetting, boolean rootWalk,
       @Nullable RuntimeRidStartEligibility.EligibleStart runtimeRidStart,
       @Nullable TranslationEnvironment environment,
-      @Nullable GremlinShapeEncoder.LinkTarget linkTarget) {
+      @Nullable List<GremlinShapeEncoder.LinkTarget> linkTargets) {
     GremlinShapeBuffer.count(counters -> counters.stepWalks++);
     // Empty-traversal gate, before any per-step work. A step-less traversal has nothing to translate
     // and could never pin a boundary, so decline it here rather than let it fall through to the
@@ -628,7 +628,7 @@ final class GremlinStepWalker {
     ctx.setWalkedTraversal(traversal);
     ctx.environment = environment;
     ctx.runtimeRidStart = rootWalk ? runtimeRidStart : null;
-    ctx.linkTarget = linkTarget;
+    ctx.linkTargets = linkTargets == null ? List.of() : linkTargets;
     // Resolve ProductiveByStrategy's productive-key set once, for the same reason the two flags
     // above are resolved once: every by(...) modulator would otherwise re-scan the strategy list.
     ctx.setProductiveByKeys(

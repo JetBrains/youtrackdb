@@ -49,7 +49,9 @@ parent.
 Report any ancestor you cannot read or update. Do not claim the whole chain is `In progress`
 if you cannot read or update an ancestor.
 
-For agents, implementation starts immediately before the first worker thread changes files.
+For agents, implementation starts immediately before the first worker thread changes a file of
+the repository. A write under `slate-changes/` is not such a change. That folder holds the
+private working records of Slate.
 
 ## Close ancestor issues
 

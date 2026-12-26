@@ -9,6 +9,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 import static org.junit.Assume.assumeFalse;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.Mockito.CALLS_REAL_METHODS;
@@ -71,6 +72,7 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.operationsfreezer.FreezeKind;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.operationsfreezer.OperationsFreezer;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
@@ -86,9 +88,12 @@ import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.OpenOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -104,6 +109,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
@@ -150,6 +156,277 @@ public class AbstractStorageWALCutDiskTest {
       for (var noSave : List.of(false, true)) {
         assertCheckpointTrace(step, StorageFormat.LAYOUT_31, false, true, noSave, "none");
       }
+    }
+  }
+
+  @Test(timeout = 90_000)
+  public void fuzzyCheckpointKeepsCreationStartThroughTheForcesThenRemovesIt() throws Exception {
+    assertPageZeroWalProtection(OrderedStep.FUZZY);
+  }
+
+  @Test(timeout = 90_000)
+  public void walVacuumKeepsCreationStartThroughTheForcesThenRemovesIt() throws Exception {
+    assertPageZeroWalProtection(OrderedStep.VACUUM);
+  }
+
+  @Test(timeout = 90_000)
+  public void fullFlushKeepsCreationStartThroughTheForcesThenRemovesIt() throws Exception {
+    assertPageZeroWalProtection(OrderedStep.FULL);
+  }
+
+  @Test(timeout = 90_000)
+  public void fuzzyRetainsCreationStartAfterDoubleWriteTailReclamation() throws Exception {
+    assertPageZeroWalProtection(OrderedStep.FUZZY, OrderedStep.FUZZY);
+  }
+
+  @Test(timeout = 90_000)
+  public void vacuumRetainsCreationStartAfterDoubleWriteTailReclamation() throws Exception {
+    assertPageZeroWalProtection(OrderedStep.VACUUM, OrderedStep.VACUUM);
+  }
+
+  @Test(timeout = 90_000)
+  public void fullFlushRetainsCreationStartAfterFuzzyRotatesTheDoubleWriteLog() throws Exception {
+    assertPageZeroWalProtection(OrderedStep.FULL, OrderedStep.FUZZY);
+  }
+
+  private void assertPageZeroWalProtection(OrderedStep step) throws Exception {
+    // Without the double-write log, the release under test must force the newly written data.
+    assertPageZeroWalProtection(step, null);
+  }
+
+  private void assertPageZeroWalProtection(OrderedStep step, OrderedStep rotationStep)
+      throws Exception {
+    withDiskSession(StorageFormat.LAYOUT_31, rotationStep != null, session -> {
+      var storage = (AbstractStorage) session.getStorage();
+      var disk = (DiskStorage) storage;
+      var cache = (WOWCache) storage.getWriteCache();
+      var wal = storage.writeAheadLog;
+      Path doubleWriteTail = null;
+      if (rotationStep != null) {
+        cache.flush(addCheckpointPage(storage, false));
+        var log = (DoubleWriteLogGL) field(WOWCache.class, "doubleWriteLog").get(cache);
+        var currentPath = DoubleWriteLogGL.class.getDeclaredMethod("createLogFilePath");
+        currentPath.setAccessible(true);
+        doubleWriteTail = (Path) currentPath.invoke(log);
+        var size = Files.size(doubleWriteTail);
+        assertTrue(size > 0 && size < field(DoubleWriteLogGL.class, "maxSegSize").getLong(log));
+      }
+      var oldSegment = walSegmentPath(disk, wal.begin().getSegment());
+      assertTrue(Files.exists(oldSegment));
+      newWalSegment(wal);
+      var creatingSegment = wal.activeSegment();
+      var unit = new AtomicLong(-1);
+      int component = 105;
+      var fileId = storage.getAtomicOperationsManager().calculateInsideAtomicOperation(op -> {
+        unit.set(op.getCommitTs());
+        var identity = new PageFileIdentity(PageFileRole.RECORD_DATA, component);
+        var id = op.addFile(PageFileNames.layout28(identity), false);
+        try (var entry = op.allocatePageForWrite(id, 0)) {
+          new CollectionPage(entry).init();
+        }
+        return id;
+      });
+      // With two inactive segments, vacuum prepares only through the older one. It can
+      // make a real cut without waiting for the new file's first page to be written.
+      newWalSegment(wal);
+      var start = wal.read(wal.begin(creatingSegment), 0).stream()
+          .filter(record -> record instanceof AtomicUnitStartRecord
+              && ((AtomicUnitStartRecord) record).getOperationUnitId() == unit.get())
+          .findFirst().orElseThrow().getLsn();
+      var startSegment = walSegmentPath(disk, start.getSegment());
+      var dataPath = pagePath(disk, component);
+      var dirty = (Map<?, ?>) field(WOWCache.class, "writeCachePages").get(cache);
+      var page = dirty.values().stream().map(CachePointer.class::cast)
+          .filter(pointer -> pointer.getFileId() == fileId && pointer.getPageIndex() == 0)
+          .findFirst().orElseThrow();
+
+      IoAction unwritten = () -> {
+        assertTrue("first page write must still be blocked", Files.notExists(dataPath));
+        assertPersistedDirty(disk);
+        assertCreationStart(wal, startSegment, start, unit.get());
+      };
+      var dataForced = new AtomicBoolean();
+      var directoryForced = new AtomicBoolean();
+      var cleanWrites = new AtomicInteger();
+      try (var marker = observeStartupCleanWrites(disk, () -> {
+        assertEquals("only the full flush may clear the marker", OrderedStep.FULL, step);
+        assertTrue("clean marker must follow the new file's data force", dataForced.get());
+        assertTrue("clean marker must follow the release's directory force",
+            IOUtils.isOsWindows() || directoryForced.get());
+        cleanWrites.incrementAndGet();
+      })) {
+        // Hold the real page latch, not a WAL cut limit. A full flush skips this page
+        // when it cannot take the shared latch to copy the contents.
+        var firstDirectoryForced = new AtomicBoolean();
+        var stamp = page.acquireExclusiveLock();
+        try (var directory = observeCloseDirectory(() -> false, unwritten, () -> {
+          unwritten.run();
+          firstDirectoryForced.set(true);
+        })) {
+          unwritten.run();
+          runStep(storage, rotationStep == null ? step : rotationStep);
+          assertTrue("production must delete an older WAL segment", Files.notExists(oldSegment));
+          unwritten.run();
+          assertEquals(!IOUtils.isOsWindows(), firstDirectoryForced.get());
+        } finally {
+          page.releaseExclusiveLock(stamp);
+        }
+
+        if (doubleWriteTail == null) {
+          // Drain the write without an explicit file flush. The release must force the data.
+          cache.flushTillSegment(start.getSegment() + 1);
+        } else {
+          writePageZeroAndReclaimDoubleWriteTail(storage, fileId, start, dataPath, doubleWriteTail);
+          dataForced.set(true);
+        }
+        assertTrue(Files.size(dataPath) >= cache.pageSize());
+        var file = (AsyncFile) handles(cache).get(fileId);
+        assertEquals("only the double-write append should have forced the data",
+            doubleWriteTail == null, file.needsSynchronizationOnClose());
+        assertCreationStart(wal, startSegment, start, unit.get());
+        assertPersistedDirty(disk);
+        assertForcesBeforeCreationCut(storage, step, file, startSegment, start, unit.get(),
+            dataForced, directoryForced);
+        assertEquals("the full flush must write both clean marker copies",
+            step == OrderedStep.FULL ? 2 : 0, cleanWrites.get());
+      }
+    });
+  }
+
+  private static void writePageZeroAndReclaimDoubleWriteTail(AbstractStorage storage, long fileId,
+      LogSequenceNumber start, Path dataPath, Path tail) throws Exception {
+    var disk = (DiskStorage) storage;
+    var cache = (WOWCache) storage.getWriteCache();
+    var log = field(WOWCache.class, "doubleWriteLog").get(cache);
+    var channel = (FileChannel) field(DoubleWriteLogGL.class, "currentFile").get(log);
+    assertTrue("the partial step must rotate the nonempty segment", Files.exists(tail));
+    assertEquals("the new double-write segment must still be empty", 0, channel.size());
+    var order = new CopyOnWriteArrayList<String>();
+    try (var probe = new CloseProbe(storage)) {
+      probe.observeInventory(fileId, -1, order, dataPath);
+      cache.flushTillSegment(start.getSegment() + 1);
+      assertTrue(order.toString(), order.indexOf("new-write") >= 0
+          && order.indexOf("new-force") > order.indexOf("new-write"));
+    }
+    assertTrue("the append must reclaim the tail", Files.notExists(tail));
+    // The append reclaims the old segment without replacing the active double-write segment.
+    assertSame("the append must not rotate again", channel,
+        field(DoubleWriteLogGL.class, "currentFile").get(log));
+    assertTrue(channel.size() > 0);
+  }
+
+  private static AutoCloseable observeStartupCleanWrites(DiskStorage disk, IoAction onClean)
+      throws ReflectiveOperationException {
+    var metadata = field(DiskStorage.class, "startupMetadata").get(disk);
+    var member = field(StorageStartupMetadata.class, "channel");
+    var main = (FileChannel) member.get(metadata);
+    var backup = disk.getStoragePath().resolve("dirty.flb");
+    var backupOptions = new OpenOption[] {StandardOpenOption.READ, StandardOpenOption.CREATE_NEW,
+        StandardOpenOption.WRITE, StandardOpenOption.SYNC};
+    // Use a default answer so installation does not invoke the real CREATE_NEW open.
+    var channels = mockStatic(FileChannel.class, call -> {
+      var args = call.getRawArguments();
+      if (call.getMethod().getName().equals("open") && args.length == 2
+          && backup.equals(args[0]) && args[1] instanceof OpenOption[] options
+          && Arrays.equals(backupOptions, options)) {
+        return observeCleanWrites((FileChannel) call.callRealMethod(), onClean);
+      }
+      return call.callRealMethod();
+    });
+    var installed = false;
+    try {
+      member.set(metadata, observeCleanWrites(main, onClean));
+      installed = true;
+      return () -> {
+        try {
+          member.set(metadata, main);
+        } finally {
+          channels.close();
+        }
+      };
+    } finally {
+      if (!installed) {
+        channels.close();
+      }
+    }
+  }
+
+  private static FileChannel observeCleanWrites(FileChannel channel, IoAction onClean) {
+    return mock(FileChannel.class, call -> {
+      var method = call.getMethod().getName();
+      if (method.equals("implCloseChannel")) {
+        channel.close();
+        return null;
+      }
+      if (method.equals("write") && call.getArguments().length == 2
+          && call.getArgument(1) instanceof Long offset) {
+        ByteBuffer source = call.getArgument(0);
+        long marker = 12 - offset;
+        // Check the actual write count in case a short write does not reach the marker.
+        boolean clean = marker >= 0 && marker < source.remaining()
+            && source.get(source.position() + (int) marker) == 0;
+        int written = (int) delegatesTo(channel).answer(call);
+        if (clean && written > marker) {
+          onClean.run();
+        }
+        return written;
+      }
+      return delegatesTo(channel).answer(call);
+    });
+  }
+
+  private static Path walSegmentPath(DiskStorage disk, long segment) {
+    return disk.getStoragePath().resolve(ContextConfiguration.WAL_DEFAULT_NAME
+        + "." + segment + ".wal");
+  }
+
+  private static void assertCreationStart(WriteAheadLog wal, Path segment, LogSequenceNumber start,
+      long unit) throws IOException {
+    // The file check fails even if wal.read could still serve a buffered record.
+    assertTrue("missing physical WAL segment " + segment, Files.isRegularFile(segment));
+    var records = wal.read(start, 1);
+    assertEquals(1, records.size());
+    assertTrue(records.getFirst() instanceof AtomicUnitStartRecord);
+    var record = (AtomicUnitStartRecord) records.getFirst();
+    assertEquals(start, record.getLsn());
+    assertEquals(unit, record.getOperationUnitId());
+  }
+
+  private static void assertForcesBeforeCreationCut(AbstractStorage storage, OrderedStep step,
+      AsyncFile file, Path startSegment, LogSequenceNumber start, long unit,
+      AtomicBoolean dataForced, AtomicBoolean directoryForced) throws Exception {
+    var disk = (DiskStorage) storage;
+    var wal = storage.writeAheadLog;
+    IoAction stillProtected = () -> {
+      assertCreationStart(wal, startSegment, start, unit);
+      assertPersistedDirty(disk);
+    };
+    var channelField = field(AsyncFile.class, "fileChannel");
+    var channel = (AsynchronousFileChannel) channelField.get(file);
+    channelField.set(file, mock(AsynchronousFileChannel.class, call -> {
+      if (call.getMethod().getName().equals("force")) {
+        stillProtected.run();
+        var result = delegatesTo(channel).answer(call);
+        dataForced.set(true);
+        return result;
+      }
+      return delegatesTo(channel).answer(call);
+    }));
+    try (var directory = observeCloseDirectory(() -> false, () -> {
+      assertTrue("directory force must follow the new file's data force", dataForced.get());
+      stillProtected.run();
+    }, () -> {
+      stillProtected.run();
+      directoryForced.set(true);
+    })) {
+      runStep(storage, step);
+      assertTrue("the new file must have been forced", dataForced.get());
+      assertEquals(!IOUtils.isOsWindows(), directoryForced.get());
+      assertTrue("production must delete the creating segment", Files.notExists(startSegment));
+      assertTrue(wal.read(start, 1).isEmpty());
+      assertEquals(step == OrderedStep.FULL ? 0 : 1, disk.readStartupMetadataForTesting()[12]);
+    } finally {
+      channelField.set(file, channel);
     }
   }
 
@@ -1087,7 +1364,7 @@ public class AbstractStorageWALCutDiskTest {
     }
   }
 
-  private static java.lang.reflect.Field field(Class<?> type, String name)
+  static java.lang.reflect.Field field(Class<?> type, String name)
       throws ReflectiveOperationException {
     var field = type.getDeclaredField(name);
     field.setAccessible(true);
@@ -1626,6 +1903,137 @@ public class AbstractStorageWALCutDiskTest {
       openLatch.compareAndSet(latch, null);
       latch.countDown();
     }
+  }
+
+  @Test
+  public void shrinkForcesTruncationOnlyFileBeforeFullCheckpointReleasesProtection()
+      throws Exception {
+    withLayout31(storage -> assertTruncationCheckpoint((DiskStorage) storage, false, false));
+  }
+
+  @Test
+  public void trimOnOpenForcesTruncationOnlyFileBeforeFullCheckpointReleasesProtection()
+      throws Exception {
+    withLayout31(storage -> assertTruncationCheckpoint((DiskStorage) storage, true, false));
+  }
+
+  @Test
+  public void failedOrderedForceOfTruncationOnlyFileKeepsWalAndStopsWrites() throws Exception {
+    withLayout31(storage -> assertTruncationCheckpoint((DiskStorage) storage, false, true));
+  }
+
+  private static void assertTruncationCheckpoint(DiskStorage disk, boolean trim, boolean failForce)
+      throws Exception {
+    AbstractStorage storage = disk;
+    var cache = (WOWCache) storage.getWriteCache();
+    var id = prepareFailingRelease(storage, OrderedStep.FULL);
+    var wal = storage.writeAheadLog;
+    var begin = wal.begin();
+    var segments = segmentFiles(disk, ".wal");
+    var file = (AsyncFile) handles(cache).get(id);
+    var path = disk.getStoragePath().resolve(file.getName());
+    assertEquals(cache.pageSize(), Files.size(path));
+
+    var channelField = field(AsyncFile.class, "fileChannel");
+    var realChannel = new AtomicReference<AsynchronousFileChannel>();
+    var checkpointThread = Thread.currentThread();
+    var injected = new IOException("Injected ordered force failure after truncation");
+    var successfulForces = new AtomicLong();
+    var preflights = new AtomicLong();
+
+    storage.writeAheadLog = mock(WriteAheadLog.class, invocation -> {
+      var result = delegatesTo(wal).answer(invocation);
+      if (!invocation.getMethod().getName().equals("preflightCut")) {
+        return result;
+      }
+      assertEquals(1, preflights.incrementAndGet());
+      // The recorder-less preparation has finished. Start with no unforced file changes.
+      assertFalse(file.needsSynchronizationOnClose());
+      if (trim) {
+        var container = handles(cache);
+        assertTrue(container.close(id));
+        assertFalse(file.isOpen());
+        try (var appender = FileChannel.open(path, java.nio.file.StandardOpenOption.APPEND)) {
+          assertEquals(1, appender.write(ByteBuffer.wrap(new byte[] {42})));
+          appender.force(true);
+        }
+        assertEquals(cache.pageSize() + 1L, Files.size(path));
+        var reopened = container.acquire(id);
+        try {
+          assertSame(file, reopened.get());
+        } finally {
+          container.release(reopened);
+        }
+      } else {
+        assertTrue(cache.shrinkFile(id, 0));
+      }
+      assertEquals(trim ? cache.pageSize() : 0, Files.size(path));
+
+      var channel = (AsynchronousFileChannel) channelField.get(file);
+      assertNotNull(channel);
+      realChannel.set(channel);
+      channelField.set(file, mock(AsynchronousFileChannel.class, call -> {
+        if (!call.getMethod().getName().equals("force")) {
+          return delegatesTo(channel).answer(call);
+        }
+        // The ordered pass is on the checkpoint thread, not on the cache writer.
+        assertSame(checkpointThread, Thread.currentThread());
+        assertPersistedDirty(disk);
+        assertEquals(begin, wal.begin());
+        assertTrue(segmentFiles(disk, ".wal").containsAll(segments));
+        if (failForce) {
+          throw injected;
+        }
+        var forced = delegatesTo(channel).answer(call);
+        successfulForces.incrementAndGet();
+        return forced;
+      }));
+      return result;
+    });
+    try {
+      if (failForce) {
+        var failure = assertThrows(RuntimeException.class, storage::synch);
+        assertCause(failure, injected);
+        assertAdmissionStopped(storage, injected);
+        assertPersistedDirty(disk);
+        assertEquals(begin, wal.begin());
+        assertTrue(segmentFiles(disk, ".wal").containsAll(segments));
+      } else {
+        storage.synch();
+        assertEquals("The checkpoint must force the file changed only by truncation",
+            1, successfulForces.get());
+        assertEquals(0, disk.readStartupMetadataForTesting()[12]);
+        assertTrue(wal.begin().compareTo(begin) > 0);
+        assertFalse(segmentFiles(disk, ".wal").containsAll(segments));
+      }
+      assertEquals(1, preflights.get());
+    } finally {
+      storage.writeAheadLog = wal;
+      if (realChannel.get() != null) {
+        channelField.set(file, realChannel.get());
+      }
+    }
+  }
+
+  @Test
+  public void shrinkDoesNotAddForceToLayout29FullCheckpoint() throws Exception {
+    withDiskSession(StorageFormat.LAYOUT_29, session -> {
+      var storage = (AbstractStorage) session.getStorage();
+      var cache = (WOWCache) storage.getWriteCache();
+      var id = prepareFailingRelease(storage, OrderedStep.FULL);
+      var file = (AsyncFile) handles(cache).get(id);
+      assertEquals(cache.pageSize(), file.getUnderlyingFileSize());
+      assertFalse(file.needsSynchronizationOnClose());
+      var forces = new AtomicLong();
+      withDataForceFault(file, forces::incrementAndGet, () -> {
+        assertTrue(cache.shrinkFile(id, 0));
+        assertEquals(0, file.getUnderlyingFileSize());
+        storage.synch();
+        assertEquals("Layout 29 must not force the file changed only by truncation",
+            0, forces.get());
+        assertFalse(storage.isDirty());
+      });
+    });
   }
 
   /** A failed channel force stops admission and leaves its dirty file eligible for a retry. */
@@ -4160,7 +4568,7 @@ public class AbstractStorageWALCutDiskTest {
     }
   }
 
-  private static AutoCloseable observeCloseDirectory(
+  static AutoCloseable observeCloseDirectory(
       java.util.function.BooleanSupplier windows, IoAction onForce, IoAction afterForce) {
     return ChangedPageTrackerCheckpointTest.observeFilesystem(call -> {
       if (call.getMethod().getName().equals("windows")) {
@@ -4922,7 +5330,7 @@ public class AbstractStorageWALCutDiskTest {
     }
   }
 
-  private static void withWalForceFault(WriteAheadLog wal, IoAction force, TestAction action)
+  static void withWalForceFault(WriteAheadLog wal, IoAction force, TestAction action)
       throws Exception {
     var fileField = field(CASDiskWriteAheadLog.class, "walFile");
     var futureField = field(CASDiskWriteAheadLog.class, "writeFuture");
@@ -4949,13 +5357,13 @@ public class AbstractStorageWALCutDiskTest {
   }
 
   @FunctionalInterface
-  private interface IoAction {
+  interface IoAction {
 
     void run() throws IOException;
   }
 
   @FunctionalInterface
-  private interface TestAction {
+  interface TestAction {
 
     void run() throws Exception;
   }
@@ -6002,7 +6410,7 @@ public class AbstractStorageWALCutDiskTest {
     }
   }
 
-  private static void await(CountDownLatch latch, String description) {
+  static void await(CountDownLatch latch, String description) {
     try {
       assertTrue(description, latch.await(30, TimeUnit.SECONDS));
     } catch (InterruptedException e) {
