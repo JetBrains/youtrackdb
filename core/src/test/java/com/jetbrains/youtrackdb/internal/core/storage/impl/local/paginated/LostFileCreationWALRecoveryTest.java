@@ -542,7 +542,7 @@ public class LostFileCreationWALRecoveryTest {
         readValidStartupMetadata(storage)[STARTUP_DIRTY_OFFSET]);
   }
 
-  private static void copyRecoveryImage(DiskStorage storage, Path source, Path image)
+  public static void copyRecoveryImage(DiskStorage storage, Path source, Path image)
       throws IOException {
     var main = readValidStartupMetadata(storage);
     assertTrue("The committed source must persist a dirty flag at capture",
