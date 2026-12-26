@@ -1595,11 +1595,19 @@ public class LostFileCreationWALRecoveryTest {
           var path = directory.resolve("recovered").resolve(nativeName);
           if (pageFreeFiles.contains(nativeName)
               && Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) {
-            var role = PageFileIdentity.decode(cache.internalFileId(id)).role();
-            if (role != PageFileRole.HISTOGRAM && role != PageFileRole.FREE_SPACE_MAP
-                && role != PageFileRole.DIRTY_PAGE_BIT_SET) {
-              assertEquals("A pathless recovered file that is not rebuilt must have no pages: "
-                  + nativeName, 0, cache.getFilledUpTo(id));
+            var extent = cache.getFilledUpTo(id);
+            if (extent != 0) {
+              var role = PageFileIdentity.decode(cache.internalFileId(id)).role();
+              assertTrue("Only a rebuilt auxiliary can have pages without a path: " + nativeName
+                  + " (" + role + ", " + extent + " pages)",
+                  role == PageFileRole.HISTOGRAM || role == PageFileRole.FREE_SPACE_MAP
+                      || role == PageFileRole.DIRTY_PAGE_BIT_SET);
+              // An owner can allocate pages on open before the cache publishes the file.
+              cache.flush(id);
+              assertTrue("Missing rebuilt file: " + nativeName,
+                  Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS));
+              assertEquals("Wrong size for rebuilt file: " + nativeName,
+                  extent * cache.pageSize(), Files.size(path));
             }
           } else {
             assertTrue("Missing recovered file: " + nativeName, Files.exists(path));
