@@ -21,6 +21,7 @@ import static org.junit.Assume.assumeNoException;
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
+import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.config.YouTrackDBConfig;
 import com.jetbrains.youtrackdb.internal.core.db.DatabaseSessionEmbedded;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
@@ -30,18 +31,31 @@ import com.jetbrains.youtrackdb.internal.core.index.Index;
 import com.jetbrains.youtrackdb.internal.core.index.engine.v1.BTreeIndexEngine;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass.INDEX_TYPE;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.doublewritelog.DoubleWriteLogGL;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileIdentity;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileKind;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileNames;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageFileRole;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.WalTestUtils;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AbstractPageWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitStartRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.ridbag.ridbagbtree.EdgeKey;
 import java.io.IOException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -263,6 +277,191 @@ public class ConfiguredFileLifecycleTest {
   }
 
   @Test
+  public void retainedPagelessCreatingUnitsRecoverOwnersWithoutCreatingFiles() throws Exception {
+    PagelessOwners owners;
+    try (var manager = manager(); var db = create(manager)) {
+      var storage = (DiskStorage) db.getStorage();
+      storage.synch();
+      var capture = new PagelessOwners[1];
+      WalTestUtils.withWalProtection(db, () -> {
+        capture[0] = PagelessOwners.create(db);
+        // The pause barrier in withWalProtection drains page writes before we copy the log.
+        var dwlSegments = doubleWriteLogSegments(directory(SOURCE));
+        assertFalse("Expected a live double-write log", dwlSegments.isEmpty());
+        copyCrashImage(storage, true);
+        assertEquals("Retain all double-write log segments in the crash image", dwlSegments,
+            doubleWriteLogSegments(directory(RECOVERED)));
+        for (var segment : dwlSegments) {
+          assertEquals("Retain the complete double-write log segment " + segment, -1,
+              Files.mismatch(directory(SOURCE).resolve(segment), directory(RECOVERED)
+                  .resolve(segment)));
+        }
+        for (var segment : capture[0].walSegments()) {
+          assertEquals("Retain the complete creating WAL segment " + segment, -1,
+              Files.mismatch(directory(SOURCE).resolve(segment), directory(RECOVERED)
+                  .resolve(segment)));
+        }
+      });
+      owners = capture[0];
+    }
+    owners.assertPathsAbsent(directory(RECOVERED));
+    var beforeOpen = owners.observeReplayBoundary(RECOVERED);
+    try (var manager = manager(); var db = open(manager, RECOVERED)) {
+      assertTrue("Recovery must reach the pre-owner boundary", beforeOpen.get());
+      assertTrue(db.getStorage().wereDataRestoredAfterOpen());
+      owners.assertOpenAndFirstWrite(db);
+    } finally {
+      AbstractStorage.BEFORE_COMPONENT_ID_SEEDING.remove();
+    }
+  }
+
+  /** Shared writer and open assertions for the crash image and the incremental backup. */
+  record PagelessOwners(int collection, int indexId, Set<String> walSegments) {
+
+    static PagelessOwners create(DatabaseSessionEmbedded db) throws Exception {
+      var storage = db.getStorage();
+      var wal = storage.getWALInstance();
+      assertTrue(storage.getWriteCache().usesLogicalPageFiles());
+      var beforeCollection = wal.end();
+      var cls = db.getMetadata().getSchema().createClass(ITEM, 1);
+      var afterCollection = wal.end();
+      int collection = component(db, cls.getCollectionIds()[0]);
+      cls.createProperty("value", PropertyType.STRING);
+      var beforeIndex = wal.end();
+      cls.createIndex(INDEX, INDEX_TYPE.NOTUNIQUE, "value");
+      var afterIndex = wal.end();
+      int indexId = indexComponent(db, INDEX);
+      wal.flush();
+      Set<String> segments = new HashSet<>();
+      var owners = new PagelessOwners(collection, indexId, segments);
+      owners.assertCreatingUnits(storage, beforeCollection, afterCollection, "collection");
+      owners.assertCreatingUnits(storage, beforeIndex, afterIndex, "index");
+      return owners;
+    }
+
+    private void assertCreatingUnits(AbstractStorage storage, LogSequenceNumber before,
+        LogSequenceNumber after, String owner) throws IOException {
+      var wal = storage.getWALInstance();
+      assertTrue(wal.begin().compareTo(before) <= 0);
+      assertTrue(wal.getFlushedLsn().compareTo(after) >= 0);
+      var records = wal.next(before, 10_000).stream()
+          .filter(record -> record.getLsn().compareTo(after) <= 0).toList();
+      assertFalse("Missing WAL for " + owner, records.isEmpty());
+      assertEquals("Missing end of WAL interval for " + owner, after, records.getLast().getLsn());
+      // The DDL runs alone in this range. Its committed configuration updates carry ownership.
+      var configurationUnits = new HashSet<Long>();
+      var ids = files().stream().map(PageFileIdentity::internalId).toList();
+      var walName = storage.getContextConfiguration().getValueAsString(
+          ContextConfiguration.WAL_BASE_NAME, ContextConfiguration.WAL_DEFAULT_NAME);
+      for (var record : records) {
+        walSegments.add(walName + "." + record.getLsn().getSegment()
+            + WriteAheadLog.WAL_SEGMENT_EXTENSION);
+        assertFalse("Unexpected creation record for " + owner,
+            record instanceof FileCreatedWALRecord);
+        if (record instanceof AbstractPageWALRecord page) {
+          int fileId = storage.getWriteCache().internalFileId(page.getFileId());
+          assertFalse("Unexpected page evidence for " + fileId, ids.contains(fileId));
+          if (page instanceof PageOperation && PageFileIdentity.decode(fileId).role()
+              .kind() == PageFileKind.CONFIGURATION) {
+            configurationUnits.add(page.getOperationUnitId());
+          }
+        }
+      }
+      assertFalse("Missing creating configuration mutations for " + owner,
+          configurationUnits.isEmpty());
+      for (long id : configurationUnits) {
+        assertTrue("Missing creating unit start for " + owner, records.stream().anyMatch(
+            r -> r instanceof AtomicUnitStartRecord start && start.getOperationUnitId() == id));
+        assertTrue("Missing creating unit commit for " + owner, records.stream().anyMatch(
+            r -> r instanceof AtomicUnitEndRecord end && end.getOperationUnitId() == id
+                && !end.isRollback()));
+      }
+    }
+
+    List<PageFileIdentity> files() {
+      return List.of(new PageFileIdentity(RECORD_DATA, collection),
+          new PageFileIdentity(POSITION_MAP, collection),
+          new PageFileIdentity(LINK_BAG_TREE, collection),
+          new PageFileIdentity(FREE_SPACE_MAP, collection),
+          new PageFileIdentity(DIRTY_PAGE_BIT_SET, collection),
+          new PageFileIdentity(INDEX_DATA, indexId),
+          new PageFileIdentity(INDEX_NULL_BUCKET, indexId),
+          new PageFileIdentity(NULL_KEY_DATA, indexId),
+          new PageFileIdentity(NULL_KEY_NULL_BUCKET, indexId),
+          new PageFileIdentity(HISTOGRAM, indexId));
+    }
+
+    private static boolean rebuildOnOpen(PageFileRole role) {
+      return role == FREE_SPACE_MAP || role == DIRTY_PAGE_BIT_SET || role == HISTOGRAM;
+    }
+
+    void assertPathsAbsent(Path directory) {
+      for (var file : files()) {
+        assertAbsent(directory.resolve(PageFileNames.layout28DiskName(file)));
+      }
+    }
+
+    AtomicBoolean observeReplayBoundary(String target) {
+      var reached = new AtomicBoolean();
+      AbstractStorage.BEFORE_COMPONENT_ID_SEEDING.set(storage -> {
+        if (storage.getName().equals(target)) {
+          assertPathsAbsent(((DiskStorage) storage).getStoragePath());
+          assertFiles(storage, false);
+          reached.set(true);
+        }
+      });
+      return reached;
+    }
+
+    private void assertFiles(AbstractStorage storage, boolean opened) {
+      var cache = storage.getWriteCache();
+      for (var file : files()) {
+        var name = PageFileNames.layout28(file);
+        if (!opened && rebuildOnOpen(file.role())) {
+          assertNull(name, cache.registeredFileId(name));
+        } else {
+          long id = cache.externalFileId(file.internalId());
+          assertEquals(name, Long.valueOf(id), cache.files().get(name));
+          assertEquals(name, 0, cache.getFilledUpTo(id));
+        }
+      }
+    }
+
+    void assertEmptyDiskFiles(AbstractStorage storage, String phase) {
+      var cache = storage.getWriteCache();
+      var registered = cache.files();
+      var directory = ((DiskStorage) storage).getStoragePath();
+      for (var file : files()) {
+        var name = PageFileNames.layout28(file);
+        var label = phase + " " + file.role() + " (" + name + ")";
+        var diskPath = directory.resolve(PageFileNames.layout28DiskName(file));
+        assertTrue(label + ": expected a backing file",
+            Files.isRegularFile(diskPath, LinkOption.NOFOLLOW_LINKS));
+        long id = cache.externalFileId(file.internalId());
+        assertEquals(label + ": expected the configured file ID",
+            Long.valueOf(id), registered.get(name));
+        assertEquals(label + ": expected zero pages", 0, cache.getFilledUpTo(id));
+      }
+    }
+
+    void assertOpenAndFirstWrite(DatabaseSessionEmbedded db) throws Exception {
+      assertEquals(collection,
+          component(db, db.getMetadata().getSchema().getClass(ITEM).getCollectionIds()[0]));
+      assertEquals(indexId, indexComponent(db, INDEX));
+      assertFiles(db.getStorage(), true);
+      db.executeInTx(tx -> {
+        assertEquals(0, db.countClass(ITEM));
+        assertEquals(0, index(db, INDEX).size(db));
+      });
+      var engine = (BTreeIndexEngine) db.getStorage().getIndexEngine(index(db, INDEX).getIndexId());
+      assertEquals(0, engine.getHistogramManager().getStatistics().totalCount());
+      var rid = insert(db, ITEM, "first");
+      assertValue(db, rid, "first");
+      assertIndexEntry(db, INDEX, "first", rid);
+    }
+  }
+
+  @Test
   public void linkBagTreeOfConfiguredCollectionStaysEmptyUntilFirstTreeBackedLink()
       throws Exception {
     int collection;
@@ -453,8 +652,24 @@ public class ConfiguredFileLifecycleTest {
     return db;
   }
 
-  // Copy before closing the source so the target keeps the dirty marker and the cut WAL.
+  private static List<Path> doubleWriteLogSegments(Path directory) throws IOException {
+    try (var paths = Files.list(directory)) {
+      return paths.filter(Files::isRegularFile).map(Path::getFileName)
+          .filter(ConfiguredFileLifecycleTest::isDoubleWriteLogSegment).sorted().toList();
+    }
+  }
+
+  private static boolean isDoubleWriteLogSegment(Path name) {
+    return name.toString().endsWith(DoubleWriteLogGL.EXTENSION);
+  }
+
   private void copyCrashImage(DiskStorage storage) throws IOException {
+    copyCrashImage(storage, false);
+  }
+
+  // Copy before closing the source so the target keeps the dirty marker and the cut WAL.
+  private void copyCrashImage(DiskStorage storage, boolean includeDoubleWriteLog)
+      throws IOException {
     var copy = Files.createDirectory(directory(RECOVERED));
     try (var paths = Files.list(directory(SOURCE))) {
       for (var path : paths.filter(Files::isRegularFile).toList()) {
@@ -462,7 +677,7 @@ public class ConfiguredFileLifecycleTest {
         if (name.equals("dirty.fl")) {
           // Read through the storage because Windows locks this file against a second reader.
           Files.write(copy.resolve(name), storage.readStartupMetadataForTesting());
-        } else if (!name.endsWith(".dwl")) {
+        } else if (includeDoubleWriteLog || !isDoubleWriteLogSegment(path.getFileName())) {
           Files.copy(path, copy.resolve(name));
         }
       }

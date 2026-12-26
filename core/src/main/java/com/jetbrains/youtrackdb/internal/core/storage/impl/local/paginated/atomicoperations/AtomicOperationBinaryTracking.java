@@ -76,11 +76,13 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -124,6 +126,10 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
   private final LongOpenHashSet deletedFiles = new LongOpenHashSet();
   @Nullable private LongOpenHashSet cancelledNewFiles;
   @Nullable private LongLinkedOpenHashSet lifecycleFileIds;
+  // Identity refusal and WAL-only evidence are independent of cache deletion dispatch.
+  @Nullable private Set<String> cancelledCreationNames;
+  @Nullable private LongOpenHashSet cancelledCreationIds;
+  @Nullable private LongOpenHashSet cancelledPageRecordFiles;
   // Positive committed-file IDs deleted by this operation.
   // Commit deletes the committed file from the cache.
   private final Object2LongOpenHashMap<String> deletedFileNameIdMap =
@@ -981,6 +987,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
     assert fileName != null : "fileName must not be null";
     checkIfActive();
 
+    refuseCancelledCreation(fileName, 0);
     if (newFileNamesId.containsKey(fileName)) {
       throw new StorageException(writeCache.getStorageName(),
           "File with name " + fileName + " already exists.");
@@ -1004,6 +1011,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
       }
       isNew = true;
     }
+    refuseCancelledCreation(fileName, fileId);
     return bufferNewFile(fileName, fileId, nonDurable, isNew);
   }
 
@@ -1084,6 +1092,7 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
     try {
       // Exclusion is checked before even inspecting operation-local conflicts.
       requireCreationLock();
+      refuseCancelledCreation(fileName, expectedId);
       int internalId = AbstractWriteCache.extractFileId(expectedId);
       if (internalId <= 0) {
         throw new IllegalArgumentException("Internal file identifier must be positive");
@@ -1143,6 +1152,16 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
     } catch (IOException | RuntimeException failure) {
       rollbackInProgress();
       throw failure;
+    }
+  }
+
+  private void refuseCancelledCreation(String name, long fileId) {
+    if (cancelledCreationNames != null
+        && (cancelledCreationNames.contains(name)
+            || cancelledCreationIds.contains(AbstractWriteCache.extractFileId(fileId)))) {
+      rollbackInProgress();
+      throw new StorageException(writeCache.getStorageName(),
+          "Cannot recreate a cancelled file in the same atomic operation: " + name);
     }
   }
 
@@ -1257,6 +1276,22 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
           cancelledNewFiles = new LongOpenHashSet();
         }
         cancelledNewFiles.add(fileId);
+        if (cancelledCreationNames == null) {
+          cancelledCreationNames = new HashSet<>();
+          cancelledCreationIds = new LongOpenHashSet();
+        }
+        cancelledCreationNames.add(fileChanges.fileName);
+        cancelledCreationIds.add(AbstractWriteCache.extractFileId(fileId));
+        // Capture durability and page evidence before discarding the local file state.
+        // Pending entries retain the page objects and are drained before commit logs deletion.
+        if (!fileChanges.nonDurable && !writeCache.isNonDurable(fileId)
+            && fileChanges.pageChangesMap.values().stream().anyMatch(
+                page -> page.getChangeLSN() != null || !page.getPendingOperations().isEmpty())) {
+          if (cancelledPageRecordFiles == null) {
+            cancelledPageRecordFiles = new LongOpenHashSet();
+          }
+          cancelledPageRecordFiles.add(fileId);
+        }
       }
       if (fileChanges.isNew && suppliedBookings.containsKey(fileChanges.fileName)
           && fileChanges.eagerlyInstalledInCache) {
@@ -1364,6 +1399,20 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
         }
       }
 
+      // These records authorize replay skips only. They must never hide or unlink a file.
+      if (cancelledPageRecordFiles != null) {
+        for (long fileId : cancelledPageRecordFiles) {
+          if (deletedFiles.contains(fileId) && !writeCache.isNonDurable(fileId)) {
+            continue; // The ordinary deletion loop already wrote this file's evidence.
+          }
+          if (!walUnitStarted) {
+            startLSN = emitWalUnitStart(writeAheadLog, commitTs);
+            walUnitStarted = true;
+          }
+          writeAheadLog.log(new FileDeletedWALRecord(operationCommitTs, fileId));
+        }
+      }
+
       final var commitPages = new CommitPageSet(fileChanges.size());
       boolean hasFileLifecycleChanges = !deletedFiles.isEmpty();
       for (final var fileChangesEntry : fileChanges.long2ObjectEntrySet()) {
@@ -1372,7 +1421,9 @@ final class AtomicOperationBinaryTracking implements AtomicOperation {
         final boolean nonDurable = nonDurableFlags.get(fileId);
 
         hasFileLifecycleChanges |= fileChanges.isNew;
-        if (fileChanges.isNew && !nonDurable) {
+        // Identity-aware recovery derives creation authority from page-zero allocation evidence.
+        // Legacy caches still need the name and ID carried by the creation record.
+        if (fileChanges.isNew && !nonDurable && !logicalPageFiles) {
           if (!walUnitStarted) {
             startLSN = emitWalUnitStart(writeAheadLog, commitTs);
             walUnitStarted = true;

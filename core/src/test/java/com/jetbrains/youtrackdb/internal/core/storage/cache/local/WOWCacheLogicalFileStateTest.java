@@ -35,6 +35,7 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.exception.StorageException;
 import com.jetbrains.youtrackdb.internal.core.exception.WriteCacheException;
 import com.jetbrains.youtrackdb.internal.core.storage.ChecksumMode;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.AbstractWriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
@@ -55,9 +56,9 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomi
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.AtomicUnitEndRecord;
-import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.FileCreatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.LogSequenceNumber;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.MemoryWriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.PageAllocatedWALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
 import it.unimi.dsi.fastutil.ints.IntSet;
@@ -364,6 +365,11 @@ public class WOWCacheLogicalFileStateTest {
       assertEmptyFileCommits(DatabaseType.DISK, format);
     }
     assertEmptyFileCommits(DatabaseType.MEMORY, StorageFormat.productionDefault());
+  }
+
+  @Test
+  public void layout30MemoryCommitsEmptyFileAndLeavesNoOperationInProgress() throws Exception {
+    assertEmptyFileCommits(DatabaseType.MEMORY, StorageFormat.LAYOUT_30);
   }
 
   /** Map-backed reopen distinguishes a live alias, an explicit drop, and a missing backing file. */
@@ -1866,10 +1872,11 @@ public class WOWCacheLogicalFileStateTest {
           gate.get(10, TimeUnit.SECONDS);
         }
 
-        // Match the end record to the unit that logged this file's creation.
-        final var creation = records.stream().filter(FileCreatedWALRecord.class::isInstance)
-            .map(FileCreatedWALRecord.class::cast)
-            .filter(record -> record.getFileName().equals(PageFileNames.layout28(durable)))
+        // Match the end record to the unit that declared this file's page zero.
+        final var creation = records.stream().filter(PageAllocatedWALRecord.class::isInstance)
+            .map(PageAllocatedWALRecord.class::cast)
+            .filter(record -> record.getPageIndex() == 0
+                && AbstractWriteCache.extractFileId(record.getFileId()) == durable.internalId())
             .findFirst().orElseThrow();
         final var endLsn = records.stream().filter(AtomicUnitEndRecord.class::isInstance)
             .map(AtomicUnitEndRecord.class::cast)
@@ -1992,13 +1999,14 @@ public class WOWCacheLogicalFileStateTest {
           gate.get(10, TimeUnit.SECONDS);
         }
 
-        // Match the end record to the unit that logged this file's creation.
+        // Match the end record to the unit that declared this file's page zero.
         final var endLsn = worker.submit(() -> {
           wal.flush();
           final var records = wal.next(beforeCommit, 32);
-          final var creation = records.stream().filter(FileCreatedWALRecord.class::isInstance)
-              .map(FileCreatedWALRecord.class::cast)
-              .filter(record -> record.getFileName().equals(PageFileNames.layout28(durable)))
+          final var creation = records.stream().filter(PageAllocatedWALRecord.class::isInstance)
+              .map(PageAllocatedWALRecord.class::cast)
+              .filter(record -> record.getPageIndex() == 0
+                  && AbstractWriteCache.extractFileId(record.getFileId()) == durable.internalId())
               .findFirst().orElseThrow();
           return records.stream().filter(AtomicUnitEndRecord.class::isInstance)
               .map(AtomicUnitEndRecord.class::cast)
@@ -2695,12 +2703,7 @@ public class WOWCacheLogicalFileStateTest {
 
   private void assertEmptyFileCommits(DatabaseType engine, StorageFormat format) throws Exception {
     try (var manager = (YouTrackDBImpl) YourTracks.instance(folder.newFolder().toString())) {
-      if (engine == DatabaseType.DISK) {
-        try (
-            var selection = StorageBirthTestSupport.selectBirthFormat(manager, "logical", format)) {
-          manager.create("logical", engine, "admin", "adminpwd", "admin");
-        }
-      } else {
+      try (var selection = StorageBirthTestSupport.selectBirthFormat(manager, "logical", format)) {
         manager.create("logical", engine, "admin", "adminpwd", "admin");
       }
       try (var session = (DatabaseSessionEmbedded) manager.open("logical", "admin", "adminpwd")) {
@@ -2725,11 +2728,11 @@ public class WOWCacheLogicalFileStateTest {
         assertTrue(cache.exists(name));
         assertEquals(cache.internalFileId(id), cache.internalFileId(cache.fileIdByName(name)));
         assertEquals(0, cache.getFilledUpTo(id));
+        assertEquals(format, storage.getStorageFormat());
         if (cache instanceof WOWCache disk) {
-          assertEquals(format, storage.getStorageFormat());
           assertEquals(0, Files.size(disk.getRootDirectory().resolve(disk.nativeFileNameById(id))));
         }
-        storage.synch();
+        assertNoInProgressOperationAndCheckpoint(storage);
       }
     }
   }
