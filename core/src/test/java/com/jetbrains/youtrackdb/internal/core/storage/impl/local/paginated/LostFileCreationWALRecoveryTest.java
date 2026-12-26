@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assume.assumeFalse;
 import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -22,6 +23,7 @@ import static org.mockito.Mockito.spy;
 import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.api.config.GlobalConfiguration;
+import com.jetbrains.youtrackdb.internal.common.collection.closabledictionary.ClosableLinkedContainer;
 import com.jetbrains.youtrackdb.internal.common.io.FileUtils;
 import com.jetbrains.youtrackdb.internal.common.io.IOUtils;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
@@ -36,9 +38,11 @@ import com.jetbrains.youtrackdb.internal.core.storage.cache.ReadCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.WriteCache.RecoveryFilePermission;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.chm.LockFreeReadCache;
+import com.jetbrains.youtrackdb.internal.core.storage.cache.local.ChangedPageTrackerCheckpointTest;
 import com.jetbrains.youtrackdb.internal.core.storage.cache.local.WOWCache;
 import com.jetbrains.youtrackdb.internal.core.storage.collection.v2.PaginatedCollectionStateV2;
 import com.jetbrains.youtrackdb.internal.core.storage.disk.DiskStorage;
+import com.jetbrains.youtrackdb.internal.core.storage.fs.AsyncFile;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
@@ -55,11 +59,13 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.P
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.UpdatePageRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WALRecord;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.WriteAheadLog;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.cas.CASDiskWriteAheadLog;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.wal.common.WriteableWALRecord;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.AsynchronousFileChannel;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -68,11 +74,18 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import jdk.jfr.Recording;
+import jdk.jfr.consumer.RecordedEvent;
+import jdk.jfr.consumer.RecordingFile;
 import net.jpountz.xxhash.XXHashFactory;
 import org.junit.After;
 import org.junit.Before;
@@ -329,6 +342,415 @@ public class LostFileCreationWALRecoveryTest {
         assertArrayEquals(expected, Files.readAllBytes(second.resolve(liveName)));
       }
     }
+  }
+
+  /**
+   * A file without pages gets its first two pages in a later unit that spans two WAL segments.
+   * A real fuzzy checkpoint removes older WAL while both page writes are pending. The first
+   * recovery recreates the file. The test copies a second crash image before page-zero redo and
+   * removes the unforced file entry from the copy. The second recovery must recreate the file
+   * from the same retained unit and restore both pages. The entry counts as unforced only when
+   * no thread forced the storage directory between the replay creation and the end of the copy.
+   */
+  @Test(timeout = 120_000)
+  public void productRetainedFirstWriteSurvivesCrashDuringReplay() throws Exception {
+    var fixture = retainedFirstWrite();
+    var path = fixture.first().resolve(fixture.diskName());
+    var captured = new AtomicBoolean();
+    var atCapture = new AtomicReference<List<String>>();
+    try (var forces = new DirectoryForces(fixture.first(), path, directory);
+        var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      observeFirstPageRedo(manager, storage -> {
+        assertTrue("Replay must create the physical file before redo", Files.isRegularFile(path));
+        var bytes = Files.readAllBytes(path);
+        int payload = DurablePage.NEXT_FREE_POSITION + 2 * Integer.BYTES;
+        // Page allocation can put a blank first page on disk before payload redo. A part of that
+        // write can be visible. Read the payload only when the file holds the whole field.
+        if (bytes.length >= payload + Integer.BYTES) {
+          assertEquals("Page-zero payload must still await redo", 0,
+              ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).getInt(payload));
+        }
+        assertFalse("Only one replay capture is expected", captured.getAndSet(true));
+        copyWithLostEntry(storage, fixture);
+        atCapture.set(forces.completed());
+      });
+      try (var probe = ChangedPageTrackerCheckpointTest.observeFilesystem(call -> {
+        var result = call.callRealMethod();
+        if (call.getMethod().getName().equals("forceFolder")) {
+          // Startup forces the directory before replay creates the file.
+          forces.keepIfTargetAbsent();
+        }
+        return result;
+      }); var session = manager.open("recovered", "admin", "admin", fixture.config())) {
+        assertTrue(session.getStorage().wereDataRestoredAfterOpen());
+      }
+      assertTrue("Capture must run before first-page redo", captured.get());
+      // Replay wraps a failure of its callback, so these checks follow the open.
+      // Windows cannot force a directory. Every other system forces it during startup.
+      assertTrue("The recorder must see a directory force before replay creation",
+          IOUtils.isOsWindows() || !forces.beforeCreation().isEmpty());
+      // A force that returns before the copy ends would make the new entry durable.
+      assertEquals("No directory force may return between replay creation and the capture",
+          forces.beforeCreation(), atCapture.get());
+    }
+    assertSecondRecovery(fixture);
+  }
+
+  /**
+   * The first recovery of the same source image runs to its end. Its final checkpoint must force
+   * the recreated file and then the storage directory. Only then may it remove the WAL of the
+   * writing unit, and only after that removal may it write the clean marker. A crash image copied
+   * before that directory force still holds the start segment and the dirty marker. That image
+   * must recover both pages after it loses the unforced file entry. The entry counts as unforced
+   * only when no thread forced the storage directory between the replay creation and that copy.
+   */
+  @Test(timeout = 120_000)
+  public void recoveryCheckpointKeepsFirstWriteWalUntilDirectoryForce() throws Exception {
+    // Windows publishes through a write-through move instead of a directory force.
+    assumeFalse(IOUtils.isOsWindows());
+    var fixture = retainedFirstWrite();
+    var changes = new TargetChanges();
+    var directoryForced = new AtomicBoolean();
+    var released = new AtomicBoolean();
+    var clean = new AtomicBoolean();
+    var owner = new DiskStorage[1];
+    var target = fixture.first().resolve(fixture.diskName());
+    var startPath = fixture.first().resolve(fixture.startName());
+    try (var forces = new DirectoryForces(fixture.first(), target, directory);
+        var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      observeFirstPageRedo(manager, storage -> {
+        owner[0] = storage;
+        observeTargetForce(storage, changes);
+        storage.getWALInstance().setSegmentRemovalListener(() -> {
+          if (Files.notExists(startPath) && !released.get()) {
+            assertTrue("Writing WAL release must follow directory force", directoryForced.get());
+            assertTrue("The marker must still be dirty at writing WAL release", dirty(storage));
+            released.set(true);
+          }
+        });
+        // The open sets the marker again for its first writer after recovery. This action runs
+        // just before that write, so it sees the marker that the checkpoint left.
+        storage.setBeforeRecoveryIndicationActionForTesting(
+            () -> clean.set(released.get() && !dirty(storage)));
+      });
+      try (var probe = ChangedPageTrackerCheckpointTest.observeFilesystem(call -> {
+        boolean force = call.getMethod().getName().equals("forceFolder");
+        // The first directory force after replay creation is the capture point.
+        if (force && !directoryForced.get() && fixture.first().equals(call.getArgument(0))
+            && Files.exists(target)) {
+          assertNotNull("Redo must precede the first directory force after replay creation",
+              owner[0]);
+          assertTrue("A file force must cover the latest target write before directory force",
+              changes.latestChangeForced());
+          assertTrue("The writing segment must survive until directory force",
+              Files.isRegularFile(startPath));
+          assertTrue("The replay pin must be gone at the completion checkpoint",
+              cutLimits(owner[0].getWALInstance()).isEmpty());
+          assertArrayEquals("Both pages must be on disk before directory force", fixture.expected(),
+              Files.readAllBytes(target));
+          copyWithLostEntry(owner[0], fixture);
+          // A force that returns before the copy ends would make the new entry durable.
+          var before = forces.beforeCreation();
+          assertEquals("No directory force may return between replay creation and the capture",
+              before, forces.completed());
+          var result = call.callRealMethod();
+          assertEquals("The recorder must see the completion directory force",
+              before.size() + 1, forces.completed().size());
+          directoryForced.set(true);
+          return result;
+        }
+        var result = call.callRealMethod();
+        if (force) {
+          // Startup forces the directory before replay creates the file.
+          forces.keepIfTargetAbsent();
+        }
+        return result;
+      }); var session = manager.open("recovered", "admin", "admin", fixture.config())) {
+        assertTrue(session.getStorage().wereDataRestoredAfterOpen());
+        assertTrue("Capture must run at the completion directory force", directoryForced.get());
+        assertTrue("The uninterrupted checkpoint must release the writing segment", released.get());
+        assertTrue("The clean marker must follow the writing WAL release", clean.get());
+      } finally {
+        if (owner[0] != null) {
+          owner[0].getWALInstance().setSegmentRemovalListener(null);
+        }
+      }
+    }
+    assertSecondRecovery(fixture);
+  }
+
+  private record RetainedFirstWrite(YouTrackDBConfig config, Path first, Path second,
+      String diskName, String startName, Set<String> segments, byte[] expected) {
+  }
+
+  private RetainedFirstWrite retainedFirstWrite() throws Exception {
+    var config = YouTrackDBConfig.builder()
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_KEEP_SINGLE_SEGMENT, false)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_FUZZY_CHECKPOINT_INTERVAL, 3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.WAL_SEGMENTS_INTERVAL, 3600)
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_COLLECTION_GC_PAUSE_INTERVAL,
+            3600)
+        // No periodic flush may write the new pages. The file then has no path at the crash.
+        .addGlobalConfigurationParameter(GlobalConfiguration.DISK_WRITE_CACHE_PAGE_FLUSH_INTERVAL,
+            0)
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_CALL_FSYNC, true)
+        // A process stop keeps the double-write log, so every crash image carries it.
+        .addGlobalConfigurationParameter(GlobalConfiguration.STORAGE_USE_DOUBLE_WRITE_LOG, true)
+        .build();
+    var name = PageFileNames.layout28(CANDIDATE);
+    var diskName = PageFileNames.layout28DiskName(CANDIDATE);
+    var source = directory.resolve("source");
+    var first = directory.resolve("recovered");
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString());
+        var selection = StorageBirthTestSupport.selectBirthFormat(manager, "source",
+            StorageFormat.LAYOUT_31)) {
+      manager.create("source", DatabaseType.DISK, config, "admin", "admin", "admin");
+      try (var session = manager.open("source", "admin", "admin", config)) {
+        var storage = (DiskStorage) session.getStorage();
+        assertMapFreeDiskOwner(storage, source);
+        var cache = (WOWCache) storage.getWriteCache();
+        cache.pauseBackgroundFlush();
+        try {
+          checkpointRecoverySource(storage);
+          var wal = storage.getWALInstance();
+          var registration = WalTestUtils.commitFixtureChange(manager, storage,
+              op -> op.addFile(name, false));
+          var older = source.resolve(walSegmentName(storage, wal.end().getSegment()));
+          assertEquals("Registration must leave an empty logical file", 0,
+              cache.getFilledUpTo(registration));
+          wal.appendNewSegment();
+          var start = wal.activeSegment();
+          long writingUnit = WalTestUtils.commitFixtureChange(manager, storage, op -> {
+            writeRecoveryPage(op, registration, 0, 42);
+            op.flushPendingOperations();
+            wal.appendNewSegment();
+            writeRecoveryPage(op, registration, 1, 84);
+            return op.getCommitTs();
+          });
+          var end = wal.end().getSegment();
+          assertEquals("The later writing unit must span two segments", start + 1, end);
+          wal.appendNewSegment();
+          wal.flush();
+          assertTrue("The older registration segment must exist before the cut",
+              Files.isRegularFile(older));
+          assertTrue("The source cut must have no WAL cut limit", cutLimits(wal).isEmpty());
+          storage.makeFuzzyCheckpoint();
+          assertTrue("The source cut must delete the older registration segment",
+              Files.notExists(older));
+          assertTrue("The first crash image must have no target path",
+              Files.notExists(source.resolve(diskName)));
+          var records = wal.read(wal.begin(), 1_000);
+          assertTrue("Page-zero evidence must belong to the later writing unit",
+              records.stream().anyMatch(r -> r instanceof PageAllocatedWALRecord page
+                  && page.getOperationUnitId() == writingUnit && page.getPageIndex() == 0
+                  && cache.fileIdsAreEqual(page.getFileId(), registration)));
+          copyRecoveryImage(storage, source, first);
+          assertCopiedCreatingUnit(storage, source, first, records, name, 2);
+          // Obtain the independent byte reference through the writer's normal full checkpoint.
+          storage.synch();
+          var expected = Files.readAllBytes(source.resolve(diskName));
+          assertEquals(2 * cache.pageSize(), expected.length);
+          var startName = walSegmentName(storage, start);
+          return new RetainedFirstWrite(config, first, directory.resolve("second"), diskName,
+              startName, Set.of(startName, walSegmentName(storage, end)), expected);
+        } finally {
+          cache.resumeBackgroundFlush();
+        }
+      }
+    }
+  }
+
+  private static void observeFirstPageRedo(YouTrackDBImpl manager, RecoveryCacheObserverHook action)
+      throws Exception {
+    observeRecoveryCache(manager, storage -> {
+      var delegate = delegatesTo(storage.getReadCache());
+      return mock(LockFreeReadCache.class, call -> {
+        if (call.getMethod().getName().equals("loadOrAddForWrite")
+            && storage.getWriteCache().internalFileId(call.getArgument(0)) == CANDIDATE.internalId()
+            && (long) call.getArgument(1) == 0
+            && StackWalker.getInstance().walk(frames -> frames.anyMatch(
+                frame -> frame.getMethodName().equals("applyAtomicUnitRecords")))) {
+          action.run(storage);
+        }
+        return delegate.answer(call);
+      });
+    });
+  }
+
+  @FunctionalInterface
+  private interface RecoveryCacheObserverHook {
+    void run(DiskStorage storage) throws Exception;
+  }
+
+  private static Map<?, ?> cutLimits(WriteAheadLog wal) throws ReflectiveOperationException {
+    return (Map<?, ?>) field(CASDiskWriteAheadLog.class, "cutTillLimits").get(wal);
+  }
+
+  private static java.lang.reflect.Field field(Class<?> owner, String name)
+      throws NoSuchFieldException {
+    var member = owner.getDeclaredField(name);
+    member.setAccessible(true);
+    return member;
+  }
+
+  private static boolean dirty(DiskStorage storage) {
+    try {
+      return readValidStartupMetadata(storage)[STARTUP_DIRTY_OFFSET] > 0;
+    } catch (IOException failure) {
+      throw new AssertionError("Cannot read the checkpoint dirty marker", failure);
+    }
+  }
+
+  /**
+   * Lists the forces of one directory that returned in this Java process, on every thread and
+   * from every caller. Java Flight Recorder (JFR) reports each force of a file channel with the
+   * path of that channel. The product forces a directory only through such a channel.
+   */
+  private static final class DirectoryForces implements AutoCloseable {
+
+    private final Recording recording = new Recording();
+    private final Path forced;
+    private final Path target;
+    private final Path scratch;
+    private List<String> beforeCreation = List.of();
+    private int dumps;
+
+    DirectoryForces(Path forced, Path target, Path scratch) {
+      this.forced = forced;
+      this.target = target;
+      this.scratch = scratch;
+      // Disk mode keeps every event, so each dump holds all forces since this start.
+      recording.setToDisk(true);
+      recording.enable("jdk.FileForce").withoutThreshold().withStackTrace();
+      recording.start();
+    }
+
+    /** Returns one entry for each force of the directory that has returned, in start order. */
+    synchronized List<String> completed() throws IOException {
+      var dump = scratch.resolve("directory-forces-" + dumps++ + ".jfr");
+      recording.dump(dump);
+      try {
+        return RecordingFile.readAllEvents(dump).stream()
+            .filter(event -> event.getEventType().getName().equals("jdk.FileForce")
+                && isForcedDirectory(event.getString("path")))
+            .sorted(Comparator.comparing(RecordedEvent::getStartTime))
+            .map(DirectoryForces::describe).toList();
+      } finally {
+        Files.delete(dump);
+      }
+    }
+
+    /** Keeps the current list as the list before creation while the target path is absent. */
+    synchronized void keepIfTargetAbsent() throws IOException {
+      if (Files.notExists(target)) {
+        var completed = completed();
+        // The second path check follows the dump. Every kept force returned before creation.
+        if (Files.notExists(target)) {
+          beforeCreation = completed;
+        }
+      }
+    }
+
+    synchronized List<String> beforeCreation() {
+      return beforeCreation;
+    }
+
+    private boolean isForcedDirectory(String path) {
+      try {
+        return path != null && Files.isDirectory(Path.of(path))
+            && Files.isSameFile(Path.of(path), forced);
+      } catch (IOException gone) {
+        // Another test can delete its own directory between the two checks.
+        return false;
+      }
+    }
+
+    private static String describe(RecordedEvent event) {
+      var thread = event.getThread() == null ? "unknown thread" : event.getThread().getJavaName();
+      var trace = event.getStackTrace();
+      // Name the nearest product frames. The names of test and lambda frames change between runs.
+      var callers = trace == null ? List.<String>of() : trace.getFrames().stream()
+          .map(frame -> frame.getMethod().getType().getName() + "." + frame.getMethod().getName()
+              + ":" + frame.getLineNumber())
+          .filter(frame -> frame.startsWith("com.jetbrains.") && !frame.contains("$$Lambda")
+              && !frame.contains(LostFileCreationWALRecoveryTest.class.getName()))
+          .map(frame -> frame.substring(frame.lastIndexOf('.', frame.lastIndexOf('.') - 1) + 1))
+          .limit(6).toList();
+      return thread + " in " + String.join(" < ", callers);
+    }
+
+    @Override
+    public void close() {
+      recording.close();
+    }
+  }
+
+  /** Counts the content changes of the target file and the changes that a force covers. */
+  private static final class TargetChanges {
+
+    private final AtomicInteger made = new AtomicInteger();
+    private final AtomicInteger forced = new AtomicInteger();
+
+    /** True when a successful force started after the latest write or truncation. */
+    boolean latestChangeForced() {
+      int changes = made.get();
+      return changes > 0 && forced.get() == changes;
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static void observeTargetForce(DiskStorage storage, TargetChanges changes)
+      throws Exception {
+    var cache = storage.getWriteCache();
+    var inventory = (ClosableLinkedContainer<Long, AsyncFile>) field(WOWCache.class, "files")
+        .get(cache);
+    var file = inventory.get(cache.externalFileId(CANDIDATE.internalId()));
+    assertNotNull("Replay must create the target before installing the force observer", file);
+    var member = field(AsyncFile.class, "fileChannel");
+    var channel = (AsynchronousFileChannel) member.get(file);
+    var delegate = delegatesTo(channel);
+    member.set(file, mock(AsynchronousFileChannel.class, call -> {
+      var name = call.getMethod().getName();
+      if (name.equals("write") || name.equals("truncate")) {
+        // Count the change before it reaches the channel. A running force can miss it.
+        changes.made.incrementAndGet();
+      }
+      int covered = changes.made.get();
+      var result = delegate.answer(call);
+      if (name.equals("force")) {
+        // Only a force that returns without a failure covers the changes before its start.
+        changes.forced.set(covered);
+      }
+      return result;
+    }));
+  }
+
+  private static void copyWithLostEntry(DiskStorage storage, RetainedFirstWrite fixture)
+      throws IOException {
+    copyRecoveryImage(storage, fixture.first(), fixture.second());
+    // Model loss of just the unforced directory entry. Leave the copied WAL untouched.
+    Files.delete(fixture.second().resolve(fixture.diskName()));
+    for (var segment : fixture.segments()) {
+      assertEquals("The second image must keep every byte of " + segment, -1,
+          Files.mismatch(fixture.first().resolve(segment), fixture.second().resolve(segment)));
+    }
+  }
+
+  private void assertSecondRecovery(RetainedFirstWrite fixture) throws Exception {
+    var target = fixture.second().resolve(fixture.diskName());
+    assertTrue("The second image must lack the target entry", Files.notExists(target));
+    var redone = new AtomicBoolean();
+    try (var manager = (YouTrackDBImpl) YourTracks.instance(directory.toString())) {
+      observeFirstPageRedo(manager, storage -> redone.set(true));
+      try (var session = manager.open("second", "admin", "admin", fixture.config())) {
+        assertTrue("The second image must enter WAL recovery",
+            session.getStorage().wereDataRestoredAfterOpen());
+        assertTrue("Second replay must recreate the lost entry", Files.isRegularFile(target));
+        assertArrayEquals("Second replay must restore both complete pages", fixture.expected(),
+            Files.readAllBytes(target));
+      }
+    }
+    assertTrue("The second recovery must redo page zero from the retained WAL", redone.get());
   }
 
   @FunctionalInterface
