@@ -57,72 +57,72 @@ public class IndexChangesInterpretationTest {
 
     {"", "", "", ""},
     {"p1", "p1", "p1", "p1"},
-    {"r1", "r", "r", "r1"},
+    {"r1", "r1", "r", "r1"},
     {"d", "d", "d", "d"},
     {"p1 p2", "{p1 p2}", "p2", "{p1 p2}"},
-    {"p1 r1", "p1 r1", "p1 r1", "p1 r1"},
-    {"p1 r2", "r p1", "p1", "{p1 r2}"},
-    {"r1 r2", "r", "r", "{r1 r2}"},
+    {"p1 r1", "r1 p1", "p1 r1", "p1 r1"},
+    {"p1 r2", "r2 p1", "p1", "{p1 r2}"},
+    {"r1 r2", "{r1 r2}", "r", "{r1 r2}"},
     {"r1 p1", "r1 p1", "r1 p1", "r1 p1"},
     // in theory, maybe optimized to an empty sequence, but it's not safe, can't touch this
-    {"r2 p1", "r p1", "p1", "{p1 r2}"},
-    {"r1 p1 p2", "r {p1 p2}", "p2", "{p1 p2}"},
-    {"r1 p2 p1", "r {p1 p2}", "p1", "{p1 p2}"},
-    {"p2 r1 p1", "r {p1 p2}", "p1", "{p1, p2}"},
+    {"r2 p1", "r2 p1", "p1", "{p1 r2}"},
+    {"r1 p1 p2", "r1 {p1 p2}", "p2", "{p1 p2}"},
+    {"r1 p2 p1", "r1 {p2 p1}", "p1", "{p1 p2}"},
+    {"p2 r1 p1", "r1 {p2 p1}", "p1", "{p1, p2}"},
     {
-      "r1 r2 p2 p1", "r {p1 p2}", "p1", "{p1 p2}"
+      "r1 r2 p2 p1", "r1 r2 {p2 p1}", "p1", "{p1 p2}"
     }, // actually, invalid input, but we must support things like that
-    {"r1 r2 p1 p2", "r {p1 p2}", "p2", "{p1 p2}"},
-    {"r1 p1 r2 p2", "r {p1 p2}", "p2", "{p1 p2}"},
-    {"p1 p2 r2", "p1", "p1", "p1"},
-    {"p1 p2 r1", "p2", "p2", "p2"},
-    {"p1 r1 p2", "p2", "p2", "p2"},
+    {"r1 r2 p1 p2", "r1 r2 {p1 p2}", "p2", "{p1 p2}"},
+    {"r1 p1 r2 p2", "r1 r2 {p1 p2}", "p2", "{p1 p2}"},
+    {"p1 p2 r2", "r2 {p1 p2}", "p1", "p1"},
+    {"p1 p2 r1", "r1 {p1 p2}", "p2", "p2"},
+    {"p1 r1 p2", "r1 {p1 p2}", "p2", "p2"},
     {"p1 p2 p3", "{2 p1 p2 p3}", "p3", "{p1 p2 p3}"},
     {"p1 p2 p3 p4", "{2 p1 p2 p3 p4}", "p4", "{p1 p2 p3 p4}"},
-    {"p1 r1", "p1 r1", "p1 r1", "p1 r1"},
-    {"p1 p2 r1 r2", "", "", ""},
-    {"p1 p2 r2 r1", "", "", ""},
-    {"p1 r1 p2 r2", "", "", ""},
-    {"p1 r1 p2 r2 r3", "r3", "r3", "r3"},
+    {"p1 r1", "r1 p1", "p1 r1", "p1 r1"},
+    {"p1 p2 r1 r2", "r1 r2 {p1 p2}", "", ""},
+    {"p1 p2 r2 r1", "r2 r1 {p1 p2}", "", ""},
+    {"p1 r1 p2 r2", "r1 r2 {p1 p2}", "", ""},
+    {"p1 r1 p2 r2 r3", "r1 r2 r3 {p1 p2}", "r3", "r3"},
     {"p1 p1", "p1", "p1", "p1"},
-    {"r1 r1", "r", "r", "r1"},
+    {"r1 r1", "r1", "r", "r1"},
     {"p1 p1 p1", "p1", "p1", "p1"},
-    {"r1 r1 r1", "r", "r", "r1"},
+    {"r1 r1 r1", "r1", "r", "r1"},
     {"p1 p1 p2", "{p1 p2}", "p2", "{p1 p2}"},
     {"p1 p1 p2 p1 p1", "{p1 p2}", "p1", "{p1 p2}"},
-    {"r1 r1 r2 r1 r1", "r", "r", "{r1 r2}"},
-    {"p1 d", "r", "r", "d"},
-    {"d p1", "r p1", "p1", "d p1"},
-    {"r1 d", "r", "r", "d"},
-    {"d r1", "r", "r", "d"},
-    {"d d", "r", "r", "d"},
-    {"p1 d p1", "r p1", "p1", "d p1"},
-    {"p2 d p1", "r p1", "p1", "d p1"},
-    {"d p1 p2", "r {p1 p2}", "p2", "d {p1 p2}"},
-    {"d p1 p2 r2", "r p1", "p1", "d p1"},
-    {"r1 d r2", "r", "r", "d"},
-    {"r1 d r2 d", "r", "r", "d"},
-    {"d r1 r2", "r", "r", "d"},
-    {"d d d", "r", "r", "d"},
-    {"p1 p2 p3 p4 p5 d p1", "r p1", "p1", "d p1"},
-    {"p1 p2 p3 p4 p5 d p1 p10", "r {p1 p10}", "p10", "d {p1 p10}"},
-    {"p1 p2 p3 p4 p5 d p1 p10 d", "r", "r", "d"},
-    {"r1 p1 p2 p3 r1 r3 d r10 p100 p200", "r {p100 p200}", "p200", "d {p100 p200}"},
-    {"r1 p1 p2 p3 r1 r3 d r10 p100 p200 r100", "r p200", "p200", "d p200"},
-    {"r1 p1 p2 p3 r1 r3 d r10 p100 p200 r100 d", "r", "r", "d"},
+    {"r1 r1 r2 r1 r1", "{r1 r2}", "r", "{r1 r2}"},
+    {"p1 d", "d", "r", "d"},
+    {"d p1", "d p1", "p1", "d p1"},
+    {"r1 d", "d", "r", "d"},
+    {"d r1", "d", "r", "d"},
+    {"d d", "d", "r", "d"},
+    {"p1 d p1", "d p1", "p1", "d p1"},
+    {"p2 d p1", "d p1", "p1", "d p1"},
+    {"d p1 p2", "d {p1 p2}", "p2", "d {p1 p2}"},
+    {"d p1 p2 r2", "d {p1 p2}", "p1", "d p1"},
+    {"r1 d r2", "d", "r", "d"},
+    {"r1 d r2 d", "d", "r", "d"},
+    {"d r1 r2", "d", "r", "d"},
+    {"d d d", "d", "r", "d"},
+    {"p1 p2 p3 p4 p5 d p1", "d p1", "p1", "d p1"},
+    {"p1 p2 p3 p4 p5 d p1 p10", "d {p1 p10}", "p10", "d {p1 p10}"},
+    {"p1 p2 p3 p4 p5 d p1 p10 d", "d", "r", "d"},
+    {"r1 p1 p2 p3 r1 r3 d r10 p100 p200", "d {p100 p200}", "p200", "d {p100 p200}"},
+    {"r1 p1 p2 p3 r1 r3 d r10 p100 p200 r100", "d {p100 p200}", "p200", "d p200"},
+    {"r1 p1 p2 p3 r1 r3 d r10 p100 p200 r100 d", "d", "r", "d"},
     {
-      "r1 p1 p2 p3 r1 r3 d r10 p100 p200 r100 d r1 p1 p2 p3 r2 r100", "r {p1 p3}", "p3", "d {p1 p3}"
+      "r1 p1 p2 p3 r1 r3 d r10 p100 p200 r100 d r1 p1 p2 p3 r2 r100", "d {2 p1 p2 p3}", "p3", "d {p1 p3}"
     },
-    {"p1 p2 p3 r2 r3 p4", "{p1 p4}", "p4", "{p1 p4}"},
-    {"p1 p2 p3 r2 p4 r3", "{p1 p4}", "p4", "{p1 p4}"},
-    {"p1 p2 p3 p4 r2 r3", "{p1 p4}", "p4", "{p1 p4}"},
-    {"p1 p2 p4 p3 r2 r3", "{p1 p4}", "p4", "{p1 p4}"},
-    {"p1 p2 p4 p3 r3 r2", "{p1 p4}", "p4", "{p1 p4}"},
-    {"p1 p4 p2 p3 r3 r2", "{p1 p4}", "p4", "{p1 p4}"},
-    {"p4 p1 p2 p3 r2 r3", "{p1 p4}", "p1", "{p1 p4}"},
-    {"p1 p2 p3 d p1 p2 p3", "r {2 p1 p2 p3}", "p3", "d {p1 p2 p3}"},
-    {"p1 p2 p3 d p1 d p2 p3", "r {2 p2 p3}", "p3", "d {p2 p3}"},
-    {"p1 p2 p3 d p1 p2 d p3", "r p3", "p3", "d p3"}
+    {"p1 p2 p3 r2 r3 p4", "r2 r3 {2 p1 p2 p3 p4}", "p4", "{p1 p4}"},
+    {"p1 p2 p3 r2 p4 r3", "r2 r3 {2 p1 p2 p3 p4}", "p4", "{p1 p4}"},
+    {"p1 p2 p3 p4 r2 r3", "r2 r3 {2 p1 p2 p3 p4}", "p4", "{p1 p4}"},
+    {"p1 p2 p4 p3 r2 r3", "r2 r3 {2 p1 p2 p4 p3}", "p4", "{p1 p4}"},
+    {"p1 p2 p4 p3 r3 r2", "r3 r2 {2 p1 p2 p4 p3}", "p4", "{p1 p4}"},
+    {"p1 p4 p2 p3 r3 r2", "r3 r2 {2 p1 p4 p2 p3}", "p4", "{p1 p4}"},
+    {"p4 p1 p2 p3 r2 r3", "r2 r3 {2 p4 p1 p2 p3}", "p1", "{p1 p4}"},
+    {"p1 p2 p3 d p1 p2 p3", "d {2 p1 p2 p3}", "p3", "d {p1 p2 p3}"},
+    {"p1 p2 p3 d p1 d p2 p3", "d {p2 p3}", "p3", "d {p2 p3}"},
+    {"p1 p2 p3 d p1 p2 d p3", "d p3", "p3", "d p3"}
   };
   // @formatter:on
 
@@ -251,10 +251,10 @@ public class IndexChangesInterpretationTest {
     var changes = new FrontendTransactionIndexChangesPerKey(null);
 
     switch (text.charAt(0)) {
-      case 'p':
+      case 'p' :
         changes.add(new RecordId(1, Integer.parseInt(text.substring(1))), OPERATION.PUT);
         return changes.getEntriesAsList().get(0);
-      case 'r':
+      case 'r' :
         if (text.length() == 1) {
           return null;
         } else {
@@ -262,7 +262,7 @@ public class IndexChangesInterpretationTest {
           return changes.getEntriesAsList().get(0);
         }
 
-      case 'd':
+      case 'd' :
         changes.add(null, OPERATION.REMOVE);
         return changes.getEntriesAsList().get(0);
     }

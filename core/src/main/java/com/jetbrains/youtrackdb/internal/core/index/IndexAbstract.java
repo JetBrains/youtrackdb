@@ -1260,14 +1260,18 @@ public abstract class IndexAbstract implements Index {
   public boolean doRemove(DatabaseSessionEmbedded session, AbstractStorage storage,
       Object key, RID rid)
       throws InvalidIndexEngineIdException {
-    return doRemove(storage, key, session);
+    if (!isUnique()) {
+      return doRemove(storage, key, session);
+    }
+    var tx = session.getActiveTransaction();
+    return withOwnedEngine(current -> storage.removeUniqueIndexEntry(
+        current.engineIdentifier(), current.engineReference(), key, rid, tx.getAtomicOperation()));
   }
 
   @Override
   public boolean remove(FrontendTransaction transaction, Object key, final Identifiable rid) {
     refreshForFreshWork(transaction);
-    stageRemove(transaction, key, rid);
-    return true;
+    return stageRemoveIfApplicable(transaction, key, rid);
   }
 
   @Override
@@ -1277,7 +1281,22 @@ public abstract class IndexAbstract implements Index {
 
   @Override
   public final void stageRemove(FrontendTransaction transaction, Object key, Identifiable rid) {
-    transaction.stageIndexEntry(this, getName(), OPERATION.REMOVE, getCollatingValue(key), rid);
+    stageRemoveIfApplicable(transaction, key, rid);
+  }
+
+  private boolean stageRemoveIfApplicable(FrontendTransaction transaction, Object key,
+      Identifiable rid) {
+    key = getCollatingValue(key);
+    if (rid != null && isUnique()) {
+      var definition = getDefinition();
+      var keySize = key instanceof CompositeKey compositeKey ? compositeKey.getKeys().size() : 1;
+      // Keys of different lengths can share a transaction bucket when their common fields match.
+      if (definition != null && keySize != definition.getParamCount()) {
+        return false;
+      }
+    }
+    transaction.stageIndexEntry(this, getName(), OPERATION.REMOVE, key, rid);
+    return true;
   }
 
   @Override
@@ -1904,7 +1923,10 @@ public abstract class IndexAbstract implements Index {
 
   public boolean doRemove(AbstractStorage storage, CommitBinding binding, Object key, RID rid,
       AtomicOperation operation) {
-    return doRemove(storage, binding, key, operation);
+    if (!isUnique()) {
+      return doRemove(storage, binding, key, operation);
+    }
+    return storage.removeUniqueIndexEntry(binding.engine(), key, rid, operation);
   }
 
   public final boolean doRemove(AbstractStorage storage, CommitBinding binding, Object key,
