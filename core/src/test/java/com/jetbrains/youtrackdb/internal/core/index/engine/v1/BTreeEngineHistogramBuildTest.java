@@ -2306,7 +2306,7 @@ public class BTreeEngineHistogramBuildTest {
 
     // Engine always calls onPut — the manager's bulkLoading flag
     // controls whether it actually accumulates deltas
-    verify(f.manager).onPut(f.op, "key", true, true);
+    verify(f.manager).onPut(f.op, "key", true, true, new CompositeKey("key", 1L), f.sbTree);
   }
 
   // ═══════════════════════════════════════════════════════════════════════

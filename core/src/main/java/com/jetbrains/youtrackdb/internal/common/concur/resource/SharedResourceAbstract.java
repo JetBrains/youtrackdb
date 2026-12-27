@@ -19,6 +19,7 @@
  */
 package com.jetbrains.youtrackdb.internal.common.concur.resource;
 
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
@@ -44,6 +45,17 @@ public abstract class SharedResourceAbstract {
       return;
     }
     rwLock.readLock().lock();
+  }
+
+  /** Acquires the shared lock with periodic checks while a writer owns it. */
+  protected void acquireSharedLock(Runnable check) throws InterruptedException {
+    check.run();
+    if (rwLock.isWriteLockedByCurrentThread()) {
+      return;
+    }
+    while (!rwLock.readLock().tryLock(25, TimeUnit.MILLISECONDS)) {
+      check.run();
+    }
   }
 
   protected void releaseSharedLock() {

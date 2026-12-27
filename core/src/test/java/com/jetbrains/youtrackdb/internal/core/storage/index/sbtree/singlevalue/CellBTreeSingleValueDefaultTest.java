@@ -7,6 +7,7 @@ import com.jetbrains.youtrackdb.internal.core.index.IndexesSnapshot;
 import com.jetbrains.youtrackdb.internal.core.index.engine.IndexEngineValidator;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.HistogramScan;
 import java.util.stream.Stream;
 import javax.annotation.Nonnull;
 import org.junit.Test;
@@ -132,6 +133,11 @@ public class CellBTreeSingleValueDefaultTest {
     public Stream<RawPair<String, RID>> iterateEntriesMajorLockedForHistogram(
         String key, boolean inclusive, @Nonnull AtomicOperation op) {
       return Stream.empty();
+    }
+
+    @Override
+    public Stream<RawPair<String, RID>> scanForHistogram(AtomicOperation op, HistogramScan scan) {
+      throw new UnsupportedOperationException();
     }
 
     @Override

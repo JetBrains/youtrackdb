@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertThrows;
 import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
@@ -12,6 +13,7 @@ import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 
 import com.jetbrains.youtrackdb.api.DatabaseType;
@@ -40,13 +42,17 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsManager;
 import java.io.IOException;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.IntStream;
@@ -92,13 +98,463 @@ public class BTreeHistogramReadTest {
   }
 
   @Test
+  public void histogramClassifiesWithStoredDateAndRidOnlyAfterFirstRefill() throws Exception {
+    try (var session = ((YouTrackDBImpl) database).open(DATABASE, "admin", "admin")) {
+      createBatchIndex(session, "NOTUNIQUE", false, 1);
+      var engine = (BTreeMultiValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
+      var manager = engine.getHistogramManager();
+      var dateTree = new BTree<CompositeKey>("histogramDate", ".sbt", ".nbt", session.getStorage());
+      operations.executeInsideAtomicOperation(op -> dateTree.create(op,
+          new IndexMultiValuKeySerializer(), new PropertyTypeInternal[] {
+              PropertyTypeInternal.DATE, PropertyTypeInternal.LINK, PropertyTypeInternal.LONG
+          }, 3));
+
+      var day = LocalDate.of(2025, 2, 3).atStartOfDay(ZoneId.systemDefault());
+      var midnight = Date.from(day.toInstant());
+      var noon = Date.from(day.plusHours(12).toInstant());
+      var rid = new RecordId(10, 2);
+      var at = new CompositeKey(noon, rid, 10L);
+      var behind = new CompositeKey(noon, new RecordId(10, 1));
+      var ahead = new CompositeKey(noon, new RecordId(10, 3), 1L);
+      var unusedTree = mock(BTree.class);
+      assertThat(manager.classifyChange(noon, at, unusedTree)).isNull();
+      verifyNoInteractions(unusedTree);
+
+      var classifiedDuringRebuild = new AtomicBoolean();
+      manager.setRebuildKeyStreamSupplier((op, scan) -> {
+        assertThat(manager.classifyChange(noon, at, unusedTree)).isNull();
+
+        // The cursor position contains the preprocessed date and a different version.
+        scan.advance(new CompositeKey(midnight, rid, 3L));
+        assertThat(dateTree.preprocessHistogramKey(at))
+            .isEqualTo(new CompositeKey(midnight, rid, 10L));
+        assertThat(manager.classifyChange(noon, at, dateTree)).isSameAs(scan);
+        assertThat(manager.classifyChange(noon, behind, dateTree)).isSameAs(scan);
+        assertThat(manager.classifyChange(noon, ahead, dateTree)).isNull();
+
+        var laterDate = Date.from(day.plusDays(1).toInstant());
+        var earlierDate = Date.from(day.minusDays(1).toInstant());
+        assertThat(manager.classifyChange(laterDate,
+            new CompositeKey(laterDate, new RecordId(10, 1), 1L), dateTree)).isNull();
+        assertThat(manager.classifyChange(earlierDate,
+            new CompositeKey(earlierDate, new RecordId(10, 3), 1L), dateTree)).isSameAs(scan);
+
+        scan.finish();
+        assertThat(manager.classifyChange(noon, ahead, unusedTree)).isSameAs(scan);
+        assertThat(manager.classifyChange(null, at, unusedTree)).isNull();
+        manager.setKeyFieldCount(2);
+        assertThat(manager.classifyChange(new CompositeKey(null, "tail"), at, unusedTree))
+            .isNull();
+        manager.setKeyFieldCount(1);
+        manager.setBulkLoading(true);
+        try {
+          assertThat(manager.classifyChange(noon, at, unusedTree)).isNull();
+        } finally {
+          manager.setBulkLoading(false);
+        }
+        classifiedDuringRebuild.set(true);
+        return Stream.empty();
+      });
+
+      manager.analyzeIndex();
+      assertThat(classifiedDuringRebuild).isTrue();
+      assertThat(manager.classifyChange(noon, at, unusedTree)).isNull();
+      verifyNoInteractions(unusedTree);
+    }
+  }
+
+  @Test
+  public void finishedHistogramScanExcludesSingleFieldWrappedNull() throws Exception {
+    try (var session = ((YouTrackDBImpl) database).open(DATABASE, "admin", "admin")) {
+      createBatchIndex(session, "UNIQUE", false, 1);
+      var engine = (BTreeSingleValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
+      var manager = engine.getHistogramManager();
+      var unusedTree = mock(BTree.class);
+      var entered = new AtomicBoolean();
+      manager.setRebuildKeyStreamSupplier((op, scan) -> {
+        scan.finish();
+        assertThat(manager.classifyChange(new CompositeKey((Object) null),
+            new CompositeKey(null, 1L), unusedTree)).isNull();
+        entered.set(true);
+        return Stream.empty();
+      });
+
+      manager.analyzeIndex();
+      assertThat(entered).isTrue();
+      verifyNoInteractions(unusedTree);
+    }
+  }
+
+  @Test
+  public void histogramPositionUsesTheSecondUserFieldBeforeTheRid() {
+    var scan = new HistogramScan(() -> {
+    });
+    scan.advance(new CompositeKey("same", "middle", new RecordId(10, 2), 7L));
+
+    assertThat(scan.position().includes(
+        new CompositeKey("same", "upper", new RecordId(10, 1), 1L))).isFalse();
+    assertThat(scan.position().includes(
+        new CompositeKey("same", "lower", new RecordId(10, 3), 1L))).isTrue();
+  }
+
+  @Test
+  public void histogramStreamReadsInsertBelowFirstKeyBeforeFirstRefill() throws Exception {
+    try (var session = ((YouTrackDBImpl) database).open(DATABASE, "admin", "admin")) {
+      createBatchIndex(session, "UNIQUE", false, 1);
+      var engine = (BTreeSingleValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
+      var read = operations.startAtomicOperation();
+      try (var stream = engine.rawKeyStreamForHistogram(read, new HistogramScan(() -> {
+      }))) {
+        session.begin();
+        session.newEntity("HistogramBatch").setProperty("key", -1);
+        session.commit();
+        assertThat(stream.toList()).containsExactly(-1, 0);
+      } finally {
+        read.deactivate();
+      }
+    }
+  }
+
+  @Test
+  public void histogramResumeSkipsNewVersionOfLastCopiedIdentity() throws Exception {
+    assertHistogramResumeSkipsReplacedAnchor(false);
+  }
+
+  @Test
+  public void histogramResumeSkipsRestoredLastCopiedIdentity() throws Exception {
+    assertHistogramResumeSkipsReplacedAnchor(true);
+  }
+
+  private void assertHistogramResumeSkipsReplacedAnchor(boolean restore) throws Exception {
+    insertNonNullEntries(0, 1_000);
+    var read = operations.startAtomicOperation();
+    var state = new HistogramScan(() -> {
+    });
+    try (var stream = tree.scanForHistogram(read, state)) {
+      var cursor = stream.iterator();
+      assertThat(cursor.next()).isEqualTo(row(0));
+      // A consumer must not be able to move the fallback cut.
+      var exposedIdentity = state.position().identity();
+      exposedIdentity.reset();
+      exposedIdentity.addKey(1_000);
+      assertThat(state.position().identity()).isEqualTo(new CompositeKey((Object) 999));
+      var anchor = new CompositeKey(999, 0L);
+      var rid = new RecordId(10, 999);
+      if (restore) {
+        operations.executeInsideAtomicOperation(op -> {
+          tree.remove(op, anchor);
+          tree.put(op, new CompositeKey(999, 1L), new TombstoneRID(rid));
+        });
+      }
+      operations.executeInsideAtomicOperation(op -> {
+        tree.remove(op, restore ? new CompositeKey(999, 1L) : anchor);
+        tree.put(op, new CompositeKey(999, 2L), rid);
+      });
+      for (int i = 1; i < 1_000; i++) {
+        assertThat(cursor.next()).isEqualTo(row(i));
+      }
+      assertThat(cursor.next()).isEqualTo(row(1_000));
+      assertThat(cursor).isExhausted();
+    } finally {
+      read.deactivate();
+    }
+  }
+
+  @Test
+  public void histogramPositionCoversBufferedTombstonesAndFinishesUnderTheTreeLock()
+      throws Exception {
+    var state = spy(new HistogramScan(() -> {
+    }));
+    doAnswer(call -> {
+      assertThat(tree.isSharedOwner()).isTrue();
+      return call.callRealMethod();
+    }).when(state).finish();
+    operations.executeInsideAtomicOperation(op -> {
+      try (var empty = tree.scanForHistogram(op, state)) {
+        assertThat(state.position().finished()).isFalse();
+        assertThat(empty.count()).isZero();
+        assertThat(state.position().finished()).isTrue();
+      }
+    });
+    // Keep the physical tombstones above the reclamation watermark during leaf splits.
+    long version = Long.MAX_VALUE;
+    operations.executeInsideAtomicOperation(op -> {
+      for (int key = 0; key < 1_000; key++) {
+        assertThat(tree.put(op, new CompositeKey(key, version),
+            new TombstoneRID(new RecordId(10, key)))).isTrue();
+      }
+    });
+    var readTree = spy(tree);
+    var tombstoneState = spy(new HistogramScan(() -> {
+    }));
+    doAnswer(call -> {
+      assertThat(readTree.isSharedOwner()).isTrue();
+      assertThat(sharedLockSteps(readTree)).containsExactly(1);
+      return call.callRealMethod();
+    }).when(tombstoneState).advance(any());
+    doAnswer(call -> {
+      assertThat(readTree.isSharedOwner()).isTrue();
+      assertThat(sharedLockSteps(readTree)).containsExactly(1, -1, 1);
+      return call.callRealMethod();
+    }).when(tombstoneState).finish();
+    var op = operations.startAtomicOperation();
+    var pages = new ArrayList<Long>();
+    try (var stream = readTree.scanForHistogram(trackPageLoads(op, pages, new HashSet<>()),
+        tombstoneState)) {
+      var cursor = (SpliteratorForward<CompositeKey>) stream.spliterator();
+      cursor.dataCache = new ArrayList<>() {
+        @Override
+        public void clear() {
+          assertThat(readTree.isSharedOwner()).as("private buffer clearing").isFalse();
+          super.clear();
+        }
+      };
+      assertThat(cursor.tryAdvance(row -> {
+        assertThat(row.first()).isEqualTo(new CompositeKey(0, version));
+        assertThat(row.second()).isInstanceOf(TombstoneRID.class);
+      })).isTrue();
+      assertThat(cursor.getDataCache()).hasSize(1_000);
+      var frontier = tombstoneState.position();
+      assertThat(frontier.identity()).isEqualTo(new CompositeKey((Object) 999));
+      assertThat(frontier.finished()).isFalse();
+      assertThat(tree.isSharedOwner()).isFalse();
+      pages.clear();
+      for (int i = 1; i < 1_000; i++) {
+        var expected = new CompositeKey(i, version);
+        assertThat(cursor.tryAdvance(row -> assertThat(row.first()).isEqualTo(expected))).isTrue();
+      }
+      assertThat(pages).isEmpty();
+      assertThat(tombstoneState.position()).isSameAs(frontier);
+      assertThat(cursor.tryAdvance(row -> {
+        throw new AssertionError(row);
+      })).isFalse();
+      // The empty probe uses the adjacent slot hint, not a second descent from the root.
+      assertThat(pages).isNotEmpty().doesNotContain(1L);
+      assertThat(tombstoneState.position().finished()).isTrue();
+      assertThat(sharedLockSteps(readTree)).containsExactly(1, -1, 1, -1);
+      verify(tombstoneState).advance(any());
+      verify(tombstoneState).finish();
+    } finally {
+      op.deactivate();
+    }
+  }
+
+  @Test
+  public void histogramShortFinalRefillOnlyFinishesAndKeepsTheRowCopyLock()
+      throws Exception {
+    insertNonNullEntries(0, 1_000);
+    var lastRow = row(1_000);
+    var readTree = spy(tree);
+    var state = spy(new HistogramScan(() -> {
+    }));
+    var op = operations.startAtomicOperation();
+    try (var stream = readTree.scanForHistogram(op, state)) {
+      var cursor = (SpliteratorForward<CompositeKey>) stream.spliterator();
+      cursor.dataCache = new ArrayList<>() {
+        @Override
+        public boolean add(RawPair<CompositeKey, RID> row) {
+          if (row.equals(lastRow)) {
+            assertThat(readTree.isSharedOwner()).as("shared ownership at final row copy").isTrue();
+            assertThat(sharedLockSteps(readTree)).as("lock trace at final row copy")
+                .containsExactly(1, -1, 1);
+          }
+          return super.add(row);
+        }
+      };
+      doAnswer(call -> {
+        assertThat(cursor.getDataCache()).containsExactly(lastRow);
+        assertThat(readTree.isSharedOwner()).as("shared ownership at finish").isTrue();
+        // The final row copy and finish must share the same uninterrupted hold.
+        assertThat(sharedLockSteps(readTree)).as("lock trace at finish")
+            .containsExactly(1, -1, 1);
+        return call.callRealMethod();
+      }).when(state).finish();
+
+      var rows = java.util.Spliterators.iterator(cursor);
+      for (int key = 0; key < 1_000; key++) {
+        assertThat(rows.next()).isEqualTo(row(key));
+      }
+      verify(state).advance(eq(row(999).first()));
+      assertThat(state.position().finished()).isFalse();
+
+      assertThat(rows.next()).isEqualTo(lastRow);
+      assertThat(state.position().finished()).isTrue();
+      assertThat(rows).isExhausted();
+      verify(state).advance(any());
+      verify(state).finish();
+      assertThat(sharedLockSteps(readTree)).containsExactly(1, -1, 1, -1);
+    } finally {
+      op.deactivate();
+    }
+  }
+
+  @Test
+  public void multiValueHistogramScanKeepsEveryRidAcrossAnEqualKeyBoundary() throws Exception {
+    assertMultiValueHistogramScanKeepsEveryRid(false);
+  }
+
+  @Test
+  public void multiValueHistogramFallbackSkipsTheRewrittenRidAtTheBatchBoundary()
+      throws Exception {
+    assertMultiValueHistogramScanKeepsEveryRid(true);
+  }
+
+  private void assertMultiValueHistogramScanKeepsEveryRid(boolean rewrite) throws Exception {
+    try (var session = ((YouTrackDBImpl) database).open(DATABASE, "admin", "admin")) {
+      createBatchIndex(session, "NOTUNIQUE", false, 0);
+      var engine = (BTreeMultiValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
+      var main = engineTree(engine, "svTree");
+      var ids = IntStream.range(0, 1_001).mapToObj(i -> new RecordId(10, i)).toList();
+      operations.executeInsideAtomicOperation(op -> {
+        for (var id : ids) {
+          engine.put(op, 7, id);
+        }
+      });
+      var op = operations.startAtomicOperation();
+      var state = new HistogramScan(() -> {
+      });
+      try (var stream = main.scanForHistogram(op, state)) {
+        var spliterator = (SpliteratorForward<CompositeKey>) stream.spliterator();
+        var cursor = java.util.Spliterators.iterator(spliterator);
+        assertThat(cursor.next().second()).isEqualTo(ids.getFirst());
+        assertThat(state.position().identity()).isEqualTo(new CompositeKey(7, ids.get(999)));
+        if (rewrite) {
+          var old = spliterator.getDataCache().getLast().first();
+          operations.executeInsideAtomicOperation(write -> {
+            main.remove(write, old);
+            assertThat(main.put(write, new CompositeKey(7, ids.get(999), Long.MAX_VALUE),
+                ids.get(999))).isTrue();
+          });
+        }
+        for (int i = 1; i < ids.size(); i++) {
+          assertThat(cursor.next().second()).isEqualTo(ids.get(i));
+        }
+        assertThat(state.position().finished()).isTrue();
+        assertThat(cursor).isExhausted();
+      } finally {
+        op.deactivate();
+      }
+    }
+  }
+
+  @Test
+  public void singleValueEngineReadsTheLiveKeyAfterAFullTombstoneBatch() throws Exception {
+    try (var session = ((YouTrackDBImpl) database).open(DATABASE, "admin", "admin")) {
+      createBatchIndex(session, "UNIQUE", false, 0);
+      var engine = (BTreeSingleValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
+      var main = engineTree(engine, "sbTree");
+      operations.executeInsideAtomicOperation(op -> {
+        for (int key = 0; key < 1_000; key++) {
+          main.put(op, new CompositeKey(key, Long.MAX_VALUE),
+              new TombstoneRID(new RecordId(10, key)));
+        }
+        main.put(op, new CompositeKey(1_000, Long.MAX_VALUE), new RecordId(10, 1_000));
+      });
+      var read = operations.startAtomicOperation();
+      var state = spy(new HistogramScan(() -> {
+      }));
+      try (var stream = engine.rawKeyStreamForHistogram(read, state)) {
+        assertThat(stream.toList()).containsExactly(1_000);
+        verify(state).advance(eq(new CompositeKey(999, Long.MAX_VALUE)));
+        verify(state).finish();
+      } finally {
+        read.deactivate();
+      }
+    }
+  }
+
+  @SuppressWarnings("unchecked")
+  private static BTree<CompositeKey> engineTree(Object engine, String name)
+      throws ReflectiveOperationException {
+    var field = engine.getClass().getDeclaredField(name);
+    field.setAccessible(true);
+    return (BTree<CompositeKey>) field.get(engine);
+  }
+
+  @Test
+  public void pendingTeardownStopsRebuildBeforeAcquiringTheReadLock() throws Exception {
+    assertRebuildRefillReadsNoPagesAfterTeardown(false);
+  }
+
+  @Test
+  public void teardownAtReadLockAcquisitionStopsRebuildBeforeReadingPages() throws Exception {
+    assertRebuildRefillReadsNoPagesAfterTeardown(true);
+  }
+
+  private void assertRebuildRefillReadsNoPagesAfterTeardown(boolean afterAcquire) throws Exception {
+    insertNonNullEntries(0, 1);
+    var readTree = spy(tree);
+    var teardown = new AtomicBoolean(!afterAcquire);
+    var signal = new IllegalStateException("teardown");
+    if (afterAcquire) {
+      // Inject the notice after the real lock acquisition returns to the refill.
+      var stub = doAnswer(call -> {
+        call.callRealMethod();
+        assertThat(readTree.isSharedOwner()).isTrue();
+        teardown.set(true);
+        return null;
+      }).when(readTree);
+      var method = SharedResourceAbstract.class.getDeclaredMethod("acquireSharedLock",
+          Runnable.class);
+      method.setAccessible(true);
+      method.invoke(stub, any(Runnable.class));
+    }
+    var state = new HistogramScan(() -> {
+      if (teardown.get()) {
+        assertThat(readTree.isSharedOwner()).isEqualTo(afterAcquire);
+        throw signal;
+      }
+    });
+    var op = operations.startAtomicOperation();
+    var reader = spy(op);
+    try (var stream = readTree.scanForHistogram(reader, state)) {
+      assertThatThrownBy(stream::count).isSameAs(signal);
+      verifyNoInteractions(reader);
+      assertThat(readTree.isSharedOwner()).isFalse();
+      assertThat(state.position().identity()).isNull();
+      assertThat(state.position().finished()).isFalse();
+    } finally {
+      op.deactivate();
+    }
+  }
+
+  @Test
+  public void compositeNullLeadingFieldCountsForTreeButNotForBuckets() throws Exception {
+    try (var session = ((YouTrackDBImpl) database).open(DATABASE, "admin", "admin")) {
+      var type = session.createClass("CompositeHistogram");
+      type.createProperty("first", PropertyType.INTEGER);
+      type.createProperty("second", PropertyType.INTEGER);
+      type.createIndex(INDEX, "NOTUNIQUE", null, Map.of("ignoreNullValues", false),
+          new String[] {"first", "second"});
+      var engine = (BTreeMultiValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
+      var manager = engine.getHistogramManager();
+      operations.executeInsideAtomicOperation(op -> {
+        engine.put(op, new CompositeKey(null, 0), new RecordId(10, 0));
+        for (int i = 1; i <= 1_000; i++) {
+          engine.put(op, new CompositeKey(i, i), new RecordId(10, i));
+        }
+      });
+      operations.executeInsideAtomicOperation(op -> {
+        try (var keys = engine.rawKeyStreamForHistogram(op, new HistogramScan(() -> {
+        }))) {
+          var prepared = manager.prepareHistogram(keys, 1_001, 0, 2);
+          assertThat(prepared.nonNullCount()).isEqualTo(1_001);
+          var histogram = prepared.snapshot().histogram();
+          assertThat(histogram.nonNullCount()).isEqualTo(1_000);
+          assertThat(histogram.boundaries()).doesNotContainNull();
+        }
+      });
+    }
+  }
+
+  @Test
   public void singleValueHistogramScanReads1000EntriesInOneDataRefill() throws Exception {
     assertSingleValueHistogramRefills(1_000, 2);
   }
 
   @Test
   public void singleValueHistogramScanReads1000EntriesPerLockedRefill() throws Exception {
-    assertSingleValueHistogramRefills(1_001, 3);
+    assertSingleValueHistogramRefills(1_001, 2);
   }
 
   private void assertSingleValueHistogramRefills(int rows, int refills) throws Exception {
@@ -106,7 +562,8 @@ public class BTreeHistogramReadTest {
       createBatchIndex(session, "UNIQUE", false, rows);
       var engine = (BTreeSingleValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
       operations.executeInsideAtomicOperation(op -> assertHistogramBatch("single-value histogram",
-          engine.rawKeyStreamForHistogram(op), rows, refills));
+          engine.rawKeyStreamForHistogram(op, new HistogramScan(() -> {
+          })), rows, refills));
     }
   }
 
@@ -117,7 +574,7 @@ public class BTreeHistogramReadTest {
 
   @Test
   public void multiValueHistogramScanReads1000EntriesPerLockedRefill() throws Exception {
-    assertMultiValueHistogramRefills(1_001, 3);
+    assertMultiValueHistogramRefills(1_001, 2);
   }
 
   private void assertMultiValueHistogramRefills(int rows, int refills) throws Exception {
@@ -125,7 +582,8 @@ public class BTreeHistogramReadTest {
       createBatchIndex(session, "NOTUNIQUE", false, rows);
       var engine = (BTreeMultiValueIndexEngine) IndexEngineTestSupport.engine(session, INDEX);
       operations.executeInsideAtomicOperation(op -> assertHistogramBatch("multi-value histogram",
-          engine.rawKeyStreamForHistogram(op), rows, refills));
+          engine.rawKeyStreamForHistogram(op, new HistogramScan(() -> {
+          })), rows, refills));
     }
   }
 
@@ -212,16 +670,16 @@ public class BTreeHistogramReadTest {
   }
 
   private static void assertLockedRefills(String source, int rows, int refills,
-      HistogramScan scan) throws IOException {
+      ScanAction scan) throws IOException {
     long before = RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY);
     scan.run();
-    // The expected count includes one empty refill after the last data refill.
+    // Full rebuild batches and bulk-fill scans need an empty terminal refill.
     assertThat(RefillOutcomeCounters.count(Outcome.LOCKED_SCAN_POLICY) - before)
         .as("%s locked refills for %s rows", source, rows).isEqualTo(refills);
   }
 
   @FunctionalInterface
-  private interface HistogramScan {
+  private interface ScanAction {
 
     void run() throws IOException;
   }

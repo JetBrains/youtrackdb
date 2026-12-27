@@ -269,8 +269,7 @@ public class IndexHistogramManagerUnitTest {
     var holder = new HistogramDeltaHolder();
     var op = mockOp(holder);
     fixture.manager.onPut(op, 5, true, false);
-    var delta = holder.getDeltas().get(fixture.engineId);
-    fixture.manager.applyDelta(delta);
+    holder.getDeltas().values().forEach(fixture.manager::applyDelta);
 
     // Then totalCount is unchanged
     assertEquals(100, fixture.manager.getStatistics().totalCount());
@@ -290,27 +289,25 @@ public class IndexHistogramManagerUnitTest {
     // When onPut(wasInsert=false) is called
     var holder = new HistogramDeltaHolder();
     var op = mockOp(holder);
+    var delta = holder.getOrCreate(fixture.engineId);
     fixture.manager.onPut(op, 5, true, false);
 
-    // Then the delta has no frequency deltas
-    var delta = holder.getDeltas().get(fixture.engineId);
+    // Then the existing delta has no frequency changes.
     assertNull(delta.frequencyDeltas);
     assertEquals(0, delta.totalCountDelta);
     assertEquals(0, delta.nullCountDelta);
   }
 
   @Test
-  public void onPut_update_stillIncrementsMutationCount() {
-    // Updates still count as mutations (for rebalance threshold)
+  public void onPut_liveReplacementDoesNotIncrementMutationCount() {
     var fixture = new Fixture();
     installSnapshot(fixture, 100, 100, 0, null);
 
     var holder = new HistogramDeltaHolder();
-    var op = mockOp(holder);
-    fixture.manager.onPut(op, 5, true, false);
+    var delta = holder.getOrCreate(fixture.engineId);
+    fixture.manager.onPut(mockOp(holder), 5, true, false);
 
-    var delta = holder.getDeltas().get(fixture.engineId);
-    assertEquals(1, delta.mutationCount);
+    assertEquals(0, delta.mutationCount);
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -461,17 +458,16 @@ public class IndexHistogramManagerUnitTest {
   }
 
   @Test
-  public void mutationsSinceRebalance_incrementsOnUpdate() {
-    // Updates (wasInsert=false) also count toward rebalance threshold
+  public void mutationsSinceRebalance_doesNotIncrementOnLiveReplacement() {
     var fixture = new Fixture();
     installSnapshot(fixture, 100, 100, 0, null);
 
     var holder = new HistogramDeltaHolder();
     var op = mockOp(holder);
     fixture.manager.onPut(op, 1, true, false);
-    fixture.manager.applyDelta(holder.getDeltas().get(fixture.engineId));
+    holder.getDeltas().values().forEach(fixture.manager::applyDelta);
 
-    assertEquals(1, fixture.manager.getSnapshot().mutationsSinceRebalance());
+    assertEquals(0, fixture.manager.getSnapshot().mutationsSinceRebalance());
   }
 
   @Test
@@ -500,15 +496,15 @@ public class IndexHistogramManagerUnitTest {
     fixture.manager.onRemove(op1, 3, true);
     fixture.manager.applyDelta(holder1.getDeltas().get(fixture.engineId));
 
-    // Second transaction: 2 mutations
+    // Second transaction: one insert and one live replacement
     var holder2 = new HistogramDeltaHolder();
     var op2 = mockOp(holder2);
     fixture.manager.onPut(op2, 4, true, true);
     fixture.manager.onPut(op2, 5, true, false);
     fixture.manager.applyDelta(holder2.getDeltas().get(fixture.engineId));
 
-    // Total: 3 + 2 = 5 mutations
-    assertEquals(5, fixture.manager.getSnapshot().mutationsSinceRebalance());
+    // Total: 3 + 1 = 4 live-entry changes
+    assertEquals(4, fixture.manager.getSnapshot().mutationsSinceRebalance());
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -1307,6 +1303,50 @@ public class IndexHistogramManagerUnitTest {
     exerciseAnalyzeAfterWithdrawal(null, "storage is shutting down");
   }
 
+  @Test
+  public void retiredScanCannotClearTheSuccessorPositionAfterFailedShutdown() throws Exception {
+    var manager = analysisFixture().manager;
+    var firstEntered = new CountDownLatch(1);
+    var secondEntered = new CountDownLatch(1);
+    var releaseFirst = new CountDownLatch(1);
+    var releaseSecond = new CountDownLatch(1);
+    var calls = new AtomicInteger();
+    manager.setRebuildKeyStreamSupplier((op, scan) -> {
+      boolean first = calls.incrementAndGet() == 1;
+      (first ? firstEntered : secondEntered).countDown();
+      await(first ? releaseFirst : releaseSecond);
+      return Stream.empty();
+    });
+    try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+      try {
+        var first =
+            threads.submit(() -> assertThrows(StorageException.class, manager::analyzeIndex));
+        await(firstEntered);
+        var drain = threads.submit(() -> {
+          Thread.currentThread().interrupt();
+          manager.blockRebalancesForStorageShutdown();
+          assertTrue(Thread.currentThread().isInterrupted());
+        });
+        drain.get(5, TimeUnit.SECONDS);
+        manager.resumeRebalancesAfterFailedStorageShutdown();
+
+        var second = threads.submit(manager::analyzeIndex);
+        await(secondEntered);
+        var successor = manager.activeHistogramScan();
+        assertNotNull(successor);
+        releaseFirst.countDown();
+        assertTrue(first.get(5, TimeUnit.SECONDS).getMessage().contains("shutting down"));
+        assertSame(successor, manager.activeHistogramScan());
+        releaseSecond.countDown();
+        second.get(5, TimeUnit.SECONDS);
+        assertNull(manager.activeHistogramScan());
+      } finally {
+        releaseFirst.countDown();
+        releaseSecond.countDown();
+      }
+    }
+  }
+
   @Test(timeout = 10_000)
   public void failedIndexDeleteRetainsOldWaitersNoticeButAllowsNewAnalyze() throws Exception {
     exerciseAnalyzeAfterWithdrawal(IndexHistogramManager::announceIndexDelete,
@@ -1899,9 +1939,8 @@ public class IndexHistogramManagerUnitTest {
     var op = mockOp(holder);
     fixture.manager.onPut(op, 42, true, false);
 
-    // Then delta's frequencyDeltas is null (update path returns early)
-    var delta = holder.getDeltas().get(fixture.engineId);
-    assertNull(delta.frequencyDeltas);
+    // No delta or frequency array is allocated for a live replacement.
+    assertTrue(holder.getDeltas().isEmpty());
   }
 
   @Test
@@ -3101,9 +3140,7 @@ public class IndexHistogramManagerUnitTest {
   }
 
   @Test
-  public void onPut_singleFieldIndex_compositeKeyNotExtracted() {
-    // When keyFieldCount=1, even a CompositeKey is used as-is (not
-    // extracted). The key itself is not null, so no null increment.
+  public void onPut_singleFieldIndex_countsNullLeadingFieldAsNull() {
     var fixture = new Fixture();
     // keyFieldCount defaults to 1
     installSnapshot(fixture, 100, 100, 0, null);
@@ -3114,10 +3151,49 @@ public class IndexHistogramManagerUnitTest {
     fixture.manager.onPut(op, compositeKey, true, true);
     var delta = holder.getDeltas().get(fixture.engineId);
 
-    // keyFieldCount=1 → extractLeadingField returns key as-is
-    // The key is a CompositeKey (not null), so no null increment
-    assertEquals(0, delta.nullCountDelta);
+    assertEquals(1, delta.nullCountDelta);
     assertEquals(1, delta.totalCountDelta);
+    assertNull(delta.frequencyDeltas);
+  }
+
+  @Test
+  public void singleFieldIndex_putAndRemoveWrappedNull_updateCountsWithoutABucket() {
+    var fixture = new Fixture();
+    var histogram = new EquiDepthHistogram(1, new Comparable<?>[] {0, 100},
+        new long[] {95}, new long[] {95}, 95, null, 0);
+    installSnapshot(fixture, 100, 100, 5, histogram);
+    var wrappedNull = new CompositeKey((Object) null);
+
+    var additions = new HistogramDeltaHolder();
+    fixture.manager.onPut(mockOp(additions), wrappedNull, true, true);
+    var add = additions.getDeltas().get(fixture.engineId);
+    assertEquals(1, add.totalCountDelta);
+    assertEquals(1, add.nullCountDelta);
+    assertNull(add.frequencyDeltas);
+
+    var removals = new HistogramDeltaHolder();
+    fixture.manager.onRemove(mockOp(removals), wrappedNull, true);
+    var remove = removals.getDeltas().get(fixture.engineId);
+    assertEquals(-1, remove.totalCountDelta);
+    assertEquals(-1, remove.nullCountDelta);
+    assertNull(remove.frequencyDeltas);
+  }
+
+  @Test
+  public void singleFieldIndex_putAndRemoveWrappedValues_useTheirScalarBuckets() {
+    var fixture = new Fixture();
+    var histogram = new EquiDepthHistogram(2, new Comparable<?>[] {0, 50, 100},
+        new long[] {50, 50}, new long[] {50, 50}, 100, null, 0);
+    installSnapshot(fixture, 100, 100, 0, histogram);
+    var holder = new HistogramDeltaHolder();
+    var op = mockOp(holder);
+
+    fixture.manager.onPut(op, new CompositeKey((Object) 75), true, true);
+    fixture.manager.onRemove(op, new CompositeKey((Object) 25), true);
+
+    var delta = holder.getDeltas().get(fixture.engineId);
+    assertEquals(0, delta.nullCountDelta);
+    assertArrayEquals(new int[] {-1, 1}, delta.frequencyDeltas);
   }
 
   // ═══════════════════════════════════════════════════════════════════════
@@ -3269,6 +3345,32 @@ public class IndexHistogramManagerUnitTest {
     fixture.manager.setKeyStreamSupplier(op -> Stream.empty());
     runBackgroundScan(fixture);
     assertScan(scans, 100, 0);
+  }
+
+  @Test
+  public void plannerDoesNotImmediatelyRepeatAnAllNullLeadingFieldScan() {
+    setConfig(GlobalConfiguration.QUERY_STATS_REBALANCE_FAILURE_COOLDOWN, 600_000L);
+    var fixture = fixtureForScan(100, 10, 4);
+    var manager = fixture.manager;
+    manager.setKeyFieldCount(2);
+    var scanned = new AtomicInteger();
+    manager.setKeyStreamSupplier(op -> distinctKeys(100)
+        .<Object>map(key -> new CompositeKey(null, key)).peek(key -> scanned.incrementAndGet()));
+    var initial = fixture.cache.remove(fixture.engineId);
+    var executor = new CapturingExecutor();
+    manager.setBackgroundExecutor(executor);
+    fixture.cache.put(fixture.engineId, initial);
+
+    assertNull(manager.getHistogram());
+    assertEquals(1, executor.submitted.size());
+    executor.submitted.removeFirst().run();
+    assertEquals(100, scanned.get());
+    assertSame(initial, manager.getSnapshot());
+
+    assertNull(manager.getHistogram());
+    assertTrue(executor.submitted.isEmpty());
+    assertEquals(100, scanned.get());
+    assertSame(initial, manager.getSnapshot());
   }
 
   private Fixture fixtureForScan(long cached, int minSize, int target) {

@@ -272,7 +272,7 @@ public class AnalyzeIndexStatementExecutionTest extends DbTestBase {
       assertEquals(2, scans.get());
     } finally {
       waitHook.invoke(manager, (Object) null);
-      manager.setKeyStreamSupplier(engine::rawKeyStreamForHistogram);
+      manager.setRebuildKeyStreamSupplier(engine::rawKeyStreamForHistogram);
     }
   }
 }

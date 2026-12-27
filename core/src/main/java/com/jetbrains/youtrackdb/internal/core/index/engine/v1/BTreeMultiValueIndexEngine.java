@@ -28,9 +28,9 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.Stora
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.CellBTreeSingleValue;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.HistogramScan;
 import java.io.IOException;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Stream;
@@ -326,22 +326,33 @@ public final class BTreeMultiValueIndexEngine
     approximateNullCount.set(nullCount);
   }
 
+  /**
+   * The caller holds the exclusive lock of each engine tree for the atomic operation, as
+   * commit and index creation do. The live-entry sign is correct only under that lock.
+   */
   @Override
   public boolean remove(final @Nonnull AtomicOperation atomicOperation, Object key, RID value) {
     try {
-      boolean removed;
-      if (key != null) {
-        removed = VersionedIndexOps.doVersionedRemove(svTree, indexesSnapshot,
-            atomicOperation, createCompositeKey(key, value), id, false);
+      var isNullKey = key == null;
+      CellBTreeSingleValue<CompositeKey> tree;
+      IndexesSnapshot snapshot;
+      CompositeKey physicalKey;
+      if (isNullKey) {
+        tree = nullTree;
+        snapshot = nullIndexesSnapshot;
+        physicalKey = new CompositeKey(value);
       } else {
-        removed = VersionedIndexOps.doVersionedRemove(nullTree, nullIndexesSnapshot,
-            atomicOperation, new CompositeKey(value), id, true);
+        tree = svTree;
+        snapshot = indexesSnapshot;
+        physicalKey = createCompositeKey(key, value);
       }
+      boolean removed = VersionedIndexOps.doVersionedRemove(tree, snapshot,
+          atomicOperation, physicalKey, id, isNullKey);
 
       if (removed) {
         var mgr = histogramManager;
         if (mgr != null) {
-          mgr.onRemove(atomicOperation, key, false);
+          mgr.onRemove(atomicOperation, key, false, physicalKey, tree);
         }
       }
       return removed;
@@ -541,23 +552,34 @@ public final class BTreeMultiValueIndexEngine
     return stream(null, atomicOperation).map(RawPair::first);
   }
 
+  /**
+   * The caller holds the exclusive lock of each engine tree for the atomic operation, as
+   * commit and index creation do. The live-entry sign is correct only under that lock.
+   */
   @Override
   public boolean put(@Nonnull AtomicOperation atomicOperation, Object key, RID value) {
     try {
-      boolean wasInserted;
-      if (key != null) {
-        wasInserted = doPut(svTree, indexesSnapshot, atomicOperation,
-            createCompositeKey(key, value), value, false);
+      var isNullKey = key == null;
+      CellBTreeSingleValue<CompositeKey> tree;
+      IndexesSnapshot snapshot;
+      CompositeKey physicalKey;
+      if (isNullKey) {
+        tree = nullTree;
+        snapshot = nullIndexesSnapshot;
+        physicalKey = new CompositeKey(value);
       } else {
-        wasInserted = doPut(nullTree, nullIndexesSnapshot, atomicOperation,
-            new CompositeKey(value), value, true);
+        tree = svTree;
+        snapshot = indexesSnapshot;
+        physicalKey = createCompositeKey(key, value);
       }
+      var result = doPut(tree, snapshot, atomicOperation, physicalKey, value, isNullKey);
 
       var mgr = histogramManager;
       if (mgr != null) {
-        mgr.onPut(atomicOperation, key, false, wasInserted);
+        mgr.onPut(atomicOperation, key, false, result == VersionedIndexOps.PutResult.ADDED,
+            physicalKey, tree);
       }
-      return wasInserted;
+      return result.wroteEntry();
     } catch (IOException e) {
       throw BaseException.wrapException(
           new IndexException(storage.getName(),
@@ -566,19 +588,15 @@ public final class BTreeMultiValueIndexEngine
     }
   }
 
-  private boolean doPut(
+  private VersionedIndexOps.PutResult doPut(
       CellBTreeSingleValue<CompositeKey> tree,
       IndexesSnapshot snapshot,
       @Nonnull AtomicOperation atomicOperation,
       CompositeKey newKey,
       RID value,
       boolean isNullKey) throws IOException {
-    // Find existing entry by (userKey, RID) prefix
-    Optional<RawPair<CompositeKey, RID>> existing;
-    try (var stream = tree.iterateEntriesBetween(
-        newKey, true, newKey, true, true, atomicOperation)) {
-      existing = stream.findAny();
-    }
+    // Find the existing entry by (userKey, RID) in the selected tree.
+    var existing = VersionedIndexOps.findExistingForWrite(tree, atomicOperation, newKey);
     return VersionedIndexOps.doVersionedPut(
         tree, snapshot, atomicOperation, newKey, value, id, isNullKey, existing);
   }
@@ -692,14 +710,21 @@ public final class BTreeMultiValueIndexEngine
    * <p>See {@link BTreeSingleValueIndexEngine#rawKeyStreamForHistogram} for the
    * full rationale.
    */
-  public Stream<Object> rawKeyStreamForHistogram(
-      @Nonnull AtomicOperation atomicOperation) {
+  public Stream<Object> rawKeyStreamForHistogram(AtomicOperation op, HistogramScan scan) {
+    return histogramKeys(svTree.scanForHistogram(op, scan));
+  }
+
+  private Stream<Object> fillHistogramKeys(AtomicOperation atomicOperation) {
     final var firstKey = svTree.firstKey(atomicOperation);
     if (firstKey == null) {
       return Stream.empty();
     }
-    return svTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation)
-        .filter(pair -> !(pair.second() instanceof TombstoneRID))
+    return histogramKeys(
+        svTree.iterateEntriesMajorLockedForHistogram(firstKey, true, atomicOperation));
+  }
+
+  private static Stream<Object> histogramKeys(Stream<RawPair<CompositeKey, RID>> entries) {
+    return entries.filter(pair -> !(pair.second() instanceof TombstoneRID))
         .map(pair -> extractKey(pair.first()))
         .filter(Objects::nonNull);
   }
@@ -722,7 +747,7 @@ public final class BTreeMultiValueIndexEngine
     // SI filtering is unnecessary here because the histogram tolerates the
     // tiny error from uncommitted/phantom entries (< 0.01% of index size),
     // and skipping it avoids drift between scanned counts and scalar counters.
-    try (var keyStream = rawKeyStreamForHistogram(atomicOperation)) {
+    try (var keyStream = fillHistogramKeys(atomicOperation)) {
       prepared = mgr.prepareHistogram(keyStream, approxTotal, approxNull,
           mgr.getKeyFieldCount());
     }

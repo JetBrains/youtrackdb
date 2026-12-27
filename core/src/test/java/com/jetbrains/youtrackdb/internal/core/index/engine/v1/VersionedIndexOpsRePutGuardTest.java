@@ -57,7 +57,7 @@ public class VersionedIndexOpsRePutGuardTest {
 
   /**
    * Same TX re-put with identical value (RecordId): the guard should skip the
-   * mutation and return false (no-op).
+   * mutation and return {@link VersionedIndexOps.PutResult#UNCHANGED}.
    */
   @Test
   public void sameTxRePut_identicalRecordId_skips() throws IOException {
@@ -65,11 +65,11 @@ public class VersionedIndexOpsRePutGuardTest {
     var existing = Optional.of(new RawPair<>(existingKey, (RID) RID_A));
 
     var compositeKey = new CompositeKey("key1");
-    boolean result = VersionedIndexOps.doVersionedPut(
+    var result = VersionedIndexOps.doVersionedPut(
         tree, snapshot, atomicOp, compositeKey, RID_A,
         ENGINE_ID, false, existing);
 
-    assertFalse("Same TX re-put with identical value should be a no-op", result);
+    assertEquals(VersionedIndexOps.PutResult.UNCHANGED, result);
     verify(tree, never()).remove(
         ArgumentMatchers.any(), ArgumentMatchers.any());
     verify(tree, never()).put(
@@ -78,7 +78,7 @@ public class VersionedIndexOpsRePutGuardTest {
 
   /**
    * Same TX re-put with identical value (SnapshotMarkerRID): the guard should
-   * skip the mutation and return false (no-op).
+   * skip the mutation and return {@link VersionedIndexOps.PutResult#UNCHANGED}.
    */
   @Test
   public void sameTxRePut_identicalSnapshotMarker_skips() throws IOException {
@@ -87,13 +87,11 @@ public class VersionedIndexOpsRePutGuardTest {
     var existing = Optional.of(new RawPair<>(existingKey, (RID) markerRid));
 
     var compositeKey = new CompositeKey("key1");
-    boolean result = VersionedIndexOps.doVersionedPut(
+    var result = VersionedIndexOps.doVersionedPut(
         tree, snapshot, atomicOp, compositeKey, RID_A,
         ENGINE_ID, false, existing);
 
-    assertFalse(
-        "Same TX re-put with identical value (SnapshotMarkerRID) should be a no-op",
-        result);
+    assertEquals(VersionedIndexOps.PutResult.UNCHANGED, result);
     verify(tree, never()).remove(
         ArgumentMatchers.any(), ArgumentMatchers.any());
   }
@@ -112,11 +110,11 @@ public class VersionedIndexOpsRePutGuardTest {
         ArgumentMatchers.any())).thenReturn(true);
 
     var compositeKey = new CompositeKey("key1");
-    boolean result = VersionedIndexOps.doVersionedPut(
+    var result = VersionedIndexOps.doVersionedPut(
         tree, snapshot, atomicOp, compositeKey, RID_B,
         ENGINE_ID, false, existing);
 
-    assertTrue("Same TX re-put with different value must proceed", result);
+    assertEquals(VersionedIndexOps.PutResult.REPLACED, result);
     verify(tree).remove(atomicOp, existingKey);
   }
 
@@ -138,11 +136,11 @@ public class VersionedIndexOpsRePutGuardTest {
         ArgumentMatchers.any())).thenReturn(true);
 
     var compositeKey = new CompositeKey("key1");
-    boolean result = VersionedIndexOps.doVersionedPut(
+    var result = VersionedIndexOps.doVersionedPut(
         tree, snapshot, atomicOp, compositeKey, RID_B,
         ENGINE_ID, false, existing);
 
-    assertTrue("Put over SnapshotMarkerRID from different TX must proceed", result);
+    assertEquals(VersionedIndexOps.PutResult.REPLACED, result);
 
     // Old entry must be removed
     verify(tree).remove(atomicOp, existingKey);
@@ -186,11 +184,11 @@ public class VersionedIndexOpsRePutGuardTest {
         ArgumentMatchers.any())).thenReturn(true);
 
     var compositeKey = new CompositeKey("key1");
-    boolean result = VersionedIndexOps.doVersionedPut(
+    var result = VersionedIndexOps.doVersionedPut(
         tree, snapshot, atomicOp, compositeKey, RID_B,
         ENGINE_ID, false, existing);
 
-    assertTrue("Put over TombstoneRID from different TX must proceed", result);
+    assertEquals(VersionedIndexOps.PutResult.ADDED, result);
 
     // Old tombstone entry must be removed
     verify(tree).remove(atomicOp, existingKey);
@@ -428,11 +426,11 @@ public class VersionedIndexOpsRePutGuardTest {
     when(tree.put(ArgumentMatchers.any(), ArgumentMatchers.any(),
         ArgumentMatchers.any())).thenReturn(true);
 
-    boolean result = VersionedIndexOps.doVersionedPut(
+    var result = VersionedIndexOps.doVersionedPut(
         tree, snapshot, atomicOp, new CompositeKey("key1"),
         RID_B, ENGINE_ID, true, existing); // isNullKey = true
 
-    assertTrue("Put over tombstone must proceed", result);
+    assertEquals(VersionedIndexOps.PutResult.ADDED, result);
     var delta = atomicOp.getOrCreateIndexCountDeltas().getDeltas().get(ENGINE_ID);
     assertThat(delta).as("Delta must exist").isNotNull();
     assertThat(delta.getTotalDelta()).as("totalDelta must be +1").isEqualTo(1);
@@ -450,11 +448,11 @@ public class VersionedIndexOpsRePutGuardTest {
     when(tree.put(ArgumentMatchers.any(), ArgumentMatchers.any(),
         ArgumentMatchers.any())).thenReturn(true);
 
-    boolean result = VersionedIndexOps.doVersionedPut(
+    var result = VersionedIndexOps.doVersionedPut(
         tree, snapshot, atomicOp, new CompositeKey("key1"),
         RID_A, ENGINE_ID, true, Optional.empty()); // isNullKey = true
 
-    assertTrue("Fresh insert must proceed", result);
+    assertEquals(VersionedIndexOps.PutResult.ADDED, result);
     var delta = atomicOp.getOrCreateIndexCountDeltas().getDeltas().get(ENGINE_ID);
     assertThat(delta).as("Delta must exist").isNotNull();
     assertThat(delta.getTotalDelta()).as("totalDelta must be +1").isEqualTo(1);

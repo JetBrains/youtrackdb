@@ -15,7 +15,7 @@ import javax.annotation.Nullable;
 
 sealed class SpliteratorForward<K> extends BTree.RefillCursor<K>
     implements Spliterator<RawPair<K, RID>>
-    permits SpliteratorForward.Guarded {
+    permits SpliteratorForward.Guarded, SpliteratorForward.Histogram {
 
   private final BTree<K> btree;
 
@@ -28,6 +28,7 @@ sealed class SpliteratorForward<K> extends BTree.RefillCursor<K>
   private final boolean lockedScan;
   private final int refillEntryLimit;
   private Iterator<RawPair<K, RID>> cacheIterator = Collections.emptyIterator();
+  boolean exhausted;
 
   SpliteratorForward(
       BTree<K> BTree,
@@ -69,6 +70,9 @@ sealed class SpliteratorForward<K> extends BTree.RefillCursor<K>
       return true;
     }
 
+    if (exhausted) {
+      return false;
+    }
     fetchNextCachePortion(btree, atomicOperation);
 
     cacheIterator = dataCache.iterator();
@@ -110,6 +114,21 @@ sealed class SpliteratorForward<K> extends BTree.RefillCursor<K>
     @Override
     void fetchNextCachePortion(BTree<K> tree, AtomicOperation op) {
       tree.fetchNextForwardCachePortionForHistogram(this, op, readGuard);
+    }
+  }
+
+  static final class Histogram<K> extends SpliteratorForward<K> {
+
+    private final HistogramScan scan;
+
+    Histogram(BTree<K> tree, AtomicOperation op, HistogramScan scan) {
+      super(tree, null, null, false, false, op, true, BTree.HISTOGRAM_REFILL_ENTRY_LIMIT);
+      this.scan = scan;
+    }
+
+    @Override
+    void fetchNextCachePortion(BTree<K> tree, AtomicOperation op) {
+      tree.fetchNextForwardCachePortionForRebuild(this, op, scan);
     }
   }
 

@@ -1,6 +1,11 @@
 package com.jetbrains.youtrackdb.internal.core.index.engine.v1;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.AdditionalAnswers.delegatesTo;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 
@@ -8,6 +13,7 @@ import com.jetbrains.youtrackdb.api.DatabaseType;
 import com.jetbrains.youtrackdb.api.YourTracks;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.index.CompositeKey;
 import com.jetbrains.youtrackdb.internal.core.index.Indexes;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.PropertyType;
 import com.jetbrains.youtrackdb.internal.core.metadata.schema.schema.SchemaClass;
@@ -15,6 +21,8 @@ import com.jetbrains.youtrackdb.internal.core.storage.config.CollectionBasedStor
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.AbstractStorage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.StorageBirthTestSupport;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.StorageFormat;
+import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.CellBTreeSingleValue;
 import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
 import org.junit.Rule;
 import org.junit.Test;
@@ -173,6 +181,63 @@ public class BTreeEnginePersistCountDeltaTest {
         session.execute("drop index " + emptyName).close();
         assertThat(storage.loadIndexEngine(emptyName)).isNegative();
         assertThat(storage.getWriteCache().exists(emptyTree.getFileId())).isFalse();
+      }
+    }
+  }
+
+  @Test
+  public void uniqueCommitHoldsTreeLockDuringLiveEntryLookup() throws Exception {
+    assertCommitLookupHoldsEngineLocks(SchemaClass.INDEX_TYPE.UNIQUE, "sbTree");
+  }
+
+  @Test
+  public void nonUniqueCommitHoldsBothTreeLocksDuringLiveEntryLookup() throws Exception {
+    assertCommitLookupHoldsEngineLocks(SchemaClass.INDEX_TYPE.NOTUNIQUE, "svTree", "nullTree");
+  }
+
+  @SuppressWarnings("unchecked")
+  private void assertCommitLookupHoldsEngineLocks(SchemaClass.INDEX_TYPE type, String lookupTree,
+      String... otherTrees) throws Exception {
+    var database = "lockedIndexWrite";
+    var indexName = "LockedItem.name";
+    try (var db = (YouTrackDBImpl) YourTracks.instance(directory.newFolder().getPath())) {
+      db.create(database, DatabaseType.MEMORY, "admin", "admin", "admin");
+      try (var session = db.open(database, "admin", "admin")) {
+        var cls = session.createClass("LockedItem");
+        cls.createProperty("name", PropertyType.STRING);
+        cls.createIndex(indexName, type, "name");
+        var storage = session.getStorage();
+        var engine = (BTreeIndexEngine) storage.getIndexEngine(storage.loadIndexEngine(indexName));
+        var real = (BTree<CompositeKey>) tree(engine, lookupTree);
+        var lockNames = new String[otherTrees.length + 1];
+        lockNames[0] = real.getLockName();
+        for (int i = 0; i < otherTrees.length; i++) {
+          lockNames[i + 1] = tree(engine, otherTrees[i]).getLockName();
+        }
+
+        // Inspect the real commit operation at the prefix read before any tree write can lock it.
+        CellBTreeSingleValue<CompositeKey> observed =
+            mock(CellBTreeSingleValue.class, delegatesTo(real));
+        doAnswer(call -> {
+          AtomicOperation op = call.getArgument(5);
+          assertThat(op.getCommitTs()).isPositive();
+          for (var lockName : lockNames) {
+            assertThat(op.lockedObjectMode(lockName)).as(lockName)
+                .isEqualTo(AtomicOperation.ComponentLockMode.EXCLUSIVE);
+          }
+          return real.iterateEntriesBetween(call.getArgument(0), true, call.getArgument(2),
+              true, true, op);
+        }).when(observed).iterateEntriesBetween(any(), eq(true), any(), eq(true), eq(true), any());
+
+        var field = engine.getClass().getDeclaredField(lookupTree);
+        field.setAccessible(true);
+        field.set(engine, observed);
+        try {
+          session.executeInTx(tx -> session.newEntity("LockedItem").setProperty("name", "value"));
+          verify(observed).iterateEntriesBetween(any(), eq(true), any(), eq(true), eq(true), any());
+        } finally {
+          field.set(engine, real);
+        }
       }
     }
   }

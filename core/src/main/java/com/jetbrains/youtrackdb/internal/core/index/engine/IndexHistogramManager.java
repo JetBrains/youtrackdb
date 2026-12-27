@@ -43,6 +43,9 @@ import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.PageF
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperation;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.DurablePage;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.base.StorageComponent;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.CellBTreeSingleValue;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.BTree;
+import com.jetbrains.youtrackdb.internal.core.storage.index.sbtree.singlevalue.v3.HistogramScan;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
@@ -54,6 +57,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.UnaryOperator;
@@ -162,7 +166,7 @@ public class IndexHistogramManager extends StorageComponent {
 
   private static final class TeardownNotice {
 
-    @Nullable private String reason;
+    @Nullable private volatile String reason;
     private int treeAttempts;
     private boolean finalNotice;
   }
@@ -185,13 +189,14 @@ public class IndexHistogramManager extends StorageComponent {
   private volatile long lastRebalanceFailureNanos;
 
   /**
-   * Function that produces the engine's sorted key stream given an atomic
-   * operation. Set by the engine after construction. Used by rebalance to scan
-   * keys. May be null before wiring. The atomic operation is created on the
-   * calling thread so that snapshot visibility and tsMin tracking are correct.
-   * Volatile: written during setup, read by background rebalance thread.
+   * Provides the sorted rebuild stream with its read operation and scan position.
+   * The rebuild thread creates the read operation for version tracking.
    */
-  @Nullable private volatile Function<AtomicOperation, Stream<Object>> keyStreamSupplier;
+  @Nullable private volatile BiFunction<AtomicOperation, HistogramScan, Stream<Object>> keyStreamSupplier;
+  @Nullable private volatile HistogramScan activeHistogramScan;
+
+  private static final class ScanTeardown extends RuntimeException {
+  }
 
   /**
    * Storage-level semaphore limiting concurrent rebalance tasks. Set by
@@ -290,7 +295,16 @@ public class IndexHistogramManager extends StorageComponent {
   // ---- Configuration setters wired post-construction by the storage layer ----
 
   public void setKeyStreamSupplier(Function<AtomicOperation, Stream<Object>> supplier) {
-    this.keyStreamSupplier = supplier;
+    setRebuildKeyStreamSupplier((op, scan) -> supplier.apply(op));
+  }
+
+  public void setRebuildKeyStreamSupplier(
+      BiFunction<AtomicOperation, HistogramScan, Stream<Object>> supplier) {
+    keyStreamSupplier = supplier;
+  }
+
+  @Nullable HistogramScan activeHistogramScan() {
+    return activeHistogramScan;
   }
 
   public void setRebalanceSemaphore(Semaphore semaphore) {
@@ -580,39 +594,54 @@ public class IndexHistogramManager extends StorageComponent {
   // ---- Incremental updates ----
 
   /**
+   * Returns the rebuild that has reached this changed entry's position, if any.
+   * The caller still holds the exclusive lock of the tree from the index write.
+   * The physical key already contains the RID for multi-value entries.
+   */
+  public @Nullable HistogramScan classifyChange(@Nullable Object key,
+      @Nullable CompositeKey physicalKey, @Nullable CellBTreeSingleValue<CompositeKey> tree) {
+    var scan = activeHistogramScan;
+    if (scan == null || physicalKey == null || bulkLoading || extractLeadingField(key) == null) {
+      return null;
+    }
+    var position = scan.position();
+    if (position.finished()) {
+      return scan;
+    }
+    if (!position.positioned()) {
+      return null;
+    }
+    // Only the versioned B-tree supplies physical identities and scan positions.
+    var writeKey = ((BTree<CompositeKey>) tree).preprocessHistogramKey(physicalKey);
+    return position.includes(writeKey) ? scan : null;
+  }
+
+  /**
    * Accumulates a put delta in the transaction-local {@link HistogramDelta}.
    *
    * @param op           current atomic operation
    * @param key          the original key (before CompositeKey wrapping); may be null
    * @param isSingleVal  true for single-value indexes
-   * @param wasInsert    true if a new key was inserted; false if an existing
-   *                     key's value was updated in-place (single-value only;
-   *                     always true for multi-value)
+   * @param addedEntry   true if a new or restored entry became live
    */
   public void onPut(AtomicOperation op, @Nullable Object key,
-      boolean isSingleVal, boolean wasInsert) {
-    if (bulkLoading) {
+      boolean isSingleVal, boolean addedEntry) {
+    onPut(op, key, isSingleVal, addedEntry, null, null);
+  }
+
+  /** Classifies a live addition under the caller's tree lock and accumulates its stats delta. */
+  public void onPut(AtomicOperation op, @Nullable Object key, boolean isSingleVal,
+      boolean addedEntry, @Nullable CompositeKey physicalKey,
+      @Nullable CellBTreeSingleValue<CompositeKey> tree) {
+    if (!addedEntry || bulkLoading) {
       return;
     }
+    classifyChange(key, physicalKey, tree);
 
     var delta = op.getOrCreateHistogramDeltas().getOrCreate(engineId);
     delta.mutationCount++;
-
-    // For single-value updates (wasInsert == false), the key already exists.
-    // The B-tree's treeSize is unchanged, so no counter or frequency changes.
-    if (!wasInsert) {
-      return;
-    }
-
     delta.totalCountDelta++;
-    if (key == null) {
-      delta.nullCountDelta++;
-      return;
-    }
-
-    // For composite indexes, extract the leading field. If the leading
-    // field is null (e.g., CompositeKey(null, "Smith")), treat as null
-    // for histogram purposes — findBucket requires a non-null key.
+    // The histogram contains only entries with a non-null leading field.
     Object effectiveKey = extractLeadingField(key);
     if (effectiveKey == null) {
       delta.nullCountDelta++;
@@ -653,21 +682,21 @@ public class IndexHistogramManager extends StorageComponent {
    */
   public void onRemove(AtomicOperation op, @Nullable Object key,
       boolean isSingleVal) {
+    onRemove(op, key, isSingleVal, null, null);
+  }
+
+  /** Classifies a live removal under the caller's tree lock and accumulates its stats delta. */
+  public void onRemove(AtomicOperation op, @Nullable Object key, boolean isSingleVal,
+      @Nullable CompositeKey physicalKey, @Nullable CellBTreeSingleValue<CompositeKey> tree) {
     if (bulkLoading) {
       return;
     }
+    classifyChange(key, physicalKey, tree);
 
     var delta = op.getOrCreateHistogramDeltas().getOrCreate(engineId);
     delta.mutationCount++;
     delta.totalCountDelta--;
 
-    if (key == null) {
-      delta.nullCountDelta--;
-      return;
-    }
-
-    // For composite indexes, extract the leading field. If the leading
-    // field is null, treat as null — same as onPut.
     Object effectiveKey = extractLeadingField(key);
     if (effectiveKey == null) {
       delta.nullCountDelta--;
@@ -973,14 +1002,17 @@ public class IndexHistogramManager extends StorageComponent {
     // Build histogram via single-pass scan (also populates HLL if non-null)
     var scan = scanKeys(effectiveKeys, new RankGrid(candidateCapacity(configuredBuckets)),
         hll, hasher);
+    // Leading nulls belong to the main tree but count as null for the planner.
+    // Keep the captured total if commits changed the tree during the scan.
+    long leadingNulls = scan.treeEntryCount() - scan.entryCount();
+    long statsNullCount = nullCount + Math.min(leadingNulls, nonNullCount);
     var result = scan.build(targetBucketCount(configuredBuckets, scan.entryCount(), 0));
     if (result == null) {
-      // Empty key stream (all entries are null) — stay in uniform mode.
-      // distinctCount = 0 because there are no non-null keys.
-      var stats = new IndexStatistics(totalCount, 0, nullCount);
+      // No keys qualify for buckets. Keep uniform statistics and the scanned tree count.
+      var stats = new IndexStatistics(totalCount, 0, statsNullCount);
       var snapshot = new HistogramSnapshot(
           stats, null, 0, totalCount, 0, false, null, false);
-      return new PreparedHistogram(snapshot, 0);
+      return new PreparedHistogram(snapshot, scan.treeEntryCount());
     }
 
     long scannedNonNull = scan.entryCount();
@@ -996,10 +1028,10 @@ public class IndexHistogramManager extends StorageComponent {
     EquiDepthHistogram histogram =
         fitResult != null ? fitResult.histogram : null;
     long exactDistinctCount = result.totalDistinct;
-    var stats = new IndexStatistics(totalCount, exactDistinctCount, nullCount);
+    var stats = new IndexStatistics(totalCount, exactDistinctCount, statsNullCount);
     var snapshot = new HistogramSnapshot(
         stats, histogram, 0, totalCount, 0, false, hll, hllOnPage1);
-    return new PreparedHistogram(snapshot, scannedNonNull);
+    return new PreparedHistogram(snapshot, scan.treeEntryCount());
   }
 
   /**
@@ -1087,7 +1119,7 @@ public class IndexHistogramManager extends StorageComponent {
       claimAnalyze(owner, notice);
     }
     try {
-      var published = doRebalance(notice);
+      var published = doRebalance(owner, notice, true);
       if (published != null) {
         return published;
       }
@@ -1335,6 +1367,7 @@ public class IndexHistogramManager extends StorageComponent {
       @Nullable HyperLogLogSketch hll, @Nullable KeyHasher hasher) {
     var comparator = DefaultComparator.INSTANCE;
     long totalSeen = 0;
+    long treeEntryCount = 0;
     long distinctCount = 0;
     Comparable<?> prevKey = null;
     long currentRunLength = 0;
@@ -1344,6 +1377,11 @@ public class IndexHistogramManager extends StorageComponent {
 
     while (iterator.hasNext()) {
       var rawKey = iterator.next();
+      // A null leading field excludes the entry from buckets, not from its tree count.
+      treeEntryCount++;
+      if (rawKey == null) {
+        continue;
+      }
       var key = (Comparable<?>) rawKey;
       if (hll != null) {
         hll.add(hasher.hash(rawKey));
@@ -1367,10 +1405,11 @@ public class IndexHistogramManager extends StorageComponent {
       mcv = prevKey;
       mcvFrequency = currentRunLength;
     }
-    return new KeyScan(grid, totalSeen, distinctCount, prevKey, mcv, mcvFrequency);
+    return new KeyScan(grid, treeEntryCount, totalSeen, distinctCount, prevKey, mcv, mcvFrequency);
   }
 
-  record KeyScan(RankGrid grid, long entryCount, long distinctCount, Comparable<?> maxKey,
+  record KeyScan(RankGrid grid, long treeEntryCount, long entryCount, long distinctCount,
+      Comparable<?> maxKey,
       Comparable<?> mcv, long mcvFrequency) {
 
     /**
@@ -1842,12 +1881,16 @@ public class IndexHistogramManager extends StorageComponent {
     try {
       executor.submit(() -> {
         var running = queued.runningOwner;
-        if (!rebalanceOwner.compareAndSet(queued, running)) {
-          return;
+        final TeardownNotice notice;
+        synchronized (rebalanceMonitor) {
+          if (!rebalanceOwner.compareAndSet(queued, running)) {
+            return;
+          }
+          notice = teardownNotice;
         }
         try {
           lastRebalanceFailureNanos = 0;
-          doRebalance(null);
+          doRebalance(running, notice, false);
         } catch (Exception e) {
           lastRebalanceFailureNanos = System.nanoTime();
           logger.error("Histogram rebalance failed for {}", getName(), e);
@@ -1868,10 +1911,11 @@ public class IndexHistogramManager extends StorageComponent {
    * Performs the actual rebalance: scan keys, build histogram, install in
    * CHM cache.
    *
-   * @param notice the teardown notice retained by ANALYZE INDEX, or null for background work
+   * @param scanNotice the teardown notice retained when this rebuild claims the scan slot
    */
-  @Nullable private HistogramSnapshot doRebalance(@Nullable TeardownNotice notice) {
-    boolean bypassMinSize = notice != null;
+  @Nullable private HistogramSnapshot doRebalance(Object owner, TeardownNotice scanNotice,
+      boolean bypassMinSize) {
+    var notice = bypassMinSize ? scanNotice : null;
     if (keyStreamSupplier == null || fileId == -1) {
       return null;
     }
@@ -1882,6 +1926,11 @@ public class IndexHistogramManager extends StorageComponent {
       return null; // deferred — will re-trigger on next planner read
     }
 
+    HistogramScan scanState = new HistogramScan(() -> {
+      if (scanNotice.reason != null) {
+        throw new ScanTeardown();
+      }
+    });
     try {
       var snapshot = cache.get(engineId);
       if (snapshot == null) {
@@ -1911,11 +1960,18 @@ public class IndexHistogramManager extends StorageComponent {
       // on this thread for snapshot visibility and tsMin tracking, then
       // deactivated after the stream is consumed.
       KeyScan scan;
+      synchronized (rebalanceMonitor) {
+        // An interrupted shutdown drain can retire this owner before the scan starts.
+        if (rebalanceOwner.get() != owner) {
+          return null;
+        }
+        activeHistogramScan = scanState;
+      }
       var atomicOp = storage.getAtomicOperationsManager().startAtomicOperation();
       try {
         var scanClock = rebuildScanClock;
         long start = scanClock.getAsLong();
-        try (Stream<Object> keyStream = keyStreamSupplier.apply(atomicOp)) {
+        try (Stream<Object> keyStream = keyStreamSupplier.apply(atomicOp, scanState)) {
           Stream<Object> effectiveKeys;
           if (keyFieldCount > 1) {
             effectiveKeys =
@@ -1939,6 +1995,10 @@ public class IndexHistogramManager extends StorageComponent {
       var result = scan.build(targetBucketCount(
           configuredBuckets, scan.entryCount(), snapshot.stats().distinctCount()));
       if (result == null) {
+        // A nonempty tree with no bucket members can be expensive to scan again.
+        if (scan.treeEntryCount() > 0) {
+          lastRebalanceFailureNanos = System.nanoTime();
+        }
         return null;
       }
 
@@ -1957,7 +2017,14 @@ public class IndexHistogramManager extends StorageComponent {
         }
       }
       return publishAndStoreRebalance(fitResult, result.totalDistinct, newHll, notice);
+    } catch (ScanTeardown ignored) {
+      return null;
     } finally {
+      synchronized (rebalanceMonitor) {
+        if (activeHistogramScan == scanState) {
+          activeHistogramScan = null;
+        }
+      }
       if (sem != null) {
         sem.release();
       }
@@ -2298,12 +2365,9 @@ public class IndexHistogramManager extends StorageComponent {
 
   // ---- Internal: key utilities ----
 
-  /**
-   * Extracts the leading (first) field from a key. Identity for single-field
-   * indexes; first component for composite indexes.
-   */
-  private Object extractLeadingField(Object key) {
-    if (keyFieldCount > 1 && key instanceof CompositeKey compositeKey) {
+  /** Returns the first user field, including for a key wrapped by a single-field index. */
+  private static Object extractLeadingField(@Nullable Object key) {
+    if (key instanceof CompositeKey compositeKey) {
       return compositeKey.getKeys().getFirst();
     }
     return key;
