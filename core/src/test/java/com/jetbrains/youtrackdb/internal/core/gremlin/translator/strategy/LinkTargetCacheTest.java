@@ -662,6 +662,152 @@ public class LinkTargetCacheTest extends GraphBaseTest {
     }
   }
 
+  /**
+   * A link-target filter inside {@code and}, {@code or} or {@code not} binds its RID. A later
+   * run reuses that translation. The rows match the literal translation and native Gremlin,
+   * including a contact with no link, a contact with several targets, and parallel links.
+   */
+  @Test
+  public void connectiveLinkTargetFiltersShareOneTemplateAndMatchNativeRows() {
+    db(graph).createVertexClass(CONTACT);
+    db(graph).createVertexClass(USER);
+    db(graph).createEdgeClass(LINK);
+    db(graph).createEdgeClass("alt");
+    var userA = graph.addVertex(T.label, USER, "login", "alice");
+    var userB = graph.addVertex(T.label, USER, "login", "bob");
+    var noLink = contact("no-link", true);
+    var several = contact("several", true);
+    several.addEdge(LINK, userA);
+    several.addEdge(LINK, userB);
+    several.addEdge("alt", userB);
+    var parallel = contact("parallel", true);
+    parallel.addEdge(LINK, userA);
+    parallel.addEdge(LINK, userA);
+    parallel.addEdge("alt", userA);
+    var split = contact("split", true);
+    split.addEdge(LINK, userA);
+    split.addEdge("alt", userB);
+    var onlyB = contact("only-b", true);
+    onlyB.addEdge(LINK, userB);
+    onlyB.addEdge("alt", userB);
+    graph.tx().commit();
+    var a = userA.id();
+    var b = userB.id();
+
+    var source = graph.traversal();
+    var cache = GremlinPlanCache.instance(db(graph));
+    assertConnectiveReuse(source, cache, connectiveQuery(source, "and", a, b),
+        connectiveQuery(source, "and", b, a), "and", a, b);
+    assertConnectiveReuse(source, cache, connectiveQuery(source, "or", a, b),
+        connectiveQuery(source, "or", b, a), "or", a, b);
+    assertConnectiveReuse(source, cache, notQuery(source, a), notQuery(source, b), "not", a, b);
+
+    // not keeps a contact only when no outgoing LINK reaches the RID.
+    assertThat(ids(notQuery(source, a).toList())).containsExactly(noLink.id(), onlyB.id());
+    assertThat(ids(notQuery(source, a).toList())).doesNotContain(several.id(), parallel.id(),
+        split.id());
+  }
+
+  private void assertConnectiveReuse(GraphTraversalSource source, GremlinPlanCache cache,
+      GraphTraversal<Vertex, Vertex> cold, GraphTraversal<Vertex, Vertex> warm, String form,
+      Object firstRid, Object secondRid) {
+    var template = plan(cold.asAdmin()).getPlan();
+    assertConnectiveRows(cold, form, firstRid, secondRid);
+    var hits = cache.getTranslationHits();
+    var misses = cache.getTranslationMisses();
+    assertThat(plan(warm.asAdmin()).getPlan()).as(form).isSameAs(template);
+    assertConnectiveRows(warm, form, secondRid, firstRid);
+    assertThat(cache.getTranslationHits()).as(form).isEqualTo(hits + 1);
+    assertThat(cache.getTranslationMisses()).as(form).isEqualTo(misses);
+  }
+
+  private static GraphTraversal<Vertex, Vertex> connectiveQuery(GraphTraversalSource source,
+      String form, Object linkRid, Object altRid) {
+    var arms = __.and(__.out(LINK).hasId(linkRid), __.out("alt").hasId(altRid));
+    if (form.equals("or")) {
+      arms = __.or(__.out(LINK).hasId(linkRid), __.out("alt").hasId(altRid));
+    }
+    return source.V().hasLabel(CONTACT).where(arms).order().by(EMAIL);
+  }
+
+  private static GraphTraversal<Vertex, Vertex> notQuery(GraphTraversalSource source, Object rid) {
+    return source.V().hasLabel(CONTACT).not(__.out(LINK).hasId(rid)).order().by(EMAIL);
+  }
+
+  private void assertConnectiveRows(GraphTraversal<Vertex, Vertex> translated, String form,
+      Object linkRid, Object altRid) {
+    var rows = ids(translated.toList());
+    GraphTraversal<Vertex, Vertex> nativeQuery;
+    GraphTraversal<Vertex, Vertex> literalQuery;
+    if (form.equals("not")) {
+      nativeQuery = notQuery(
+          graph.traversal().withoutStrategies(GremlinToMatchStrategy.class), linkRid);
+      literalQuery = notQuery(literal(graph), linkRid);
+    } else {
+      nativeQuery = connectiveQuery(
+          graph.traversal().withoutStrategies(GremlinToMatchStrategy.class), form, linkRid,
+          altRid);
+      literalQuery = connectiveQuery(literal(graph), form, linkRid, altRid);
+    }
+    assertThat(rows).as(form).containsExactlyElementsOf(ids(nativeQuery.toList()))
+        .containsExactlyElementsOf(ids(literalQuery.toList()));
+  }
+
+  /**
+   * A reader who cannot see the link target still gets the same rows as native Gremlin, and the
+   * warm plan from the admin run is reused.
+   */
+  @Test
+  public void readerKeepsNativeRowsForAConnectiveLinkTargetFilter() throws Exception {
+    db(graph).createVertexClass(CONTACT);
+    db(graph).createVertexClass(USER);
+    db(graph).createEdgeClass(LINK);
+    db(graph).createEdgeClass("alt");
+    var hidden = graph.addVertex(T.label, USER, "login", "alice");
+    var visible = graph.addVertex(T.label, USER, "login", "bob");
+    var linked = contact("linked", true);
+    linked.addEdge(LINK, hidden);
+    var other = contact("other", true);
+    other.addEdge(LINK, visible);
+    var admin = db(graph);
+    var security = admin.getSharedContext().getSecurity();
+    var policy = security.createSecurityPolicy(admin, "hideConnectiveTarget");
+    policy.setActive(true);
+    policy.setReadRule("login = 'bob'");
+    security.saveSecurityPolicy(admin, policy);
+    security.setSecurityPolicy(admin, security.getRole(admin, "reader"), "database.class." + USER,
+        policy);
+    graph.tx().commit();
+    var cold = notQuery(graph.traversal(), hidden.id());
+    var template = plan(cold.asAdmin()).getPlan();
+    cold.toList();
+    graph.tx().rollback();
+    var config = getBaseConfiguration();
+    config.setProperty(YTDBGraphFactory.CONFIG_USER_NAME, readerUser);
+    config.setProperty(YTDBGraphFactory.CONFIG_USER_PWD, readerPassword);
+    config.setProperty(YTDBGraphFactory.CONFIG_CREATE_IF_NOT_EXISTS, false);
+    try (var reader = (YTDBGraph) GraphFactory.open(config)) {
+      var bound = notQuery(reader.traversal(), hidden.id());
+      assertThat(plan(bound.asAdmin()).getPlan()).isSameAs(template);
+      assertReaderRows(bound, notQuery(literal(reader), hidden.id()),
+          notQuery(reader.traversal().withoutStrategies(GremlinToMatchStrategy.class),
+              hidden.id()));
+      var andBound = connectiveQuery(reader.traversal(), "and", hidden.id(), visible.id());
+      plan(andBound.asAdmin());
+      assertReaderRows(andBound,
+          connectiveQuery(literal(reader), "and", hidden.id(), visible.id()),
+          connectiveQuery(reader.traversal().withoutStrategies(GremlinToMatchStrategy.class),
+              "and", hidden.id(), visible.id()));
+      var orBound = connectiveQuery(reader.traversal(), "or", hidden.id(), visible.id());
+      plan(orBound.asAdmin());
+      assertReaderRows(orBound,
+          connectiveQuery(literal(reader), "or", hidden.id(), visible.id()),
+          connectiveQuery(reader.traversal().withoutStrategies(GremlinToMatchStrategy.class),
+              "or", hidden.id(), visible.id()));
+      reader.tx().rollback();
+    }
+  }
+
   @Test
   public void rejectedOperandsAndChildPositionsKeepTheirLiteralKeys() throws Exception {
     var f = seed(false);
@@ -689,8 +835,7 @@ public class LinkTargetCacheTest extends GraphBaseTest {
         source.V().where(__.out(LINK).has(T.id, P.eq(null))),
         source.V().where(__.out(LINK).has(T.id, P.eq(vertex))),
         source.V().where(__.out(LINK).hasId(temp.id())),
-        source.V().not(a.clone()), source.V().and(a.clone(), __.has(EMAIL)),
-        source.V().or(a.clone(), __.has(EMAIL)),
+        source.V().not(__.where(a.clone())),
         source.V().where(__.outE(LINK).hasId(f.edge())),
         source.V().where(__.out(LINK).hasLabel(USER).out(LINK).hasId(f.a())),
         source.V().where(__.out(LINK).out(LINK).hasLabel(USER).hasId(f.a())),
@@ -873,6 +1018,13 @@ public class LinkTargetCacheTest extends GraphBaseTest {
       assertThat(outcome(bound)).isEqualTo(outcome(reference));
       reader.tx().rollback();
     }
+  }
+
+  private static void assertReaderRows(GraphTraversal<Vertex, Vertex> bound,
+      GraphTraversal<Vertex, Vertex> literal, GraphTraversal<Vertex, Vertex> nativeQuery) {
+    var rows = ids(bound.toList());
+    assertThat(rows).containsExactlyElementsOf(ids(literal.toList()))
+        .containsExactlyElementsOf(ids(nativeQuery.toList()));
   }
 
   private static Object outcome(Traversal.Admin<?, Vertex> traversal) {
