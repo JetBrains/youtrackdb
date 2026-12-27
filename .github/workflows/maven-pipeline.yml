@@ -263,6 +263,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: Start Machine Memory Recorder
+        continue-on-error: true
+        run: nohup .github/scripts/memory-recorder.sh sample "$RUNNER_TEMP/machine-memory.txt" </dev/null >/dev/null 2>&1 &
       - name: Set up JDK ${{ matrix.java }}
         uses: actions/setup-java@v6
         with:
@@ -433,6 +436,19 @@ jobs:
             **/target/failsafe-reports/*.dump
           retention-days: 7
           if-no-files-found: ignore
+      - name: Report Machine Memory
+        if: always()
+        continue-on-error: true
+        run: .github/scripts/memory-recorder.sh report "$RUNNER_TEMP/machine-memory.txt"
+      - name: Upload Machine Memory Record
+        uses: actions/upload-artifact@v7
+        if: always()
+        continue-on-error: true
+        with:
+          name: machine-memory-${{ github.job }}-${{ matrix.arch }}-jdk${{ matrix.java }}-${{ matrix.distribution }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/machine-memory.txt
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Publish Push Integration Test Results
         uses: EnricoMi/publish-unit-test-result-action@da5b7be67623cd59bbbd1a0ce4f022050a55605f # v2.26.0
         if: always() && steps.push-integration.outcome && steps.push-integration.outcome != 'skipped'
@@ -459,6 +475,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Start Machine Memory Recorder
+        continue-on-error: true
+        run: nohup .github/scripts/memory-recorder.sh sample "$RUNNER_TEMP/machine-memory.txt" </dev/null >/dev/null 2>&1 &
 
       - name: Set up JDK 21
         uses: actions/setup-java@v6
@@ -587,6 +607,20 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Report Machine Memory
+        if: always()
+        continue-on-error: true
+        run: .github/scripts/memory-recorder.sh report "$RUNNER_TEMP/machine-memory.txt"
+      - name: Upload Machine Memory Record
+        uses: actions/upload-artifact@v7
+        if: always()
+        continue-on-error: true
+        with:
+          name: machine-memory-${{ github.job }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/machine-memory.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
       # Fork runs keep the job summary because they cannot create checks.
       # Publishing errors must not fail the job.
       # test-failure-gate.py decides test failure.
@@ -629,6 +663,9 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: Start Machine Memory Recorder
+        continue-on-error: true
+        run: nohup .github/scripts/memory-recorder.sh sample "$RUNNER_TEMP/machine-memory.txt" </dev/null >/dev/null 2>&1 &
       - name: Set up JDK 21
         uses: actions/setup-java@v6
         with:
@@ -706,6 +743,19 @@ jobs:
             **/target/surefire-reports/*.dump
           retention-days: 7
           if-no-files-found: ignore
+      - name: Report Machine Memory
+        if: always()
+        continue-on-error: true
+        run: .github/scripts/memory-recorder.sh report "$RUNNER_TEMP/machine-memory.txt"
+      - name: Upload Machine Memory Record
+        uses: actions/upload-artifact@v7
+        if: always()
+        continue-on-error: true
+        with:
+          name: machine-memory-${{ github.job }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/machine-memory.txt
+          if-no-files-found: ignore
+          retention-days: 7
       # Publishing errors must not fail the job.
       # test-failure-gate.py decides test failure.
       # Omit all-tests and skipped-tests lists. Failed-test annotations remain.
