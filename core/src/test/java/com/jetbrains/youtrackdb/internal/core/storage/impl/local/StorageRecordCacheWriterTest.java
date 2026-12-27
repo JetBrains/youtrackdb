@@ -23,6 +23,7 @@ import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBImpl;
 import com.jetbrains.youtrackdb.internal.core.db.YouTrackDBInternalEmbedded;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
 import com.jetbrains.youtrackdb.internal.core.index.lifecycle.IndexBuildStateStore.CreatedRecord;
+import com.jetbrains.youtrackdb.internal.core.metadata.schema.PropertyTypeInternal;
 import com.jetbrains.youtrackdb.internal.core.record.impl.EntityImpl;
 import com.jetbrains.youtrackdb.internal.core.record.impl.RecordBytes;
 import com.jetbrains.youtrackdb.internal.core.record.impl.VertexEntityImpl;
@@ -44,7 +45,6 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -128,12 +128,14 @@ public class StorageRecordCacheWriterTest {
   }
 
   private StorageRecordCacheEntry seed(RecordId id, long version, byte type) {
-    var values = new ConcurrentHashMap<String, Object>();
-    values.put("shared", new Object());
-    var entry = new StorageRecordCacheEntry(version, type, values, 150);
+    var values = SharedRecordValues.empty();
+    var entry = new StorageRecordCacheEntry(version, type, values,
+        StorageRecordCache.EMPTY_ENTRY_WEIGHT + 32);
     var marker = cache().placeMarker(id);
     assertNotNull(marker);
     assertTrue(cache().store(id, marker, entry));
+    cache().addSharedValue(id, values, new SharedRecordValues.Item(
+        "shared", "value", PropertyTypeInternal.STRING));
     return entry;
   }
 
@@ -233,7 +235,7 @@ public class StorageRecordCacheWriterTest {
     assertEquals(timestampSeen.get().longValue(), replaced.version());
     assertEquals(original.type(), replaced.type());
     assertTrue(replaced.sharedValues().isEmpty());
-    assertEquals(64, replaced.weight());
+    assertEquals(StorageRecordCache.EMPTY_ENTRY_WEIGHT, replaced.weight());
     assertArrayEquals(firstBytes, read(id));
   }
 
@@ -347,7 +349,7 @@ public class StorageRecordCacheWriterTest {
     assertNotNull(markerOnCreate.get());
     assertFalse(cache().store(id, markerOnCreate.get(),
         new StorageRecordCacheEntry(created.record().version(), BYTES,
-            new ConcurrentHashMap<>(), 100)));
+            SharedRecordValues.empty(), 100)));
     var markerOnUpdate = cache().placeMarker(id);
     assertNotNull(markerOnUpdate);
     var updated = buildState.update(id, created.record().version(), Map.of("value", 2));

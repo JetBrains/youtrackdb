@@ -13,26 +13,38 @@ import com.jetbrains.youtrackdb.internal.common.log.LogManager;
 import com.jetbrains.youtrackdb.internal.core.config.ContextConfiguration;
 import com.jetbrains.youtrackdb.internal.core.config.StorageConfiguration;
 import com.jetbrains.youtrackdb.internal.core.id.RecordId;
+import com.jetbrains.youtrackdb.internal.core.record.impl.EntityHelper;
 import com.jetbrains.youtrackdb.internal.core.storage.impl.local.paginated.atomicoperations.AtomicOperationsTable.AtomicOperationsSnapshot;
 import it.unimi.dsi.fastutil.HashCommon;
 import java.time.Duration;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 import javax.annotation.Nullable;
 
 /** Storage-local cache of shared values. Callers supply immutable record IDs. */
 public final class StorageRecordCache {
 
-  public static final int EMPTY_ENTRY_WEIGHT = 64;
+  static final int BASE_ENTRY_WEIGHT = 64;
+  public static final int EMPTY_ENTRY_WEIGHT = BASE_ENTRY_WEIGHT + HashSharedRecordValues.ADVANCE;
 
   sealed interface Item permits StorageRecordCacheEntry, Marker {
     int weight();
   }
 
-  public static final class Marker implements Item {
+  public sealed interface LoadResult permits Hit, Marker, Miss {
+  }
+
+  public record Hit(StorageRecordCacheEntry entry) implements LoadResult {
+  }
+
+  public enum Miss implements LoadResult {
+    WITHOUT_MARKER
+  }
+
+  public static final class Marker implements Item, LoadResult {
     // Keep only the generation identity, not its contents.
     private final Object epoch;
 
@@ -80,6 +92,7 @@ public final class StorageRecordCache {
   private final Ticker ticker;
   private final Executor executor;
   private final Scheduler scheduler;
+  private volatile UnaryOperator<Cache<?, ?>> generationTestHook;
 
   StorageRecordCache(long maxWeight, Duration expiry, Ticker ticker, Executor executor,
       Scheduler scheduler) {
@@ -120,8 +133,15 @@ public final class StorageRecordCache {
     return value != null ? value : context.getValueAsString(key);
   }
 
+  /** Only tests set this hook. It receives each new backing cache. */
+  void setGenerationTestHook(@Nullable UnaryOperator<Cache<?, ?>> hook) {
+    generationTestHook = hook;
+  }
+
+  @SuppressWarnings("unchecked")
   private Generation newGeneration() {
-    return new Generation(new Object(), Caffeine.newBuilder()
+    var epoch = new Object();
+    var cache = Caffeine.newBuilder()
         .maximumWeight(maxWeight)
         .weigher((CacheKey key, Item item) -> item.weight())
         // Caffeine can retain the prior write time, so rapid replacements can expire up to 1s early.
@@ -129,7 +149,34 @@ public final class StorageRecordCache {
         .ticker(ticker)
         .executor(executor)
         .scheduler(scheduler)
-        .build());
+        .build();
+    var hook = generationTestHook;
+    return new Generation(epoch, hook == null ? cache : (Cache<CacheKey, Item>) hook.apply(cache));
+  }
+
+  /** Looks up a load or reserves its vacant slot with a caller-owned marker. */
+  public LoadResult lookupOrPlaceMarker(RecordId id, AtomicOperationsSnapshot snapshot) {
+    try {
+      var generation = current.get();
+      if (generation == null) {
+        return Miss.WITHOUT_MARKER;
+      }
+      // Caffeine reports live accesses without waiting for the node or eviction lock.
+      // It decides absence and expiry atomically when installing the marker.
+      var marker = new Marker(generation.epoch);
+      var item = generation.cache.asMap().putIfAbsent(new CacheKey(id), marker);
+      if (item == null) {
+        return generation == current.get() ? marker : Miss.WITHOUT_MARKER;
+      }
+      if (item instanceof StorageRecordCacheEntry entry && EntityHelper.isEntity(entry.type())
+          && snapshot.isEntryVisible(entry.version()) && entry.version() <= snapshot.snapshotTs()
+          && generation == current.get()) {
+        return new Hit(entry);
+      }
+    } catch (Throwable failure) {
+      recover(failure);
+    }
+    return Miss.WITHOUT_MARKER;
   }
 
   @Nullable public StorageRecordCacheEntry lookup(RecordId id, AtomicOperationsSnapshot snapshot) {
@@ -163,8 +210,10 @@ public final class StorageRecordCache {
 
   public boolean store(RecordId id, Marker marker, StorageRecordCacheEntry entry) {
     try {
+      // A replacement in a detached map does not install an entry in the active cache.
       return Boolean.TRUE.equals(modify(generation -> marker.epoch == generation.epoch
-          && generation.cache.asMap().replace(new CacheKey(id), marker, entry)));
+          && generation.cache.asMap().replace(new CacheKey(id), marker, entry)
+          && generation == current.get()));
     } catch (Throwable failure) {
       recover(failure);
       return false;
@@ -182,7 +231,7 @@ public final class StorageRecordCache {
 
   public void updateContent(RecordId id, long version, byte type, int weight) {
     try {
-      update(id, entry -> new StorageRecordCacheEntry(version, type, new ConcurrentHashMap<>(),
+      update(id, entry -> new StorageRecordCacheEntry(version, type, SharedRecordValues.empty(),
           weight));
     } catch (Throwable failure) {
       recover(failure);
@@ -198,17 +247,68 @@ public final class StorageRecordCache {
     }
   }
 
+  /** Adds a decoded item to the holder obtained by the reader for this record. */
+  void addSharedValue(RecordId id, SharedRecordValues values, SharedRecordValues.Item item) {
+    var generation = current.get();
+    try {
+      values.add(item, delta -> updateWeight(generation, id, values, delta));
+    } catch (Throwable failure) {
+      // Do not retire a successor if the failed fill was already in a detached generation.
+      if (generation != null && generation == current.get()) {
+        try {
+          current.compareAndSet(generation, newGeneration());
+        } catch (Throwable retirementFailure) {
+          current.compareAndSet(generation, null);
+          logFailure(this, retirementFailure);
+        }
+      }
+      logFailure(this, failure);
+    }
+  }
+
+  private static void updateWeight(@Nullable Generation generation, RecordId id,
+      SharedRecordValues values, int delta) {
+    if (generation == null) {
+      return;
+    }
+    try {
+      // Take the bin lock before checking expiry. A version update can be refreshing the entry.
+      generation.cache.asMap().compute(new CacheKey(id), (key, item) -> {
+        if (item == null) {
+          return null;
+        }
+        if (item instanceof StorageRecordCacheEntry entry && entry.sharedValues() == values) {
+          return new StorageRecordCacheEntry(entry.version(), entry.type(), values,
+              Math.addExact(entry.weight(), delta));
+        }
+        // Returning the old value would still touch its expiry or eviction metadata.
+        throw UnchangedEntry.INSTANCE;
+      });
+    } catch (UnchangedEntry ignored) {
+      // A marker or a different holder must remain untouched.
+    }
+  }
+
+  private static final class UnchangedEntry extends RuntimeException {
+
+    private static final UnchangedEntry INSTANCE = new UnchangedEntry();
+
+    private UnchangedEntry() {
+      super(null, null, false, false);
+    }
+  }
+
   private void update(RecordId id,
       Function<StorageRecordCacheEntry, StorageRecordCacheEntry> next) {
-    modify(generation -> generation.cache.asMap().computeIfPresent(new CacheKey(id),
+    // Check expiry under the bin lock so an in-flight store or reweigh cannot hide the entry.
+    modify(generation -> generation.cache.asMap().compute(new CacheKey(id),
         (key, item) -> item instanceof StorageRecordCacheEntry entry ? next.apply(entry) : null));
   }
 
   /** Removes either an entry or a marker. */
   public void remove(RecordId id) {
     try {
-      modify(generation -> generation.cache.asMap().computeIfPresent(new CacheKey(id),
-          (key, item) -> null));
+      modify(generation -> generation.cache.asMap().remove(new CacheKey(id)));
     } catch (Throwable failure) {
       recover(failure);
     }
