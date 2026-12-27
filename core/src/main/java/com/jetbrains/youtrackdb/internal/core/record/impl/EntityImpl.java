@@ -1533,6 +1533,9 @@ public class EntityImpl extends RecordAbstract implements Entity {
   }
 
   protected void validatePropertyName(String propertyName, boolean allowMetadata) {
+    if (isCommonPropertyName(propertyName)) {
+      return;
+    }
     final var c = SchemaShared.checkPropertyNameIfValid(propertyName);
     if (allowMetadata && (propertyName.charAt(0) == '@' || propertyName.charAt(0) == '~')) {
       return;
@@ -1548,6 +1551,31 @@ public class EntityImpl extends RecordAbstract implements Entity {
       throw new DatabaseException(
           "Property name has to start with a letter or underscore, provided " + propertyName);
     }
+  }
+
+  // The first character is a letter or underscore, so trim leaves it in place.
+  // The scan rules out all five forbidden characters before trim.
+  // Trim can only shorten the end of this name, so its result cannot contain any of them.
+  private static boolean isCommonPropertyName(String name) {
+    if (name == null || name.isEmpty()) {
+      return false;
+    }
+    char first = name.charAt(0);
+    if (first != '_' && !isAsciiLetter(first) && !Character.isLetter(first)) {
+      return false;
+    }
+    for (int i = 1, length = name.length(); i < length; i++) {
+      char c = name.charAt(i);
+      if (c == ':' || c == ',' || c == ';' || c == '=' || c == ' ') {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private static boolean isAsciiLetter(char c) {
+    int lower = c | 0x20;
+    return lower >= 'a' && lower <= 'z';
   }
 
   /**
